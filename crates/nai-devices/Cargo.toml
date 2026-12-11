@@ -1,0 +1,14 @@
+[package]
+name = "nai-devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+nai-protocol.workspace = true
+nai-storage.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+serde.workspace = true
+tracing.workspace = true

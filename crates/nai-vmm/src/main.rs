@@ -1,0 +1,646 @@
+//! `nai-vmm`: Signed Apple Silicon Hypervisor.framework per-VM child process.
+//!
+//! Responsibilities:
+//! - Holds `com.apple.security.hypervisor` entitlement (host SIP stays ON).
+//! - Inherits ancestor-chain `flock(LOCK_SH)` FDs from `nai-manager` (never calls `LOCK_UN`).
+//! - Composes COW RAM (`CanonicalMemory` via `MAP_PRIVATE` + `mach_vm_remap`) and COW storage
+//!   (`OverlayBdBackend` or `RawApfsBackend`).
+//! - Runs `VmUserspaceNat` exposing internal `vm-<id>.dial.sock` for `nai-manager` dynamic proxy.
+//! - Exposes live `control_sock` JSON-RPC (`status`, `snapshot`, `shutdown`) with multi-vCPU pause barrier.
+//! - Provides `--self-test-hvf` to execute a real ARM64 guest kernel + live COW fork verification.
+
+use anyhow::{bail, Context, Result};
+use clap::Parser;
+use nai_devices::GuestMemory;
+use nai_machine::VmMachine;
+use nai_net::VmUserspaceNat;
+use nai_protocol::{
+    BootMode, DiskBackendKind, NetworkMode, RpcRequest, RpcResponse, SnapshotCommitMode, VmConfig,
+    FIRMWARE_BASE, PL011_BASE, RAM_BASE_GPA,
+};
+use nai_snapshot::{CanonicalMemory, SnapshotStore, PAGE_SIZE};
+use nai_storage::{BlockBackend, OverlayBdBackend, RawApfsBackend};
+use std::fs::OpenOptions;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+
+#[derive(Parser, Debug)]
+#[command(name = "nai-vmm", about = "Hypervisor.framework child VMM for nai")]
+struct Args {
+    /// Path to JSON-serialized `VmConfig`.
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Snapshot store root directory.
+    #[arg(long)]
+    snapshots_dir: Option<PathBuf>,
+
+    /// VM runtime directory (holds `vm-<id>.dial.sock`, `serial.log`, writable disk upper).
+    #[arg(long)]
+    run_dir: Option<PathBuf>,
+
+    /// Path to raw/overlaybd root disk image or base layer.
+    #[arg(long)]
+    root_disk: Option<PathBuf>,
+
+    /// Optional auxiliary disk image.
+    #[arg(long)]
+    aux_disk: Option<PathBuf>,
+
+    /// Run an end-to-end real Apple Silicon HVF boot + live snapshot + dual COW fork self-test.
+    #[arg(long)]
+    self_test_hvf: bool,
+
+    /// Import a raw disk image into a sealed read-only OverlayBD layer file and exit.
+    #[arg(long)]
+    import_raw: Option<PathBuf>,
+
+    /// Output OverlayBD layer path for `--import-raw`.
+    #[arg(long)]
+    import_out: Option<PathBuf>,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse();
+
+    if let Some(raw_path) = args.import_raw {
+        let out_path = args
+            .import_out
+            .context("--import-out is required with --import-raw")?;
+        let t0 = std::time::Instant::now();
+        let vsz = nai_storage::import_raw_to_layer(&raw_path, &out_path, "none")?;
+        let out_len = std::fs::metadata(&out_path)?.len();
+        println!(
+            "imported {} -> {} (virtual={} bytes, layer={} bytes, elapsed={:.2}s)",
+            raw_path.display(),
+            out_path.display(),
+            vsz,
+            out_len,
+            t0.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+
+    if args.self_test_hvf {
+        return run_real_hvf_cow_fork_selftest().await;
+    }
+
+    let config_path = args.config.context("--config is required")?;
+    let mut config: VmConfig = serde_json::from_slice(&std::fs::read(&config_path)?)?;
+    let run_dir = args.run_dir.context("--run-dir is required")?;
+    let snapshots_dir = args
+        .snapshots_dir
+        .unwrap_or_else(|| run_dir.join("snapshots"));
+    std::fs::create_dir_all(&run_dir)?;
+
+    let store = Arc::new(SnapshotStore::new(&snapshots_dir)?);
+
+    // 1. Compose RAM (fresh or multi-layer COW via mach_vm_remap)
+    let ram_bytes = config.memory_mib * 1024 * 1024;
+    let (ram, restored_vmstate, parent_manifest, has_parent) =
+        if let Some(ref snap_id) = config.snapshot_parent_id {
+            let chain = store.resolve_ancestor_chain(snap_id)?;
+            let tip = chain.last().cloned();
+            let ram = store.compose_memory(RAM_BASE_GPA, &chain)?;
+            let vmstate_path = store.snapshot_dir(snap_id).join("vmstate.bin");
+            (ram, Some(vmstate_path), tip, true)
+        } else {
+            (
+                CanonicalMemory::allocate(RAM_BASE_GPA, ram_bytes)?,
+                None,
+                None,
+                false,
+            )
+        };
+
+    // 2. Open COW block backend (OverlayBD or RawAPFS)
+    let root_disk: Arc<dyn BlockBackend> = match config.disk_backend {
+        DiskBackendKind::OverlayBd => {
+            let mut lowers: Vec<PathBuf> = if !config.overlaybd_lower_layers.is_empty() {
+                config.overlaybd_lower_layers.clone()
+            } else if let Some(ref base) = args.root_disk {
+                vec![base.clone()]
+            } else if !config.root_disk.as_os_str().is_empty() && config.root_disk.exists() {
+                vec![config.root_disk.clone()]
+            } else {
+                vec![]
+            };
+            let mut base_lowers = lowers.clone();
+            if let Some(ref snap_id) = config.snapshot_parent_id {
+                let chain = store.resolve_ancestor_chain(snap_id)?;
+                if lowers.is_empty() {
+                    if let Some(root_m) = chain.first() {
+                        for p in &root_m.disk_artifact.base_lower_layers {
+                            if p.exists() && !lowers.contains(p) {
+                                lowers.push(p.clone());
+                            }
+                        }
+                        base_lowers = lowers.clone();
+                    }
+                }
+                for m in &chain {
+                    let delta = store.snapshot_dir(&m.snapshot_id).join("disk.obd");
+                    if delta.exists() && !lowers.contains(&delta) {
+                        lowers.push(delta);
+                    }
+                }
+            }
+            // Persist resolved base lower layers into config so snapshots taken from
+            // this VM record their base image layers for future `nai-manager` forks.
+            config.overlaybd_lower_layers = base_lowers;
+            let upper = run_dir.join("root-upper");
+            let cap = if let Some(ref pm) = parent_manifest {
+                pm.disk_artifact.virtual_size
+            } else if let Some(first_layer) = lowers.first() {
+                OverlayBdBackend::probe_layer_virtual_size(first_layer)?
+            } else {
+                64 * 1024 * 1024 * 1024u64
+            };
+            tracing::info!(
+                layers = lowers.len(),
+                virtual_size = cap,
+                "opening OverlayBD root disk stack"
+            );
+            Arc::new(OverlayBdBackend::create_and_open(
+                &upper, &lowers, cap, 512, "none", None,
+            )?)
+        }
+        DiskBackendKind::RawApfs => {
+            let snap_disk = config.snapshot_parent_id.as_ref().and_then(|sid| {
+                let p = store.snapshot_dir(sid).join("disk.raw");
+                p.exists().then_some(p)
+            });
+            let src = snap_disk
+                .or(args.root_disk)
+                .or_else(|| Some(config.root_disk.clone()))
+                .context("--root-disk required for raw-apfs")?;
+            let dst = run_dir.join("root.raw");
+            if !dst.exists() {
+                Arc::new(RawApfsBackend::clone_from(&src, &dst)?)
+            } else {
+                Arc::new(RawApfsBackend::open(&dst, false)?)
+            }
+        }
+    };
+
+    let snap_aux = config.snapshot_parent_id.as_ref().and_then(|sid| {
+        parent_manifest
+            .as_ref()
+            .and_then(|m| m.aux_file.as_ref())
+            .map(|f| store.snapshot_dir(sid).join(f))
+            .filter(|p| p.exists())
+    });
+    let aux_src = snap_aux.or(args.aux_disk).or_else(|| config.aux_disk.clone());
+    let aux_dst = run_dir.join("aux.raw");
+    let aux_disk: Option<Arc<dyn BlockBackend>> = if let Some(ref aux_path) = aux_src {
+        if !aux_dst.exists() {
+            Some(Arc::new(RawApfsBackend::clone_from(aux_path, &aux_dst)?))
+        } else {
+            Some(Arc::new(RawApfsBackend::open(&aux_dst, false)?))
+        }
+    } else {
+        None
+    };
+    if aux_disk.is_some() {
+        config.aux_disk = Some(aux_dst);
+    }
+
+    // 3. Start per-VM smoltcp userspace NAT + internal `vm-<id>.dial.sock`
+    let dial_sock = if config.dial_sock.as_os_str().is_empty() {
+        run_dir.join(format!("vm-{}.dial.sock", config.vm_id))
+    } else {
+        config.dial_sock.clone()
+    };
+    let nat = VmUserspaceNat::new(&dial_sock);
+    let _nat_task = nat.spawn()?;
+
+    // 4. Open serial log
+    let serial_path = config
+        .serial_log
+        .clone()
+        .unwrap_or_else(|| run_dir.join("serial.log"));
+    let serial_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&serial_path)?;
+
+    // 5. Build VmMachine
+    let machine = Arc::new(VmMachine::build(
+        config.clone(),
+        ram,
+        root_disk,
+        aux_disk,
+        nat.clone(),
+        Some(Box::new(serial_file)),
+        has_parent,
+    )?);
+
+    // Always populate firmware & config block (Ambrosia/macOS expects config block readable)
+    let _ = machine.load_boot_payload();
+
+    let restored_blob = if let Some(vmstate_path) = restored_vmstate {
+        Some(machine.restore_vmstate(&vmstate_path)?)
+    } else {
+        None
+    };
+
+    let entry_pc = match config.boot_mode {
+        BootMode::Ambrosia { .. } => FIRMWARE_BASE,
+        BootMode::DirectKernel { .. } => RAM_BASE_GPA,
+    };
+
+    // 6. Background RX pump delivering host->guest Ethernet frames from smoltcp into virtio-net
+    let rx_machine = Arc::clone(&machine);
+    let _rx_pump = std::thread::Builder::new()
+        .name("nai-net-rx-pump".to_string())
+        .spawn(move || {
+            while !rx_machine.shutdown_flag.load(Ordering::Relaxed) {
+                let delivered = rx_machine.pump_net_rx();
+                if delivered == 0 {
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+            }
+        })?;
+
+    // 7. Live Control Socket (`status`, `snapshot`, `shutdown`)
+    let control_sock = if config.control_sock.as_os_str().is_empty() {
+        run_dir.join(format!("vm-{}.ctrl.sock", config.vm_id))
+    } else {
+        config.control_sock.clone()
+    };
+    let _ = std::fs::remove_file(&control_sock);
+    let ctrl_listener = UnixListener::bind(&control_sock)
+        .with_context(|| format!("bind control_sock {}", control_sock.display()))?;
+    let ctrl_machine = Arc::clone(&machine);
+    let ctrl_store = Arc::clone(&store);
+    tokio::spawn(async move {
+        serve_control_sock(ctrl_listener, ctrl_machine, ctrl_store).await;
+    });
+
+    tracing::info!(
+        vm_id = %config.vm_id,
+        cpus = config.cpus,
+        ram_mib = config.memory_mib,
+        dial_sock = %dial_sock.display(),
+        control_sock = %control_sock.display(),
+        serial_log = %serial_path.display(),
+        "nai-vmm entering live multi-vCPU HVF loop"
+    );
+
+    let run_machine = Arc::clone(&machine);
+    let run_res =
+        tokio::task::spawn_blocking(move || run_machine.run_live(entry_pc, restored_blob)).await?;
+    let _ = std::fs::remove_file(&control_sock);
+    let _ = std::fs::remove_file(&dial_sock);
+    run_res?;
+
+    tracing::info!(vm_id = %config.vm_id, "nai-vmm exited cleanly");
+    Ok(())
+}
+
+async fn serve_control_sock(
+    listener: UnixListener,
+    machine: Arc<VmMachine>,
+    store: Arc<SnapshotStore>,
+) {
+    while !machine.shutdown_flag.load(Ordering::Relaxed) {
+        let Ok((stream, _)) = listener.accept().await else {
+            break;
+        };
+        let machine = Arc::clone(&machine);
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            let (rd, mut wr) = stream.into_split();
+            let mut lines = BufReader::new(rd).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: RpcRequest = match serde_json::from_str(&line) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let resp = RpcResponse::err(0, -32700, format!("parse error: {e}"));
+                        let _ = wr
+                            .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes())
+                            .await;
+                        continue;
+                    }
+                };
+                let resp = handle_control_rpc(req, &machine, &store).await;
+                let _ = wr
+                    .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes())
+                    .await;
+            }
+        });
+    }
+}
+
+async fn handle_control_rpc(
+    req: RpcRequest,
+    machine: &Arc<VmMachine>,
+    store: &Arc<SnapshotStore>,
+) -> RpcResponse {
+    match req.method.as_str() {
+        "status" => RpcResponse::ok(
+            req.id,
+            serde_json::json!({
+                "vm_id": machine.config.vm_id,
+                "cpus": machine.config.cpus,
+                "memory_mib": machine.config.memory_mib,
+                "running": !machine.shutdown_flag.load(Ordering::Relaxed),
+                "panicked": machine.pvpanic.has_panicked(),
+            }),
+        ),
+        "snapshot" => {
+            let snap_id = req
+                .params
+                .get("snapshot_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("snap-live")
+                .to_string();
+            let parent_id = req
+                .params
+                .get("parent_id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| machine.config.snapshot_parent_id.clone());
+            let mode = match req.params.get("mode").and_then(|v| v.as_str()) {
+                Some("committed") => SnapshotCommitMode::Committed,
+                _ => SnapshotCommitMode::Sealed,
+            };
+            let m = Arc::clone(machine);
+            let s = Arc::clone(store);
+            let res = tokio::task::spawn_blocking(move || {
+                tracing::info!(snapshot_id = %snap_id, "pausing all vCPUs for live snapshot");
+                m.control.pause_all();
+                let saved = m.save_snapshot(&s, &snap_id, parent_id, mode);
+                m.control.resume_all();
+                tracing::info!(snapshot_id = %snap_id, ok = saved.is_ok(), "resumed all vCPUs after live snapshot");
+                saved
+            })
+            .await;
+            match res {
+                Ok(Ok(manifest)) => RpcResponse::ok(req.id, serde_json::to_value(manifest).unwrap()),
+                Ok(Err(e)) => RpcResponse::err(req.id, -32000, format!("snapshot failed: {e:#}")),
+                Err(e) => RpcResponse::err(req.id, -32000, format!("snapshot join failed: {e}")),
+            }
+        }
+        "uart_input" => {
+            let text = req
+                .params
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            machine.uart.push_rx(text.as_bytes());
+            RpcResponse::ok(req.id, serde_json::json!({ "ok": true, "len": text.len() }))
+        }
+        "shutdown" => {
+            machine.control.request_shutdown();
+            RpcResponse::ok(req.id, serde_json::json!({ "ok": true }))
+        }
+        other => RpcResponse::err(req.id, -32601, format!("unknown control method: {other}")),
+    }
+}
+
+/// Real Apple Silicon Hypervisor.framework + Mach VM COW + OverlayBD COW end-to-end self-test!
+async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("nai-hvf-selftest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let store = SnapshotStore::new(tmp.join("snapshots"))?;
+    let ram_size: u64 = 4 * 1024 * 1024;
+    let disk_cap: u64 = 4 * 1024 * 1024;
+
+    let mut code: Vec<u32> = Vec::new();
+    code.push(0xd2a4_002a);
+    code.push(0xd2c0_002b);
+    code.push(0xf2a0_002b);
+    for &ch in b"BOOT:" {
+        code.push(0x5280_0009 | ((ch as u32) << 5));
+        code.push(0xb900_0149);
+    }
+    code.push(0x5286_6889);
+    code.push(0x72a2_2449);
+    code.push(0xb900_0169);
+    code.push(0xd400_0002 | (0x4e41u32 << 5));
+    code.push(0xb900_0141);
+    code.push(0xf900_0162);
+    code.push(0xd280_0100);
+    code.push(0xf2b0_8000);
+    code.push(0xd400_0002);
+
+    let code_bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let kernel_path = tmp.join("test-kernel.bin");
+    std::fs::write(&kernel_path, &code_bytes)?;
+
+    let make_cfg = |id: &str, parent: Option<String>| VmConfig {
+        vm_id: id.to_string(),
+        name: id.to_string(),
+        profile: nai_protocol::MachineProfile::MacosHeadless,
+        boot_mode: BootMode::DirectKernel {
+            kernel_path: kernel_path.clone(),
+            dtb_path: None,
+            initrd_path: None,
+            boot_args: None,
+        },
+        cpus: 1,
+        memory_mib: ram_size / (1024 * 1024),
+        disk_backend: DiskBackendKind::OverlayBd,
+        root_disk: tmp.join("root.raw"),
+        aux_disk: None,
+        overlaybd_lower_layers: vec![],
+        overlaybd_upper_dir: None,
+        image_id: Some("selftest".to_string()),
+        snapshot_parent_id: parent,
+        restore_from: None,
+        network_mode: NetworkMode::DynamicProxy,
+        serial_log: None,
+        control_sock: tmp.join(format!("{id}.ctrl.sock")),
+        dial_sock: tmp.join(format!("{id}.dial.sock")),
+        vsock_sock: None,
+        inherited_lease_fds: vec![],
+    };
+
+    let t0 = std::time::Instant::now();
+    {
+        let base_ram = CanonicalMemory::allocate(RAM_BASE_GPA, ram_size)?;
+        let base_disk: Arc<dyn BlockBackend> = Arc::new(OverlayBdBackend::create_and_open(
+            &tmp.join("base-upper"),
+            &[],
+            disk_cap,
+            512,
+            "none",
+            None,
+        )?);
+        base_disk.write_at(0, b"BASE_DISK_MARKER")?;
+        base_disk.flush()?;
+
+        let nat = VmUserspaceNat::new(tmp.join("base.dial.sock"));
+        let vm = VmMachine::build(
+            make_cfg("vm-base", None),
+            base_ram,
+            base_disk,
+            None,
+            nat,
+            None,
+            false,
+        )?;
+        vm.load_boot_payload()?;
+        let _state = vm.run_vcpu0_until_stop(RAM_BASE_GPA, None, 1000)?;
+        let out = String::from_utf8_lossy(&vm.uart.captured_output()).to_string();
+        if out != "BOOT:" {
+            bail!("unexpected base UART output: {out:?}");
+        }
+        let mut marker = [0u8; 4];
+        vm.memory
+            .ram
+            .read_bytes(RAM_BASE_GPA + 0x10000, &mut marker)?;
+        if u32::from_le_bytes(marker) != 0x1122_3344 {
+            bail!("unexpected base RAM marker: {marker:x?}");
+        }
+        vm.save_snapshot(&store, "snap-base", None, SnapshotCommitMode::Committed)?;
+    }
+    let boot_snap_ms = t0.elapsed().as_millis();
+
+    let t_fork_a = std::time::Instant::now();
+    let delta_bytes_a;
+    {
+        let (chain, _leases) = store.acquire_chain_leases("snap-base")?;
+        let ram = store.compose_memory(RAM_BASE_GPA, &chain)?;
+        let base_obd = store.snapshot_dir("snap-base").join("disk.obd");
+        let disk: Arc<dyn BlockBackend> = Arc::new(OverlayBdBackend::create_and_open(
+            &tmp.join("fork-a-upper"),
+            std::slice::from_ref(&base_obd),
+            disk_cap,
+            512,
+            "none",
+            None,
+        )?);
+        let nat = VmUserspaceNat::new(tmp.join("fork-a.dial.sock"));
+        let vm = VmMachine::build(
+            make_cfg("fork-a", Some("snap-base".into())),
+            ram,
+            disk.clone(),
+            None,
+            nat,
+            None,
+            true,
+        )?;
+        let blob = vm.restore_vmstate(&store.snapshot_dir("snap-base").join("vmstate.bin"))?;
+        let mut vcpu0 = blob.vcpus[0].clone();
+        vcpu0.gprs[1] = b'A' as u64;
+        vcpu0.gprs[2] = 0xaaaa_aaaa_aaaa_aaaa;
+        vm.run_vcpu0_until_stop(0, Some(&vcpu0), 1000)?;
+
+        let out = String::from_utf8_lossy(&vm.uart.captured_output()).to_string();
+        if out != "A" {
+            bail!("fork-a expected UART 'A', got {out:?}");
+        }
+        let mut m = [0u8; 8];
+        vm.memory.ram.read_bytes(RAM_BASE_GPA + 0x10000, &mut m)?;
+        if u64::from_le_bytes(m) != 0xaaaa_aaaa_aaaa_aaaa {
+            bail!("fork-a RAM write mismatch");
+        }
+        disk.write_at(4096, b"FORK_A_ONLY")?;
+        disk.flush()?;
+
+        vm.save_snapshot(
+            &store,
+            "snap-fork-a",
+            Some("snap-base".into()),
+            SnapshotCommitMode::Sealed,
+        )?;
+        let ranges = nai_snapshot::RamRangeTable::read_from_file(
+            &store.snapshot_dir("snap-fork-a").join("ram.ranges"),
+        )?;
+        delta_bytes_a = ranges.total_delta_bytes();
+        if delta_bytes_a == 0 || delta_bytes_a >= ram_size / 2 {
+            bail!("expected compact !EXTERNAL delta, got {delta_bytes_a} / {ram_size}");
+        }
+    }
+    let fork_a_ms = t_fork_a.elapsed().as_millis();
+
+    let t_fork_b = std::time::Instant::now();
+    {
+        let (chain, _leases) = store.acquire_chain_leases("snap-base")?;
+        let ram = store.compose_memory(RAM_BASE_GPA, &chain)?;
+        let base_obd = store.snapshot_dir("snap-base").join("disk.obd");
+        let disk: Arc<dyn BlockBackend> = Arc::new(OverlayBdBackend::create_and_open(
+            &tmp.join("fork-b-upper"),
+            std::slice::from_ref(&base_obd),
+            disk_cap,
+            512,
+            "none",
+            None,
+        )?);
+
+        let mut orig_ram = [0u8; 4];
+        ram.read_bytes(RAM_BASE_GPA + 0x10000, &mut orig_ram)?;
+        if u32::from_le_bytes(orig_ram) != 0x1122_3344 {
+            bail!("COW RAM isolation broken: fork-b saw {orig_ram:x?}");
+        }
+        let mut orig_disk = [0u8; 16];
+        disk.read_at(0, &mut orig_disk)?;
+        if &orig_disk != b"BASE_DISK_MARKER" {
+            bail!("base disk marker missing in fork-b");
+        }
+        let mut fork_a_sector = [0u8; 11];
+        disk.read_at(4096, &mut fork_a_sector)?;
+        if &fork_a_sector != &[0u8; 11] {
+            bail!("COW disk isolation broken: fork-b saw fork-a data!");
+        }
+
+        let nat = VmUserspaceNat::new(tmp.join("fork-b.dial.sock"));
+        let vm = VmMachine::build(
+            make_cfg("fork-b", Some("snap-base".into())),
+            ram,
+            disk,
+            None,
+            nat,
+            None,
+            true,
+        )?;
+        let blob = vm.restore_vmstate(&store.snapshot_dir("snap-base").join("vmstate.bin"))?;
+        let mut vcpu0 = blob.vcpus[0].clone();
+        vcpu0.gprs[1] = b'B' as u64;
+        vcpu0.gprs[2] = 0xbbbb_bbbb_bbbb_bbbb;
+        vm.run_vcpu0_until_stop(0, Some(&vcpu0), 1000)?;
+        let out = String::from_utf8_lossy(&vm.uart.captured_output()).to_string();
+        if out != "B" {
+            bail!("fork-b expected UART 'B', got {out:?}");
+        }
+    }
+    let fork_b_ms = t_fork_b.elapsed().as_millis();
+
+    {
+        let chain = store.resolve_ancestor_chain("snap-fork-a")?;
+        let ram2 = store.compose_memory(RAM_BASE_GPA, &chain)?;
+        let mut val = [0u8; 8];
+        ram2.read_bytes(RAM_BASE_GPA + 0x10000, &mut val)?;
+        if u64::from_le_bytes(val) != 0xaaaa_aaaa_aaaa_aaaa {
+            bail!("2-level COW memory chain did not preserve fork-a delta!");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    println!(
+        "NAI_HVF_SELFTEST_OK: base_boot_snap={}ms fork_a={}ms fork_b={}ms delta_pages={} ({} KiB / {} KiB)",
+        boot_snap_ms,
+        fork_a_ms,
+        fork_b_ms,
+        delta_bytes_a / PAGE_SIZE,
+        delta_bytes_a / 1024,
+        ram_size / 1024,
+    );
+    let _ = PL011_BASE;
+    Ok(())
+}

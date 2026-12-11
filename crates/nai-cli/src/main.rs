@@ -1,0 +1,428 @@
+//! `nai`: Command-line interface for lightweight COW-forkable macOS VMs.
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use nai_net::{default_dial_sock_path, run_local_tunnel};
+use nai_protocol::{
+    BootMode, DiskBackendKind, MachineProfile, NetworkMode, RpcRequest, RpcResponse, VmConfig,
+};
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "nai",
+    version,
+    about = "Lightweight COW-forkable macOS VM runtime (Hypervisor.framework + OverlayBD + Mach VM COW)"
+)]
+struct Cli {
+    /// Persistent nai data directory (defaults to `~/.nai` or `$NAI_DATA_DIR`).
+    #[arg(long, env = "NAI_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Check host readiness (Apple Silicon, Hypervisor.framework entitlement, OverlayBD, APFS, manager).
+    Doctor,
+
+    /// Manage base OS images (OverlayBD layers & IPSW imports).
+    Image {
+        #[command(subcommand)]
+        sub: ImageCmd,
+    },
+
+    /// Manage VMs (create, start, stop, list, fork from snapshot).
+    Vm {
+        #[command(subcommand)]
+        sub: VmCmd,
+    },
+
+    /// Manage COW memory + disk snapshots.
+    Snapshot {
+        #[command(subcommand)]
+        sub: SnapshotCmd,
+    },
+
+    /// Open a local TCP tunnel to a guest port (no `.sock` exposed to client tools).
+    Tunnel {
+        vm_id: String,
+        guest_port: u16,
+        #[arg(short = 'L', long, default_value = "127.0.0.1:0")]
+        listen: SocketAddr,
+    },
+
+    /// Run crash-safe garbage collection across unleased failed/deleted snapshots.
+    Gc {
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ImageCmd {
+    /// List imported base images.
+    List,
+    /// Import an existing raw disk image into an OverlayBD base layer.
+    ImportRaw {
+        image_id: String,
+        raw_path: PathBuf,
+        #[arg(long, default_value = "zstd")]
+        compression: String,
+    },
+    /// Install a macOS IPSW via `scripts/import-ipsw-vz.swift` and import into OverlayBD.
+    ImportIpsw {
+        image_id: String,
+        ipsw_path: PathBuf,
+        #[arg(long, default_value_t = 64)]
+        disk_gb: u32,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum VmCmd {
+    List,
+    Create {
+        id: String,
+        #[arg(long)]
+        image: String,
+        #[arg(long, default_value_t = 4)]
+        cpus: u32,
+        #[arg(long, default_value_t = 4096)]
+        ram_mb: u64,
+        #[arg(long)]
+        firmware: Option<PathBuf>,
+        #[arg(long)]
+        kernel: Option<PathBuf>,
+        #[arg(long, default_value = "overlaybd")]
+        disk_backend: String,
+    },
+    Start { vm_id: String },
+    Stop { vm_id: String },
+    Fork {
+        snapshot_id: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        cpus: Option<u32>,
+        #[arg(long)]
+        ram_mb: Option<u64>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SnapshotCmd {
+    List,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let sock = data_dir.join("manager.sock");
+
+    match cli.cmd {
+        Cmd::Doctor => run_doctor(&data_dir, &sock).await,
+        Cmd::Image { sub } => match sub {
+            ImageCmd::List => {
+                let resp = send_rpc(&sock, "list_images", json!({})).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            ImageCmd::ImportRaw {
+                image_id,
+                raw_path,
+                compression,
+            } => {
+                let resp = send_rpc(
+                    &sock,
+                    "import_raw_image",
+                    json!({
+                        "image_id": image_id,
+                        "raw_path": raw_path,
+                        "compression": compression,
+                    }),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            ImageCmd::ImportIpsw {
+                image_id,
+                ipsw_path,
+                disk_gb,
+            } => {
+                let staging = data_dir.join("staging").join(&image_id);
+                std::fs::create_dir_all(&staging)?;
+                let script = find_import_script()?;
+                println!(
+                    "Running Virtualization.framework IPSW installer ({}) -> {} ...",
+                    script.display(),
+                    staging.display()
+                );
+                let status = Command::new("swift")
+                    .arg(&script)
+                    .arg("--ipsw")
+                    .arg(&ipsw_path)
+                    .arg("--out")
+                    .arg(&staging)
+                    .arg("--disk-gb")
+                    .arg(disk_gb.to_string())
+                    .status()
+                    .context("invoke swift import-ipsw-vz.swift")?;
+                if !status.success() {
+                    bail!("import-ipsw-vz.swift exited with {status}");
+                }
+                let raw_path = staging.join("Disk.img");
+                let resp = send_rpc(
+                    &sock,
+                    "import_raw_image",
+                    json!({
+                        "image_id": image_id,
+                        "raw_path": raw_path,
+                        "compression": "zstd",
+                    }),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+        },
+        Cmd::Vm { sub } => match sub {
+            VmCmd::List => {
+                let resp = send_rpc(&sock, "list_vms", json!({})).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            VmCmd::Create {
+                id,
+                image,
+                cpus,
+                ram_mb,
+                firmware,
+                kernel,
+                disk_backend,
+            } => {
+                let boot_mode = if let Some(k) = kernel {
+                    BootMode::DirectKernel {
+                        kernel_path: k,
+                        dtb_path: None,
+                        initrd_path: None,
+                        boot_args: Some("console=ttyAMA0".into()),
+                    }
+                } else {
+                    BootMode::Ambrosia {
+                        firmware_path: firmware.unwrap_or_else(|| {
+                            std::env::var_os("HOME")
+                                .map(|h| PathBuf::from(h).join(".nai/firmware/ambrosia.bin"))
+                                .unwrap_or_else(|| PathBuf::from("ambrosia.bin"))
+                        }),
+                        boot_args: None,
+                        ecid: None,
+                    }
+                };
+                let disk_backend = match disk_backend.as_str() {
+                    "raw" | "raw-apfs" => DiskBackendKind::RawApfs,
+                    _ => DiskBackendKind::OverlayBd,
+                };
+                let run_dir = data_dir.join("run").join(&id);
+                let cfg = VmConfig {
+                    vm_id: id.clone(),
+                    name: id.clone(),
+                    profile: MachineProfile::MacosHeadless,
+                    boot_mode,
+                    cpus,
+                    memory_mib: ram_mb,
+                    disk_backend,
+                    root_disk: run_dir.join("root.raw"),
+                    aux_disk: None,
+                    overlaybd_lower_layers: vec![],
+                    overlaybd_upper_dir: Some(run_dir.join("root-upper")),
+                    image_id: Some(image),
+                    snapshot_parent_id: None,
+                    restore_from: None,
+                    network_mode: NetworkMode::DynamicProxy,
+                    serial_log: Some(run_dir.join("serial.log")),
+                    control_sock: run_dir.join(format!("vm-{id}.ctrl.sock")),
+                    dial_sock: default_dial_sock_path(&run_dir, &id),
+                    vsock_sock: None,
+                    inherited_lease_fds: vec![],
+                };
+                let resp = send_rpc(&sock, "create_vm", json!({ "config": cfg })).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            VmCmd::Start { vm_id } => {
+                let resp = send_rpc(&sock, "start_vm", json!({ "vm_id": vm_id })).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            VmCmd::Stop { vm_id } => {
+                let resp = send_rpc(&sock, "stop_vm", json!({ "vm_id": vm_id })).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            VmCmd::Fork {
+                snapshot_id,
+                id,
+                cpus,
+                ram_mb,
+            } => {
+                let resp = send_rpc(
+                    &sock,
+                    "fork_vm",
+                    json!({
+                        "snapshot_id": snapshot_id,
+                        "vm_id": id,
+                        "cpus": cpus,
+                        "memory_mib": ram_mb,
+                    }),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+        },
+        Cmd::Snapshot { sub } => match sub {
+            SnapshotCmd::List => {
+                let resp = send_rpc(&sock, "list_snapshots", json!({})).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+        },
+        Cmd::Tunnel {
+            vm_id,
+            guest_port,
+            listen,
+        } => {
+            let run_dir = data_dir.join("run").join(&vm_id);
+            let dial_sock = default_dial_sock_path(&run_dir, &vm_id);
+            let (addr, handle) = run_local_tunnel(listen, dial_sock, guest_port).await?;
+            println!("Tunnel listening on {addr} -> {vm_id}:{guest_port}");
+            handle.await?;
+            Ok(())
+        }
+        Cmd::Gc { dry_run } => {
+            let resp = send_rpc(&sock, "gc_snapshots", json!({ "dry_run": dry_run })).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            Ok(())
+        }
+    }
+}
+
+async fn run_doctor(data_dir: &Path, sock: &Path) -> Result<()> {
+    println!("=== nai doctor ===");
+    println!("Architecture     : {}", std::env::consts::ARCH);
+    println!("OS               : {}", std::env::consts::OS);
+    println!("Data directory   : {}", data_dir.display());
+    println!("Page size        : 16384 bytes (Apple Silicon 16 KiB)");
+
+    if let Ok(out) = Command::new("sw_vers").output() {
+        let ver = String::from_utf8_lossy(&out.stdout).replace('\n', "  ");
+        println!("macOS version    : {ver}");
+    }
+    if let Ok(out) = Command::new("sysctl").args(["-n", "kern.hv_support"]).output() {
+        let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        println!(
+            "Hypervisor (HVF) : {}",
+            if v == "1" { "supported (kern.hv_support=1)" } else { &v }
+        );
+    }
+    if let Ok(out) = Command::new("csrutil").arg("status").output() {
+        let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        println!("Host SIP         : {v} (host SIP stays ON)");
+    }
+
+    // Check signed sibling nai-vmm
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let vmm = dir.join("nai-vmm");
+            if vmm.exists() {
+                let ent = Command::new("codesign")
+                    .args(["-d", "--entitlements", ":-"])
+                    .arg(&vmm)
+                    .output();
+                let has_hv = ent
+                    .map(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .contains("com.apple.security.hypervisor")
+                    })
+                    .unwrap_or(false);
+                println!(
+                    "nai-vmm binary   : {} (hypervisor entitlement: {})",
+                    vmm.display(),
+                    if has_hv { "OK" } else { "MISSING — run scripts/sign-vmm.sh" }
+                );
+            } else {
+                println!("nai-vmm binary   : not found beside nai CLI");
+            }
+        }
+    }
+
+    match send_rpc(sock, "ping", json!({})).await {
+        Ok(resp) if resp.error.is_none() => {
+            if let Some(res) = resp.result {
+                println!(
+                    "nai-manager      : RUNNING (v{}, proxy={})",
+                    res["version"].as_str().unwrap_or("?"),
+                    res["proxy_addr"].as_str().unwrap_or("?"),
+                );
+            }
+        }
+        _ => {
+            println!(
+                "nai-manager      : NOT RUNNING (start with `nai-manager --data-dir {}`)",
+                data_dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn send_rpc(sock: &Path, method: &str, params: Value) -> Result<RpcResponse> {
+    let mut stream = UnixStream::connect(sock).await.with_context(|| {
+        format!(
+            "connect to nai-manager at {} (is `nai-manager` running?)",
+            sock.display()
+        )
+    })?;
+    let req = RpcRequest {
+        id: 1,
+        method: method.to_string(),
+        params,
+    };
+    let mut bytes = serde_json::to_vec(&req)?;
+    bytes.push(b'\n');
+    stream.write_all(&bytes).await?;
+    stream.flush().await?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    let resp: RpcResponse = serde_json::from_str(line.trim())?;
+    Ok(resp)
+}
+
+fn default_data_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
+    PathBuf::from(home).join(".nai")
+}
+
+fn find_import_script() -> Result<PathBuf> {
+    for cand in [
+        PathBuf::from("scripts/import-ipsw-vz.swift"),
+        PathBuf::from("../scripts/import-ipsw-vz.swift"),
+    ] {
+        if cand.exists() {
+            return Ok(cand);
+        }
+    }
+    bail!("could not locate scripts/import-ipsw-vz.swift")
+}

@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nai-protocol",
+    "crates/nai-hvf",
+    "crates/nai-storage",
+    "crates/nai-devices",
+    "crates/nai-net",
+    "crates/nai-snapshot",
+    "crates/nai-machine",
+    "crates/nai-vmm",
+    "crates/nai-manager",
+    "crates/nai-cli",
+    "crates/nai-agent",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/nai-virt/nai"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+bincode = "1.3"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+libc = "0.2"
+parking_lot = "0.12"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Internal workspace crates
+nai-protocol = { path = "crates/nai-protocol" }
+nai-hvf = { path = "crates/nai-hvf" }
+nai-storage = { path = "crates/nai-storage" }
+nai-devices = { path = "crates/nai-devices" }
+nai-net = { path = "crates/nai-net" }
+nai-snapshot = { path = "crates/nai-snapshot" }
+nai-machine = { path = "crates/nai-machine" }
+
+# Sibling OverlayBD storage engine (directly from AgentENV storage/overlaybd)
+overlaybd = { path = "../agentenv/storage/overlaybd", default-features = false }

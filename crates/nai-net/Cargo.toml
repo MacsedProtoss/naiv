@@ -1,0 +1,17 @@
+[package]
+name = "nai-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+nai-devices.workspace = true
+nai-protocol.workspace = true
+parking_lot.workspace = true
+smoltcp.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

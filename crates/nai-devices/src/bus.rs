@@ -1,0 +1,138 @@
+//! Core MMIO bus, IRQ sink, and guest physical memory traits for `nai-devices`.
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// Guest physical memory access interface passed to DMA-capable devices (`bdif`, `virtio-*`, `aes`).
+pub trait GuestMemory: Send + Sync {
+    fn read_bytes(&self, gpa: u64, dst: &mut [u8]) -> Result<()>;
+    fn write_bytes(&self, gpa: u64, src: &[u8]) -> Result<()>;
+
+    fn read_u16(&self, gpa: u64) -> Result<u16> {
+        let mut b = [0u8; 2];
+        self.read_bytes(gpa, &mut b)?;
+        Ok(u16::from_le_bytes(b))
+    }
+
+    fn read_u32(&self, gpa: u64) -> Result<u32> {
+        let mut b = [0u8; 4];
+        self.read_bytes(gpa, &mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn read_u64(&self, gpa: u64) -> Result<u64> {
+        let mut b = [0u8; 8];
+        self.read_bytes(gpa, &mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn write_u16(&self, gpa: u64, v: u16) -> Result<()> {
+        self.write_bytes(gpa, &v.to_le_bytes())
+    }
+
+    fn write_u32(&self, gpa: u64, v: u32) -> Result<()> {
+        self.write_bytes(gpa, &v.to_le_bytes())
+    }
+
+    fn write_u64(&self, gpa: u64, v: u64) -> Result<()> {
+        self.write_bytes(gpa, &v.to_le_bytes())
+    }
+}
+
+/// Interrupt injection sink backed by HVF native GICv3.
+pub trait IrqSink: Send + Sync {
+    /// Assert/deassert a Shared Peripheral Interrupt (SPI intid >= 32).
+    fn set_spi(&self, intid: u32, level: bool);
+    /// Inject a Message Signaled Interrupt.
+    fn send_msi(&self, address: u64, intid: u32);
+}
+
+/// No-op IRQ sink useful for unit testing.
+pub struct NullIrqSink;
+impl IrqSink for NullIrqSink {
+    fn set_spi(&self, _intid: u32, _level: bool) {}
+    fn send_msi(&self, _address: u64, _intid: u32) {}
+}
+
+/// Pluggable Ethernet frame channel between `VirtioNet` and `nai-net`'s `smoltcp` NAT.
+pub trait NetFrameChannel: Send + Sync {
+    /// Guest transmitted an Ethernet frame (without virtio_net_hdr).
+    fn send_from_guest(&self, frame: &[u8]);
+    /// Poll for an inbound Ethernet frame destined for the guest (without virtio_net_hdr).
+    fn recv_for_guest(&self) -> Option<Vec<u8>>;
+}
+
+/// Memory-mapped I/O device interface.
+pub trait MmioDevice: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn read(&self, offset: u64, size: u8) -> u64;
+    fn write(&self, offset: u64, size: u8, value: u64);
+}
+
+/// Registered MMIO region on the machine bus.
+pub struct MmioEntry {
+    pub base: u64,
+    pub size: u64,
+    pub device: Arc<dyn MmioDevice>,
+}
+
+/// Simple sorted MMIO address dispatcher.
+#[derive(Default)]
+pub struct MmioBus {
+    entries: Vec<MmioEntry>,
+}
+
+impl MmioBus {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn register(&mut self, base: u64, size: u64, device: Arc<dyn MmioDevice>) {
+        self.entries.push(MmioEntry { base, size, device });
+        self.entries.sort_by_key(|e| e.base);
+    }
+
+    pub fn find(&self, gpa: u64) -> Option<(&Arc<dyn MmioDevice>, u64)> {
+        for e in &self.entries {
+            if gpa >= e.base && gpa < e.base + e.size {
+                return Some((&e.device, gpa - e.base));
+            }
+        }
+        None
+    }
+
+    pub fn read(&self, gpa: u64, size: u8) -> u64 {
+        if let Some((dev, off)) = self.find(gpa) {
+            dev.read(off, size)
+        } else {
+            tracing::trace!(gpa = format_args!("0x{gpa:016x}"), size, "unmapped MMIO read");
+            0
+        }
+    }
+
+    pub fn write(&self, gpa: u64, size: u8, value: u64) {
+        if let Some((dev, off)) = self.find(gpa) {
+            dev.write(off, size, value);
+        } else {
+            tracing::trace!(
+                gpa = format_args!("0x{gpa:016x}"),
+                size,
+                value = format_args!("0x{value:x}"),
+                "unmapped MMIO write"
+            );
+        }
+    }
+}
+
+/// Aggregate deterministic device state serialized into `vmstate.bin`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DeviceStates {
+    pub pl011: Option<crate::platform::Pl011State>,
+    pub avp_rtc_offset_secs: i64,
+    pub virtio_queues: Vec<crate::virtio::VirtioPciSnapshot>,
+    #[serde(default)]
+    pub aes: Option<crate::aes::AesState>,
+}
