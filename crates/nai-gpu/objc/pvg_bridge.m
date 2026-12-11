@@ -260,6 +260,24 @@ static bool build_devices_locked(
         return false;
     }
 
+    /*
+     * Per ParavirtualizedGraphics/PGDevice.h:
+     * "Suspended displays should be reattached after willResumeWithSuspendState: has been
+     *  called, but before -[PGDevice didResume] is invoked."
+     * Doing it in the wrong order triggers a display hot-unplug / hot-replug cycle
+     * (powerstate 0 -> 1) inside macOS WindowServer on every snapshot restore.
+     */
+    bool restoring = (restore_pg_data && restore_pg_data.length > 0);
+    if (restoring) {
+        NSError *err = nil;
+        if (![pgdev willResumeWithSuspendState:restore_pg_data error:&err]) {
+            [pgdev stop];
+            write_err(err_buf, err_buf_len,
+                [NSString stringWithFormat:@"PGDevice willResumeWithSuspendState failed: %@", err]);
+            return false;
+        }
+    }
+
     PGDisplayDescriptor *dd = [[PGDisplayDescriptor alloc] init];
     dd.name = @"Nai Paravirtualized Display";
     dd.sizeInMillimeters = NSMakeSize(400.0, 250.0);
@@ -291,14 +309,7 @@ static bool build_devices_locked(
     );
     disp.modeList = modes;
 
-    if (restore_pg_data && restore_pg_data.length > 0) {
-        NSError *err = nil;
-        if (![pgdev willResumeWithSuspendState:restore_pg_data error:&err]) {
-            [pgdev stop];
-            write_err(err_buf, err_buf_len,
-                [NSString stringWithFormat:@"PGDevice willResumeWithSuspendState failed: %@", err]);
-            return false;
-        }
+    if (restoring) {
         [pgdev didResume];
     }
 
@@ -484,6 +495,7 @@ bool nai_pvg_suspend_and_save(
 
     @autoreleasepool {
         os_unfair_lock_lock(&h->lock);
+        id<PGDisplay> disp = h->display;
         id<PGDevice> pgdev = h->pgdev;
         id<NaiPGIOSurfaceHostDevice> iosfc = h->iosfc;
         if (!pgdev || !iosfc) {
@@ -492,8 +504,9 @@ bool nai_pvg_suspend_and_save(
             return false;
         }
         /*
-         * Detach old instances under lock; finishSuspend renders PGDevice
-         * non-reusable per ParavirtualizedGraphics contract.
+         * Detach handles from `h` under lock, but keep `disp` strongly retained across
+         * willSuspend/finishSuspend: per PGDevice.h, releasing PGDisplay before suspend
+         * emulates a display hot-unplug, baking a disconnected display into pgState!
          */
         h->display = nil;
         h->pgdev   = nil;
@@ -504,6 +517,7 @@ bool nai_pvg_suspend_and_save(
         [pgdev willSuspend];
         NSData *pgState = [pgdev finishSuspend];
         NSData *iosfcState = [iosfc saveState];
+        disp  = nil;
         pgdev = nil;
         iosfc = nil;
 

@@ -32,7 +32,7 @@ use nai_storage::BlockBackend;
 use parking_lot::{Condvar, Mutex};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -624,6 +624,7 @@ impl VmMachine {
         let create_turn = Arc::new((Mutex::new(0usize), Condvar::new()));
         let created_barrier = Arc::new((Mutex::new(0usize), Condvar::new()));
         let gic_ready = Arc::new((Mutex::new(false), Condvar::new()));
+        let vtimer_shift = Arc::new(AtomicU64::new(0));
 
         let mut threads = Vec::with_capacity(nr_cpus);
         for cpu_idx in 0..nr_cpus {
@@ -632,6 +633,7 @@ impl VmMachine {
             let create_t = Arc::clone(&create_turn);
             let created_b = Arc::clone(&created_barrier);
             let gic_r = Arc::clone(&gic_ready);
+            let vt_shift = Arc::clone(&vtimer_shift);
             let blob_for_cpu0 = if cpu_idx == 0 {
                 restored_blob.clone()
             } else {
@@ -701,6 +703,15 @@ impl VmMachine {
                                     tracing::info!(len = blob.gic_state.len(), "GICv3 state restored");
                                 }
                             }
+                            if blob.saved_host_cntpct != 0 {
+                                let shift = host_cntpct().wrapping_sub(blob.saved_host_cntpct);
+                                vt_shift.store(shift, Ordering::Release);
+                                tracing::info!(
+                                    shift_ticks = shift,
+                                    shift_secs = shift as f64 / 24_000_000.0,
+                                    "shifted vtimer_offset for seamless CNTVCT_EL0 continuity"
+                                );
+                            }
                         }
                         let (mu, cv) = &*gic_r;
                         *mu.lock() = true;
@@ -715,6 +726,10 @@ impl VmMachine {
 
                     let mut powered_on = if let Some(ref st) = saved_vcpu {
                         vcpu.restore_state(st)?;
+                        let shift = vt_shift.load(Ordering::Acquire);
+                        if shift != 0 {
+                            vcpu.set_vtimer_offset(st.vtimer_offset.wrapping_add(shift))?;
+                        }
                         st.powered_on
                     } else if cpu_idx == 0 {
                         vcpu.set_pc(entry_pc)?;
@@ -1060,6 +1075,7 @@ impl VmMachine {
         parent_id: Option<String>,
         mode: SnapshotCommitMode,
     ) -> Result<SnapshotManifest> {
+        let saved_host_cntpct = host_cntpct();
         let dir = store.snapshot_dir(snapshot_id);
         std::fs::create_dir_all(&dir)?;
 
@@ -1142,6 +1158,7 @@ impl VmMachine {
             gic_state,
             devices,
             virtual_timer_offset: 0,
+            saved_host_cntpct,
         };
         vmstate.write_to_file(&dir.join("vmstate.bin"))?;
 
@@ -1280,5 +1297,22 @@ fn sign_extend(val: u64, size_bytes: u8, to_64bit: bool) -> u64 {
         shifted as u64
     } else {
         (shifted as u32) as u64
+    }
+}
+
+/// Read the host ARM64 virtual/physical generic counter (`CNTVCT_EL0`, 24 MHz on Apple Silicon).
+#[inline]
+fn host_cntpct() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let cnt: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, cntvct_el0", out(reg) cnt, options(nomem, nostack, preserves_flags));
+        }
+        cnt
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        0
     }
 }

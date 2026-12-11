@@ -22,6 +22,12 @@ pub struct VmStateBlob {
     pub gic_state: Vec<u8>,
     pub devices: DeviceStates,
     pub virtual_timer_offset: u64,
+    /// Host `CNTVCT_EL0` (24 MHz ARM generic counter, same clock domain as `CNTPCT_EL0` on Apple Silicon)
+    /// captured when all vCPUs were paused for this snapshot. On restore, each vCPU's `vtimer_offset`
+    /// is shifted forward by `now_cntpct - saved_host_cntpct` so guest `CNTVCT_EL0` resumes seamlessly
+    /// without a forward time jump (avoiding timer/watchdog storms on snapshots restored minutes/days later).
+    #[serde(default)]
+    pub saved_host_cntpct: u64,
 }
 
 impl VmStateBlob {

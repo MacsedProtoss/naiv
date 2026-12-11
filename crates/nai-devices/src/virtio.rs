@@ -31,6 +31,7 @@ pub const VIRTIO_PCI_DEVICE_VSOCK: u16 = 0x1053;
 pub const VIRTIO_BLK_APPLE_SUBSYS_ID: u16 = 0x1a00;
 
 // Virtio feature bits
+pub const VIRTIO_RING_F_INDIRECT_DESC: u64 = 1 << 28;
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 pub const VIRTIO_BLK_F_SIZE_MAX: u64 = 1 << 1;
 pub const VIRTIO_BLK_F_SEG_MAX: u64 = 1 << 2;
@@ -47,6 +48,7 @@ pub const VIRTIO_NET_F_CTRL_VQ: u64 = 1 << 17;
 // Virtqueue descriptor flags
 const VRING_DESC_F_NEXT: u16 = 1;
 const VRING_DESC_F_WRITE: u16 = 2;
+const VRING_DESC_F_INDIRECT: u16 = 4;
 
 const MSIX_MAX_VECTORS: usize = 16;
 
@@ -487,11 +489,15 @@ impl VirtioPciDevice {
                 break;
             };
 
-            // Walk descriptor chain
+            // Walk descriptor chain (with VirtIO 1.0+ indirect descriptor table expansion)
             let mut chain = Vec::with_capacity(8);
             let mut cur = head_desc;
             let mut ok = true;
             for _ in 0..q_size {
+                if cur >= q_size {
+                    ok = false;
+                    break;
+                }
                 let d_base = desc_addr + (cur as u64) * 16;
                 let (Ok(addr), Ok(len), Ok(flags), Ok(next)) = (
                     self.mem.read_u64(d_base),
@@ -502,7 +508,50 @@ impl VirtioPciDevice {
                     ok = false;
                     break;
                 };
-                chain.push(Descriptor { addr, len, flags });
+                if (flags & VRING_DESC_F_INDIRECT) != 0 {
+                    if len < 16 || (len % 16) != 0 {
+                        ok = false;
+                        break;
+                    }
+                    let ind_count = (len / 16).min(4096);
+                    let mut ic: u32 = 0;
+                    for _ in 0..ind_count {
+                        if ic >= ind_count {
+                            ok = false;
+                            break;
+                        }
+                        let ind_base = addr + (ic as u64) * 16;
+                        let (Ok(i_addr), Ok(i_len), Ok(i_flags), Ok(i_next)) = (
+                            self.mem.read_u64(ind_base),
+                            self.mem.read_u32(ind_base + 8),
+                            self.mem.read_u16(ind_base + 12),
+                            self.mem.read_u16(ind_base + 14),
+                        ) else {
+                            ok = false;
+                            break;
+                        };
+                        if (i_flags & VRING_DESC_F_INDIRECT) != 0 {
+                            // Spec forbids nested indirect descriptors.
+                            ok = false;
+                            break;
+                        }
+                        chain.push(Descriptor {
+                            addr: i_addr,
+                            len: i_len,
+                            flags: i_flags,
+                        });
+                        if (i_flags & VRING_DESC_F_NEXT) != 0 {
+                            ic = i_next as u32;
+                        } else {
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                } else {
+                    chain.push(Descriptor { addr, len, flags });
+                }
                 if (flags & VRING_DESC_F_NEXT) != 0 {
                     cur = next;
                 } else {
@@ -601,7 +650,7 @@ impl VirtioPciDevice {
 
     fn read_common_bytes(&self, g: &VirtioPciInner) -> [u8; 64] {
         let mut buf = [0u8; 64];
-        let f = self.backend.device_features() | VIRTIO_F_VERSION_1;
+        let f = self.backend.device_features() | VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC;
         let dev_f = if g.device_feature_select == 0 {
             f as u32
         } else {
@@ -1312,5 +1361,134 @@ impl VirtioBackend for VirtioVsockBackend {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::NullIrqSink;
+
+    struct VecMem(Mutex<Vec<u8>>);
+
+    impl GuestMemory for VecMem {
+        fn read_bytes(&self, gpa: u64, dst: &mut [u8]) -> anyhow::Result<()> {
+            let g = self.0.lock();
+            let off = gpa as usize;
+            dst.copy_from_slice(&g[off..off + dst.len()]);
+            Ok(())
+        }
+        fn write_bytes(&self, gpa: u64, src: &[u8]) -> anyhow::Result<()> {
+            let mut g = self.0.lock();
+            let off = gpa as usize;
+            g[off..off + src.len()].copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    struct CaptureBackend {
+        seen: Mutex<Vec<Vec<(u64, u32, u16)>>>,
+    }
+
+    impl VirtioBackend for CaptureBackend {
+        fn pci_device_id(&self) -> u16 {
+            VIRTIO_PCI_DEVICE_BLK
+        }
+        fn pci_class_code(&self) -> u32 {
+            0x0100_0000
+        }
+        fn device_features(&self) -> u64 {
+            0
+        }
+        fn num_queues(&self) -> usize {
+            1
+        }
+        fn read_config(&self, _offset: u64, _size: u8) -> u64 {
+            0
+        }
+        fn process_chain(
+            &self,
+            _q_idx: usize,
+            chain: &[Descriptor],
+            _mem: &dyn GuestMemory,
+        ) -> Option<u32> {
+            let flat: Vec<_> = chain.iter().map(|d| (d.addr, d.len, d.flags)).collect();
+            let total: u32 = chain.iter().map(|d| d.len).sum();
+            self.seen.lock().push(flat);
+            Some(total)
+        }
+    }
+
+    #[test]
+    fn virtio_indirect_descriptor_chain_expands() {
+        let mem = Arc::new(VecMem(Mutex::new(vec![0u8; 64 * 1024])));
+        let backend = Arc::new(CaptureBackend {
+            seen: Mutex::new(Vec::new()),
+        });
+        let dev = VirtioPciDevice::new(
+            0,
+            0x5000_0000,
+            backend.clone(),
+            mem.clone(),
+            Arc::new(NullIrqSink),
+            40,
+        );
+
+        // Verify VIRTIO_RING_F_INDIRECT_DESC (bit 28) is advertised in feature word 0
+        dev.write(0x00, 4, 0);
+        let feat0 = dev.read(0x04, 4);
+        assert_ne!(
+            feat0 & (VIRTIO_RING_F_INDIRECT_DESC as u32 as u64),
+            0,
+            "VIRTIO_RING_F_INDIRECT_DESC must be offered"
+        );
+
+        // Configure queue 0: desc=0x1000, avail=0x2000, used=0x3000, indirect table=0x4000
+        let desc_addr = 0x1000u64;
+        let avail_addr = 0x2000u64;
+        let used_addr = 0x3000u64;
+        let ind_addr = 0x4000u64;
+
+        dev.write(0x16, 2, 0); // queue_select = 0
+        dev.write(0x18, 2, 16); // queue_size = 16
+        dev.write(0x20, 8, desc_addr);
+        dev.write(0x28, 8, avail_addr);
+        dev.write(0x30, 8, used_addr);
+        dev.write(0x1c, 2, 1); // queue_ready = 1
+
+        // Populate 3-entry indirect table at 0x4000
+        let write_desc = |base: u64, idx: u64, addr: u64, len: u32, flags: u16, next: u16| {
+            let off = base + idx * 16;
+            mem.write_bytes(off, &addr.to_le_bytes()).unwrap();
+            mem.write_bytes(off + 8, &len.to_le_bytes()).unwrap();
+            mem.write_bytes(off + 12, &flags.to_le_bytes()).unwrap();
+            mem.write_bytes(off + 14, &next.to_le_bytes()).unwrap();
+        };
+        write_desc(ind_addr, 0, 0x8000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(ind_addr, 1, 0x9000, 4096, VRING_DESC_F_NEXT | VRING_DESC_F_WRITE, 2);
+        write_desc(ind_addr, 2, 0xa000, 1, VRING_DESC_F_WRITE, 0);
+
+        // Main ring slot 5 points to indirect table (3 * 16 = 48 bytes)
+        write_desc(desc_addr, 5, ind_addr, 48, VRING_DESC_F_INDIRECT, 0);
+        // Avail ring: ring[0] = 5, avail.idx = 1
+        mem.write_bytes(avail_addr + 4, &5u16.to_le_bytes()).unwrap();
+        mem.write_bytes(avail_addr + 2, &1u16.to_le_bytes()).unwrap();
+
+        assert_eq!(dev.process_queue(0), 1);
+
+        let seen = backend.seen.lock();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0],
+            vec![
+                (0x8000, 16, VRING_DESC_F_NEXT),
+                (0x9000, 4096, VRING_DESC_F_NEXT | VRING_DESC_F_WRITE),
+                (0xa000, 1, VRING_DESC_F_WRITE),
+            ]
+        );
+        // Used ring records main head descriptor 5 and written length 4113
+        assert_eq!(mem.read_u16(used_addr + 2).unwrap(), 1);
+        assert_eq!(mem.read_u32(used_addr + 4).unwrap(), 5);
+        assert_eq!(mem.read_u32(used_addr + 8).unwrap(), 16 + 4096 + 1);
     }
 }
