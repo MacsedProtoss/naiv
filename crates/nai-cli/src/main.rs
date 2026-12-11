@@ -93,6 +93,12 @@ enum VmCmd {
         id: String,
         #[arg(long)]
         image: String,
+        #[arg(long, default_value = "macos-headless")]
+        profile: String,
+        #[arg(long, default_value_t = 1280)]
+        display_width: u32,
+        #[arg(long, default_value_t = 800)]
+        display_height: u32,
         #[arg(long, default_value_t = 4)]
         cpus: u32,
         #[arg(long, default_value_t = 4096)]
@@ -106,6 +112,11 @@ enum VmCmd {
     },
     Start { vm_id: String },
     Stop { vm_id: String },
+    Screenshot {
+        vm_id: String,
+        #[arg(long, short = 'o')]
+        output: PathBuf,
+    },
     Fork {
         snapshot_id: String,
         #[arg(long)]
@@ -204,12 +215,20 @@ async fn main() -> Result<()> {
             VmCmd::Create {
                 id,
                 image,
+                profile,
+                display_width,
+                display_height,
                 cpus,
                 ram_mb,
                 firmware,
                 kernel,
                 disk_backend,
             } => {
+                let profile = match profile.as_str() {
+                    "macos-gui" | "gui" => MachineProfile::MacosGui,
+                    "macos-headless" | "headless" => MachineProfile::MacosHeadless,
+                    other => bail!("unknown --profile '{other}' (expected macos-headless or macos-gui)"),
+                };
                 let boot_mode = if let Some(k) = kernel {
                     BootMode::DirectKernel {
                         kernel_path: k,
@@ -236,7 +255,7 @@ async fn main() -> Result<()> {
                 let cfg = VmConfig {
                     vm_id: id.clone(),
                     name: id.clone(),
-                    profile: MachineProfile::MacosHeadless,
+                    profile,
                     boot_mode,
                     cpus,
                     memory_mib: ram_mb,
@@ -254,6 +273,8 @@ async fn main() -> Result<()> {
                     dial_sock: default_dial_sock_path(&run_dir, &id),
                     vsock_sock: None,
                     inherited_lease_fds: vec![],
+                    display_width: Some(display_width),
+                    display_height: Some(display_height),
                 };
                 let resp = send_rpc(&sock, "create_vm", json!({ "config": cfg })).await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -266,6 +287,15 @@ async fn main() -> Result<()> {
             }
             VmCmd::Stop { vm_id } => {
                 let resp = send_rpc(&sock, "stop_vm", json!({ "vm_id": vm_id })).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            VmCmd::Screenshot { vm_id, output } => {
+                let ctrl_sock = data_dir
+                    .join("run")
+                    .join(&vm_id)
+                    .join(format!("vm-{vm_id}.ctrl.sock"));
+                let resp = send_rpc(&ctrl_sock, "screenshot", json!({ "path": output })).await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
                 Ok(())
             }

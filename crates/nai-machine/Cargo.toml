@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 nai-devices.workspace = true
+nai-gpu.workspace = true
 nai-hvf.workspace = true
 nai-net.workspace = true
 nai-protocol.workspace = true

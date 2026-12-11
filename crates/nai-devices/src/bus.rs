@@ -127,6 +127,15 @@ impl MmioBus {
     }
 }
 
+/// Serialized Apple ParavirtualizedGraphics state (`PGDevice` + `PGIOSurfaceHostDevice`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GpuSnapshotState {
+    pub pg_device_state: Vec<u8>,
+    pub iosurface_state: Vec<u8>,
+    pub display_width: u32,
+    pub display_height: u32,
+}
+
 /// Aggregate deterministic device state serialized into `vmstate.bin`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DeviceStates {
@@ -135,4 +144,6 @@ pub struct DeviceStates {
     pub virtio_queues: Vec<crate::virtio::VirtioPciSnapshot>,
     #[serde(default)]
     pub aes: Option<crate::aes::AesState>,
+    #[serde(default)]
+    pub gpu: Option<GpuSnapshotState>,
 }

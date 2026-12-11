@@ -1,0 +1,92 @@
+#ifndef NAI_PVG_BRIDGE_H
+#define NAI_PVG_BRIDGE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct NaiPvgHandle NaiPvgHandle;
+
+typedef void (*NaiIrqCallback)(void *ctx, uint32_t vector);
+
+typedef struct NaiPvgConfig {
+    uint64_t ram_gpa;
+    uint64_t ram_len;
+    void    *ram_hva;
+    uint64_t gfx_mmio_len;
+    uint64_t iosfc_mmio_len;
+    uint32_t display_width;
+    uint32_t display_height;
+    uint32_t display_refresh_hz;
+    NaiIrqCallback gfx_irq_cb;
+    NaiIrqCallback iosfc_irq_cb;
+    void    *irq_ctx;
+    /* Optional initial restore blobs (NULL / 0 for cold boot). */
+    const uint8_t *restore_pg_state;
+    size_t         restore_pg_state_len;
+    const uint8_t *restore_iosfc_state;
+    size_t         restore_iosfc_state_len;
+} NaiPvgConfig;
+
+typedef struct NaiPvgStats {
+    uint32_t width;
+    uint32_t height;
+    uint64_t guest_present_count;
+    uint64_t host_present_count;
+    uint64_t gfx_irq_count;
+    uint64_t iosfc_irq_count;
+} NaiPvgStats;
+
+NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_buf_len);
+void          nai_pvg_destroy(NaiPvgHandle *h);
+
+uint32_t nai_pvg_gfx_read(NaiPvgHandle *h, uint64_t offset);
+void     nai_pvg_gfx_write(NaiPvgHandle *h, uint64_t offset, uint32_t value);
+
+uint64_t nai_pvg_iosfc_read(NaiPvgHandle *h, uint64_t offset);
+void     nai_pvg_iosfc_write(NaiPvgHandle *h, uint64_t offset, uint64_t value);
+
+void     nai_pvg_pause(NaiPvgHandle *h);
+void     nai_pvg_unpause(NaiPvgHandle *h);
+
+/*
+ * Suspends PGDevice + saves PGIOSurfaceHostDevice state into newly malloc'd
+ * buffers (*out_pg_buf / *out_iosfc_buf). Caller frees them with nai_pvg_free_buf.
+ * If `recreate_for_live_resume` is true, immediately creates fresh PGDevice +
+ * PGIOSurfaceHostDevice + PGDisplay restored from those exact blobs so the
+ * running source VM can continue seamlessly after live snapshotting.
+ */
+bool nai_pvg_suspend_and_save(
+    NaiPvgHandle *h,
+    bool          recreate_for_live_resume,
+    uint8_t     **out_pg_buf,
+    size_t       *out_pg_len,
+    uint8_t     **out_iosfc_buf,
+    size_t       *out_iosfc_len,
+    char         *err_buf,
+    size_t        err_buf_len
+);
+
+void nai_pvg_free_buf(uint8_t *buf);
+
+/* Writes the latest rendered compositor frame as a PNG to `path_utf8`. */
+bool nai_pvg_capture_png(
+    NaiPvgHandle *h,
+    const char   *path_utf8,
+    uint32_t     *out_width,
+    uint32_t     *out_height,
+    char         *err_buf,
+    size_t        err_buf_len
+);
+
+void nai_pvg_get_stats(NaiPvgHandle *h, NaiPvgStats *out_stats);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NAI_PVG_BRIDGE_H */

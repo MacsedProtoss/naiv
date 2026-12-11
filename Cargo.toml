@@ -5,6 +5,7 @@ members = [
     "crates/nai-hvf",
     "crates/nai-storage",
     "crates/nai-devices",
+    "crates/nai-gpu",
     "crates/nai-net",
     "crates/nai-snapshot",
     "crates/nai-machine",
@@ -45,6 +46,7 @@ nai-protocol = { path = "crates/nai-protocol" }
 nai-hvf = { path = "crates/nai-hvf" }
 nai-storage = { path = "crates/nai-storage" }
 nai-devices = { path = "crates/nai-devices" }
+nai-gpu = { path = "crates/nai-gpu" }
 nai-net = { path = "crates/nai-net" }
 nai-snapshot = { path = "crates/nai-snapshot" }
 nai-machine = { path = "crates/nai-machine" }

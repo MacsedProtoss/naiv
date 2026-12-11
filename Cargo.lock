@@ -634,6 +634,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nai-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "nai-devices",
+ "nai-protocol",
+ "parking_lot",
+ "serde",
+ "tracing",
+]
+
+[[package]]
 name = "nai-hvf"
 version = "0.1.0"
 dependencies = [
@@ -650,6 +663,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "nai-devices",
+ "nai-gpu",
  "nai-hvf",
  "nai-net",
  "nai-protocol",
@@ -739,6 +753,7 @@ dependencies = [
  "anyhow",
  "clap",
  "nai-devices",
+ "nai-gpu",
  "nai-hvf",
  "nai-machine",
  "nai-net",

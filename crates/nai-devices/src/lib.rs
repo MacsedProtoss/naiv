@@ -10,7 +10,8 @@ pub mod virtio;
 pub use aes::{Aes256, Aes2Device, AesDevice, AesState};
 pub use bdif::BdifDevice;
 pub use bus::{
-    DeviceStates, GuestMemory, IrqSink, MmioBus, MmioDevice, NetFrameChannel, NullIrqSink,
+    DeviceStates, GpuSnapshotState, GuestMemory, IrqSink, MmioBus, MmioDevice, NetFrameChannel,
+    NullIrqSink,
 };
 pub use platform::{
     AvpRtc, AvpSealedRegs, DmaConfigDoorbell, GicV2m, GpioDevice, Pl011State, Pl011Uart, Pl031Rtc,

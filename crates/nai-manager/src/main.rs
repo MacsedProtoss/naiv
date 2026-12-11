@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use nai_net::{default_dial_sock_path, DynamicProxyServer, VmDialRegistry};
 use nai_protocol::{
-    BootMode, DiskBackendKind, ImageRecord, MachineProfile, NetworkMode, RpcRequest, RpcResponse,
+    BootMode, DiskBackendKind, ImageRecord, NetworkMode, RpcRequest, RpcResponse,
     VmConfig, VmRecord, VmState,
 };
 use nai_snapshot::SnapshotStore;
@@ -232,11 +232,19 @@ impl ManagerState {
                     dial_sock: dial_sock.clone(),
                     vsock_sock: None,
                     inherited_lease_fds: vec![],
+                    display_width: params
+                        .get("display_width")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32),
+                    display_height: params
+                        .get("display_height")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32),
                 };
                 let rec = VmRecord {
                     vm_id: new_vm_id.clone(),
                     name: new_vm_id.clone(),
-                    profile: MachineProfile::MacosHeadless,
+                    profile: manifest.profile,
                     state: VmState::Created,
                     pid: None,
                     cpus,

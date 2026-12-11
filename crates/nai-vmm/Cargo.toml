@@ -12,6 +12,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 nai-devices.workspace = true
+nai-gpu.workspace = true
 nai-hvf.workspace = true
 nai-machine.workspace = true
 nai-net.workspace = true

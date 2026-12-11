@@ -18,7 +18,7 @@ use nai_protocol::{
     BootMode, DiskBackendKind, NetworkMode, RpcRequest, RpcResponse, SnapshotCommitMode, VmConfig,
     FIRMWARE_BASE, PL011_BASE, RAM_BASE_GPA,
 };
-use nai_snapshot::{CanonicalMemory, SnapshotStore, PAGE_SIZE};
+use nai_snapshot::{CanonicalMemory, SnapshotStore, VmStateBlob, PAGE_SIZE};
 use nai_storage::{BlockBackend, OverlayBdBackend, RawApfsBackend};
 use std::fs::OpenOptions;
 use std::path::PathBuf;
@@ -236,7 +236,15 @@ async fn main() -> Result<()> {
         .append(true)
         .open(&serial_path)?;
 
-    // 5. Build VmMachine
+    // 5. Load restored vmstate before building VmMachine so ParavirtualizedGraphics
+    // can initialize + restore PGDevice/PGIOSurfaceHostDevice atomically in one step.
+    let restored_blob = if let Some(ref vmstate_path) = restored_vmstate {
+        Some(VmStateBlob::read_from_file(vmstate_path)?)
+    } else {
+        None
+    };
+
+    // Build VmMachine
     let machine = Arc::new(VmMachine::build(
         config.clone(),
         ram,
@@ -245,16 +253,15 @@ async fn main() -> Result<()> {
         nat.clone(),
         Some(Box::new(serial_file)),
         has_parent,
+        restored_blob.as_ref().and_then(|b| b.devices.gpu.as_ref()),
     )?);
 
     // Always populate firmware & config block (Ambrosia/macOS expects config block readable)
     let _ = machine.load_boot_payload();
 
-    let restored_blob = if let Some(vmstate_path) = restored_vmstate {
-        Some(machine.restore_vmstate(&vmstate_path)?)
-    } else {
-        None
-    };
+    if let Some(ref blob) = restored_blob {
+        machine.restore_devices_from_blob(blob);
+    }
 
     let entry_pc = match config.boot_mode {
         BootMode::Ambrosia { .. } => FIRMWARE_BASE,
@@ -285,8 +292,9 @@ async fn main() -> Result<()> {
         .with_context(|| format!("bind control_sock {}", control_sock.display()))?;
     let ctrl_machine = Arc::clone(&machine);
     let ctrl_store = Arc::clone(&store);
+    let ctrl_run_dir = run_dir.clone();
     tokio::spawn(async move {
-        serve_control_sock(ctrl_listener, ctrl_machine, ctrl_store).await;
+        serve_control_sock(ctrl_listener, ctrl_machine, ctrl_store, ctrl_run_dir).await;
     });
 
     tracing::info!(
@@ -314,6 +322,7 @@ async fn serve_control_sock(
     listener: UnixListener,
     machine: Arc<VmMachine>,
     store: Arc<SnapshotStore>,
+    run_dir: PathBuf,
 ) {
     while !machine.shutdown_flag.load(Ordering::Relaxed) {
         let Ok((stream, _)) = listener.accept().await else {
@@ -321,6 +330,7 @@ async fn serve_control_sock(
         };
         let machine = Arc::clone(&machine);
         let store = Arc::clone(&store);
+        let run_dir = run_dir.clone();
         tokio::spawn(async move {
             let (rd, mut wr) = stream.into_split();
             let mut lines = BufReader::new(rd).lines();
@@ -335,7 +345,7 @@ async fn serve_control_sock(
                         continue;
                     }
                 };
-                let resp = handle_control_rpc(req, &machine, &store).await;
+                let resp = handle_control_rpc(req, &machine, &store, &run_dir).await;
                 let _ = wr
                     .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes())
                     .await;
@@ -348,18 +358,70 @@ async fn handle_control_rpc(
     req: RpcRequest,
     machine: &Arc<VmMachine>,
     store: &Arc<SnapshotStore>,
+    run_dir: &std::path::Path,
 ) -> RpcResponse {
     match req.method.as_str() {
-        "status" => RpcResponse::ok(
-            req.id,
-            serde_json::json!({
-                "vm_id": machine.config.vm_id,
-                "cpus": machine.config.cpus,
-                "memory_mib": machine.config.memory_mib,
-                "running": !machine.shutdown_flag.load(Ordering::Relaxed),
-                "panicked": machine.pvpanic.has_panicked(),
-            }),
-        ),
+        "status" => {
+            let gpu = machine.gpu_stats().map(|s| {
+                serde_json::json!({
+                    "width": s.width,
+                    "height": s.height,
+                    "guest_present_count": s.guest_present_count,
+                    "host_present_count": s.host_present_count,
+                    "gfx_irq_count": s.gfx_irq_count,
+                    "iosfc_irq_count": s.iosfc_irq_count,
+                })
+            });
+            RpcResponse::ok(
+                req.id,
+                serde_json::json!({
+                    "vm_id": machine.config.vm_id,
+                    "profile": machine.config.profile,
+                    "cpus": machine.config.cpus,
+                    "memory_mib": machine.config.memory_mib,
+                    "running": !machine.shutdown_flag.load(Ordering::Relaxed),
+                    "panicked": machine.pvpanic.has_panicked(),
+                    "gpu": gpu,
+                }),
+            )
+        }
+        "screenshot" => {
+            let out_path = req
+                .params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| run_dir.join("screenshot.png"));
+            let m = Arc::clone(machine);
+            let out_for_task = out_path.clone();
+            let res = tokio::task::spawn_blocking(move || -> Result<(u32, u32, u64, Option<nai_gpu::GpuDisplayStats>)> {
+                if let Some(parent) = out_for_task.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                let (w, h) = m.capture_screenshot_png(&out_for_task)?;
+                let bytes = std::fs::metadata(&out_for_task)?.len();
+                Ok((w, h, bytes, m.gpu_stats()))
+            })
+            .await;
+            match res {
+                Ok(Ok((w, h, bytes, stats))) => RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({
+                        "ok": true,
+                        "path": out_path,
+                        "bytes": bytes,
+                        "width": w,
+                        "height": h,
+                        "guest_present_count": stats.map(|s| s.guest_present_count).unwrap_or(0),
+                        "host_present_count": stats.map(|s| s.host_present_count).unwrap_or(0),
+                    }),
+                ),
+                Ok(Err(e)) => RpcResponse::err(req.id, -32000, format!("screenshot failed: {e:#}")),
+                Err(e) => RpcResponse::err(req.id, -32000, format!("screenshot join failed: {e}")),
+            }
+        }
         "snapshot" => {
             let snap_id = req
                 .params
@@ -468,6 +530,8 @@ async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         dial_sock: tmp.join(format!("{id}.dial.sock")),
         vsock_sock: None,
         inherited_lease_fds: vec![],
+        display_width: Some(1280),
+        display_height: Some(800),
     };
 
     let t0 = std::time::Instant::now();
@@ -493,6 +557,7 @@ async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
             nat,
             None,
             false,
+            None,
         )?;
         vm.load_boot_payload()?;
         let _state = vm.run_vcpu0_until_stop(RAM_BASE_GPA, None, 1000)?;
@@ -534,6 +599,7 @@ async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
             nat,
             None,
             true,
+            None,
         )?;
         let blob = vm.restore_vmstate(&store.snapshot_dir("snap-base").join("vmstate.bin"))?;
         let mut vcpu0 = blob.vcpus[0].clone();
@@ -608,6 +674,7 @@ async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
             nat,
             None,
             true,
+            None,
         )?;
         let blob = vm.restore_vmstate(&store.snapshot_dir("snap-base").join("vmstate.bin"))?;
         let mut vcpu0 = blob.vcpus[0].clone();

@@ -4,10 +4,11 @@
 use anyhow::{bail, ensure, Context, Result};
 use nai_devices::{
     Aes2Device, AesDevice, AppleBlkVariant, AvpRtc, AvpSealedRegs, BdifDevice, DeviceStates,
-    DmaConfigDoorbell, GicV2m, GpioDevice, GuestMemory, IrqSink, MmioBus, NetFrameChannel,
-    PciEcam, PciMmioWindow, Pl011Uart, Pl031Rtc, PvPanic, VirtioBlkBackend, VirtioNetBackend,
-    VirtioPciDevice, VirtioVsockBackend,
+    DmaConfigDoorbell, GicV2m, GpioDevice, GpuSnapshotState, GuestMemory, IrqSink, MmioBus,
+    NetFrameChannel, PciEcam, PciMmioWindow, Pl011Uart, Pl031Rtc, PvPanic, VirtioBlkBackend,
+    VirtioNetBackend, VirtioPciDevice, VirtioVsockBackend,
 };
+use nai_gpu::{GpuDisplayStats, ParavirtGpuSubsystem};
 use nai_hvf::ffi::{
     hv_exit_reason_t, hv_vcpu_t, HV_MEMORY_EXEC, HV_MEMORY_READ, HV_MEMORY_WRITE, HV_REG_CPSR,
     HV_SYS_REG_SCTLR_EL1, HV_SYS_REG_TCR_EL1, HV_SYS_REG_TTBR0_EL1, HV_SYS_REG_TTBR1_EL1,
@@ -17,13 +18,14 @@ use nai_hvf::{
     MmioRegKind, PacKeys, PsciAction, SyndromeDataAbort, VcpuState,
 };
 use nai_protocol::{
-    BootMode, DiskSnapshotArtifact, SnapshotCommitMode, SnapshotManifest, VmConfig,
-    AVP_RTC_BASE, AVP_RTC_SIZE, AVP_SEALED_REGS_BASE, AVP_SEALED_REGS_SIZE, BDIF_BASE, BDIF_SIZE,
-    CONFIG_BLOCK_BASE, CONFIG_BLOCK_SIZE, DMA_DOORBELL_BASE, DMA_DOORBELL_SIZE, FIRMWARE_BASE,
-    FIRMWARE_SIZE, GIC_DIST_BASE, GIC_MSI_BASE, GIC_MSI_SIZE, GIC_REDIST_BASE, GPIO_BASE,
-    GPIO_SIZE, GUEST_FIXED_MAC, PCIE_ECAM_BASE, PCIE_ECAM_SIZE, PCIE_MMIO_BASE, PL011_BASE,
-    PL011_SIZE, PL031_BASE, PL031_SIZE, PVPANIC_BASE, PVPANIC_SIZE, RAM_BASE_GPA,
-    SNAPSHOT_SCHEMA_VERSION, VMAPPLE_AES0_BASE, VMAPPLE_AES1_BASE, VMAPPLE_AES_SIZE,
+    BootMode, DiskSnapshotArtifact, MachineProfile, SnapshotCommitMode, SnapshotManifest, VmConfig,
+    APV_GFX_BASE, APV_GFX_SIZE, APV_IOSFC_BASE, APV_IOSFC_SIZE, AVP_RTC_BASE, AVP_RTC_SIZE,
+    AVP_SEALED_REGS_BASE, AVP_SEALED_REGS_SIZE, BDIF_BASE, BDIF_SIZE, CONFIG_BLOCK_BASE,
+    CONFIG_BLOCK_SIZE, DMA_DOORBELL_BASE, DMA_DOORBELL_SIZE, FIRMWARE_BASE, FIRMWARE_SIZE,
+    GIC_DIST_BASE, GIC_MSI_BASE, GIC_MSI_SIZE, GIC_REDIST_BASE, GPIO_BASE, GPIO_SIZE,
+    GUEST_FIXED_MAC, NAI_CFG_GPU_MAGIC, NAI_CFG_GPU_MAGIC_OFFSET, PCIE_ECAM_BASE, PCIE_ECAM_SIZE,
+    PCIE_MMIO_BASE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, PVPANIC_BASE, PVPANIC_SIZE,
+    RAM_BASE_GPA, SNAPSHOT_SCHEMA_VERSION, VMAPPLE_AES0_BASE, VMAPPLE_AES1_BASE, VMAPPLE_AES_SIZE,
 };
 use nai_snapshot::{CanonicalMemory, SnapshotStore, VmStateBlob, PAGE_SIZE};
 use nai_storage::BlockBackend;
@@ -37,6 +39,8 @@ use std::time::Duration;
 // Exact vmapple SPI INTIDs (32 + QEMU irqmap[])
 const SPI_UART: u32 = 32 + 1;
 const SPI_GPIO: u32 = 32 + 5;
+const SPI_IOSFC: u32 = 32 + 0x10;
+const SPI_GFX: u32 = 32 + 0x11;
 const SPI_AES1: u32 = 32 + 0x12;
 const SPI_PCIE_BASE: u32 = 32 + 0x20;
 const MSI_SPI_OFFSET: u32 = 0x30; // INTID 80..143
@@ -272,6 +276,7 @@ pub struct VmMachine {
     pub uart: Arc<Pl011Uart>,
     pub avp_rtc: Arc<AvpRtc>,
     pub aes0: Arc<AesDevice>,
+    pub gpu: Option<Arc<ParavirtGpuSubsystem>>,
     pub pvpanic: Arc<PvPanic>,
     pub vsock: Arc<VirtioVsockBackend>,
     pub net_dev: Arc<VirtioPciDevice>,
@@ -296,6 +301,7 @@ impl VmMachine {
         net_channel: Arc<dyn NetFrameChannel>,
         serial_sink: Option<Box<dyn Write + Send>>,
         has_parent_snapshot: bool,
+        restored_gpu: Option<&GpuSnapshotState>,
     ) -> Result<Self> {
         let mut hvf_vm = HvfVm::create().context("hv_vm_create")?;
         hvf_vm
@@ -358,6 +364,37 @@ impl VmMachine {
             Arc::new(AvpSealedRegs::new()),
         );
 
+        // Optional Apple ParavirtualizedGraphics GPU + IOSurface mapper (`macos-gui` profile)
+        let gpu = if config.profile == MachineProfile::MacosGui {
+            let width = config.display_width.unwrap_or(1280).max(320);
+            let height = config.display_height.unwrap_or(800).max(240);
+            let subsystem = ParavirtGpuSubsystem::new(
+                memory.ram.guest_base(),
+                memory.ram.size(),
+                memory.ram.hva_ptr() as *mut std::ffi::c_void,
+                Arc::clone(&irq),
+                SPI_GFX,
+                SPI_IOSFC,
+                width,
+                height,
+                restored_gpu,
+            )
+            .context("initialize ParavirtualizedGraphics subsystem for macos-gui")?;
+            bus.register(APV_GFX_BASE, APV_GFX_SIZE, subsystem.gfx_mmio());
+            bus.register(APV_IOSFC_BASE, APV_IOSFC_SIZE, subsystem.iosfc_mmio());
+            tracing::info!(
+                width,
+                height,
+                restored = restored_gpu.is_some(),
+                "registered ParavirtualizedGraphics (/arm-io/gfx @ 0x{:x}, /arm-io/iosurface-mapper @ 0x{:x})",
+                APV_GFX_BASE,
+                APV_IOSFC_BASE
+            );
+            Some(subsystem)
+        } else {
+            None
+        };
+
         // PCIe Virtio devices (ascending slots 1..N, dynamic BAR0 routed via PciMmioWindow)
         let mut pci_devices: Vec<Arc<VirtioPciDevice>> = Vec::new();
         let mut next_bar = PCIE_MMIO_BASE;
@@ -419,6 +456,7 @@ impl VmMachine {
             uart,
             avp_rtc,
             aes0,
+            gpu,
             pvpanic,
             vsock,
             net_dev,
@@ -536,10 +574,30 @@ impl VmMachine {
         blk[0x580..0x584].copy_from_slice(&1u32.to_le_bytes()); // unk10
         put_str(&mut blk, 0x584, "Apple M1 (Virtual)");
 
+        // Opt-in ParavirtualizedGraphics DeviceTree flag for patched Ambrosia (`macos-gui`)
+        if self.config.profile == MachineProfile::MacosGui {
+            blk[NAI_CFG_GPU_MAGIC_OFFSET..NAI_CFG_GPU_MAGIC_OFFSET + 4]
+                .copy_from_slice(&NAI_CFG_GPU_MAGIC.to_le_bytes());
+        }
+
         self.memory
             .config_block
             .write_bytes(CONFIG_BLOCK_BASE, &blk)?;
         Ok(())
+    }
+
+    /// Capture the current virtual display frame as a PNG file (`macos-gui` profile only).
+    pub fn capture_screenshot_png(&self, path: &Path) -> Result<(u32, u32)> {
+        let gpu = self
+            .gpu
+            .as_ref()
+            .context("screenshot requires --profile macos-gui")?;
+        gpu.capture_png(path)
+    }
+
+    /// Return current virtual display dimensions and frame counters (`None` for `macos-headless`).
+    pub fn gpu_stats(&self) -> Option<GpuDisplayStats> {
+        self.gpu.as_ref().map(|g| g.stats())
     }
 
     /// Execute ALL vCPUs (`0..config.cpus`) concurrently until shutdown or error,
@@ -1005,15 +1063,33 @@ impl VmMachine {
         let dir = store.snapshot_dir(snapshot_id);
         std::fs::create_dir_all(&dir)?;
 
+        // 0. If `macos-gui` GPU is active, suspend + capture PGDevice & PGIOSurfaceHostDevice
+        // BEFORE exporting RAM so all final GPU DMA completions land inside the RAM snapshot,
+        // and keep the freshly recreated live GPU paused while RAM is scanned/exported.
+        let gpu_state = if let Some(ref gpu) = self.gpu {
+            let st = gpu
+                .suspend_and_save(true)
+                .context("suspend and save ParavirtualizedGraphics state")?;
+            gpu.pause();
+            Some(st)
+        } else {
+            None
+        };
+
         // 1. Export RAM (full base if root snapshot, incremental !EXTERNAL delta if forked!)
         let is_delta = parent_id.is_some() && self.has_parent_snapshot;
-        if is_delta {
+        let ram_res = if is_delta {
             self.memory
                 .ram
-                .export_dirty_delta(&dir.join("ram.delta"), &dir.join("ram.ranges"))?;
+                .export_dirty_delta(&dir.join("ram.delta"), &dir.join("ram.ranges"))
+                .map(|_| ())
         } else {
-            self.memory.ram.export_full_base(&dir.join("ram.base"))?;
+            self.memory.ram.export_full_base(&dir.join("ram.base"))
+        };
+        if let Some(ref gpu) = self.gpu {
+            gpu.unpause();
         }
+        ram_res?;
 
         // 2. Export Disk layer (OverlayBD `commit_with_args` or RawAPFS `clonefile`)
         let disk_file = match self.root_disk.kind() {
@@ -1059,6 +1135,7 @@ impl VmMachine {
             avp_rtc_offset_secs: self.avp_rtc.offset_secs(),
             virtio_queues: self.pci_devices.iter().map(|d| d.save_state()).collect(),
             aes: Some(self.aes0.save_state()),
+            gpu: gpu_state,
         };
         let vmstate = VmStateBlob {
             vcpus,
@@ -1110,14 +1187,15 @@ impl VmMachine {
         Ok(manifest)
     }
 
-    /// Restore device state from `vmstate.bin` and return the saved `VmStateBlob`
-    /// (GICv3 state is restored inside `run_live` after all vCPUs are created).
-    pub fn restore_vmstate(&self, vmstate_path: &Path) -> Result<VmStateBlob> {
-        let blob = VmStateBlob::read_from_file(vmstate_path)?;
+    /// Restore device state from an already-loaded `VmStateBlob`
+    /// (GICv3 state is restored inside `run_live` after all vCPUs are created;
+    /// GPU state is restored during `VmMachine::build` when constructing `ParavirtGpuSubsystem`).
+    pub fn restore_devices_from_blob(&self, blob: &VmStateBlob) {
         if let Some(ref pl011) = blob.devices.pl011 {
             self.uart.restore_state(pl011);
         }
-        self.avp_rtc.set_offset_secs(blob.devices.avp_rtc_offset_secs);
+        self.avp_rtc
+            .set_offset_secs(blob.devices.avp_rtc_offset_secs);
         if let Some(ref aes) = blob.devices.aes {
             self.aes0.restore_state(aes);
         }
@@ -1126,6 +1204,13 @@ impl VmMachine {
                 dev.restore_state(snap);
             }
         }
+    }
+
+    /// Restore device state from `vmstate.bin` and return the saved `VmStateBlob`
+    /// (GICv3 state is restored inside `run_live` after all vCPUs are created).
+    pub fn restore_vmstate(&self, vmstate_path: &Path) -> Result<VmStateBlob> {
+        let blob = VmStateBlob::read_from_file(vmstate_path)?;
+        self.restore_devices_from_blob(&blob);
         Ok(blob)
     }
 }

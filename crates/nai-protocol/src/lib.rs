@@ -35,6 +35,10 @@ pub const PVPANIC_BASE: u64 = 0x2007_0000;
 pub const PVPANIC_SIZE: u64 = 0x0000_0002;
 pub const BDIF_BASE: u64 = 0x3000_0000;
 pub const BDIF_SIZE: u64 = 0x0020_0000;
+pub const APV_GFX_BASE: u64 = 0x3020_0000;
+pub const APV_GFX_SIZE: u64 = 0x0001_0000;
+pub const APV_IOSFC_BASE: u64 = 0x3021_0000;
+pub const APV_IOSFC_SIZE: u64 = 0x0001_0000;
 pub const VMAPPLE_AES0_BASE: u64 = 0x3022_0000;
 pub const VMAPPLE_AES1_BASE: u64 = 0x3023_0000;
 pub const VMAPPLE_AES_SIZE: u64 = 0x0000_4000;
@@ -46,6 +50,12 @@ pub const PCIE_ECAM_BASE: u64 = 0x4000_0000;
 pub const PCIE_ECAM_SIZE: u64 = 0x1000_0000;
 pub const PCIE_MMIO_BASE: u64 = 0x5000_0000;
 pub const RAM_BASE_GPA: u64 = 0x1_0000_0000;
+
+/// Nai Ambrosia config-block extension at `CONFIG_BLOCK_BASE + 0x0f00` (`"NAIG"`).
+/// When written by `nai-machine` for `MachineProfile::MacosGui`, patched Ambrosia
+/// preserves `/arm-io/gfx` and `/arm-io/iosurface-mapper` in the macOS DeviceTree.
+pub const NAI_CFG_GPU_MAGIC_OFFSET: usize = 0x0f00;
+pub const NAI_CFG_GPU_MAGIC: u32 = 0x4e41_4947;
 
 /// First-class VM machine profiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +182,12 @@ pub struct VmConfig {
     /// Inherited shared-flock lease file descriptors (passed across `exec` by `nai-manager`).
     #[serde(default)]
     pub inherited_lease_fds: Vec<i32>,
+    /// Virtual display width in pixels when `profile == MachineProfile::MacosGui` (default 1280).
+    #[serde(default)]
+    pub display_width: Option<u32>,
+    /// Virtual display height in pixels when `profile == MachineProfile::MacosGui` (default 800).
+    #[serde(default)]
+    pub display_height: Option<u32>,
 }
 
 /// Snapshot disk layer artifact metadata.
