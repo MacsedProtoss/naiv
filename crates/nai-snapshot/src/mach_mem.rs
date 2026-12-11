@@ -331,9 +331,16 @@ impl CanonicalMemory {
                 page_idx += n;
             }
 
+            // Collect disposition bitmask histogram for observability
+            let mut hist = std::collections::BTreeMap::<i32, usize>::new();
+            for &d in &dispositions {
+                *hist.entry(d).or_insert(0) += 1;
+            }
+
             // Coalesce contiguous dirty (non-EXTERNAL) pages into RamRanges
             let mut ranges = Vec::new();
             let mut file_offset = 0u64;
+            let mut dirty_pages = 0usize;
             let mut i = 0usize;
             while i < total_pages {
                 let d = dispositions[i];
@@ -362,7 +369,9 @@ impl CanonicalMemory {
                             break;
                         }
                     }
-                    let len = ((i - start) as u64) * PAGE_SIZE;
+                    let count = i - start;
+                    dirty_pages += count;
+                    let len = (count as u64) * PAGE_SIZE;
                     ranges.push(RamRange {
                         guest_offset: (start as u64) * PAGE_SIZE,
                         file_offset,
@@ -373,6 +382,17 @@ impl CanonicalMemory {
                     i += 1;
                 }
             }
+            let hist_str: Vec<String> = hist
+                .into_iter()
+                .map(|(k, v)| format!("0x{k:04x}:{v}"))
+                .collect();
+            tracing::info!(
+                total_pages,
+                dirty_pages,
+                ranges = ranges.len(),
+                histogram = %hist_str.join(","),
+                "export_dirty_delta page disposition summary"
+            );
 
             let mut delta_file = OpenOptions::new()
                 .create(true)
