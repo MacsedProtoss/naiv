@@ -165,6 +165,8 @@ mod tests {
                 base_lower_layers: vec![],
             },
             sha256_digests: Default::default(),
+            data_disks: Vec::new(),
+            mount_slots: Vec::new(),
         };
 
         store

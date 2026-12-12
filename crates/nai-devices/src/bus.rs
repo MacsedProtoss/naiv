@@ -9,6 +9,15 @@ pub trait GuestMemory: Send + Sync {
     fn read_bytes(&self, gpa: u64, dst: &mut [u8]) -> Result<()>;
     fn write_bytes(&self, gpa: u64, src: &[u8]) -> Result<()>;
 
+    /// Optional zero-copy host virtual address translation for a contiguous guest physical range.
+    ///
+    /// SAFETY: Callers MUST treat the returned pointer as raw guest RAM subject to concurrent vCPU
+    /// access (use raw pointers with OS syscalls such as `pread`/`pwrite`, never construct Rust
+    /// `&[u8]`/`&mut [u8]` references to it).
+    fn translate_hva(&self, _gpa: u64, _len: usize) -> Option<*mut u8> {
+        None
+    }
+
     fn read_u16(&self, gpa: u64) -> Result<u16> {
         let mut b = [0u8; 2];
         self.read_bytes(gpa, &mut b)?;
@@ -146,4 +155,6 @@ pub struct DeviceStates {
     pub aes: Option<crate::aes::AesState>,
     #[serde(default)]
     pub gpu: Option<GpuSnapshotState>,
+    #[serde(default)]
+    pub virtio_fs: Vec<crate::virtio_fs::VirtioFsSnapshot>,
 }

@@ -15,14 +15,15 @@ use nai_devices::{
     ascii_char_to_evdev, key_name_to_evdev, macos_vk_to_evdev, pixels_to_abs, GesturePhase,
     GuestMemory, MouseButton, ScrollMomentum, SwipeDirection, SwipeKind,
 };
-use nai_machine::VmMachine;
+use nai_machine::{MachineAttachments, MountSlotAttach, VmMachine};
 use nai_net::VmUserspaceNat;
 use nai_protocol::{
-    BootMode, DiskBackendKind, NetworkMode, RpcRequest, RpcResponse, SnapshotCommitMode, VmConfig,
-    FIRMWARE_BASE, PL011_BASE, RAM_BASE_GPA,
+    BootMode, DiskBackendKind, DiskMountMode, DiskMountSpec, FsCacheMode, FsXattrMode,
+    MountSlotKind, MountSpec, NetworkMode, RpcRequest, RpcResponse, SnapshotCommitMode,
+    SnapshotManifest, VmConfig, FIRMWARE_BASE, PL011_BASE, RAM_BASE_GPA,
 };
 use nai_snapshot::{CanonicalMemory, SnapshotStore, VmStateBlob, PAGE_SIZE};
-use nai_storage::{BlockBackend, OverlayBdBackend, RawApfsBackend};
+use nai_storage::{open_data_disk, BlockBackend, OverlayBdBackend, RawApfsBackend};
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -271,6 +272,14 @@ async fn async_main(args: Args) -> Result<()> {
         None
     };
 
+    // 5b. Open extra data disks & resolve virtio-fs slots (preserving exact parent PCIe order on restore)
+    let attachments = build_machine_attachments(
+        &config,
+        &run_dir,
+        &store,
+        parent_manifest.as_ref(),
+    )?;
+
     // Build VmMachine
     let machine = Arc::new(VmMachine::build(
         config.clone(),
@@ -281,6 +290,7 @@ async fn async_main(args: Args) -> Result<()> {
         Some(Box::new(serial_file)),
         has_parent,
         restored_blob.as_ref().and_then(|b| b.devices.gpu.as_ref()),
+        attachments,
     )?);
 
     // Always populate firmware & config block (Ambrosia/macOS expects config block readable)
@@ -364,6 +374,173 @@ async fn async_main(args: Args) -> Result<()> {
 
     tracing::info!(vm_id = %config.vm_id, "nai-vmm exited cleanly");
     Ok(())
+}
+
+fn build_machine_attachments(
+    config: &VmConfig,
+    run_dir: &std::path::Path,
+    store: &SnapshotStore,
+    parent_manifest: Option<&SnapshotManifest>,
+) -> Result<MachineAttachments> {
+    let mut slots = Vec::new();
+
+    if let Some(pm) = parent_manifest.filter(|m| !m.mount_slots.is_empty()) {
+        // Restore path: walk `parent_manifest.mount_slots` in EXACT slot order so every
+        // restored PCIe device keeps its identical `dev_index`, BAR0 address, and MSI-X table.
+        let ancestor_chain = config
+            .snapshot_parent_id
+            .as_deref()
+            .and_then(|sid| store.resolve_ancestor_chain(sid).ok())
+            .unwrap_or_default();
+
+        for slot in &pm.mount_slots {
+            match slot.kind {
+                MountSlotKind::VirtioFs => {
+                    let matched_bind = config.mounts.iter().find_map(|m| match m {
+                        MountSpec::Bind(b) if b.tag == slot.tag_or_id => Some(b),
+                        _ => None,
+                    });
+                    if let Some(b) = matched_bind {
+                        slots.push(MountSlotAttach::VirtioFs {
+                            tag: slot.tag_or_id.clone(),
+                            guest_path: Some(b.guest_path.clone()),
+                            host_path: Some(b.host_path.clone()),
+                            read_only: b.read_only,
+                            reserved: slot.reserved,
+                            uid: b.uid,
+                            gid: b.gid,
+                            cache: b.effective_cache_mode(),
+                            xattr: b.xattr,
+                        });
+                    } else {
+                        slots.push(MountSlotAttach::VirtioFs {
+                            tag: slot.tag_or_id.clone(),
+                            guest_path: None,
+                            host_path: None,
+                            read_only: true,
+                            reserved: true,
+                            uid: None,
+                            gid: None,
+                            cache: FsCacheMode::Auto,
+                            xattr: FsXattrMode::NoQuarantine,
+                        });
+                    }
+                }
+                MountSlotKind::VirtioBlk => {
+                    let matched_disk = config.mounts.iter().find_map(|m| match m {
+                        MountSpec::Disk(d) if d.id == slot.tag_or_id => Some(d.clone()),
+                        _ => None,
+                    });
+                    let spec = if let Some(d) = matched_disk {
+                        d
+                    } else if let Some(ref host_path) = slot.host_path {
+                        DiskMountSpec {
+                            id: slot.tag_or_id.clone(),
+                            source_path: host_path.clone(),
+                            guest_path: slot.guest_path.clone(),
+                            backend: slot.backend,
+                            mode: if slot.read_only {
+                                DiskMountMode::ReadOnly
+                            } else {
+                                // Default to COW when inheriting a writable disk across fork
+                                DiskMountMode::Cow
+                            },
+                            snapshot: slot.snapshot_disk,
+                            fs_type: slot.fs_type.clone(),
+                            overlaybd_lower_layers: Vec::new(),
+                        }
+                    } else {
+                        bail!(
+                            "snapshot mount slot dev={} ('{}') is a VirtioBlk with no matching disk spec",
+                            slot.dev_index,
+                            slot.tag_or_id
+                        );
+                    };
+
+                    // Collect snapshotted layers for this disk across the ancestor chain
+                    let mut snap_layers: Vec<PathBuf> = Vec::new();
+                    for anc in &ancestor_chain {
+                        if let Some(art) = anc.data_disks.iter().find(|a| a.id == spec.id) {
+                            let p = store
+                                .snapshot_dir(&anc.snapshot_id)
+                                .join(&art.disk_artifact.relative_path);
+                            if p.exists() && !snap_layers.contains(&p) {
+                                snap_layers.push(p);
+                            }
+                        }
+                    }
+
+                    let disk_run_dir = run_dir.join("data-disks").join(&spec.id);
+                    let backend = open_data_disk(&spec, &disk_run_dir, &snap_layers)
+                        .with_context(|| format!("open restored data disk '{}'", spec.id))?;
+                    slots.push(MountSlotAttach::DataDisk { spec, backend });
+                }
+            }
+        }
+    } else {
+        // Fresh boot (or legacy snapshot with no mount_slots): validate and attach configured mounts
+        nai_protocol::validate_mount_specs(
+            config.profile,
+            config.aux_disk.is_some(),
+            &config.mounts,
+            config.reserved_fs_slots,
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+        let mut used_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for mount in &config.mounts {
+            match mount {
+                MountSpec::Disk(d) => {
+                    let disk_run_dir = run_dir.join("data-disks").join(&d.id);
+                    let backend = open_data_disk(d, &disk_run_dir, &[])
+                        .with_context(|| format!("open data disk '{}'", d.id))?;
+                    slots.push(MountSlotAttach::DataDisk {
+                        spec: d.clone(),
+                        backend,
+                    });
+                }
+                MountSpec::Bind(b) => {
+                    used_tags.insert(b.tag.clone());
+                    slots.push(MountSlotAttach::VirtioFs {
+                        tag: b.tag.clone(),
+                        guest_path: Some(b.guest_path.clone()),
+                        host_path: Some(b.host_path.clone()),
+                        read_only: b.read_only,
+                        reserved: false,
+                        uid: b.uid,
+                        gid: b.gid,
+                        cache: b.effective_cache_mode(),
+                        xattr: b.xattr,
+                    });
+                }
+            }
+        }
+
+        // Pre-allocate `--mount-slots` unbound virtio-fs slots for future COW-fork rebinding
+        let mut slot_num = 0usize;
+        for _ in 0..config.reserved_fs_slots {
+            let tag = loop {
+                let candidate = format!("nai-slot-{slot_num}");
+                slot_num += 1;
+                if used_tags.insert(candidate.clone()) {
+                    break candidate;
+                }
+            };
+            slots.push(MountSlotAttach::VirtioFs {
+                tag,
+                guest_path: None,
+                host_path: None,
+                read_only: true,
+                reserved: true,
+                uid: None,
+                gid: None,
+                cache: FsCacheMode::Auto,
+                xattr: FsXattrMode::NoQuarantine,
+            });
+        }
+    }
+
+    Ok(MachineAttachments { slots })
 }
 
 async fn serve_control_sock(
@@ -1088,6 +1265,50 @@ async fn handle_control_rpc(
                 Err(e) => RpcResponse::err(req.id, -32000, format!("snapshot join failed: {e}")),
             }
         }
+        "mounts" => {
+            let fs_list: Vec<serde_json::Value> = machine
+                .virtio_fs
+                .iter()
+                .map(|fs| {
+                    serde_json::json!({
+                        "kind": "virtio-fs",
+                        "slot_index": fs.slot_index,
+                        "pci_dev_index": fs.pci_dev_index,
+                        "tag": fs.tag,
+                        "host_path": fs.host_path,
+                        "guest_path": fs.guest_path,
+                        "read_only": fs.read_only,
+                        "bound": fs.host_path.is_some(),
+                    })
+                })
+                .collect();
+            let disk_list: Vec<serde_json::Value> = machine
+                .data_disks
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "kind": "virtio-blk",
+                        "slot_index": d.slot_index,
+                        "pci_dev_index": d.pci_dev_index,
+                        "id": d.spec.id,
+                        "serial": d.serial,
+                        "source_path": d.spec.source_path,
+                        "guest_path": d.spec.guest_path,
+                        "mode": d.spec.mode,
+                        "read_only": d.spec.mode == DiskMountMode::ReadOnly || d.backend.is_read_only(),
+                        "snapshot": d.spec.snapshot,
+                        "capacity_bytes": d.backend.capacity_bytes(),
+                    })
+                })
+                .collect();
+            RpcResponse::ok(
+                req.id,
+                serde_json::json!({
+                    "virtio_fs": fs_list,
+                    "data_disks": disk_list,
+                }),
+            )
+        }
         "uart_input" => {
             let text = req
                 .params
@@ -1164,6 +1385,8 @@ async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         inherited_lease_fds: vec![],
         display_width: Some(1280),
         display_height: Some(800),
+        mounts: vec![],
+        reserved_fs_slots: 0,
     };
 
     let t0 = std::time::Instant::now();
@@ -1190,6 +1413,7 @@ async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
             None,
             false,
             None,
+            MachineAttachments::default(),
         )?;
         vm.load_boot_payload()?;
         let _state = vm.run_vcpu0_until_stop(RAM_BASE_GPA, None, 1000)?;
@@ -1232,6 +1456,7 @@ async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
             None,
             true,
             None,
+            MachineAttachments::default(),
         )?;
         let blob = vm.restore_vmstate(&store.snapshot_dir("snap-base").join("vmstate.bin"))?;
         let mut vcpu0 = blob.vcpus[0].clone();
@@ -1307,6 +1532,7 @@ async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
             None,
             true,
             None,
+            MachineAttachments::default(),
         )?;
         let blob = vm.restore_vmstate(&store.snapshot_dir("snap-base").join("vmstate.bin"))?;
         let mut vcpu0 = blob.vcpus[0].clone();

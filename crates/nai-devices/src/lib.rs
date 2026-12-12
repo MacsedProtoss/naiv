@@ -8,6 +8,7 @@ pub mod bus;
 pub mod input;
 pub mod platform;
 pub mod virtio;
+pub mod virtio_fs;
 
 pub use aes::{Aes256, Aes2Device, AesDevice, AesState};
 pub use avp_hid::{
@@ -29,10 +30,11 @@ pub use platform::{
     PvPanic,
 };
 pub use virtio::{
-    AppleBlkVariant, PciEcam, PciMmioWindow, VirtioBackend, VirtioBlkBackend, VirtioNetBackend,
-    VirtioPciDevice, VirtioPciSnapshot, VirtioRngBackend, VirtioVsockBackend,
-    VIRTIO_BLK_APPLE_SUBSYS_ID, VIRTIO_NET_F_CTRL_VQ,
+    AppleBlkVariant, BlkDeviceKind, PciEcam, PciMmioWindow, VirtioBackend, VirtioBlkBackend,
+    VirtioNetBackend, VirtioPciDevice, VirtioPciSnapshot, VirtioRngBackend, VirtioVsockBackend,
+    VIRTIO_BLK_APPLE_SUBSYS_ID, VIRTIO_NET_F_CTRL_VQ, VIRTIO_PCI_DEVICE_FS,
 };
+pub use virtio_fs::{SnapshotInode, VirtioFsBackend, VirtioFsSnapshot};
 
 #[cfg(test)]
 mod tests {

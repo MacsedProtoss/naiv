@@ -1,11 +1,16 @@
 //! `nai-agent`: Lightweight guest-side daemon for post-fork `ResumeContext` application,
-//! healthcheck, and command execution. Runs inside any macOS or Darwin guest.
+//! automatic `virtio-fs` & `virtio-blk` mounting, healthcheck, and command execution.
+//! Runs inside any macOS or Darwin guest.
+
+mod mounts;
 
 use anyhow::Result;
 use clap::Parser;
-use nai_protocol::ResumeContext;
+use mounts::{reconcile_mounts, MountResultItem};
+use nai_protocol::{AgentMountDirective, ResumeContext};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::Command;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -22,8 +27,20 @@ struct Args {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum AgentReq {
     Ping,
-    ApplyResume { ctx: ResumeContext },
-    Exec { cmd: String, args: Vec<String> },
+    ApplyResume {
+        ctx: ResumeContext,
+    },
+    ApplyMounts {
+        #[serde(default)]
+        mounts: Vec<AgentMountDirective>,
+        #[serde(default)]
+        unmount_paths: Vec<PathBuf>,
+    },
+    ListMounts,
+    Exec {
+        cmd: String,
+        args: Vec<String>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -33,6 +50,8 @@ struct AgentResp {
     output: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mounts: Option<Vec<MountResultItem>>,
 }
 
 #[tokio::main]
@@ -50,26 +69,45 @@ async fn main() -> Result<()> {
             if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
                 return;
             }
-            let resp = match serde_json::from_str::<AgentReq>(line.trim()) {
-                Ok(AgentReq::Ping) => AgentResp {
-                    ok: true,
-                    output: Some("pong".into()),
-                    error: None,
-                },
-                Ok(AgentReq::ApplyResume { ctx }) => apply_resume_context(&ctx),
-                Ok(AgentReq::Exec { cmd, args }) => run_exec(&cmd, &args),
-                Err(e) => AgentResp {
+            let req_line = line.trim().to_string();
+            let resp = tokio::task::spawn_blocking(move || handle_req(&req_line))
+                .await
+                .unwrap_or_else(|e| AgentResp {
                     ok: false,
                     output: None,
-                    error: Some(format!("bad request: {e}")),
-                },
-            };
+                    error: Some(format!("agent worker panicked: {e}")),
+                    mounts: None,
+                });
             let mut s = reader.into_inner();
             if let Ok(mut out) = serde_json::to_vec(&resp) {
                 out.push(b'\n');
                 let _ = s.write_all(&out).await;
             }
         });
+    }
+}
+
+fn handle_req(line: &str) -> AgentResp {
+    match serde_json::from_str::<AgentReq>(line) {
+        Ok(AgentReq::Ping) => AgentResp {
+            ok: true,
+            output: Some("pong".into()),
+            error: None,
+            mounts: None,
+        },
+        Ok(AgentReq::ApplyResume { ctx }) => apply_resume_context(&ctx),
+        Ok(AgentReq::ApplyMounts {
+            mounts,
+            unmount_paths,
+        }) => apply_mounts_request(&mounts, &unmount_paths),
+        Ok(AgentReq::ListMounts) => run_exec("/sbin/mount", &[]),
+        Ok(AgentReq::Exec { cmd, args }) => run_exec(&cmd, &args),
+        Err(e) => AgentResp {
+            ok: false,
+            output: None,
+            error: Some(format!("bad request: {e}")),
+            mounts: None,
+        },
     }
 }
 
@@ -81,7 +119,6 @@ fn apply_resume_context(ctx: &ResumeContext) -> AgentResp {
             .status();
         notes.push(format!("hostname={host}"));
     }
-    // Persist ResumeContext env & metadata for user shells/services
     let _ = std::fs::write(
         "/tmp/nai-resume-context.json",
         serde_json::to_vec_pretty(ctx).unwrap_or_default(),
@@ -89,10 +126,34 @@ fn apply_resume_context(ctx: &ResumeContext) -> AgentResp {
     notes.push(format!("sandbox_id={}", ctx.sandbox_id));
     notes.push(format!("epoch={}", ctx.epoch));
     notes.push(format!("host_time_ns={}", ctx.host_time_ns));
+
+    let (mounts_ok, mount_items, mount_err) = reconcile_mounts(&ctx.mounts, &ctx.unmount_paths);
+    if !mount_items.is_empty() {
+        notes.push(format!("mounts={}", mount_items.len()));
+    }
+
     AgentResp {
-        ok: true,
+        ok: mounts_ok,
         output: Some(notes.join(",")),
-        error: None,
+        error: mount_err,
+        mounts: if mount_items.is_empty() {
+            None
+        } else {
+            Some(mount_items)
+        },
+    }
+}
+
+fn apply_mounts_request(
+    mounts: &[AgentMountDirective],
+    unmount_paths: &[PathBuf],
+) -> AgentResp {
+    let (ok, items, error) = reconcile_mounts(mounts, unmount_paths);
+    AgentResp {
+        ok,
+        output: Some(format!("reconciled {} mount(s)", items.len())),
+        error,
+        mounts: Some(items),
     }
 }
 
@@ -112,12 +173,14 @@ fn run_exec(cmd: &str, args: &[String]) -> AgentResp {
                 } else {
                     Some(format!("exit {:?}", out.status.code()))
                 },
+                mounts: None,
             }
         }
         Err(e) => AgentResp {
             ok: false,
             output: None,
             error: Some(e.to_string()),
+            mounts: None,
         },
     }
 }

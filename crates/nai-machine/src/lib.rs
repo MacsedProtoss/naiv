@@ -6,8 +6,8 @@ use nai_devices::{
     Aes2Device, AesDevice, AppleBlkVariant, AvpHidKeyboardBackend, AvpRtc, AvpSealedRegs,
     BdifDevice, DeviceStates, DmaConfigDoorbell, GicV2m, GpioDevice, GpuSnapshotState,
     GuestMemory, IrqSink, MmioBus, NetFrameChannel, PciEcam, PciMmioWindow, Pl011Uart, Pl031Rtc,
-    PvPanic, VirtioBlkBackend, VirtioInputBackend, VirtioInputHandle, VirtioInputKind,
-    VirtioNetBackend, VirtioPciDevice, VirtioVsockBackend,
+    PvPanic, VirtioBlkBackend, VirtioFsBackend, VirtioInputBackend, VirtioInputHandle,
+    VirtioInputKind, VirtioNetBackend, VirtioPciDevice, VirtioVsockBackend,
 };
 use nai_gpu::{GpuDisplayStats, ParavirtGpuSubsystem};
 use nai_hvf::ffi::{
@@ -19,14 +19,16 @@ use nai_hvf::{
     MmioRegKind, PacKeys, PsciAction, SyndromeDataAbort, VcpuState,
 };
 use nai_protocol::{
-    BootMode, DiskSnapshotArtifact, MachineProfile, SnapshotCommitMode, SnapshotManifest, VmConfig,
-    APV_GFX_BASE, APV_GFX_SIZE, APV_IOSFC_BASE, APV_IOSFC_SIZE, AVP_RTC_BASE, AVP_RTC_SIZE,
-    AVP_SEALED_REGS_BASE, AVP_SEALED_REGS_SIZE, BDIF_BASE, BDIF_SIZE, CONFIG_BLOCK_BASE,
-    CONFIG_BLOCK_SIZE, DMA_DOORBELL_BASE, DMA_DOORBELL_SIZE, FIRMWARE_BASE, FIRMWARE_SIZE,
-    GIC_DIST_BASE, GIC_MSI_BASE, GIC_MSI_SIZE, GIC_REDIST_BASE, GPIO_BASE, GPIO_SIZE,
-    GUEST_FIXED_MAC, NAI_CFG_GPU_MAGIC, NAI_CFG_GPU_MAGIC_OFFSET, PCIE_ECAM_BASE, PCIE_ECAM_SIZE,
-    PCIE_MMIO_BASE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, PVPANIC_BASE, PVPANIC_SIZE,
-    RAM_BASE_GPA, SNAPSHOT_SCHEMA_VERSION, VMAPPLE_AES0_BASE, VMAPPLE_AES1_BASE, VMAPPLE_AES_SIZE,
+    BootMode, DataDiskSnapshotArtifact, DiskBackendKind, DiskMountSpec, DiskSnapshotArtifact,
+    FsCacheMode, FsXattrMode, MachineProfile, MountSlotKind, SnapshotCommitMode, SnapshotManifest,
+    SnapshotMountSlot, VmConfig, APV_GFX_BASE, APV_GFX_SIZE, APV_IOSFC_BASE, APV_IOSFC_SIZE,
+    AVP_RTC_BASE, AVP_RTC_SIZE, AVP_SEALED_REGS_BASE, AVP_SEALED_REGS_SIZE, BDIF_BASE, BDIF_SIZE,
+    CONFIG_BLOCK_BASE, CONFIG_BLOCK_SIZE, DMA_DOORBELL_BASE, DMA_DOORBELL_SIZE, FIRMWARE_BASE,
+    FIRMWARE_SIZE, GIC_DIST_BASE, GIC_MSI_BASE, GIC_MSI_SIZE, GIC_REDIST_BASE, GPIO_BASE,
+    GPIO_SIZE, GUEST_FIXED_MAC, NAI_CFG_GPU_MAGIC, NAI_CFG_GPU_MAGIC_OFFSET, PCIE_ECAM_BASE,
+    PCIE_ECAM_SIZE, PCIE_MMIO_BASE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, PVPANIC_BASE,
+    PVPANIC_SIZE, RAM_BASE_GPA, SNAPSHOT_SCHEMA_VERSION, VMAPPLE_AES0_BASE, VMAPPLE_AES1_BASE,
+    VMAPPLE_AES_SIZE,
 };
 use nai_snapshot::{CanonicalMemory, SnapshotStore, VmStateBlob, PAGE_SIZE};
 use nai_storage::BlockBackend;
@@ -139,6 +141,11 @@ impl GuestMemory for MachineMemory {
             .region_for(gpa)
             .with_context(|| format!("GPA {gpa:#x} outside mapped guest memory"))?;
         region.write_bytes(gpa, src)
+    }
+
+    fn translate_hva(&self, gpa: u64, len: usize) -> Option<*mut u8> {
+        let region = self.region_for(gpa)?;
+        region.translate_hva(gpa, len)
     }
 }
 
@@ -268,6 +275,55 @@ impl LiveControl {
     }
 }
 
+/// Ordered mount device attachment passed to `VmMachine::build` so PCIe topology
+/// stays deterministic across fresh boot and COW-fork snapshot restore.
+pub enum MountSlotAttach {
+    /// Standard VirtIO 1.1 data block device (`0x1af4:0x1042`).
+    DataDisk {
+        spec: DiskMountSpec,
+        backend: Arc<dyn BlockBackend>,
+    },
+    /// VirtIO-FS directory share (`0x1af4:0x105a`), bound or reserved unbound slot.
+    VirtioFs {
+        tag: String,
+        guest_path: Option<std::path::PathBuf>,
+        host_path: Option<std::path::PathBuf>,
+        read_only: bool,
+        reserved: bool,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        cache: FsCacheMode,
+        xattr: FsXattrMode,
+    },
+}
+
+/// Optional extra mount devices (`virtio-blk` data disks and `virtio-fs` shares/slots).
+#[derive(Default)]
+pub struct MachineAttachments {
+    pub slots: Vec<MountSlotAttach>,
+}
+
+/// Live attached standard `virtio-blk` data disk tracked on `VmMachine`.
+pub struct AttachedDataDisk {
+    pub slot_index: usize,
+    pub pci_dev_index: u8,
+    pub serial: String,
+    pub spec: DiskMountSpec,
+    pub backend: Arc<dyn BlockBackend>,
+}
+
+/// Live attached `virtio-fs` share or reserved slot tracked on `VmMachine`.
+pub struct AttachedVirtioFs {
+    pub slot_index: usize,
+    pub pci_dev_index: u8,
+    pub tag: String,
+    pub guest_path: Option<std::path::PathBuf>,
+    pub host_path: Option<std::path::PathBuf>,
+    pub read_only: bool,
+    pub reserved: bool,
+    pub backend: Arc<VirtioFsBackend>,
+}
+
 /// Complete `vmapple` virtual machine instance inside `nai-vmm`.
 pub struct VmMachine {
     pub config: VmConfig,
@@ -285,6 +341,9 @@ pub struct VmMachine {
     pub input_ptr: Option<VirtioInputHandle>,
     pub root_disk: Arc<dyn BlockBackend>,
     pub aux_disk_path: Option<std::path::PathBuf>,
+    pub data_disks: Vec<AttachedDataDisk>,
+    pub virtio_fs: Vec<AttachedVirtioFs>,
+    pub mount_slots_meta: Vec<SnapshotMountSlot>,
     pub pci_devices: Vec<Arc<VirtioPciDevice>>,
     pub shutdown_flag: Arc<AtomicBool>,
     pub control: Arc<LiveControl>,
@@ -295,7 +354,8 @@ pub struct VmMachine {
 
 impl VmMachine {
     /// Build a complete `vmapple` machine using the supplied `CanonicalMemory`, block devices,
-    /// and userspace `smoltcp` network channel.
+    /// userspace `smoltcp` network channel, and optional extra mount attachments.
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         config: VmConfig,
         ram: CanonicalMemory,
@@ -305,6 +365,7 @@ impl VmMachine {
         serial_sink: Option<Box<dyn Write + Send>>,
         has_parent_snapshot: bool,
         restored_gpu: Option<&GpuSnapshotState>,
+        attachments: MachineAttachments,
     ) -> Result<Self> {
         let mut hvf_vm = HvfVm::create().context("hv_vm_create")?;
         hvf_vm
@@ -464,7 +525,138 @@ impl VmMachine {
             (None, None)
         };
 
-        // 5. vsock kept internal unless enabled
+        // 5. Extra mounted devices (standard VirtIO 1.1 data `virtio-blk` & `virtio-fs` shares/slots)
+        //    attached in exact caller-specified slot order so snapshot restore preserves every
+        //    PCI device index, BAR0 address, and MSI-X vector table identically.
+        let mut data_disks: Vec<AttachedDataDisk> = Vec::new();
+        let mut virtio_fs: Vec<AttachedVirtioFs> = Vec::new();
+        let mut mount_slots_meta: Vec<SnapshotMountSlot> = Vec::new();
+
+        for (slot_index, attach) in attachments.slots.into_iter().enumerate() {
+            match attach {
+                MountSlotAttach::DataDisk { spec, backend } => {
+                    let serial = spec.id.clone();
+                    let read_only = spec.mode == nai_protocol::DiskMountMode::ReadOnly
+                        || backend.is_read_only();
+                    let blk_backend = Arc::new(VirtioBlkBackend::new_standard(
+                        Arc::clone(&backend),
+                        &serial,
+                        read_only,
+                    ));
+                    let dev = add_virtio(blk_backend);
+                    ensure!(
+                        dev.dev_index < 32,
+                        "PCIe bus 0 device limit (31) exceeded while attaching mount slot {slot_index}"
+                    );
+                    tracing::info!(
+                        slot_index,
+                        pci_dev = dev.dev_index,
+                        id = %spec.id,
+                        serial = %serial,
+                        read_only,
+                        capacity = backend.capacity_bytes(),
+                        "registered standard virtio-blk data disk (0x1af4:0x1042)"
+                    );
+                    mount_slots_meta.push(SnapshotMountSlot {
+                        dev_index: dev.dev_index,
+                        kind: MountSlotKind::VirtioBlk,
+                        tag_or_id: serial.clone(),
+                        host_path: Some(spec.source_path.clone()),
+                        guest_path: spec.guest_path.clone(),
+                        capacity_bytes: Some(backend.capacity_bytes()),
+                        read_only,
+                        reserved: false,
+                        mode: Some(spec.mode),
+                        snapshot_disk: spec.snapshot,
+                        backend: Some(backend.kind()),
+                        fs_type: spec.fs_type.clone(),
+                        uid: None,
+                        gid: None,
+                        cache: None,
+                        xattr: FsXattrMode::On,
+                    });
+                    data_disks.push(AttachedDataDisk {
+                        slot_index,
+                        pci_dev_index: dev.dev_index,
+                        serial,
+                        spec,
+                        backend,
+                    });
+                }
+                MountSlotAttach::VirtioFs {
+                    tag,
+                    guest_path,
+                    host_path,
+                    read_only,
+                    reserved,
+                    uid,
+                    gid,
+                    cache,
+                    xattr,
+                } => {
+                    let fs_backend = Arc::new(
+                        VirtioFsBackend::new(&tag, host_path.clone(), read_only, cache, xattr)
+                            .with_context(|| {
+                                format!("initialize virtio-fs share '{tag}' -> {host_path:?}")
+                            })?,
+                    );
+                    let dev = add_virtio(fs_backend.clone());
+                    ensure!(
+                        dev.dev_index < 32,
+                        "PCIe bus 0 device limit (31) exceeded while attaching mount slot {slot_index}"
+                    );
+                    tracing::info!(
+                        slot_index,
+                        pci_dev = dev.dev_index,
+                        tag = %tag,
+                        host_path = ?host_path,
+                        read_only,
+                        reserved,
+                        "registered virtio-fs device (0x1af4:0x105a)"
+                    );
+                    mount_slots_meta.push(SnapshotMountSlot {
+                        dev_index: dev.dev_index,
+                        kind: MountSlotKind::VirtioFs,
+                        tag_or_id: tag.clone(),
+                        host_path: host_path.clone(),
+                        guest_path: guest_path.clone(),
+                        capacity_bytes: None,
+                        read_only,
+                        reserved,
+                        mode: None,
+                        snapshot_disk: false,
+                        backend: None,
+                        fs_type: None,
+                        uid,
+                        gid,
+                        cache: Some(cache),
+                        xattr,
+                    });
+                    virtio_fs.push(AttachedVirtioFs {
+                        slot_index,
+                        pci_dev_index: dev.dev_index,
+                        tag,
+                        guest_path,
+                        host_path,
+                        read_only,
+                        reserved,
+                        backend: fs_backend,
+                    });
+                }
+            }
+        }
+
+        // Verify total MSI-X vectors stay within GICv2m's 64-SPI pool
+        let total_msix: usize = pci_devices.iter().map(|d| d.msix_vectors()).sum();
+        ensure!(
+            total_msix <= MSI_SPI_COUNT as usize,
+            "PCIe MSI-X vector budget exceeded: {} vectors requested across {} devices (max {})",
+            total_msix,
+            pci_devices.len(),
+            MSI_SPI_COUNT
+        );
+
+        // 6. vsock kept internal unless enabled
         let vsock = Arc::new(VirtioVsockBackend::new(3));
 
         let ecam = Arc::new(PciEcam::new(pci_devices.clone()));
@@ -493,6 +685,9 @@ impl VmMachine {
             input_ptr,
             root_disk,
             aux_disk_path,
+            data_disks,
+            virtio_fs,
+            mount_slots_meta,
             pci_devices,
             shutdown_flag,
             control,
@@ -1186,6 +1381,39 @@ impl VmMachine {
             base_lower_layers: self.config.overlaybd_lower_layers.clone(),
         };
 
+        // Export opt-in (`snapshot == true`) data disks into the snapshot directory.
+        let mut data_disk_artifacts: Vec<DataDiskSnapshotArtifact> = Vec::new();
+        for d in &self.data_disks {
+            if d.spec.snapshot && !d.backend.is_read_only() {
+                let ext = match d.backend.kind() {
+                    DiskBackendKind::OverlayBd => "obd",
+                    DiskBackendKind::RawApfs => "raw",
+                };
+                let fname = format!("data-disk-{}.{ext}", d.spec.id);
+                let dst = dir.join(&fname);
+                d.backend
+                    .export_snapshot_layer(&dst)
+                    .with_context(|| format!("export data disk snapshot '{}'", d.spec.id))?;
+                let mut base_lowers = d.spec.overlaybd_lower_layers.clone();
+                if d.backend.kind() == DiskBackendKind::OverlayBd
+                    && !base_lowers.contains(&d.spec.source_path)
+                {
+                    base_lowers.insert(0, d.spec.source_path.clone());
+                }
+                data_disk_artifacts.push(DataDiskSnapshotArtifact {
+                    id: d.spec.id.clone(),
+                    disk_artifact: DiskSnapshotArtifact {
+                        backend: d.backend.kind(),
+                        relative_path: fname,
+                        virtual_size: d.backend.capacity_bytes(),
+                        logical_block_size: d.backend.sector_size(),
+                        sha256: None,
+                        base_lower_layers: base_lowers,
+                    },
+                });
+            }
+        }
+
         // 3. Export vCPU + GICv3 + Device state (`vmstate.bin`)
         let vcpus: Vec<VcpuState> = self
             .vcpu_states
@@ -1200,6 +1428,11 @@ impl VmMachine {
             virtio_queues: self.pci_devices.iter().map(|d| d.save_state()).collect(),
             aes: Some(self.aes0.save_state()),
             gpu: gpu_state,
+            virtio_fs: self
+                .virtio_fs
+                .iter()
+                .map(|fs| fs.backend.snapshot())
+                .collect(),
         };
         let vmstate = VmStateBlob {
             vcpus,
@@ -1247,6 +1480,8 @@ impl VmMachine {
             vmstate_file: "vmstate.bin".to_string(),
             disk_artifact,
             sha256_digests: Default::default(),
+            data_disks: data_disk_artifacts,
+            mount_slots: self.mount_slots_meta.clone(),
         };
         store.publish_snapshot(&manifest, mode)?;
         Ok(manifest)
@@ -1254,7 +1489,7 @@ impl VmMachine {
 
     /// Restore device state from an already-loaded `VmStateBlob`
     /// (GICv3 state is restored inside `run_live` after all vCPUs are created;
-    /// GPU state is restored during `VmMachine::build` when constructing `ParavirtGpuSubsystem`).
+    /// GPU state is restored during `VmMachine::build` when constructing `ParavirtualizedGraphics`).
     pub fn restore_devices_from_blob(&self, blob: &VmStateBlob) {
         if let Some(ref pl011) = blob.devices.pl011 {
             self.uart.restore_state(pl011);
@@ -1267,6 +1502,11 @@ impl VmMachine {
         for snap in &blob.devices.virtio_queues {
             if let Some(dev) = self.pci_devices.iter().find(|d| d.dev_index == snap.dev_index) {
                 dev.restore_state(snap);
+            }
+        }
+        for fs_snap in &blob.devices.virtio_fs {
+            if let Some(fs) = self.virtio_fs.iter().find(|f| f.tag == fs_snap.tag) {
+                fs.backend.restore_snapshot(fs_snap);
             }
         }
     }

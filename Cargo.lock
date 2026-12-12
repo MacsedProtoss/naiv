@@ -617,6 +617,7 @@ dependencies = [
  "nai-gpu",
  "nai-net",
  "nai-protocol",
+ "nai-storage",
  "serde_json",
  "tokio",
 ]
@@ -626,6 +627,7 @@ name = "nai-devices"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "nai-protocol",
  "nai-storage",
  "parking_lot",

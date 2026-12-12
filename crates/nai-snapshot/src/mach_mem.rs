@@ -449,6 +449,10 @@ impl GuestMemory for CanonicalMemory {
         }
         Ok(())
     }
+
+    fn translate_hva(&self, gpa: u64, len: usize) -> Option<*mut u8> {
+        self.translate_slice(gpa, len).ok()
+    }
 }
 
 impl Drop for CanonicalMemory {

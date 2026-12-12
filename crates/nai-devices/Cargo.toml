@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+libc.workspace = true
 nai-protocol.workspace = true
 nai-storage.workspace = true
 parking_lot.workspace = true

@@ -14,5 +14,6 @@ clap.workspace = true
 nai-gpu.workspace = true
 nai-net.workspace = true
 nai-protocol.workspace = true
+nai-storage.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

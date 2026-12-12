@@ -4,8 +4,10 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use nai_net::{default_dial_sock_path, run_local_tunnel};
 use nai_protocol::{
-    BootMode, DiskBackendKind, MachineProfile, NetworkMode, RpcRequest, RpcResponse, VmConfig,
+    parse_mount_flag, parse_volume_flag, validate_mount_specs, BootMode, DiskBackendKind,
+    MachineProfile, MountSpec, NetworkMode, RpcRequest, RpcResponse, VmConfig,
 };
+use nai_storage::create_empty_obd_disk;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -49,6 +51,12 @@ enum Cmd {
     Snapshot {
         #[command(subcommand)]
         sub: SnapshotCmd,
+    },
+
+    /// Create and manage host data disks (`raw` or OverlayBD `.obd`) for `virtio-blk`.
+    Disk {
+        #[command(subcommand)]
+        sub: DiskCmd,
     },
 
     /// Open a local TCP tunnel to a guest port (no `.sock` exposed to client tools).
@@ -109,6 +117,16 @@ enum VmCmd {
         kernel: Option<PathBuf>,
         #[arg(long, default_value = "overlaybd")]
         disk_backend: String,
+        /// Docker-style volume mount: `-v /host/path:/guest/path[:ro|rw|cow|direct]`.
+        /// Directories mount via `virtio-fs`; files (`.raw`, `.img`, `.obd`) attach via `virtio-blk`.
+        #[arg(short = 'v', long = "volume")]
+        volumes: Vec<String>,
+        /// Docker-style structured mount: `--mount type=bind|disk,source=...,target=...,readonly,...`.
+        #[arg(long = "mount")]
+        mounts: Vec<String>,
+        /// Pre-allocate N extra unbound `virtio-fs` PCIe slots for COW-fork dynamic rebinding.
+        #[arg(long = "mount-slots", default_value_t = 0)]
+        mount_slots: u8,
     },
     Start { vm_id: String },
     Stop { vm_id: String },
@@ -157,6 +175,14 @@ enum VmCmd {
         #[command(subcommand)]
         action: InputCmd,
     },
+    /// List configured and live `virtio-fs` & `virtio-blk` mounts for a VM.
+    Mounts {
+        vm_id: String,
+        #[arg(long)]
+        ctrl_sock: Option<PathBuf>,
+    },
+    /// Re-apply configured mounts inside the guest via `nai-agent`.
+    MountSync { vm_id: String },
     Fork {
         snapshot_id: String,
         #[arg(long)]
@@ -165,6 +191,27 @@ enum VmCmd {
         cpus: Option<u32>,
         #[arg(long)]
         ram_mb: Option<u64>,
+        /// Override or attach volume mounts into pre-allocated fork slots (`-v /host:/guest[:ro|rw]`).
+        #[arg(short = 'v', long = "volume")]
+        volumes: Vec<String>,
+        /// Override or attach structured mounts on fork (`--mount type=bind|disk,...`).
+        #[arg(long = "mount")]
+        mounts: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum DiskCmd {
+    /// Create a new sparse raw disk (`.raw`/`.img`) or OverlayBD COW disk (`.obd`).
+    Create {
+        /// Output disk file path on the host.
+        path: PathBuf,
+        /// Disk capacity (e.g. `10G`, `512M`, `2048K`, or exact bytes).
+        #[arg(long)]
+        size: String,
+        /// Disk format: `raw` (sparse APFS file) or `obd` (OverlayBD COW layer).
+        #[arg(long, default_value = "raw")]
+        format: String,
     },
 }
 
@@ -377,6 +424,9 @@ async fn async_main(cli: Cli, data_dir: PathBuf) -> Result<()> {
                 firmware,
                 kernel,
                 disk_backend,
+                volumes,
+                mounts,
+                mount_slots,
             } => {
                 let profile = match profile.as_str() {
                     "macos-gui" | "gui" => MachineProfile::MacosGui,
@@ -405,6 +455,9 @@ async fn async_main(cli: Cli, data_dir: PathBuf) -> Result<()> {
                     "raw" | "raw-apfs" => DiskBackendKind::RawApfs,
                     _ => DiskBackendKind::OverlayBd,
                 };
+                let parsed_mounts = parse_cli_mounts(&volumes, &mounts)?;
+                validate_mount_specs(profile, false, &parsed_mounts, mount_slots)
+                    .map_err(|e| anyhow::anyhow!(e))?;
                 let run_dir = data_dir.join("run").join(&id);
                 let cfg = VmConfig {
                     vm_id: id.clone(),
@@ -429,6 +482,8 @@ async fn async_main(cli: Cli, data_dir: PathBuf) -> Result<()> {
                     inherited_lease_fds: vec![],
                     display_width: Some(display_width),
                     display_height: Some(display_height),
+                    mounts: parsed_mounts,
+                    reserved_fs_slots: mount_slots,
                 };
                 let resp = send_rpc(&sock, "create_vm", json!({ "config": cfg })).await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -579,12 +634,29 @@ async fn async_main(cli: Cli, data_dir: PathBuf) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
                 Ok(())
             }
+            VmCmd::Mounts { vm_id, ctrl_sock } => {
+                let resp = if let Some(cs) = ctrl_sock {
+                    send_rpc(&cs, "mounts", json!({})).await?
+                } else {
+                    send_rpc(&sock, "list_mounts", json!({ "vm_id": vm_id })).await?
+                };
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            VmCmd::MountSync { vm_id } => {
+                let resp = send_rpc(&sock, "sync_mounts", json!({ "vm_id": vm_id })).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
             VmCmd::Fork {
                 snapshot_id,
                 id,
                 cpus,
                 ram_mb,
+                volumes,
+                mounts,
             } => {
+                let parsed_mounts = parse_cli_mounts(&volumes, &mounts)?;
                 let resp = send_rpc(
                     &sock,
                     "fork_vm",
@@ -593,6 +665,7 @@ async fn async_main(cli: Cli, data_dir: PathBuf) -> Result<()> {
                         "vm_id": id,
                         "cpus": cpus,
                         "memory_mib": ram_mb,
+                        "mounts": parsed_mounts,
                     }),
                 )
                 .await?;
@@ -604,6 +677,43 @@ async fn async_main(cli: Cli, data_dir: PathBuf) -> Result<()> {
             SnapshotCmd::List => {
                 let resp = send_rpc(&sock, "list_snapshots", json!({})).await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+        },
+        Cmd::Disk { sub } => match sub {
+            DiskCmd::Create { path, size, format } => {
+                let size_bytes = parse_byte_size(&size)?;
+                if size_bytes == 0 || size_bytes % 512 != 0 {
+                    bail!("disk size ({size_bytes} bytes) must be a non-zero multiple of 512 bytes");
+                }
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                match format.as_str() {
+                    "obd" | "overlaybd" => {
+                        create_empty_obd_disk(&path, size_bytes)?;
+                    }
+                    "raw" | "img" => {
+                        let f = std::fs::OpenOptions::new()
+                            .create(true)
+                            .truncate(true)
+                            .write(true)
+                            .open(&path)
+                            .with_context(|| format!("create raw disk {}", path.display()))?;
+                        f.set_len(size_bytes)?;
+                    }
+                    other => bail!("unsupported --format '{other}' (expected raw or obd)"),
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "path": path,
+                        "size_bytes": size_bytes,
+                        "format": format,
+                    }))?
+                );
                 Ok(())
             }
         },
@@ -735,4 +845,59 @@ fn find_import_script() -> Result<PathBuf> {
         }
     }
     bail!("could not locate scripts/import-ipsw-vz.swift")
+}
+
+fn parse_cli_mounts(volumes: &[String], mounts: &[String]) -> Result<Vec<MountSpec>> {
+    let mut out = Vec::with_capacity(volumes.len() + mounts.len());
+    for v in volumes {
+        let spec = parse_volume_flag(v).map_err(|e| anyhow::anyhow!("invalid -v '{v}': {e}"))?;
+        out.push(spec);
+    }
+    for m in mounts {
+        let spec = parse_mount_flag(m).map_err(|e| anyhow::anyhow!("invalid --mount '{m}': {e}"))?;
+        out.push(spec);
+    }
+    Ok(out)
+}
+
+fn parse_byte_size(s: &str) -> Result<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        bail!("empty size");
+    }
+    let upper = s.to_ascii_uppercase();
+    let (num_str, mult): (&str, u64) = if let Some(n) = upper.strip_suffix("TB").or_else(|| upper.strip_suffix('T')) {
+        (n, 1024u64 * 1024 * 1024 * 1024)
+    } else if let Some(n) = upper.strip_suffix("GB").or_else(|| upper.strip_suffix('G')) {
+        (n, 1024u64 * 1024 * 1024)
+    } else if let Some(n) = upper.strip_suffix("MB").or_else(|| upper.strip_suffix('M')) {
+        (n, 1024u64 * 1024)
+    } else if let Some(n) = upper.strip_suffix("KB").or_else(|| upper.strip_suffix('K')) {
+        (n, 1024u64)
+    } else if let Some(n) = upper.strip_suffix('B') {
+        (n, 1u64)
+    } else {
+        (upper.as_str(), 1u64)
+    };
+    let num: u64 = num_str
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid disk size '{s}'"))?;
+    num.checked_mul(mult)
+        .with_context(|| format!("disk size overflow for '{s}'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_byte_size_supports_units() {
+        assert_eq!(parse_byte_size("512").unwrap(), 512);
+        assert_eq!(parse_byte_size("10K").unwrap(), 10 * 1024);
+        assert_eq!(parse_byte_size("256M").unwrap(), 256 * 1024 * 1024);
+        assert_eq!(parse_byte_size("20G").unwrap(), 20 * 1024 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1TB").unwrap(), 1024u64 * 1024 * 1024 * 1024);
+        assert!(parse_byte_size("abc").is_err());
+    }
 }

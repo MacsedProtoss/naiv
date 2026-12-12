@@ -5,12 +5,14 @@
 //! 2. `RawApfsBackend` (fallback): APFS `clonefile(2)` instant COW + 1 MiB dirty-block bitmap.
 
 use anyhow::{bail, ensure, Context, Result};
-use nai_protocol::DiskBackendKind;
+use nai_protocol::{DiskBackendKind, DiskMountMode, DiskMountSpec};
 use overlaybd::{
     backend::local::LocalFile,
     config::UpperMode,
     helper::prepare_runtime_upper,
-    index_file::{open_file_rw, open_files_ro, stack_files, CommitArgs, LSMTFile},
+    index_file::{
+        open_file_rw, open_files_ro, stack_files, CommitArgs, LSMTFile, LSMTReadOnlyFile,
+    },
     virtual_file::VirtualFile,
 };
 use parking_lot::Mutex;
@@ -31,9 +33,18 @@ pub trait BlockBackend: Send + Sync {
     fn kind(&self) -> DiskBackendKind;
     fn capacity_bytes(&self) -> u64;
     fn sector_size(&self) -> u32;
+    fn is_read_only(&self) -> bool {
+        false
+    }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()>;
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<()>;
     fn write_zeroes(&self, offset: u64, len: usize) -> Result<()>;
+    fn discard(&self, offset: u64, len: usize) -> Result<()> {
+        if self.is_read_only() {
+            bail!("disk is read-only");
+        }
+        self.write_zeroes(offset, len)
+    }
     fn flush(&self) -> Result<()>;
 
     /// Export a read-only snapshot layer/clone to `dest_path`.
@@ -113,12 +124,42 @@ pub struct RawApfsBackend {
 
 impl RawApfsBackend {
     pub fn open(path: impl AsRef<Path>, read_only: bool) -> Result<Self> {
+        Self::open_inner(path, read_only, false)
+    }
+
+    /// Open a raw disk with non-blocking advisory `flock(2)` protection:
+    /// `LOCK_EX | LOCK_NB` for direct RW mounts (prevents dual-VM corruption),
+    /// `LOCK_SH | LOCK_NB` for RO mounts (allows concurrent RO sharing while blocking RW).
+    pub fn open_locked(path: impl AsRef<Path>, read_only: bool) -> Result<Self> {
+        Self::open_inner(path, read_only, true)
+    }
+
+    fn open_inner(path: impl AsRef<Path>, read_only: bool, lock: bool) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let file = OpenOptions::new()
             .read(true)
             .write(!read_only)
             .open(&path)
             .with_context(|| format!("open raw disk {}", path.display()))?;
+        if lock {
+            let op = if read_only {
+                libc::LOCK_SH | libc::LOCK_NB
+            } else {
+                libc::LOCK_EX | libc::LOCK_NB
+            };
+            let ret = unsafe { libc::flock(file.as_raw_fd(), op) };
+            if ret != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                    bail!(
+                        "disk image {} is already locked by another running VM; use :ro or :cow to share it safely",
+                        path.display()
+                    );
+                }
+                return Err(err)
+                    .with_context(|| format!("flock({}) failed", path.display()));
+            }
+        }
         let capacity = file.metadata()?.len();
         let blocks = capacity.div_ceil(DIRTY_BLOCK_SIZE) as usize;
         let words = blocks.div_ceil(64).max(1);
@@ -190,6 +231,9 @@ impl BlockBackend for RawApfsBackend {
     fn sector_size(&self) -> u32 {
         self.sector_size
     }
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         ensure!(
@@ -216,6 +260,7 @@ impl BlockBackend for RawApfsBackend {
     }
 
     fn write_zeroes(&self, offset: u64, len: usize) -> Result<()> {
+        ensure!(!self.read_only, "disk is read-only");
         let zeros = vec![0u8; len.min(1024 * 1024)];
         let mut rem = len;
         let mut cur = offset;
@@ -228,7 +273,46 @@ impl BlockBackend for RawApfsBackend {
         Ok(())
     }
 
+    fn discard(&self, offset: u64, len: usize) -> Result<()> {
+        ensure!(!self.read_only, "disk is read-only");
+        ensure!(
+            offset
+                .checked_add(len as u64)
+                .is_some_and(|e| e <= self.capacity),
+            "raw discard out of bounds"
+        );
+        if len == 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            #[repr(C)]
+            struct FPunchHole {
+                fp_flags: u32,
+                reserved: u32,
+                fp_offset: libc::off_t,
+                fp_length: libc::off_t,
+            }
+            const F_PUNCHHOLE: libc::c_int = 99;
+            let mut ph = FPunchHole {
+                fp_flags: 0,
+                reserved: 0,
+                fp_offset: offset as libc::off_t,
+                fp_length: len as libc::off_t,
+            };
+            let ret = unsafe { libc::fcntl(self.file.as_raw_fd(), F_PUNCHHOLE, &mut ph) };
+            if ret == 0 {
+                self.mark_dirty(offset, len);
+                return Ok(());
+            }
+        }
+        self.write_zeroes(offset, len)
+    }
+
     fn flush(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
         full_fsync(&self.file)
     }
 
@@ -262,14 +346,43 @@ impl RtOwner {
     }
 }
 
+enum ObdImage {
+    Rw(Arc<LSMTFile>),
+    Ro(Arc<LSMTReadOnlyFile>),
+}
+
+impl ObdImage {
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        match self {
+            Self::Rw(f) => f.read_at_into(offset, dst).await,
+            Self::Ro(f) => f.read_at_into(offset, dst).await,
+        }
+    }
+
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        match self {
+            Self::Rw(f) => Ok(f.read_at(offset, len).await?.to_vec()),
+            Self::Ro(f) => Ok(f.read_at(offset, len).await?.to_vec()),
+        }
+    }
+
+    fn as_rw(&self) -> Result<&Arc<LSMTFile>> {
+        match self {
+            Self::Rw(f) => Ok(f),
+            Self::Ro(_) => bail!("OverlayBD disk is read-only"),
+        }
+    }
+}
+
 /// Multi-layer LSMT COW disk backed directly by upstream `overlaybd::index_file::LSMTFile`.
 pub struct OverlayBdBackend {
     rt: RtOwner,
-    image: tokio::sync::RwLock<Arc<LSMTFile>>,
+    image: tokio::sync::RwLock<ObdImage>,
     upper_dir: PathBuf,
     lower_layers: Mutex<Vec<PathBuf>>,
     virtual_size: u64,
     sector_size: u32,
+    read_only: bool,
 }
 
 impl OverlayBdBackend {
@@ -342,11 +455,12 @@ impl OverlayBdBackend {
         let image = rt_owner.block_on(Self::open_lsmt_stack(upper_dir, lower_layers))?;
         Ok(Self {
             rt: rt_owner,
-            image: tokio::sync::RwLock::new(image),
+            image: tokio::sync::RwLock::new(ObdImage::Rw(image)),
             upper_dir: upper_dir.to_path_buf(),
             lower_layers: Mutex::new(lower_layers.to_vec()),
             virtual_size,
             sector_size,
+            read_only: false,
         })
     }
 
@@ -362,11 +476,46 @@ impl OverlayBdBackend {
         let image = rt_owner.block_on(Self::open_lsmt_stack(upper_dir, lower_layers))?;
         Ok(Self {
             rt: rt_owner,
-            image: tokio::sync::RwLock::new(image),
+            image: tokio::sync::RwLock::new(ObdImage::Rw(image)),
             upper_dir: upper_dir.to_path_buf(),
             lower_layers: Mutex::new(lower_layers.to_vec()),
             virtual_size,
             sector_size,
+            read_only: false,
+        })
+    }
+
+    /// Open one or more sealed OverlayBD layers read-only (no upper directory created).
+    pub fn open_read_only(
+        lower_layers: &[PathBuf],
+        sector_size: u32,
+        rt: Option<Handle>,
+    ) -> Result<Self> {
+        ensure!(
+            !lower_layers.is_empty(),
+            "open_read_only requires at least one OverlayBD layer"
+        );
+        let rt_owner = Self::make_rt(rt)?;
+        let (image, virtual_size) = rt_owner.block_on(async {
+            let mut ro_files: Vec<Arc<dyn VirtualFile>> = Vec::with_capacity(lower_layers.len());
+            for layer_path in lower_layers {
+                let vf: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_ro(layer_path)?);
+                ro_files.push(vf);
+            }
+            let ro_stack = open_files_ro(&ro_files)
+                .await
+                .context("open OverlayBD read-only stack")?;
+            let sz = ro_stack.size().await?;
+            Ok::<_, anyhow::Error>((ObdImage::Ro(Arc::new(ro_stack)), sz))
+        })?;
+        Ok(Self {
+            rt: rt_owner,
+            image: tokio::sync::RwLock::new(image),
+            upper_dir: PathBuf::new(),
+            lower_layers: Mutex::new(lower_layers.to_vec()),
+            virtual_size,
+            sector_size,
+            read_only: true,
         })
     }
 
@@ -406,7 +555,7 @@ impl OverlayBdBackend {
             durable_path(&data_path)?;
             durable_path(&index_path)?;
             sync_dir(&self.upper_dir)?;
-            *guard = Self::open_lsmt_stack(&self.upper_dir, &new_lowers).await?;
+            *guard = ObdImage::Rw(Self::open_lsmt_stack(&self.upper_dir, &new_lowers).await?);
             Ok(())
         })
     }
@@ -421,6 +570,9 @@ impl BlockBackend for OverlayBdBackend {
     }
     fn sector_size(&self) -> u32 {
         self.sector_size
+    }
+    fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
@@ -459,6 +611,7 @@ impl BlockBackend for OverlayBdBackend {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<()> {
+        ensure!(!self.read_only, "OverlayBD disk is read-only");
         if data.is_empty() {
             return Ok(());
         }
@@ -469,7 +622,8 @@ impl BlockBackend for OverlayBdBackend {
             "OverlayBD write out of bounds"
         );
         self.rt.block_on(async {
-            let img = self.image.write().await;
+            let img_guard = self.image.write().await;
+            let img = img_guard.as_rw()?;
             let mut pos = 0usize;
             while pos < data.len() {
                 let cur_off = offset + pos as u64;
@@ -508,8 +662,12 @@ impl BlockBackend for OverlayBdBackend {
     }
 
     fn flush(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
         self.rt.block_on(async {
-            let img = self.image.write().await;
+            let img_guard = self.image.write().await;
+            let img = img_guard.as_rw()?;
             img.sync().await?;
             durable_path(&self.upper_dir.join("upper.data"))?;
             durable_path(&self.upper_dir.join("upper.index"))?;
@@ -518,11 +676,13 @@ impl BlockBackend for OverlayBdBackend {
     }
 
     fn export_snapshot_layer(&self, dest_path: &Path) -> Result<()> {
+        ensure!(!self.read_only, "cannot export upper layer from read-only OverlayBD disk");
         if let Some(parent) = dest_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         self.rt.block_on(async {
-            let img = self.image.write().await;
+            let img_guard = self.image.write().await;
+            let img = img_guard.as_rw()?;
             img.flush_for_checkpoint().await?;
             // Reserve target file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`)
             OpenOptions::new()
@@ -595,6 +755,99 @@ pub fn import_raw_to_layer(raw_path: &Path, dest_layer: &Path, compression: &str
     backend.export_snapshot_layer(dest_layer)?;
     let _ = std::fs::remove_dir_all(&work_dir);
     Ok(raw_size)
+}
+
+/// Create an empty sealed read-only OverlayBD base layer file of `capacity_bytes`.
+pub fn create_empty_obd_disk(dest_layer: &Path, capacity_bytes: u64) -> Result<()> {
+    ensure!(
+        capacity_bytes > 0 && capacity_bytes % 512 == 0,
+        "OverlayBD disk size {capacity_bytes} must be a non-zero multiple of 512 bytes"
+    );
+    if let Some(parent) = dest_layer.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let work_dir = dest_layer
+        .parent()
+        .context("dest_layer must have parent dir")?
+        .join(format!(".obd-create-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    let backend =
+        OverlayBdBackend::create_and_open(&work_dir, &[], capacity_bytes, 512, "none", None)?;
+    backend.flush()?;
+    backend.export_snapshot_layer(dest_layer)?;
+    let _ = std::fs::remove_dir_all(&work_dir);
+    Ok(())
+}
+
+/// Open an attached data `virtio-blk` disk according to `DiskMountSpec` (`Direct`, `ReadOnly`, or `Cow`).
+///
+/// `snap_lower_layers`, when non-empty, supplies ancestor snapshot layers (oldest -> newest) for
+/// snapshotted OverlayBD data disks, or a single snapshot raw file path for snapshotted RawApfs disks.
+pub fn open_data_disk(
+    spec: &DiskMountSpec,
+    run_dir: &Path,
+    snap_lower_layers: &[PathBuf],
+) -> Result<Arc<dyn BlockBackend>> {
+    let backend_kind = spec.effective_backend();
+    match backend_kind {
+        DiskBackendKind::RawApfs => match spec.mode {
+            DiskMountMode::Direct => {
+                let b = RawApfsBackend::open_locked(&spec.source_path, false)?;
+                Ok(Arc::new(b))
+            }
+            DiskMountMode::ReadOnly => {
+                let path = snap_lower_layers
+                    .last()
+                    .unwrap_or(&spec.source_path);
+                let b = RawApfsBackend::open_locked(path, true)?;
+                Ok(Arc::new(b))
+            }
+            DiskMountMode::Cow => {
+                let src = snap_lower_layers
+                    .last()
+                    .unwrap_or(&spec.source_path);
+                let clone_path = run_dir.join(format!("data-{}.raw", spec.id));
+                let b = if clone_path.exists() {
+                    RawApfsBackend::open_locked(&clone_path, false)?
+                } else {
+                    apfs_clonefile(src, &clone_path)?;
+                    RawApfsBackend::open_locked(&clone_path, false)?
+                };
+                Ok(Arc::new(b))
+            }
+        },
+        DiskBackendKind::OverlayBd => {
+            let mut lowers: Vec<PathBuf> = if !snap_lower_layers.is_empty() {
+                snap_lower_layers.to_vec()
+            } else if !spec.overlaybd_lower_layers.is_empty() {
+                spec.overlaybd_lower_layers.clone()
+            } else {
+                vec![spec.source_path.clone()]
+            };
+            if lowers.is_empty() {
+                lowers.push(spec.source_path.clone());
+            }
+            match spec.mode {
+                DiskMountMode::ReadOnly => {
+                    let b = OverlayBdBackend::open_read_only(&lowers, 512, None)?;
+                    Ok(Arc::new(b))
+                }
+                DiskMountMode::Direct | DiskMountMode::Cow => {
+                    let cap = OverlayBdBackend::probe_layer_virtual_size(&lowers[0])?;
+                    let upper_dir = run_dir.join(format!("data-{}-upper", spec.id));
+                    let b = OverlayBdBackend::create_and_open(
+                        &upper_dir,
+                        &lowers,
+                        cap,
+                        512,
+                        "none",
+                        None,
+                    )?;
+                    Ok(Arc::new(b))
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -672,5 +925,92 @@ mod tests {
         let mut b_head = [0u8; 16];
         fork_b.read_at(512 * 1024, &mut b_head).unwrap();
         assert_eq!(&b_head, &big_pattern[..16]);
+
+        // Read-only OverlayBD stack rejects writes and serves reads cleanly
+        let ro = OverlayBdBackend::open_read_only(std::slice::from_ref(&snap0), 512, None).unwrap();
+        assert!(ro.is_read_only());
+        assert_eq!(ro.capacity_bytes(), cap);
+        let mut ro_head = [0u8; 16];
+        ro.read_at(512 * 1024, &mut ro_head).unwrap();
+        assert_eq!(&ro_head, &big_pattern[..16]);
+        assert!(ro.write_at(0, &[1u8; 512]).is_err());
+    }
+
+    #[test]
+    fn raw_apfs_flock_contention_and_discard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol.raw");
+        let _init = RawApfsBackend::create(&path, 1024 * 1024).unwrap();
+        drop(_init);
+
+        // Two shared RO locks succeed concurrently
+        let ro1 = RawApfsBackend::open_locked(&path, true).unwrap();
+        let ro2 = RawApfsBackend::open_locked(&path, true).unwrap();
+        assert!(ro1.is_read_only());
+        assert!(ro1.write_at(0, &[1; 512]).is_err());
+        // Exclusive RW lock fails while RO locks are held
+        assert!(RawApfsBackend::open_locked(&path, false).is_err());
+        drop(ro1);
+        drop(ro2);
+
+        // Exclusive RW lock succeeds once RO locks are dropped; second RW lock fails
+        let rw1 = RawApfsBackend::open_locked(&path, false).unwrap();
+        assert!(RawApfsBackend::open_locked(&path, false).is_err());
+        assert!(RawApfsBackend::open_locked(&path, true).is_err());
+
+        rw1.write_at(0, &[0xAB; 4096]).unwrap();
+        rw1.discard(0, 4096).unwrap();
+        let mut buf = [0xFFu8; 4096];
+        rw1.read_at(0, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn open_data_disk_raw_cow_and_obd_cow() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_src = dir.path().join("data.raw");
+        {
+            let b = RawApfsBackend::create(&raw_src, 2 * 1024 * 1024).unwrap();
+            b.write_at(0, b"ORIGINAL_DATA___").unwrap();
+            b.flush().unwrap();
+        }
+        let spec = DiskMountSpec {
+            id: "d1".into(),
+            source_path: raw_src.clone(),
+            guest_path: Some(PathBuf::from("/mnt/d1")),
+            backend: Some(DiskBackendKind::RawApfs),
+            mode: DiskMountMode::Cow,
+            snapshot: false,
+            fs_type: None,
+            overlaybd_lower_layers: Vec::new(),
+        };
+        let run1 = dir.path().join("run1");
+        std::fs::create_dir_all(&run1).unwrap();
+        let disk = open_data_disk(&spec, &run1, &[]).unwrap();
+        disk.write_at(0, b"MUTATED_BY_COW!!").unwrap();
+        disk.flush().unwrap();
+
+        let orig = RawApfsBackend::open(&raw_src, true).unwrap();
+        let mut orig_buf = [0u8; 16];
+        orig.read_at(0, &mut orig_buf).unwrap();
+        assert_eq!(&orig_buf, b"ORIGINAL_DATA___");
+
+        let obd_src = dir.path().join("base.obd");
+        create_empty_obd_disk(&obd_src, 4 * 1024 * 1024).unwrap();
+        let obd_spec = DiskMountSpec {
+            id: "obd1".into(),
+            source_path: obd_src,
+            guest_path: None,
+            backend: None,
+            mode: DiskMountMode::Cow,
+            snapshot: false,
+            fs_type: None,
+            overlaybd_lower_layers: Vec::new(),
+        };
+        let run2 = dir.path().join("run2");
+        std::fs::create_dir_all(&run2).unwrap();
+        let obd_disk = open_data_disk(&obd_spec, &run2, &[]).unwrap();
+        assert_eq!(obd_disk.kind(), DiskBackendKind::OverlayBd);
+        assert_eq!(obd_disk.capacity_bytes(), 4 * 1024 * 1024);
     }
 }
