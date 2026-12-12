@@ -404,7 +404,9 @@ impl VmMachine {
         let mut next_dev: u8 = 1;
 
         let mut add_virtio = |backend: Arc<dyn nai_devices::VirtioBackend>| -> Arc<VirtioPciDevice> {
-            let spi = SPI_PCIE_BASE + ((next_dev as u32) % 4);
+            // `pcie,vmapple1` maps legacy INTx for PCI slot N directly to `interrupt-base (0x40) + N`
+            // across the 16 non-overlapping legacy PCIe SPIs `0x40..0x4f` (before MSI base `0x50`).
+            let spi = SPI_PCIE_BASE + ((next_dev as u32) & 0x0f);
             let dev = Arc::new(VirtioPciDevice::new(
                 next_dev,
                 next_bar,

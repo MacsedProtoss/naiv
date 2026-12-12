@@ -659,8 +659,8 @@ impl VirtioBackend for AvpHidBridgeBackend {
     }
 
     fn pci_class_code(&self) -> u32 {
-        // Other input controller
-        0x09_80_00
+        // Input controller / Other (PCI Class 0x09, Subclass 0x80, ProgIF 0x00, shifted for 0x08..0x0c)
+        0x09_80_00_00
     }
 
     fn device_features(&self) -> u64 {
