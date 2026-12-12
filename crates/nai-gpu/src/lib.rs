@@ -9,13 +9,25 @@
 //! host virtual address (`0x1_0000_0000+`), preserving full COW fork & incremental snapshot support
 //! via `PGDevice::willSuspend`/`finishSuspend`/`willResumeWithSuspendState:` and
 //! `PGIOSurfaceHostDevice::saveState`/`restoreWithSavedState:error:`.
+//!
+//! Zero-copy live display:
+//! `PGDisplay` encodes frames directly into a triple-buffered ring of global `IOSurface`s
+//! wrapped as `MTLTexture`s (`DisplayFrameInfo`). External native Metal viewer windows
+//! (`window::MetalWindow`) import those `IOSurfaceID`s once per epoch via `IOSurfaceLookup`
+//! and render straight to `CAMetalLayer` with zero CPU pixel copies.
+
+pub mod window;
 
 use anyhow::{bail, Result};
 use nai_devices::{GpuSnapshotState, IrqSink, MmioDevice};
+use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
+use tokio::sync::watch;
+
+pub const PVG_RING_SLOTS: usize = 3;
 
 #[repr(C)]
 struct NaiPvgHandle {
@@ -23,6 +35,19 @@ struct NaiPvgHandle {
 }
 
 type NaiIrqCallback = extern "C" fn(ctx: *mut c_void, vector: u32);
+type NaiFrameCallback = extern "C" fn(ctx: *mut c_void, info: *const DisplayFrameInfo);
+
+/// Zero-copy triple-buffered `IOSurface` frame ring descriptor published by `nai-vmm`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayFrameInfo {
+    pub width: u32,
+    pub height: u32,
+    pub epoch: u64,
+    pub frame_seq: u64,
+    pub active_slot: u32,
+    pub surface_ids: [u32; PVG_RING_SLOTS],
+}
 
 #[repr(C)]
 struct NaiPvgConfig {
@@ -37,6 +62,8 @@ struct NaiPvgConfig {
     gfx_irq_cb: NaiIrqCallback,
     iosfc_irq_cb: NaiIrqCallback,
     irq_ctx: *mut c_void,
+    frame_cb: NaiFrameCallback,
+    frame_ctx: *mut c_void,
     restore_pg_state: *const u8,
     restore_pg_state_len: usize,
     restore_iosfc_state: *const u8,
@@ -44,7 +71,7 @@ struct NaiPvgConfig {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct GpuDisplayStats {
     pub width: u32,
     pub height: u32,
@@ -52,6 +79,8 @@ pub struct GpuDisplayStats {
     pub host_present_count: u64,
     pub gfx_irq_count: u64,
     pub iosfc_irq_count: u64,
+    pub frame_seq: u64,
+    pub epoch: u64,
 }
 
 unsafe extern "C" {
@@ -86,6 +115,7 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_buf_len: usize,
     ) -> bool;
+    fn nai_pvg_get_display_info(h: *mut NaiPvgHandle, out_info: *mut DisplayFrameInfo) -> bool;
     fn nai_pvg_get_stats(h: *mut NaiPvgHandle, out_stats: *mut GpuDisplayStats);
 }
 
@@ -93,6 +123,10 @@ struct IrqBridgeCtx {
     sink: Arc<dyn IrqSink>,
     gfx_spi_intid: u32,
     iosfc_spi_intid: u32,
+}
+
+struct FrameBridgeCtx {
+    tx: watch::Sender<DisplayFrameInfo>,
 }
 
 extern "C" fn on_gfx_irq(ctx: *mut c_void, _vector: u32) {
@@ -108,11 +142,22 @@ extern "C" fn on_iosfc_irq(ctx: *mut c_void, _vector: u32) {
     ctx.sink.set_spi(ctx.iosfc_spi_intid, false);
 }
 
+extern "C" fn on_frame_ready(ctx: *mut c_void, info: *const DisplayFrameInfo) {
+    if ctx.is_null() || info.is_null() {
+        return;
+    }
+    let ctx = unsafe { &*(ctx as *const FrameBridgeCtx) };
+    let info = unsafe { *info };
+    let _ = ctx.tx.send(info);
+}
+
 /// Owns the live `PGDevice`, `PGIOSurfaceHostDevice`, and `PGDisplay` instances for one VM.
 pub struct ParavirtGpuSubsystem {
     handle: *mut NaiPvgHandle,
-    // Kept alive until after `nai_pvg_destroy` completes so IRQ callbacks never dangle.
+    // Kept alive until after `nai_pvg_destroy` completes so C callbacks never dangle.
     irq_ctx: *mut IrqBridgeCtx,
+    frame_ctx: *mut FrameBridgeCtx,
+    frame_rx: watch::Receiver<DisplayFrameInfo>,
     display_width: u32,
     display_height: u32,
 }
@@ -148,6 +193,12 @@ impl ParavirtGpuSubsystem {
             gfx_spi_intid,
             iosfc_spi_intid,
         }));
+        let (frame_tx, frame_rx) = watch::channel(DisplayFrameInfo {
+            width,
+            height,
+            ..Default::default()
+        });
+        let frame_ctx = Box::into_raw(Box::new(FrameBridgeCtx { tx: frame_tx }));
 
         let (pg_ptr, pg_len, io_ptr, io_len) = match restore_state {
             Some(s) => (
@@ -171,6 +222,8 @@ impl ParavirtGpuSubsystem {
             gfx_irq_cb: on_gfx_irq,
             iosfc_irq_cb: on_iosfc_irq,
             irq_ctx: irq_ctx as *mut c_void,
+            frame_cb: on_frame_ready,
+            frame_ctx: frame_ctx as *mut c_void,
             restore_pg_state: pg_ptr,
             restore_pg_state_len: pg_len,
             restore_iosfc_state: io_ptr,
@@ -180,21 +233,35 @@ impl ParavirtGpuSubsystem {
         let mut err_buf = [0 as c_char; 512];
         let handle = unsafe { nai_pvg_create(&cfg, err_buf.as_mut_ptr(), err_buf.len()) };
         if handle.is_null() {
-            unsafe { drop(Box::from_raw(irq_ctx)) };
+            unsafe {
+                drop(Box::from_raw(irq_ctx));
+                drop(Box::from_raw(frame_ctx));
+            }
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }.to_string_lossy();
             bail!("ParavirtualizedGraphics init failed: {msg}");
+        }
+
+        // Seed watch channel with initial ring IOSurface IDs.
+        let mut initial = DisplayFrameInfo::default();
+        if unsafe { nai_pvg_get_display_info(handle, &mut initial) } {
+            let ctx = unsafe { &*frame_ctx };
+            let _ = ctx.tx.send(initial);
         }
 
         tracing::info!(
             width,
             height,
+            epoch = initial.epoch,
+            surface_ids = ?initial.surface_ids,
             restored = restore_state.is_some(),
-            "initialized Apple ParavirtualizedGraphics (PGDevice + PGIOSurfaceHostDevice + PGDisplay)"
+            "initialized Apple ParavirtualizedGraphics with zero-copy IOSurface ring"
         );
 
         Ok(Arc::new(Self {
             handle,
             irq_ctx,
+            frame_ctx,
+            frame_rx,
             display_width: width,
             display_height: height,
         }))
@@ -220,6 +287,20 @@ impl ParavirtGpuSubsystem {
 
     pub fn unpause(&self) {
         unsafe { nai_pvg_unpause(self.handle) };
+    }
+
+    /// Current zero-copy `IOSurface` ring metadata (`width`, `height`, `epoch`, `active_slot`, `surface_ids`).
+    pub fn display_info(&self) -> Result<DisplayFrameInfo> {
+        let mut info = DisplayFrameInfo::default();
+        if !unsafe { nai_pvg_get_display_info(self.handle, &mut info) } {
+            bail!("GPU display not active");
+        }
+        Ok(info)
+    }
+
+    /// Subscribe to real-time zero-copy frame-ready notifications (zero polling).
+    pub fn subscribe_frames(&self) -> watch::Receiver<DisplayFrameInfo> {
+        self.frame_rx.clone()
     }
 
     /// Capture serializable GPU + IOSurface state while all vCPUs are paused.
@@ -319,6 +400,7 @@ impl Drop for ParavirtGpuSubsystem {
         unsafe {
             nai_pvg_destroy(self.handle);
             drop(Box::from_raw(self.irq_ctx));
+            drop(Box::from_raw(self.frame_ctx));
         }
     }
 }
@@ -392,6 +474,13 @@ mod tests {
         )
         .expect("create PGDevice + PGIOSurfaceHostDevice");
 
+        // Verify triple-buffered zero-copy IOSurface ring allocated immediately.
+        let dinfo = gpu.display_info().expect("display_info");
+        assert_eq!(dinfo.width, 1280);
+        assert_eq!(dinfo.height, 800);
+        assert!(dinfo.epoch >= 1);
+        assert!(dinfo.surface_ids.iter().all(|&id| id != 0));
+
         // Live suspend + recreate (source VM stays alive after snapshot)
         let saved = gpu.suspend_and_save(true).expect("live suspend_and_save");
         assert!(!saved.pg_device_state.is_empty());
@@ -400,9 +489,6 @@ mod tests {
         assert_eq!(live_stats.width, 1280);
         assert_eq!(live_stats.height, 800);
 
-        // ParavirtualizedGraphics binds one PGDevice/IOSurface mapper per process
-        // (matching nai's 1-VM-per-process `nai-vmm` isolation), so drop the first
-        // instance before simulating a forked child process restoring from `saved`.
         drop(gpu);
 
         // Restore into a second independent instance (COW fork child)
@@ -419,9 +505,10 @@ mod tests {
         )
         .expect("restore PGDevice + PGIOSurfaceHostDevice");
 
-        let stats = gpu_child.stats();
-        assert_eq!(stats.width, 1280);
-        assert_eq!(stats.height, 800);
+        let child_info = gpu_child.display_info().expect("child display_info");
+        assert_eq!(child_info.width, 1280);
+        assert_eq!(child_info.height, 800);
+        assert!(child_info.surface_ids.iter().all(|&id| id != 0));
 
         drop(gpu_child);
         unsafe {

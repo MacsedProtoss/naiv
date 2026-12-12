@@ -1,7 +1,9 @@
 #import "pvg_bridge.h"
 
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <ParavirtualizedGraphics/ParavirtualizedGraphics.h>
@@ -60,12 +62,21 @@ struct NaiPvgHandle {
     id<PGDevice>                 pgdev;
     id<PGDisplay>                display;
 
-    /* Latest compositor frame target (MTLStorageModeShared BGRA8Unorm). */
+    /* Triple-buffered zero-copy IOSurface-backed BGRA8Unorm Metal texture ring. */
     os_unfair_lock  frame_lock;
-    id<MTLTexture>  frame_tex;
+    IOSurfaceRef    ring_surfaces[NAI_PVG_RING_SLOTS];
+    uint32_t        ring_surface_ids[NAI_PVG_RING_SLOTS];
+    id<MTLTexture>  ring_textures[NAI_PVG_RING_SLOTS];
     uint32_t        cur_width;
     uint32_t        cur_height;
+    uint32_t        ring_width;
+    uint32_t        ring_height;
+    uint64_t        ring_epoch;
+    uint32_t        active_slot;
+    uint32_t        next_write_slot;
+    uint64_t        frame_seq;
     atomic_bool     frame_in_flight;
+    atomic_bool     frame_pending;
 
     atomic_uint_fast64_t gfx_irq_count;
     atomic_uint_fast64_t iosfc_irq_count;
@@ -75,12 +86,6 @@ struct NaiPvgHandle {
 typedef void *(*NaiPGCreateDeviceFn)(PGDeviceDescriptor *);
 
 static id<PGDevice> create_pg_device(PGDeviceDescriptor *desc) {
-    /*
-     * Resolve PGCreateDeviceWithDescriptor (macOS 15.2+, required by macOS 27 SDK)
-     * with fallback to PGNewDeviceWithDescriptor (macOS 11-15) via dlsym so the
-     * bridge compiles and links cleanly against both Nix apple-sdk-14.4 and Xcode SDKs.
-     * Both functions return a +1 retained object per Cocoa Create/New ownership rules.
-     */
     NaiPGCreateDeviceFn fn = (NaiPGCreateDeviceFn)dlsym(RTLD_DEFAULT, "PGCreateDeviceWithDescriptor");
     if (!fn) {
         fn = (NaiPGCreateDeviceFn)dlsym(RTLD_DEFAULT, "PGNewDeviceWithDescriptor");
@@ -124,26 +129,86 @@ static NSArray<PGDisplayMode *> *build_mode_list(uint32_t w, uint32_t h, uint32_
     return modes;
 }
 
-static id<MTLTexture> ensure_frame_texture_locked(NaiPvgHandle *h, uint32_t w, uint32_t h_px, MTLTextureUsage min_usage) {
-    if (w == 0 || h_px == 0) return nil;
-    if (h->frame_tex && h->frame_tex.width == w && h->frame_tex.height == h_px) {
-        return h->frame_tex;
+static void release_ring_locked(NaiPvgHandle *h) {
+    for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
+        h->ring_textures[i] = nil;
+        if (h->ring_surfaces[i]) {
+            CFRelease(h->ring_surfaces[i]);
+            h->ring_surfaces[i] = NULL;
+        }
+        h->ring_surface_ids[i] = 0;
     }
+    h->ring_width = 0;
+    h->ring_height = 0;
+}
+
+static bool ensure_ring_locked(NaiPvgHandle *h, uint32_t w, uint32_t hp, MTLTextureUsage min_usage) {
+    if (w == 0 || hp == 0) return false;
+    if (h->ring_width == w && h->ring_height == hp && h->ring_textures[0] != nil) {
+        return true;
+    }
+
+    release_ring_locked(h);
+
+    size_t bpr = (((size_t)w * 4) + 63) & ~(size_t)63;
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(w),
+        (id)kIOSurfaceHeight: @(hp),
+        (id)kIOSurfaceBytesPerElement: @4,
+        (id)kIOSurfaceBytesPerRow: @(bpr),
+        (id)kIOSurfacePixelFormat: @(kCVPixelFormatType_32BGRA),
+        (id)kIOSurfaceIsGlobal: @YES,
+    };
+
     MTLTextureDescriptor *td = [MTLTextureDescriptor
         texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                      width:w
-                                    height:h_px
+                                    height:hp
                                  mipmapped:NO];
     td.storageMode = MTLStorageModeShared;
     td.usage = min_usage | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-    h->frame_tex = [h->mtl_device newTextureWithDescriptor:td];
-    return h->frame_tex;
+
+    for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
+        IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (!surf) {
+            release_ring_locked(h);
+            return false;
+        }
+        id<MTLTexture> tex = [h->mtl_device newTextureWithDescriptor:td iosurface:surf plane:0];
+        if (!tex) {
+            CFRelease(surf);
+            release_ring_locked(h);
+            return false;
+        }
+        h->ring_surfaces[i] = surf;
+        h->ring_surface_ids[i] = IOSurfaceGetID(surf);
+        h->ring_textures[i] = tex;
+    }
+
+    h->ring_width = w;
+    h->ring_height = hp;
+    h->ring_epoch += 1;
+    h->active_slot = 0;
+    h->next_write_slot = 0;
+    return true;
+}
+
+static void fill_frame_info_locked(NaiPvgHandle *h, NaiDisplayFrameInfo *out) {
+    out->width = h->ring_width ? h->ring_width : h->cur_width;
+    out->height = h->ring_height ? h->ring_height : h->cur_height;
+    out->epoch = h->ring_epoch;
+    out->frame_seq = h->frame_seq;
+    out->active_slot = h->active_slot;
+    for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
+        out->surface_ids[i] = h->ring_surface_ids[i];
+    }
 }
 
 static void encode_latest_frame_async(NaiPvgHandle *h) {
     if (!atomic_load_explicit(&h->alive, memory_order_acquire)) return;
     bool expected = false;
     if (!atomic_compare_exchange_strong(&h->frame_in_flight, &expected, true)) {
+        atomic_store_explicit(&h->frame_pending, true, memory_order_release);
         return;
     }
 
@@ -151,34 +216,65 @@ static void encode_latest_frame_async(NaiPvgHandle *h) {
     id<PGDisplay> disp = h->display;
     os_unfair_lock_unlock(&h->lock);
     if (!disp) {
-        atomic_store(&h->frame_in_flight, false);
+        atomic_store_explicit(&h->frame_in_flight, false, memory_order_release);
         return;
     }
 
     os_unfair_lock_lock(&h->frame_lock);
     uint32_t w = h->cur_width;
     uint32_t hp = h->cur_height;
-    id<MTLTexture> tex = ensure_frame_texture_locked(h, w, hp, disp.minimumTextureUsage);
+    if (!ensure_ring_locked(h, w, hp, disp.minimumTextureUsage)) {
+        os_unfair_lock_unlock(&h->frame_lock);
+        atomic_store_explicit(&h->frame_in_flight, false, memory_order_release);
+        return;
+    }
+    uint32_t slot = h->next_write_slot % NAI_PVG_RING_SLOTS;
+    h->next_write_slot = (slot + 1) % NAI_PVG_RING_SLOTS;
+    uint64_t encode_epoch = h->ring_epoch;
+    id<MTLTexture> tex = h->ring_textures[slot];
     os_unfair_lock_unlock(&h->frame_lock);
 
     if (!tex) {
-        atomic_store(&h->frame_in_flight, false);
+        atomic_store_explicit(&h->frame_in_flight, false, memory_order_release);
         return;
     }
 
     id<MTLCommandBuffer> cb = [h->cmd_queue commandBuffer];
     if (!cb) {
-        atomic_store(&h->frame_in_flight, false);
+        atomic_store_explicit(&h->frame_in_flight, false, memory_order_release);
         return;
     }
     MTLRegion region = MTLRegionMake2D(0, 0, w, hp);
     bool ok = [disp encodeCurrentFrameToCommandBuffer:cb texture:tex region:region];
     if (!ok) {
-        atomic_store(&h->frame_in_flight, false);
+        atomic_store_explicit(&h->frame_in_flight, false, memory_order_release);
         return;
     }
+
+    NaiFrameCallback frame_cb = h->cfg.frame_cb;
+    void *frame_ctx = h->cfg.frame_ctx;
     [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> done) {
-        atomic_store(&h->frame_in_flight, false);
+        NaiDisplayFrameInfo info;
+        bool notify = false;
+        if (atomic_load_explicit(&h->alive, memory_order_acquire)) {
+            os_unfair_lock_lock(&h->frame_lock);
+            if (h->ring_epoch == encode_epoch) {
+                h->active_slot = slot;
+                h->frame_seq += 1;
+                fill_frame_info_locked(h, &info);
+                notify = true;
+            }
+            os_unfair_lock_unlock(&h->frame_lock);
+        }
+        atomic_store_explicit(&h->frame_in_flight, false, memory_order_release);
+        if (notify && frame_cb) {
+            frame_cb(frame_ctx, &info);
+        }
+        if (atomic_exchange_explicit(&h->frame_pending, false, memory_order_acq_rel)) {
+            dispatch_async(h->disp_queue, ^{
+                encode_latest_frame_async(h);
+            });
+        }
     }];
     [cb commit];
 }
@@ -260,13 +356,6 @@ static bool build_devices_locked(
         return false;
     }
 
-    /*
-     * Per ParavirtualizedGraphics/PGDevice.h:
-     * "Suspended displays should be reattached after willResumeWithSuspendState: has been
-     *  called, but before -[PGDevice didResume] is invoked."
-     * Doing it in the wrong order triggers a display hot-unplug / hot-replug cycle
-     * (powerstate 0 -> 1) inside macOS WindowServer on every snapshot restore.
-     */
     bool restoring = (restore_pg_data && restore_pg_data.length > 0);
     if (restoring) {
         NSError *err = nil;
@@ -284,16 +373,21 @@ static bool build_devices_locked(
     dd.queue = h->disp_queue;
     dd.modeChangeHandler = ^(PGDisplayCoord_t sizeInPixels, __unused OSType pixelFormat) {
         os_unfair_lock_lock(&h->frame_lock);
-        h->cur_width = sizeInPixels.x;
-        h->cur_height = sizeInPixels.y;
-        h->frame_tex = nil;
+        if (sizeInPixels.x != h->cur_width || sizeInPixels.y != h->cur_height) {
+            h->cur_width = sizeInPixels.x;
+            h->cur_height = sizeInPixels.y;
+            release_ring_locked(h);
+        }
         os_unfair_lock_unlock(&h->frame_lock);
     };
     dd.newFrameEventHandler = ^{
         encode_latest_frame_async(h);
     };
-    dd.cursorShowHandler = ^(__unused BOOL show) {};
-    dd.cursorMoveHandler = ^{};
+    /*
+     * Intentionally leave cursorShowHandler and cursorGlyphHandler nil so
+     * ParavirtualizedGraphics pre-composites the native macOS cursor directly
+     * into the presented IOSurface frame texture (zero extra cursor passes).
+     */
 
     id<PGDisplay> disp = [pgdev newDisplayWithDescriptor:dd port:0 serialNum:0x4e414901];
     if (!disp) {
@@ -351,6 +445,7 @@ NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_
         h->cur_width = cfg->display_width ? cfg->display_width : 1280;
         h->cur_height = cfg->display_height ? cfg->display_height : 800;
         atomic_init(&h->frame_in_flight, false);
+        atomic_init(&h->frame_pending, false);
         atomic_init(&h->gfx_irq_count, 0);
         atomic_init(&h->iosfc_irq_count, 0);
         atomic_init(&h->alive, true);
@@ -364,6 +459,7 @@ NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_
 
         os_unfair_lock_lock(&h->lock);
         bool ok = build_devices_locked(h, pgData, iosfcData, err_buf, err_buf_len);
+        id<PGDisplay> disp = h->display;
         os_unfair_lock_unlock(&h->lock);
 
         if (!ok) {
@@ -373,6 +469,12 @@ NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_
             h->disp_queue = nil;
             free(h);
             return NULL;
+        }
+
+        if (disp) {
+            os_unfair_lock_lock(&h->frame_lock);
+            ensure_ring_locked(h, h->cur_width, h->cur_height, disp.minimumTextureUsage);
+            os_unfair_lock_unlock(&h->frame_lock);
         }
         return h;
     }
@@ -396,7 +498,7 @@ void nai_pvg_destroy(NaiPvgHandle *h) {
         dispatch_sync(h->disp_queue, ^{});
 
         os_unfair_lock_lock(&h->frame_lock);
-        h->frame_tex = nil;
+        release_ring_locked(h);
         os_unfair_lock_unlock(&h->frame_lock);
 
         h->cmd_queue  = nil;
@@ -503,16 +605,14 @@ bool nai_pvg_suspend_and_save(
             write_err(err_buf, err_buf_len, @"GPU device already stopped");
             return false;
         }
-        /*
-         * Detach handles from `h` under lock, but keep `disp` strongly retained across
-         * willSuspend/finishSuspend: per PGDevice.h, releasing PGDisplay before suspend
-         * emulates a display hot-unplug, baking a disconnected display into pgState!
-         */
         h->display = nil;
         h->pgdev   = nil;
         h->iosfc   = nil;
         h->mem_map = nil;
         os_unfair_lock_unlock(&h->lock);
+
+        /* Drain any queued frame-encode work so no stale PGDisplay ref survives suspend. */
+        dispatch_sync(h->disp_queue, ^{});
 
         [pgdev willSuspend];
         NSData *pgState = [pgdev finishSuspend];
@@ -560,6 +660,34 @@ void nai_pvg_free_buf(uint8_t *buf) {
     free(buf);
 }
 
+bool nai_pvg_get_display_info(NaiPvgHandle *h, NaiDisplayFrameInfo *out_info) {
+    if (!h || !out_info) return false;
+    memset(out_info, 0, sizeof(*out_info));
+    @autoreleasepool {
+        os_unfair_lock_lock(&h->lock);
+        id<PGDisplay> disp = h->display;
+        os_unfair_lock_unlock(&h->lock);
+        if (!disp) return false;
+
+        bool kick_encode = false;
+        os_unfair_lock_lock(&h->frame_lock);
+        if (!ensure_ring_locked(h, h->cur_width, h->cur_height, disp.minimumTextureUsage)) {
+            os_unfair_lock_unlock(&h->frame_lock);
+            return false;
+        }
+        fill_frame_info_locked(h, out_info);
+        kick_encode = (h->frame_seq == 0 && disp.guestPresentCount > 0);
+        os_unfair_lock_unlock(&h->frame_lock);
+
+        if (kick_encode) {
+            dispatch_async(h->disp_queue, ^{
+                encode_latest_frame_async(h);
+            });
+        }
+        return true;
+    }
+}
+
 bool nai_pvg_capture_png(
     NaiPvgHandle *h,
     const char   *path_utf8,
@@ -584,7 +712,15 @@ bool nai_pvg_capture_png(
         os_unfair_lock_lock(&h->frame_lock);
         uint32_t w = h->cur_width;
         uint32_t hp = h->cur_height;
-        id<MTLTexture> tex = ensure_frame_texture_locked(h, w, hp, disp.minimumTextureUsage);
+        if (!ensure_ring_locked(h, w, hp, disp.minimumTextureUsage)) {
+            os_unfair_lock_unlock(&h->frame_lock);
+            write_err(err_buf, err_buf_len, @"failed to allocate IOSurface ring");
+            return false;
+        }
+        uint32_t slot = h->next_write_slot % NAI_PVG_RING_SLOTS;
+        h->next_write_slot = (slot + 1) % NAI_PVG_RING_SLOTS;
+        uint64_t encode_epoch = h->ring_epoch;
+        id<MTLTexture> tex = h->ring_textures[slot];
         os_unfair_lock_unlock(&h->frame_lock);
 
         if (!tex || w == 0 || hp == 0) {
@@ -598,6 +734,12 @@ bool nai_pvg_capture_png(
         if (encoded) {
             [cb commit];
             [cb waitUntilCompleted];
+            os_unfair_lock_lock(&h->frame_lock);
+            if (h->ring_epoch == encode_epoch) {
+                h->active_slot = slot;
+                h->frame_seq += 1;
+            }
+            os_unfair_lock_unlock(&h->frame_lock);
         }
 
         size_t bytes_per_row = (size_t)w * 4;
@@ -660,6 +802,8 @@ void nai_pvg_get_stats(NaiPvgHandle *h, NaiPvgStats *out_stats) {
         os_unfair_lock_lock(&h->frame_lock);
         out_stats->width = h->cur_width;
         out_stats->height = h->cur_height;
+        out_stats->frame_seq = h->frame_seq;
+        out_stats->epoch = h->ring_epoch;
         os_unfair_lock_unlock(&h->frame_lock);
 
         os_unfair_lock_lock(&h->lock);

@@ -2,16 +2,24 @@
 //! and Modern Virtio-PCI (`virtio-blk`, `virtio-net`, `virtio-rng`, `virtio-vsock`).
 
 pub mod aes;
+pub mod avp_hid;
 pub mod bdif;
 pub mod bus;
+pub mod input;
 pub mod platform;
 pub mod virtio;
 
 pub use aes::{Aes256, Aes2Device, AesDevice, AesState};
+pub use avp_hid::{evdev_to_hid_usage, AvpHidKeyboardBackend, IOHID_KEYBOARD_EVENT_LEN};
 pub use bdif::BdifDevice;
 pub use bus::{
     DeviceStates, GpuSnapshotState, GuestMemory, IrqSink, MmioBus, MmioDevice, NetFrameChannel,
     NullIrqSink,
+};
+pub use input::{
+    ascii_char_to_evdev, key_name_to_evdev, macos_vk_to_evdev, pixels_to_abs, MouseButton,
+    VirtioInputBackend, VirtioInputEvent, VirtioInputHandle, VirtioInputKind, ABS_COORD_MAX,
+    VIRTIO_PCI_DEVICE_INPUT,
 };
 pub use platform::{
     AvpRtc, AvpSealedRegs, DmaConfigDoorbell, GicV2m, GpioDevice, Pl011State, Pl011Uart, Pl031Rtc,

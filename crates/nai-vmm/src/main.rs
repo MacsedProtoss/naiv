@@ -11,7 +11,10 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use nai_devices::GuestMemory;
+use nai_devices::{
+    ascii_char_to_evdev, key_name_to_evdev, macos_vk_to_evdev, pixels_to_abs, GuestMemory,
+    MouseButton,
+};
 use nai_machine::VmMachine;
 use nai_net::VmUserspaceNat;
 use nai_protocol::{
@@ -62,10 +65,21 @@ struct Args {
     /// Output OverlayBD layer path for `--import-raw`.
     #[arg(long)]
     import_out: Option<PathBuf>,
+
+    /// Open a detached zero-copy native Metal window attached to this VM's display.
+    #[arg(long)]
+    window: bool,
+
+    /// Run strictly as a zero-copy native Metal viewer attached to an existing VM control socket.
+    #[arg(long)]
+    viewer_for: Option<PathBuf>,
+
+    /// Optional custom window title for `--viewer-for`.
+    #[arg(long)]
+    viewer_title: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -74,6 +88,19 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+
+    // Run native AppKit/Metal viewer directly on the OS main thread before initializing Tokio.
+    if let Some(ctrl_sock) = args.viewer_for {
+        return nai_gpu::window::run_viewer_on_ctrl_sock(&ctrl_sock, args.viewer_title.as_deref());
+    }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main(args))
+}
+
+async fn async_main(args: Args) -> Result<()> {
 
     if let Some(raw_path) = args.import_raw {
         let out_path = args
@@ -297,6 +324,23 @@ async fn main() -> Result<()> {
         serve_control_sock(ctrl_listener, ctrl_machine, ctrl_store, ctrl_run_dir).await;
     });
 
+    // Optional detached zero-copy Metal window (keeps `nai-vmm` strictly headless-capable).
+    let mut viewer_child = if args.window && machine.gpu.is_some() {
+        let exe = std::env::current_exe().context("resolve nai-vmm executable path")?;
+        let title = format!("nai — {}", config.vm_id);
+        let child = std::process::Command::new(exe)
+            .arg("--viewer-for")
+            .arg(&control_sock)
+            .arg("--viewer-title")
+            .arg(&title)
+            .spawn()
+            .context("spawn zero-copy Metal viewer process")?;
+        tracing::info!(pid = child.id(), "spawned detached zero-copy Metal viewer");
+        Some(child)
+    } else {
+        None
+    };
+
     tracing::info!(
         vm_id = %config.vm_id,
         cpus = config.cpus,
@@ -312,6 +356,10 @@ async fn main() -> Result<()> {
         tokio::task::spawn_blocking(move || run_machine.run_live(entry_pc, restored_blob)).await?;
     let _ = std::fs::remove_file(&control_sock);
     let _ = std::fs::remove_file(&dial_sock);
+    if let Some(ref mut child) = viewer_child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     run_res?;
 
     tracing::info!(vm_id = %config.vm_id, "nai-vmm exited cleanly");
@@ -340,11 +388,56 @@ async fn serve_control_sock(
                     Err(e) => {
                         let resp = RpcResponse::err(0, -32700, format!("parse error: {e}"));
                         let _ = wr
-                            .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes())
+                            .write_all(
+                                format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes(),
+                            )
                             .await;
                         continue;
                     }
                 };
+                if req.method == "display_subscribe" {
+                    let Some(ref gpu) = machine.gpu else {
+                        let resp = RpcResponse::err(
+                            req.id,
+                            -32000,
+                            "VM has no active ParavirtualizedGraphics display",
+                        );
+                        let _ = wr
+                            .write_all(
+                                format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes(),
+                            )
+                            .await;
+                        continue;
+                    };
+                    let mut rx = gpu.subscribe_frames();
+                    if let Ok(info) = gpu.display_info() {
+                        let msg = serde_json::json!({ "event": "frame", "frame": info });
+                        if wr.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    loop {
+                        tokio::select! {
+                            changed = rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                                let info = *rx.borrow();
+                                let msg = serde_json::json!({ "event": "frame", "frame": info });
+                                if wr.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            client_line = lines.next_line() => {
+                                match client_line {
+                                    Ok(None) | Err(_) => break,
+                                    Ok(Some(_)) => {}
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
                 let resp = handle_control_rpc(req, &machine, &store, &run_dir).await;
                 let _ = wr
                     .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes())
@@ -352,6 +445,57 @@ async fn serve_control_sock(
             }
         });
     }
+}
+
+fn parse_mouse_button(val: Option<&serde_json::Value>) -> MouseButton {
+    match val {
+        Some(v) if v.is_u64() => match v.as_u64().unwrap_or(0) {
+            1 => MouseButton::Right,
+            2 => MouseButton::Middle,
+            3 => MouseButton::Side,
+            4 => MouseButton::Extra,
+            _ => MouseButton::Left,
+        },
+        Some(v) if v.is_string() => match v.as_str().unwrap_or("left").to_ascii_lowercase().as_str()
+        {
+            "right" | "r" | "secondary" | "2" => MouseButton::Right,
+            "middle" | "m" | "3" => MouseButton::Middle,
+            "side" | "back" | "4" => MouseButton::Side,
+            "extra" | "forward" | "5" => MouseButton::Extra,
+            _ => MouseButton::Left,
+        },
+        _ => MouseButton::Left,
+    }
+}
+
+fn resolve_abs_coords(
+    params: &serde_json::Value,
+    machine: &VmMachine,
+) -> Option<(u32, u32)> {
+    if let (Some(xn), Some(yn)) = (
+        params.get("x_norm").and_then(|v| v.as_u64()),
+        params.get("y_norm").and_then(|v| v.as_u64()),
+    ) {
+        return Some((
+            xn.min(nai_devices::ABS_COORD_MAX as u64) as u32,
+            yn.min(nai_devices::ABS_COORD_MAX as u64) as u32,
+        ));
+    }
+    if let (Some(x), Some(y)) = (
+        params.get("x").and_then(|v| v.as_f64()),
+        params.get("y").and_then(|v| v.as_f64()),
+    ) {
+        let (w, h) = machine
+            .gpu_stats()
+            .filter(|s| s.width > 0 && s.height > 0)
+            .map(|s| (s.width, s.height))
+            .unwrap_or((
+                machine.config.display_width.unwrap_or(1280),
+                machine.config.display_height.unwrap_or(800),
+            ));
+        return Some(pixels_to_abs(x, y, w, h));
+    }
+    None
 }
 
 async fn handle_control_rpc(
@@ -370,6 +514,8 @@ async fn handle_control_rpc(
                     "host_present_count": s.host_present_count,
                     "gfx_irq_count": s.gfx_irq_count,
                     "iosfc_irq_count": s.iosfc_irq_count,
+                    "frame_seq": s.frame_seq,
+                    "epoch": s.epoch,
                 })
             });
             RpcResponse::ok(
@@ -382,8 +528,207 @@ async fn handle_control_rpc(
                     "running": !machine.shutdown_flag.load(Ordering::Relaxed),
                     "panicked": machine.pvpanic.has_panicked(),
                     "gpu": gpu,
+                    "input": {
+                        "keyboard": machine.input_kbd.is_some(),
+                        "pointer": machine.input_ptr.is_some(),
+                    },
                 }),
             )
+        }
+        "display_info" => {
+            let Some(ref gpu) = machine.gpu else {
+                return RpcResponse::err(
+                    req.id,
+                    -32000,
+                    "VM has no active ParavirtualizedGraphics display",
+                );
+            };
+            match gpu.display_info() {
+                Ok(info) => RpcResponse::ok(req.id, serde_json::to_value(info).unwrap()),
+                Err(e) => RpcResponse::err(req.id, -32000, format!("display_info failed: {e:#}")),
+            }
+        }
+        "input_key" => {
+            let Some(ref kbd) = machine.input_kbd else {
+                return RpcResponse::err(req.id, -32000, "virtio-input keyboard not attached");
+            };
+            let pressed_opt = req.params.get("pressed").and_then(|v| v.as_bool());
+            if let Some(vk) = req.params.get("macos_vk").and_then(|v| v.as_u64()) {
+                let Some(code) = macos_vk_to_evdev(vk as u16) else {
+                    return RpcResponse::ok(
+                        req.id,
+                        serde_json::json!({ "ok": true, "ignored": true, "macos_vk": vk }),
+                    );
+                };
+                let sent = match pressed_opt {
+                    Some(p) => kbd.send_key(code, p),
+                    None => kbd.send_key_tap(code),
+                };
+                return RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({ "ok": true, "code": code, "sent": sent }),
+                );
+            }
+            if let Some(code) = req.params.get("code").and_then(|v| v.as_u64()) {
+                let code = code as u16;
+                let sent = match pressed_opt {
+                    Some(p) => kbd.send_key(code, p),
+                    None => kbd.send_key_tap(code),
+                };
+                return RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({ "ok": true, "code": code, "sent": sent }),
+                );
+            }
+            if let Some(key_str) = req.params.get("key").and_then(|v| v.as_str()) {
+                if key_str.contains('+') && pressed_opt.is_none() {
+                    let mut codes = Vec::new();
+                    for part in key_str.split('+') {
+                        let Some(c) = key_name_to_evdev(part.trim()) else {
+                            return RpcResponse::err(
+                                req.id,
+                                -32602,
+                                format!("unknown key name in combo: {part:?}"),
+                            );
+                        };
+                        codes.push(c);
+                    }
+                    let sent = if let Some((&last, mods)) = codes.split_last() {
+                        kbd.send_key_combo(mods, last)
+                    } else {
+                        0
+                    };
+                    return RpcResponse::ok(
+                        req.id,
+                        serde_json::json!({ "ok": true, "codes": codes, "sent": sent }),
+                    );
+                }
+                let Some(code) = key_name_to_evdev(key_str) else {
+                    return RpcResponse::err(
+                        req.id,
+                        -32602,
+                        format!("unknown key name: {key_str:?}"),
+                    );
+                };
+                let sent = match pressed_opt {
+                    Some(p) => kbd.send_key(code, p),
+                    None => kbd.send_key_tap(code),
+                };
+                return RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({ "ok": true, "code": code, "sent": sent }),
+                );
+            }
+            RpcResponse::err(
+                req.id,
+                -32602,
+                "input_key requires one of: code, key, or macos_vk",
+            )
+        }
+        "input_text" => {
+            let Some(ref kbd) = machine.input_kbd else {
+                return RpcResponse::err(req.id, -32000, "virtio-input keyboard not attached");
+            };
+            let text = req
+                .params
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let delay_ms = req
+                .params
+                .get("delay_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15);
+            let kbd = kbd.clone();
+            let typed = tokio::task::spawn_blocking(move || {
+                let mut count = 0usize;
+                for ch in text.chars() {
+                    if let Some((code, shift)) = ascii_char_to_evdev(ch) {
+                        if shift {
+                            kbd.send_key(42 /* KEY_LEFTSHIFT */, true);
+                        }
+                        kbd.send_key(code, true);
+                        if delay_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(delay_ms / 2));
+                        }
+                        kbd.send_key(code, false);
+                        if shift {
+                            kbd.send_key(42 /* KEY_LEFTSHIFT */, false);
+                        }
+                        if delay_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                        }
+                        count += 1;
+                    }
+                }
+                count
+            })
+            .await
+            .unwrap_or(0);
+            RpcResponse::ok(req.id, serde_json::json!({ "ok": true, "typed": typed }))
+        }
+        "input_mouse_move" => {
+            let Some(ref ptr) = machine.input_ptr else {
+                return RpcResponse::err(req.id, -32000, "virtio-input pointer not attached");
+            };
+            let Some((x_norm, y_norm)) = resolve_abs_coords(&req.params, machine) else {
+                return RpcResponse::err(
+                    req.id,
+                    -32602,
+                    "input_mouse_move requires (x, y) or (x_norm, y_norm)",
+                );
+            };
+            ptr.send_mouse_abs(x_norm, y_norm);
+            RpcResponse::ok(
+                req.id,
+                serde_json::json!({ "ok": true, "x_norm": x_norm, "y_norm": y_norm }),
+            )
+        }
+        "input_mouse_button" => {
+            let Some(ref ptr) = machine.input_ptr else {
+                return RpcResponse::err(req.id, -32000, "virtio-input pointer not attached");
+            };
+            let btn = parse_mouse_button(req.params.get("button"));
+            let coords = resolve_abs_coords(&req.params, machine);
+            let pressed_opt = req.params.get("pressed").and_then(|v| v.as_bool());
+            match pressed_opt {
+                Some(pressed) => {
+                    ptr.send_mouse_button(btn, pressed, coords);
+                }
+                None => {
+                    // Full click: move (if coords given), press, short settle, release.
+                    let ptr = ptr.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some((xn, yn)) = coords {
+                            ptr.send_mouse_abs(xn, yn);
+                            std::thread::sleep(Duration::from_millis(12));
+                        }
+                        ptr.send_mouse_button(btn, true, coords);
+                        std::thread::sleep(Duration::from_millis(25));
+                        ptr.send_mouse_button(btn, false, coords);
+                    })
+                    .await;
+                }
+            }
+            RpcResponse::ok(req.id, serde_json::json!({ "ok": true }))
+        }
+        "input_mouse_scroll" => {
+            let Some(ref ptr) = machine.input_ptr else {
+                return RpcResponse::err(req.id, -32000, "virtio-input pointer not attached");
+            };
+            let dx = req
+                .params
+                .get("dx")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            let dy = req
+                .params
+                .get("dy")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            ptr.send_mouse_scroll(dx, dy);
+            RpcResponse::ok(req.id, serde_json::json!({ "ok": true, "dx": dx, "dy": dy }))
         }
         "screenshot" => {
             let out_path = req

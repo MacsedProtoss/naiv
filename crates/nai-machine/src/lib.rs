@@ -3,9 +3,10 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use nai_devices::{
-    Aes2Device, AesDevice, AppleBlkVariant, AvpRtc, AvpSealedRegs, BdifDevice, DeviceStates,
-    DmaConfigDoorbell, GicV2m, GpioDevice, GpuSnapshotState, GuestMemory, IrqSink, MmioBus,
-    NetFrameChannel, PciEcam, PciMmioWindow, Pl011Uart, Pl031Rtc, PvPanic, VirtioBlkBackend,
+    Aes2Device, AesDevice, AppleBlkVariant, AvpHidKeyboardBackend, AvpRtc, AvpSealedRegs,
+    BdifDevice, DeviceStates, DmaConfigDoorbell, GicV2m, GpioDevice, GpuSnapshotState,
+    GuestMemory, IrqSink, MmioBus, NetFrameChannel, PciEcam, PciMmioWindow, Pl011Uart, Pl031Rtc,
+    PvPanic, VirtioBlkBackend, VirtioInputBackend, VirtioInputHandle, VirtioInputKind,
     VirtioNetBackend, VirtioPciDevice, VirtioVsockBackend,
 };
 use nai_gpu::{GpuDisplayStats, ParavirtGpuSubsystem};
@@ -280,6 +281,8 @@ pub struct VmMachine {
     pub pvpanic: Arc<PvPanic>,
     pub vsock: Arc<VirtioVsockBackend>,
     pub net_dev: Arc<VirtioPciDevice>,
+    pub input_kbd: Option<VirtioInputHandle>,
+    pub input_ptr: Option<VirtioInputHandle>,
     pub root_disk: Arc<dyn BlockBackend>,
     pub aux_disk_path: Option<std::path::PathBuf>,
     pub pci_devices: Vec<Arc<VirtioPciDevice>>,
@@ -435,7 +438,30 @@ impl VmMachine {
         // 3. virtio-net (NO VIRTIO_NET_F_CTRL_VQ!)
         let net_dev = add_virtio(Arc::new(VirtioNetBackend::new(GUEST_FIXED_MAC, net_channel)));
 
-        // 4. virtio-rng (only expose standard vmapple devices; vsock kept internal unless enabled)
+        // 4. Guest HID input for `macos-gui`:
+        //    - Slot 4: `AppleVirtualPlatformHIDBridge` (`0x106b:0x1a04`) virtual Apple Keyboard
+        //      (binds directly to macOS `WindowServer` via `IOHIDEventService`).
+        //    - Slot 5: `virtio-input` (`0x1af4:0x1052`) Absolute Pointer/Tablet
+        //      (`AppleVirtIOInputTrackpad` -> `AppleUserHIDEventDriver` -> `WindowServer`).
+        let (input_kbd, input_ptr) = if config.profile == MachineProfile::MacosGui {
+            let kbd_backend = Arc::new(AvpHidKeyboardBackend::new());
+            let kbd_dev = add_virtio(kbd_backend.clone());
+            let ptr_backend = Arc::new(VirtioInputBackend::new(VirtioInputKind::Tablet));
+            let ptr_dev = add_virtio(ptr_backend.clone());
+            tracing::info!(
+                kbd_slot = kbd_dev.dev_index,
+                ptr_slot = ptr_dev.dev_index,
+                "registered avp-hid keyboard (0x106b:0x1a04) and virtio-input absolute tablet (0x1af4:0x1052)"
+            );
+            (
+                Some(VirtioInputHandle::new_avp_keyboard(kbd_backend, kbd_dev)),
+                Some(VirtioInputHandle::new(ptr_backend, ptr_dev)),
+            )
+        } else {
+            (None, None)
+        };
+
+        // 5. vsock kept internal unless enabled
         let vsock = Arc::new(VirtioVsockBackend::new(3));
 
         let ecam = Arc::new(PciEcam::new(pci_devices.clone()));
@@ -460,6 +486,8 @@ impl VmMachine {
             pvpanic,
             vsock,
             net_dev,
+            input_kbd,
+            input_ptr,
             root_disk,
             aux_disk_path,
             pci_devices,
@@ -474,6 +502,18 @@ impl VmMachine {
     /// Pump incoming host->guest Ethernet frames from `smoltcp` into `virtio-net` RX ring.
     pub fn pump_net_rx(&self) -> usize {
         self.net_dev.pump_rx()
+    }
+
+    /// Pump any queued `virtio-input` keyboard/pointer events into guest `eventq`.
+    pub fn pump_input(&self) -> usize {
+        let mut n = 0;
+        if let Some(ref k) = self.input_kbd {
+            n += k.pump();
+        }
+        if let Some(ref p) = self.input_ptr {
+            n += p.pump();
+        }
+        n
     }
 
     /// Load boot payload according to `BootMode` (`Ambrosia` firmware or `DirectKernel`).

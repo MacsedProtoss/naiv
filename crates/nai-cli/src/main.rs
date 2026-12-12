@@ -112,10 +112,50 @@ enum VmCmd {
     },
     Start { vm_id: String },
     Stop { vm_id: String },
+    /// Open a zero-copy native Metal window attached to a running VM's display + virtio-input.
+    View {
+        vm_id: String,
+        #[arg(long)]
+        ctrl_sock: Option<PathBuf>,
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Query live VM runtime status (GPU stats, frame_seq, virtio-input readiness).
+    Status {
+        vm_id: String,
+        #[arg(long)]
+        ctrl_sock: Option<PathBuf>,
+    },
+    /// Query zero-copy triple-buffered IOSurface display metadata.
+    Display {
+        vm_id: String,
+        #[arg(long)]
+        ctrl_sock: Option<PathBuf>,
+    },
+    /// Capture a PNG screenshot of the guest display.
     Screenshot {
         vm_id: String,
         #[arg(long, short = 'o')]
         output: PathBuf,
+        #[arg(long)]
+        ctrl_sock: Option<PathBuf>,
+    },
+    /// Take a live memory + disk + GPU snapshot of a running VM.
+    Snapshot {
+        vm_id: String,
+        snapshot_id: String,
+        #[arg(long, default_value = "sealed")]
+        mode: String,
+        #[arg(long)]
+        ctrl_sock: Option<PathBuf>,
+    },
+    /// Inject keyboard, text, mouse, or scroll events into a running VM via virtio-input.
+    Input {
+        vm_id: String,
+        #[arg(long)]
+        ctrl_sock: Option<PathBuf>,
+        #[command(subcommand)]
+        action: InputCmd,
     },
     Fork {
         snapshot_id: String,
@@ -129,14 +169,84 @@ enum VmCmd {
 }
 
 #[derive(Subcommand, Debug)]
+enum InputCmd {
+    /// Press, release, or tap a key or combo (e.g. `return`, `cmd+space`, `cmd+shift+4`).
+    Key {
+        key: String,
+        #[arg(long)]
+        pressed: Option<bool>,
+    },
+    /// Type an ASCII text string via virtio-input keyboard.
+    Text {
+        text: String,
+        #[arg(long, default_value_t = 15)]
+        delay_ms: u64,
+    },
+    /// Move the absolute pointer to guest display pixel coordinates `(x, y)`.
+    Move { x: f64, y: f64 },
+    /// Click at guest display pixel coordinates `(x, y)`.
+    Click {
+        x: f64,
+        y: f64,
+        #[arg(long, default_value = "left")]
+        button: String,
+    },
+    /// Send vertical/horizontal scroll wheel deltas (`dy > 0` scrolls up).
+    Scroll {
+        #[arg(allow_hyphen_values = true)]
+        dx: i32,
+        #[arg(allow_hyphen_values = true)]
+        dy: i32,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum SnapshotCmd {
     List,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn resolve_ctrl_sock(data_dir: &Path, vm_id: &str, ctrl_sock: Option<&Path>) -> PathBuf {
+    if let Some(p) = ctrl_sock {
+        return p.to_path_buf();
+    }
+    if vm_id.ends_with(".sock") || vm_id.contains('/') {
+        return PathBuf::from(vm_id);
+    }
+    data_dir
+        .join("run")
+        .join(vm_id)
+        .join(format!("vm-{vm_id}.ctrl.sock"))
+}
+
+fn main() -> Result<()> {
     let cli = Cli::parse();
-    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+
+    // Run native AppKit/Metal window directly on the OS main thread before Tokio starts.
+    if let Cmd::Vm {
+        sub:
+            VmCmd::View {
+                ref vm_id,
+                ref ctrl_sock,
+                ref title,
+            },
+    } = cli.cmd
+    {
+        let sock_path = resolve_ctrl_sock(&data_dir, vm_id, ctrl_sock.as_deref());
+        let default_title = format!("nai — {vm_id}");
+        return nai_gpu::window::run_viewer_on_ctrl_sock(
+            &sock_path,
+            Some(title.as_deref().unwrap_or(&default_title)),
+        );
+    }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main(cli, data_dir))
+}
+
+async fn async_main(cli: Cli, data_dir: PathBuf) -> Result<()> {
     let sock = data_dir.join("manager.sock");
 
     match cli.cmd {
@@ -290,12 +400,82 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
                 Ok(())
             }
-            VmCmd::Screenshot { vm_id, output } => {
-                let ctrl_sock = data_dir
-                    .join("run")
-                    .join(&vm_id)
-                    .join(format!("vm-{vm_id}.ctrl.sock"));
-                let resp = send_rpc(&ctrl_sock, "screenshot", json!({ "path": output })).await?;
+            VmCmd::View { .. } => unreachable!("handled on main thread"),
+            VmCmd::Status { vm_id, ctrl_sock } => {
+                let ctrl = resolve_ctrl_sock(&data_dir, &vm_id, ctrl_sock.as_deref());
+                let resp = send_rpc(&ctrl, "status", json!({})).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            VmCmd::Display { vm_id, ctrl_sock } => {
+                let ctrl = resolve_ctrl_sock(&data_dir, &vm_id, ctrl_sock.as_deref());
+                let resp = send_rpc(&ctrl, "display_info", json!({})).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            VmCmd::Screenshot {
+                vm_id,
+                output,
+                ctrl_sock,
+            } => {
+                let ctrl = resolve_ctrl_sock(&data_dir, &vm_id, ctrl_sock.as_deref());
+                let resp = send_rpc(&ctrl, "screenshot", json!({ "path": output })).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            VmCmd::Snapshot {
+                vm_id,
+                snapshot_id,
+                mode,
+                ctrl_sock,
+            } => {
+                let ctrl = resolve_ctrl_sock(&data_dir, &vm_id, ctrl_sock.as_deref());
+                let resp = send_rpc(
+                    &ctrl,
+                    "snapshot",
+                    json!({ "snapshot_id": snapshot_id, "mode": mode }),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            VmCmd::Input {
+                vm_id,
+                ctrl_sock,
+                action,
+            } => {
+                let ctrl = resolve_ctrl_sock(&data_dir, &vm_id, ctrl_sock.as_deref());
+                let resp = match action {
+                    InputCmd::Key { key, pressed } => {
+                        let mut params = json!({ "key": key });
+                        if let Some(p) = pressed {
+                            params["pressed"] = json!(p);
+                        }
+                        send_rpc(&ctrl, "input_key", params).await?
+                    }
+                    InputCmd::Text { text, delay_ms } => {
+                        send_rpc(
+                            &ctrl,
+                            "input_text",
+                            json!({ "text": text, "delay_ms": delay_ms }),
+                        )
+                        .await?
+                    }
+                    InputCmd::Move { x, y } => {
+                        send_rpc(&ctrl, "input_mouse_move", json!({ "x": x, "y": y })).await?
+                    }
+                    InputCmd::Click { x, y, button } => {
+                        send_rpc(
+                            &ctrl,
+                            "input_mouse_button",
+                            json!({ "x": x, "y": y, "button": button }),
+                        )
+                        .await?
+                    }
+                    InputCmd::Scroll { dx, dy } => {
+                        send_rpc(&ctrl, "input_mouse_scroll", json!({ "dx": dx, "dy": dy })).await?
+                    }
+                };
                 println!("{}", serde_json::to_string_pretty(&resp)?);
                 Ok(())
             }

@@ -614,6 +614,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "nai-gpu",
  "nai-net",
  "nai-protocol",
  "serde_json",
@@ -643,6 +644,8 @@ dependencies = [
  "nai-protocol",
  "parking_lot",
  "serde",
+ "serde_json",
+ "tokio",
  "tracing",
 ]
 

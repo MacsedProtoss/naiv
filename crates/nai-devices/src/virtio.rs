@@ -25,6 +25,7 @@ pub const PCI_VENDOR_APPLE: u16 = 0x106b;
 pub const VIRTIO_PCI_DEVICE_NET: u16 = 0x1041;
 pub const VIRTIO_PCI_DEVICE_BLK: u16 = 0x1042;
 pub const VIRTIO_PCI_DEVICE_APPLE_BLK: u16 = 0x1a00;
+pub const VIRTIO_PCI_DEVICE_APPLE_HID: u16 = 0x1a04;
 pub const VIRTIO_PCI_DEVICE_RNG: u16 = 0x1044;
 pub const VIRTIO_PCI_DEVICE_VSOCK: u16 = 0x1053;
 
@@ -120,6 +121,10 @@ pub trait VirtioBackend: Send + Sync {
         chain: &[Descriptor],
         mem: &dyn GuestMemory,
     ) -> Option<u32>;
+    /// Called when the guest writes `status = 0` to reset the VirtIO device.
+    fn on_reset(&self) {}
+    /// Called after snapshot restore when the restored device already had `DRIVER_OK` set.
+    fn on_restore_active(&self) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -646,6 +651,11 @@ impl VirtioPciDevice {
             *dst = *src;
         }
         g.queues = snap.queues.clone();
+        let driver_ok = (snap.status & 4) != 0;
+        drop(g);
+        if driver_ok {
+            self.backend.on_restore_active();
+        }
     }
 
     fn read_common_bytes(&self, g: &VirtioPciInner) -> [u8; 64] {
@@ -732,96 +742,109 @@ impl MmioDevice for VirtioPciDevice {
 
     fn write(&self, offset: u64, size: u8, value: u64) {
         if offset < Self::ISR_OFF as u64 {
-            let mut g = self.inner.lock();
-            let qsel = g.queue_select as usize;
-            match offset {
-                0x00 => g.device_feature_select = value as u32,
-                0x08 => g.driver_feature_select = value as u32,
-                0x0c => {
-                    if g.driver_feature_select == 0 {
-                        g.driver_features =
-                            (g.driver_features & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
-                    } else {
-                        g.driver_features = (g.driver_features & 0x0000_0000_ffff_ffff)
-                            | ((value & 0xffff_ffff) << 32);
-                    }
-                }
-                0x10 => g.msix_config_vector = value as u16,
-                0x14 => {
-                    g.status = value as u8;
-                    if size == 4 {
-                        g.queue_select = (value >> 16) as u16;
-                    }
-                    if g.status == 0 {
-                        g.isr_status = 0;
-                        for q in &mut g.queues {
-                            q.ready = false;
-                            q.last_avail_idx = 0;
+            let mut did_reset = false;
+            let mut became_driver_ok = false;
+            {
+                let mut g = self.inner.lock();
+                let qsel = g.queue_select as usize;
+                match offset {
+                    0x00 => g.device_feature_select = value as u32,
+                    0x08 => g.driver_feature_select = value as u32,
+                    0x0c => {
+                        if g.driver_feature_select == 0 {
+                            g.driver_features =
+                                (g.driver_features & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
+                        } else {
+                            g.driver_features = (g.driver_features & 0x0000_0000_ffff_ffff)
+                                | ((value & 0xffff_ffff) << 32);
                         }
                     }
-                }
-                0x16 => g.queue_select = value as u16,
-                0x18 => {
-                    if let Some(q) = g.queues.get_mut(qsel) {
-                        q.size = (value as u16).min(q.max_size);
+                    0x10 => g.msix_config_vector = value as u16,
+                    0x14 => {
+                        let prev_ok = (g.status & 4) != 0;
+                        g.status = value as u8;
                         if size == 4 {
-                            q.msix_vector = (value >> 16) as u16;
+                            g.queue_select = (value >> 16) as u16;
+                        }
+                        if g.status == 0 {
+                            g.isr_status = 0;
+                            for q in &mut g.queues {
+                                q.ready = false;
+                                q.last_avail_idx = 0;
+                            }
+                            did_reset = true;
+                        } else if !prev_ok && (g.status & 4) != 0 {
+                            became_driver_ok = true;
                         }
                     }
-                }
-                0x1a => {
-                    if let Some(q) = g.queues.get_mut(qsel) {
-                        q.msix_vector = value as u16;
-                    }
-                }
-                0x1c => {
-                    if let Some(q) = g.queues.get_mut(qsel) {
-                        q.ready = (value & 1) != 0;
-                    }
-                }
-                0x20 => {
-                    if let Some(q) = g.queues.get_mut(qsel) {
-                        if size == 8 {
-                            q.desc_addr = value;
-                        } else {
-                            q.desc_addr = (q.desc_addr & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
+                    0x16 => g.queue_select = value as u16,
+                    0x18 => {
+                        if let Some(q) = g.queues.get_mut(qsel) {
+                            q.size = (value as u16).min(q.max_size);
+                            if size == 4 {
+                                q.msix_vector = (value >> 16) as u16;
+                            }
                         }
                     }
-                }
-                0x24 => {
-                    if let Some(q) = g.queues.get_mut(qsel) {
-                        q.desc_addr = (q.desc_addr & 0x0000_0000_ffff_ffff) | ((value & 0xffff_ffff) << 32);
-                    }
-                }
-                0x28 => {
-                    if let Some(q) = g.queues.get_mut(qsel) {
-                        if size == 8 {
-                            q.avail_addr = value;
-                        } else {
-                            q.avail_addr = (q.avail_addr & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
+                    0x1a => {
+                        if let Some(q) = g.queues.get_mut(qsel) {
+                            q.msix_vector = value as u16;
                         }
                     }
-                }
-                0x2c => {
-                    if let Some(q) = g.queues.get_mut(qsel) {
-                        q.avail_addr = (q.avail_addr & 0x0000_0000_ffff_ffff) | ((value & 0xffff_ffff) << 32);
-                    }
-                }
-                0x30 => {
-                    if let Some(q) = g.queues.get_mut(qsel) {
-                        if size == 8 {
-                            q.used_addr = value;
-                        } else {
-                            q.used_addr = (q.used_addr & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
+                    0x1c => {
+                        if let Some(q) = g.queues.get_mut(qsel) {
+                            q.ready = (value & 1) != 0;
                         }
                     }
-                }
-                0x34 => {
-                    if let Some(q) = g.queues.get_mut(qsel) {
-                        q.used_addr = (q.used_addr & 0x0000_0000_ffff_ffff) | ((value & 0xffff_ffff) << 32);
+                    0x20 => {
+                        if let Some(q) = g.queues.get_mut(qsel) {
+                            if size == 8 {
+                                q.desc_addr = value;
+                            } else {
+                                q.desc_addr = (q.desc_addr & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
+                            }
+                        }
                     }
+                    0x24 => {
+                        if let Some(q) = g.queues.get_mut(qsel) {
+                            q.desc_addr = (q.desc_addr & 0x0000_0000_ffff_ffff) | ((value & 0xffff_ffff) << 32);
+                        }
+                    }
+                    0x28 => {
+                        if let Some(q) = g.queues.get_mut(qsel) {
+                            if size == 8 {
+                                q.avail_addr = value;
+                            } else {
+                                q.avail_addr = (q.avail_addr & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
+                            }
+                        }
+                    }
+                    0x2c => {
+                        if let Some(q) = g.queues.get_mut(qsel) {
+                            q.avail_addr = (q.avail_addr & 0x0000_0000_ffff_ffff) | ((value & 0xffff_ffff) << 32);
+                        }
+                    }
+                    0x30 => {
+                        if let Some(q) = g.queues.get_mut(qsel) {
+                            if size == 8 {
+                                q.used_addr = value;
+                            } else {
+                                q.used_addr = (q.used_addr & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
+                            }
+                        }
+                    }
+                    0x34 => {
+                        if let Some(q) = g.queues.get_mut(qsel) {
+                            q.used_addr = (q.used_addr & 0x0000_0000_ffff_ffff) | ((value & 0xffff_ffff) << 32);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            if did_reset {
+                self.backend.on_reset();
+            } else if became_driver_ok {
+                self.process_queue(0);
             }
         } else if offset >= Self::NOTIFY_OFF as u64 && offset < Self::DEVICE_OFF as u64 {
             let q_idx = ((offset - Self::NOTIFY_OFF as u64) / 4) as usize;

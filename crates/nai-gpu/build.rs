@@ -5,36 +5,46 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=objc/pvg_bridge.h");
     println!("cargo:rerun-if-changed=objc/pvg_bridge.m");
+    println!("cargo:rerun-if-changed=objc/metal_window.h");
+    println!("cargo:rerun-if-changed=objc/metal_window.m");
 
     #[cfg(target_os = "macos")]
     {
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-        let obj_path = out_dir.join("pvg_bridge.o");
+        let pvg_obj = out_dir.join("pvg_bridge.o");
+        let win_obj = out_dir.join("metal_window.o");
         let lib_path = out_dir.join("libnai_pvg_bridge.a");
 
         // Always use Apple Clang (`/usr/bin/clang`) so Objective-C ARC and the
-        // host macOS SDK (ParavirtualizedGraphics.framework + Metal.framework)
+        // host macOS SDK (ParavirtualizedGraphics + Metal + IOSurface + Cocoa)
         // resolve natively without Nix stdenv SDK mismatches.
-        let status = Command::new("/usr/bin/clang")
-            .args([
-                "-c",
-                "-O2",
-                "-fobjc-arc",
-                "-arch",
-                "arm64",
-                "-Iobjc",
-                "objc/pvg_bridge.m",
-                "-o",
-            ])
-            .arg(&obj_path)
-            .status()
-            .expect("failed to invoke /usr/bin/clang");
-        assert!(status.success(), "clang failed compiling objc/pvg_bridge.m");
+        for (src, obj) in [
+            ("objc/pvg_bridge.m", &pvg_obj),
+            ("objc/metal_window.m", &win_obj),
+        ] {
+            let status = Command::new("/usr/bin/clang")
+                .args([
+                    "-c",
+                    "-O2",
+                    "-fobjc-arc",
+                    "-Wno-deprecated-declarations",
+                    "-arch",
+                    "arm64",
+                    "-Iobjc",
+                    src,
+                    "-o",
+                ])
+                .arg(obj)
+                .status()
+                .expect("failed to invoke /usr/bin/clang");
+            assert!(status.success(), "clang failed compiling {src}");
+        }
 
         let status = Command::new("/usr/bin/ar")
             .args(["rcs"])
             .arg(&lib_path)
-            .arg(&obj_path)
+            .arg(&pvg_obj)
+            .arg(&win_obj)
             .status()
             .expect("failed to invoke /usr/bin/ar");
         assert!(status.success(), "ar failed creating libnai_pvg_bridge.a");
@@ -43,6 +53,10 @@ fn main() {
         println!("cargo:rustc-link-lib=static=nai_pvg_bridge");
         println!("cargo:rustc-link-lib=framework=ParavirtualizedGraphics");
         println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=IOSurface");
+        println!("cargo:rustc-link-lib=framework=CoreVideo");
+        println!("cargo:rustc-link-lib=framework=Cocoa");
+        println!("cargo:rustc-link-lib=framework=QuartzCore");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=CoreGraphics");
         println!("cargo:rustc-link-lib=framework=ImageIO");

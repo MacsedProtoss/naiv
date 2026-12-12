@@ -9,9 +9,22 @@
 extern "C" {
 #endif
 
+#define NAI_PVG_RING_SLOTS 3
+
 typedef struct NaiPvgHandle NaiPvgHandle;
 
 typedef void (*NaiIrqCallback)(void *ctx, uint32_t vector);
+
+typedef struct NaiDisplayFrameInfo {
+    uint32_t width;
+    uint32_t height;
+    uint64_t epoch;
+    uint64_t frame_seq;
+    uint32_t active_slot;
+    uint32_t surface_ids[NAI_PVG_RING_SLOTS];
+} NaiDisplayFrameInfo;
+
+typedef void (*NaiFrameCallback)(void *ctx, const NaiDisplayFrameInfo *info);
 
 typedef struct NaiPvgConfig {
     uint64_t ram_gpa;
@@ -22,9 +35,11 @@ typedef struct NaiPvgConfig {
     uint32_t display_width;
     uint32_t display_height;
     uint32_t display_refresh_hz;
-    NaiIrqCallback gfx_irq_cb;
-    NaiIrqCallback iosfc_irq_cb;
-    void    *irq_ctx;
+    NaiIrqCallback   gfx_irq_cb;
+    NaiIrqCallback   iosfc_irq_cb;
+    void            *irq_ctx;
+    NaiFrameCallback frame_cb;
+    void            *frame_ctx;
     /* Optional initial restore blobs (NULL / 0 for cold boot). */
     const uint8_t *restore_pg_state;
     size_t         restore_pg_state_len;
@@ -39,6 +54,8 @@ typedef struct NaiPvgStats {
     uint64_t host_present_count;
     uint64_t gfx_irq_count;
     uint64_t iosfc_irq_count;
+    uint64_t frame_seq;
+    uint64_t epoch;
 } NaiPvgStats;
 
 NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_buf_len);
@@ -82,6 +99,13 @@ bool nai_pvg_capture_png(
     char         *err_buf,
     size_t        err_buf_len
 );
+
+/*
+ * Returns zero-copy triple-buffered IOSurface metadata for the active display.
+ * Allocates the IOSurface ring on demand if not yet allocated and kicks an
+ * initial frame encode so attaching viewers see the current frame immediately.
+ */
+bool nai_pvg_get_display_info(NaiPvgHandle *h, NaiDisplayFrameInfo *out_info);
 
 void nai_pvg_get_stats(NaiPvgHandle *h, NaiPvgStats *out_stats);
 
