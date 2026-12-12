@@ -21,8 +21,9 @@ typedef enum NaiWindowInputKind {
     NAI_INPUT_SCROLL_PRECISE = 5, /* a = phase_u8, b = momentum_u8, f0..f3 = dx_lines, dy_lines, dx_px, dy_px */
     NAI_INPUT_MAGNIFY        = 6, /* a = phase_u8, f0 = magnification */
     NAI_INPUT_ROTATE         = 7, /* a = phase_u8, f0 = rotation_deg */
-    NAI_INPUT_SMART_MAGNIFY  = 8, /* two-finger double-tap Smart Zoom */
-    NAI_INPUT_SWIPE          = 9, /* a = swipe_kind (1=Nav,2=Dock), b = dir_mask (1=U,2=D,4=L,8=R), c = phase_u8, f0 = progress */
+    NAI_INPUT_SMART_MAGNIFY  = 8,  /* two-finger double-tap Smart Zoom */
+    NAI_INPUT_SWIPE          = 9,  /* a = swipe_kind (1=Nav,2=Dock), b = dir_mask (1=U,2=D,4=L,8=R), c = phase_u8, f0 = progress */
+    NAI_INPUT_DISPLAY_RESIZE = 10, /* a = target_width, b = target_height */
 } NaiWindowInputKind;
 
 typedef struct NaiWindowInputEvent {
@@ -58,6 +59,21 @@ NaiMetalWindow *nai_metal_window_create(
 void nai_metal_window_update_frame(
     NaiMetalWindow            *w,
     const NaiDisplayFrameInfo *info
+);
+
+/* Thread-safe: updates native host NSCursor glyph & visibility for the guest view. */
+void nai_metal_window_update_cursor(
+    NaiMetalWindow *w,
+    bool            visible,
+    bool            has_glyph,
+    bool            non_premultiplied,
+    uint32_t        width,
+    uint32_t        height,
+    uint32_t        hot_x,
+    uint32_t        hot_y,
+    uint64_t        glyph_hash,
+    const uint8_t  *rgba_data,
+    size_t          rgba_len
 );
 
 /* Thread-safe: updates window title (e.g. resolution / FPS / disconnect status). */

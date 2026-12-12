@@ -409,21 +409,52 @@ async fn serve_control_sock(
                             .await;
                         continue;
                     };
-                    let mut rx = gpu.subscribe_frames();
+                    let _viewer_guard = gpu.attach_viewer();
+                    let mut frame_rx = gpu.subscribe_frames();
+                    let mut cursor_rx = gpu.subscribe_cursor();
+                    let mut last_sent_glyph_hash: u64 = 0;
+
                     if let Ok(info) = gpu.display_info() {
                         let msg = serde_json::json!({ "event": "frame", "frame": info });
                         if wr.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
                             break;
                         }
                     }
+                    {
+                        let initial_cursor = cursor_rx.borrow_and_update().clone();
+                        if initial_cursor.seq > 0 || initial_cursor.has_glyph {
+                            if initial_cursor.has_glyph {
+                                last_sent_glyph_hash = initial_cursor.glyph_hash;
+                            }
+                            let msg = serde_json::json!({ "event": "cursor", "cursor": initial_cursor });
+                            if wr.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     loop {
                         tokio::select! {
-                            changed = rx.changed() => {
+                            changed = frame_rx.changed() => {
                                 if changed.is_err() {
                                     break;
                                 }
-                                let info = *rx.borrow();
+                                let info = *frame_rx.borrow();
                                 let msg = serde_json::json!({ "event": "frame", "frame": info });
+                                if wr.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            changed = cursor_rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                                let mut cursor = cursor_rx.borrow().clone();
+                                if cursor.has_glyph && cursor.glyph_hash == last_sent_glyph_hash {
+                                    cursor.rgba_b64.clear();
+                                } else if cursor.has_glyph && !cursor.rgba_b64.is_empty() {
+                                    last_sent_glyph_hash = cursor.glyph_hash;
+                                }
+                                let msg = serde_json::json!({ "event": "cursor", "cursor": cursor });
                                 if wr.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
                                     break;
                                 }
@@ -547,6 +578,40 @@ async fn handle_control_rpc(
             match gpu.display_info() {
                 Ok(info) => RpcResponse::ok(req.id, serde_json::to_value(info).unwrap()),
                 Err(e) => RpcResponse::err(req.id, -32000, format!("display_info failed: {e:#}")),
+            }
+        }
+        "display_resize" => {
+            let Some(ref gpu) = machine.gpu else {
+                return RpcResponse::err(
+                    req.id,
+                    -32000,
+                    "VM has no active ParavirtualizedGraphics display",
+                );
+            };
+            let Some(width) = req.params.get("width").and_then(|v| v.as_u64()) else {
+                return RpcResponse::err(req.id, -32602, "missing 'width' parameter");
+            };
+            let Some(height) = req.params.get("height").and_then(|v| v.as_u64()) else {
+                return RpcResponse::err(req.id, -32602, "missing 'height' parameter");
+            };
+            let refresh_hz = req
+                .params
+                .get("refresh_hz")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60) as u32;
+            match gpu.set_display_mode(width as u32, height as u32, refresh_hz) {
+                Ok(()) => RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({
+                        "ok": true,
+                        "width": width,
+                        "height": height,
+                        "refresh_hz": refresh_hz,
+                    }),
+                ),
+                Err(e) => {
+                    RpcResponse::err(req.id, -32000, format!("display_resize failed: {e:#}"))
+                }
             }
         }
         "input_key" => {

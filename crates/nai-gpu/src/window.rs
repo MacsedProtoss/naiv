@@ -4,7 +4,7 @@
 //! `MTLTexture`s in unified memory (zero CPU pixel copies) and forwards live
 //! keyboard, mouse, and scroll events back to `nai-vmm`'s `virtio-input`.
 
-use crate::DisplayFrameInfo;
+use crate::{b64_decode, CursorState, DisplayFrameInfo};
 use anyhow::{bail, Result};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::Arc;
@@ -46,6 +46,19 @@ unsafe extern "C" {
         err_buf_len: usize,
     ) -> *mut NaiMetalWindow;
     fn nai_metal_window_update_frame(w: *mut NaiMetalWindow, info: *const DisplayFrameInfo);
+    fn nai_metal_window_update_cursor(
+        w: *mut NaiMetalWindow,
+        visible: bool,
+        has_glyph: bool,
+        non_premultiplied: bool,
+        width: u32,
+        height: u32,
+        hot_x: u32,
+        hot_y: u32,
+        glyph_hash: u64,
+        rgba_data: *const u8,
+        rgba_len: usize,
+    );
     fn nai_metal_window_set_title(w: *mut NaiMetalWindow, title_utf8: *const c_char);
     fn nai_metal_window_close(w: *mut NaiMetalWindow);
     fn nai_metal_window_run(w: *mut NaiMetalWindow);
@@ -90,6 +103,8 @@ pub enum WindowInputEvent {
         phase: u8,
         progress: f64,
     },
+    /// User finished resizing or entering/exiting fullscreen on the host window.
+    DisplayResize { width: u32, height: u32 },
 }
 
 struct InputCtx {
@@ -141,6 +156,10 @@ extern "C" fn on_window_input(ctx: *mut c_void, raw: *const RawWindowInputEvent)
             phase: r.c.max(0) as u8,
             progress: r.f0,
         },
+        10 => WindowInputEvent::DisplayResize {
+            width: r.a.max(640) as u32,
+            height: r.b.max(400) as u32,
+        },
         _ => return,
     };
     (ctx.handler)(ev);
@@ -165,6 +184,37 @@ impl MetalWindowHandle {
         let g = self.inner.ptr.lock();
         if !g.is_null() {
             unsafe { nai_metal_window_update_frame(*g, info as *const DisplayFrameInfo) };
+        }
+    }
+
+    pub fn update_cursor(&self, cursor: &CursorState) {
+        let rgba = if cursor.has_glyph && !cursor.rgba_b64.is_empty() {
+            b64_decode(&cursor.rgba_b64).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let has_glyph_bytes = cursor.has_glyph && !rgba.is_empty();
+        let g = self.inner.ptr.lock();
+        if !g.is_null() {
+            unsafe {
+                nai_metal_window_update_cursor(
+                    *g,
+                    cursor.visible,
+                    has_glyph_bytes,
+                    cursor.non_premultiplied,
+                    cursor.width,
+                    cursor.height,
+                    cursor.hot_x,
+                    cursor.hot_y,
+                    cursor.glyph_hash,
+                    if has_glyph_bytes {
+                        rgba.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    rgba.len(),
+                );
+            }
         }
     }
 
@@ -359,6 +409,13 @@ pub fn run_viewer_on_ctrl_sock(
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                            if let Some(cv) = v.get("cursor") {
+                                if let Ok(cursor) = serde_json::from_value::<CursorState>(cv.clone())
+                                {
+                                    sub_handle.update_cursor(&cursor);
+                                }
+                                continue;
+                            }
                             let frame_val = v.get("frame").or_else(|| v.get("result"));
                             if let Some(fv) = frame_val {
                                 if let Ok(info) = serde_json::from_value::<DisplayFrameInfo>(fv.clone()) {
@@ -534,6 +591,15 @@ fn send_input_rpc(
                 "direction": direction,
                 "phase": phase,
                 "progress": progress,
+            }
+        }),
+        WindowInputEvent::DisplayResize { width, height } => serde_json::json!({
+            "id": id,
+            "method": "display_resize",
+            "params": {
+                "width": width,
+                "height": height,
+                "refresh_hz": 60,
             }
         }),
     };

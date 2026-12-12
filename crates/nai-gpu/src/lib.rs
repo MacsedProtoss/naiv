@@ -36,6 +36,7 @@ struct NaiPvgHandle {
 
 type NaiIrqCallback = extern "C" fn(ctx: *mut c_void, vector: u32);
 type NaiFrameCallback = extern "C" fn(ctx: *mut c_void, info: *const DisplayFrameInfo);
+type NaiCursorCallback = extern "C" fn(ctx: *mut c_void, info: *const RawCursorInfo);
 
 /// Zero-copy triple-buffered `IOSurface` frame ring descriptor published by `nai-vmm`.
 #[repr(C)]
@@ -47,6 +48,99 @@ pub struct DisplayFrameInfo {
     pub frame_seq: u64,
     pub active_slot: u32,
     pub surface_ids: [u32; PVG_RING_SLOTS],
+}
+
+#[repr(C)]
+struct RawCursorInfo {
+    seq: u64,
+    visible: bool,
+    has_glyph: bool,
+    non_premultiplied: bool,
+    width: u32,
+    height: u32,
+    hot_x: u32,
+    hot_y: u32,
+    glyph_hash: u64,
+    rgba_data: *const u8,
+    rgba_len: usize,
+}
+
+/// Hardware cursor glyph & visibility state pushed over `display_subscribe`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorState {
+    pub seq: u64,
+    pub visible: bool,
+    pub has_glyph: bool,
+    pub non_premultiplied: bool,
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    pub glyph_hash: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rgba_b64: String,
+}
+
+pub(crate) fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub(crate) fn b64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let v0 = val(chunk[0])?;
+        let v1 = val(chunk[1])?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        let v2 = if pad2 { 0 } else { val(chunk[2])? };
+        let v3 = if pad3 { 0 } else { val(chunk[3])? };
+        let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((n >> 16) & 0xff) as u8);
+        if !pad2 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if !pad3 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Some(out)
 }
 
 #[repr(C)]
@@ -64,6 +158,8 @@ struct NaiPvgConfig {
     irq_ctx: *mut c_void,
     frame_cb: NaiFrameCallback,
     frame_ctx: *mut c_void,
+    cursor_cb: NaiCursorCallback,
+    cursor_ctx: *mut c_void,
     restore_pg_state: *const u8,
     restore_pg_state_len: usize,
     restore_iosfc_state: *const u8,
@@ -117,6 +213,14 @@ unsafe extern "C" {
     ) -> bool;
     fn nai_pvg_get_display_info(h: *mut NaiPvgHandle, out_info: *mut DisplayFrameInfo) -> bool;
     fn nai_pvg_get_stats(h: *mut NaiPvgHandle, out_stats: *mut GpuDisplayStats);
+    fn nai_pvg_viewer_attach(h: *mut NaiPvgHandle);
+    fn nai_pvg_viewer_detach(h: *mut NaiPvgHandle);
+    fn nai_pvg_set_display_mode(
+        h: *mut NaiPvgHandle,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> bool;
 }
 
 struct IrqBridgeCtx {
@@ -127,6 +231,10 @@ struct IrqBridgeCtx {
 
 struct FrameBridgeCtx {
     tx: watch::Sender<DisplayFrameInfo>,
+}
+
+struct CursorBridgeCtx {
+    tx: watch::Sender<CursorState>,
 }
 
 extern "C" fn on_gfx_irq(ctx: *mut c_void, _vector: u32) {
@@ -151,13 +259,57 @@ extern "C" fn on_frame_ready(ctx: *mut c_void, info: *const DisplayFrameInfo) {
     let _ = ctx.tx.send(info);
 }
 
+extern "C" fn on_cursor_update(ctx: *mut c_void, info: *const RawCursorInfo) {
+    if ctx.is_null() || info.is_null() {
+        return;
+    }
+    let ctx = unsafe { &*(ctx as *const CursorBridgeCtx) };
+    let raw = unsafe { &*info };
+    let rgba_b64 = if raw.has_glyph && !raw.rgba_data.is_null() && raw.rgba_len > 0 {
+        let bytes = unsafe { std::slice::from_raw_parts(raw.rgba_data, raw.rgba_len) };
+        b64_encode(bytes)
+    } else {
+        String::new()
+    };
+    let state = CursorState {
+        seq: raw.seq,
+        visible: raw.visible,
+        has_glyph: raw.has_glyph,
+        non_premultiplied: raw.non_premultiplied,
+        width: raw.width,
+        height: raw.height,
+        hot_x: raw.hot_x,
+        hot_y: raw.hot_y,
+        glyph_hash: raw.glyph_hash,
+        rgba_b64,
+    };
+    let _ = ctx.tx.send(state);
+}
+
+/// RAII guard for an attached live display viewer.
+///
+/// While at least one guard is held, `PGDisplay` encodes frames into the
+/// zero-copy `IOSurface` ring on guest present. When zero viewers are attached,
+/// per-frame Metal encoding is skipped automatically until the next viewer attaches.
+pub struct DisplayViewerGuard {
+    gpu: Arc<ParavirtGpuSubsystem>,
+}
+
+impl Drop for DisplayViewerGuard {
+    fn drop(&mut self) {
+        unsafe { nai_pvg_viewer_detach(self.gpu.handle) };
+    }
+}
+
 /// Owns the live `PGDevice`, `PGIOSurfaceHostDevice`, and `PGDisplay` instances for one VM.
 pub struct ParavirtGpuSubsystem {
     handle: *mut NaiPvgHandle,
     // Kept alive until after `nai_pvg_destroy` completes so C callbacks never dangle.
     irq_ctx: *mut IrqBridgeCtx,
     frame_ctx: *mut FrameBridgeCtx,
+    cursor_ctx: *mut CursorBridgeCtx,
     frame_rx: watch::Receiver<DisplayFrameInfo>,
+    cursor_rx: watch::Receiver<CursorState>,
     display_width: u32,
     display_height: u32,
 }
@@ -199,6 +351,11 @@ impl ParavirtGpuSubsystem {
             ..Default::default()
         });
         let frame_ctx = Box::into_raw(Box::new(FrameBridgeCtx { tx: frame_tx }));
+        let (cursor_tx, cursor_rx) = watch::channel(CursorState {
+            visible: true,
+            ..Default::default()
+        });
+        let cursor_ctx = Box::into_raw(Box::new(CursorBridgeCtx { tx: cursor_tx }));
 
         let (pg_ptr, pg_len, io_ptr, io_len) = match restore_state {
             Some(s) => (
@@ -224,6 +381,8 @@ impl ParavirtGpuSubsystem {
             irq_ctx: irq_ctx as *mut c_void,
             frame_cb: on_frame_ready,
             frame_ctx: frame_ctx as *mut c_void,
+            cursor_cb: on_cursor_update,
+            cursor_ctx: cursor_ctx as *mut c_void,
             restore_pg_state: pg_ptr,
             restore_pg_state_len: pg_len,
             restore_iosfc_state: io_ptr,
@@ -236,6 +395,7 @@ impl ParavirtGpuSubsystem {
             unsafe {
                 drop(Box::from_raw(irq_ctx));
                 drop(Box::from_raw(frame_ctx));
+                drop(Box::from_raw(cursor_ctx));
             }
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }.to_string_lossy();
             bail!("ParavirtualizedGraphics init failed: {msg}");
@@ -261,7 +421,9 @@ impl ParavirtGpuSubsystem {
             handle,
             irq_ctx,
             frame_ctx,
+            cursor_ctx,
             frame_rx,
+            cursor_rx,
             display_width: width,
             display_height: height,
         }))
@@ -301,6 +463,27 @@ impl ParavirtGpuSubsystem {
     /// Subscribe to real-time zero-copy frame-ready notifications (zero polling).
     pub fn subscribe_frames(&self) -> watch::Receiver<DisplayFrameInfo> {
         self.frame_rx.clone()
+    }
+
+    /// Subscribe to separate hardware cursor glyph & visibility updates.
+    pub fn subscribe_cursor(&self) -> watch::Receiver<CursorState> {
+        self.cursor_rx.clone()
+    }
+
+    /// Register an attached live viewer and trigger an immediate frame encode.
+    pub fn attach_viewer(self: &Arc<Self>) -> DisplayViewerGuard {
+        unsafe { nai_pvg_viewer_attach(self.handle) };
+        DisplayViewerGuard {
+            gpu: Arc::clone(self),
+        }
+    }
+
+    /// Propose a new primary guest display resolution via `PGDisplay.modeList`.
+    pub fn set_display_mode(&self, width: u32, height: u32, refresh_hz: u32) -> Result<()> {
+        if !unsafe { nai_pvg_set_display_mode(self.handle, width, height, refresh_hz) } {
+            bail!("failed to set PGDisplay mode to {width}x{height}@{refresh_hz}Hz");
+        }
+        Ok(())
     }
 
     /// Capture serializable GPU + IOSurface state while all vCPUs are paused.
@@ -401,6 +584,7 @@ impl Drop for ParavirtGpuSubsystem {
             nai_pvg_destroy(self.handle);
             drop(Box::from_raw(self.irq_ctx));
             drop(Box::from_raw(self.frame_ctx));
+            drop(Box::from_raw(self.cursor_ctx));
         }
     }
 }
@@ -481,6 +665,15 @@ mod tests {
         assert!(dinfo.epoch >= 1);
         assert!(dinfo.surface_ids.iter().all(|&id| id != 0));
 
+        // Verify viewer attach/detach RAII guard and dynamic display mode update.
+        {
+            let _viewer = gpu.attach_viewer();
+            gpu.set_display_mode(1440, 900, 60)
+                .expect("set_display_mode");
+            let cursor_rx = gpu.subscribe_cursor();
+            assert!(cursor_rx.borrow().visible);
+        }
+
         // Live suspend + recreate (source VM stays alive after snapshot)
         let saved = gpu.suspend_and_save(true).expect("live suspend_and_save");
         assert!(!saved.pg_device_state.is_empty());
@@ -514,5 +707,17 @@ mod tests {
         unsafe {
             libc::munmap(ram_hva, ram_len);
         }
+    }
+
+    #[test]
+    fn base64_roundtrip_cursor_payloads() {
+        for len in [0usize, 1, 2, 3, 4, 5, 15, 16, 64, 4096] {
+            let raw: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+            let enc = b64_encode(&raw);
+            let dec = b64_decode(&enc).expect("valid base64");
+            assert_eq!(dec, raw, "mismatch for len={len}");
+        }
+        assert!(b64_decode("abc").is_none());
+        assert!(b64_decode("!!!!").is_none());
     }
 }

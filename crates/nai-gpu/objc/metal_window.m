@@ -1,16 +1,20 @@
 #import "metal_window.h"
 
 #import <Cocoa/Cocoa.h>
+#import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <dispatch/dispatch.h>
-#import <os/lock.h>
+#import <math.h>
+#import <pthread.h>
 #import <signal.h>
 #import <stdatomic.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
+
+#define NAI_CURSOR_CACHE_CAP 16
 
 static const char *kNaiBlitShaderMSL =
     "#include <metal_stdlib>\n"
@@ -40,6 +44,13 @@ static void win_write_err(char *buf, size_t len, NSString *msg) {
     snprintf(buf, len, "%s", utf8 ? utf8 : "unknown error");
 }
 
+typedef struct NaiCursorCacheEntry {
+    uint64_t  hash;
+    double    ppp;
+    uint64_t  last_used;
+    NSCursor *cursor;
+} NaiCursorCacheEntry;
+
 @class NaiMetalView;
 @class NaiWindowDelegate;
 
@@ -47,30 +58,60 @@ struct NaiMetalWindow {
     NSWindow          *window;
     NaiMetalView      *view;
     NaiWindowDelegate *delegate;
+    CAMetalLayer      *metal_layer;
 
     id<MTLDevice>              mtl_device;
     id<MTLCommandQueue>        cmd_queue;
     id<MTLRenderPipelineState> pipeline;
 
-    /* Imported zero-copy IOSurfaces + Metal textures (main-thread owned). */
+    /* Imported zero-copy IOSurfaces + Metal textures (render-thread owned). */
     IOSurfaceRef   ring_surfaces[NAI_PVG_RING_SLOTS];
     id<MTLTexture> ring_textures[NAI_PVG_RING_SLOTS];
     uint64_t       mapped_epoch;
-    uint32_t       guest_width;
-    uint32_t       guest_height;
+    uint32_t       mapped_width;
+    uint32_t       mapped_height;
 
-    /* Pending frame info pushed from background reader thread. */
-    os_unfair_lock      pending_lock;
+    /* Latest guest resolution (shared atomics for pointer mapping & cursor scale). */
+    atomic_uint_fast32_t guest_width;
+    atomic_uint_fast32_t guest_height;
+
+    /* Dedicated Metal render thread + frame coalescing + occlusion pause. */
+    pthread_mutex_t     render_mutex;
+    pthread_cond_t      render_cond;
+    pthread_t           render_thread;
+    bool                render_thread_started;
     NaiDisplayFrameInfo pending_info;
     bool                has_pending;
-    atomic_bool         redraw_scheduled;
+    bool                render_dirty;
+    bool                window_visible;
+    bool                stop_render;
+
     atomic_bool         closed;
 
     /* Live input callback back to Rust. */
     NaiWindowInputCallback input_cb;
     void                  *input_ctx;
-    double                 scroll_accum_x;
-    double                 scroll_accum_y;
+
+    /* Held keyboard keys + mouse buttons (main-thread owned, released on blur/close). */
+    bool     held_keys[256];
+    uint32_t held_buttons_mask;
+    int32_t  last_norm_x;
+    int32_t  last_norm_y;
+
+    /* Native NSCursor cache (main-thread owned). */
+    NSCursor            *invisible_cursor;
+    NSCursor            *active_cursor;
+    bool                 cursor_visible;
+    bool                 cursor_has_glyph;
+    bool                 cursor_non_premultiplied;
+    uint32_t             cursor_w;
+    uint32_t             cursor_h;
+    uint32_t             cursor_hot_x;
+    uint32_t             cursor_hot_y;
+    uint64_t             cursor_hash;
+    NSData              *cursor_rgba;
+    uint64_t             cursor_lru_clock;
+    NaiCursorCacheEntry  cursor_cache[NAI_CURSOR_CACHE_CAP];
 };
 
 static void emit_input(NaiMetalWindow *w, NaiWindowInputEvent ev) {
@@ -78,59 +119,60 @@ static void emit_input(NaiMetalWindow *w, NaiWindowInputEvent ev) {
     w->input_cb(w->input_ctx, &ev);
 }
 
-static void release_mapped_ring(NaiMetalWindow *w) {
-    for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
-        w->ring_textures[i] = nil;
-        if (w->ring_surfaces[i]) {
-            CFRelease(w->ring_surfaces[i]);
-            w->ring_surfaces[i] = NULL;
-        }
+static void emit_key_tracked(NaiMetalWindow *w, uint16_t vk, int32_t pressed) {
+    if (!w) return;
+    if (vk < 256) {
+        w->held_keys[vk] = (pressed != 0);
     }
-    w->mapped_epoch = 0;
+    NaiWindowInputEvent ev = { .kind = NAI_INPUT_KEY, .a = (int32_t)vk, .b = pressed ? 1 : 0, .c = 0, .d = 0 };
+    emit_input(w, ev);
 }
 
-static void ensure_mapped_ring(NaiMetalWindow *w, const NaiDisplayFrameInfo *info) {
-    if (!w || !info || info->width == 0 || info->height == 0 || info->epoch == 0) return;
-    if (w->mapped_epoch == info->epoch && w->guest_width == info->width && w->guest_height == info->height) {
-        return;
+static void emit_button_tracked(NaiMetalWindow *w, int32_t btn, int32_t pressed, int32_t nx, int32_t ny) {
+    if (!w) return;
+    w->last_norm_x = nx;
+    w->last_norm_y = ny;
+    if (btn >= 0 && btn < 8) {
+        if (pressed) {
+            w->held_buttons_mask |= (1u << (uint32_t)btn);
+        } else {
+            w->held_buttons_mask &= ~(1u << (uint32_t)btn);
+        }
     }
+    NaiWindowInputEvent ev = {
+        .kind = NAI_INPUT_MOUSE_BUTTON,
+        .a = btn,
+        .b = pressed ? 1 : 0,
+        .c = nx,
+        .d = ny,
+    };
+    emit_input(w, ev);
+}
 
-    release_mapped_ring(w);
-
-    MTLTextureDescriptor *td = [MTLTextureDescriptor
-        texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                     width:info->width
-                                    height:info->height
-                                 mipmapped:NO];
-    td.storageMode = MTLStorageModeShared;
-    td.usage = MTLTextureUsageShaderRead;
-
-    bool all_ok = true;
-    for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
-        uint32_t sid = info->surface_ids[i];
-        if (sid == 0) {
-            all_ok = false;
-            continue;
+static void release_all_held_inputs(NaiMetalWindow *w) {
+    if (!w) return;
+    for (uint16_t vk = 0; vk < 256; vk++) {
+        if (w->held_keys[vk]) {
+            w->held_keys[vk] = false;
+            NaiWindowInputEvent ev = { .kind = NAI_INPUT_KEY, .a = (int32_t)vk, .b = 0, .c = 0, .d = 0 };
+            emit_input(w, ev);
         }
-        IOSurfaceRef surf = IOSurfaceLookup(sid);
-        if (!surf) {
-            all_ok = false;
-            continue;
-        }
-        id<MTLTexture> tex = [w->mtl_device newTextureWithDescriptor:td iosurface:surf plane:0];
-        if (!tex) {
-            CFRelease(surf);
-            all_ok = false;
-            continue;
-        }
-        w->ring_surfaces[i] = surf;
-        w->ring_textures[i] = tex;
     }
-
-    w->guest_width = info->width;
-    w->guest_height = info->height;
-    if (all_ok) {
-        w->mapped_epoch = info->epoch;
+    if (w->held_buttons_mask != 0) {
+        uint32_t mask = w->held_buttons_mask;
+        w->held_buttons_mask = 0;
+        for (int32_t btn = 0; btn < 8; btn++) {
+            if (mask & (1u << (uint32_t)btn)) {
+                NaiWindowInputEvent ev = {
+                    .kind = NAI_INPUT_MOUSE_BUTTON,
+                    .a = btn,
+                    .b = 0,
+                    .c = w->last_norm_x,
+                    .d = w->last_norm_y,
+                };
+                emit_input(w, ev);
+            }
+        }
     }
 }
 
@@ -154,7 +196,251 @@ static NSRect compute_fit_rect(NSSize bounds_size, uint32_t gw, uint32_t gh) {
     return NSMakeRect(ox, oy, draw_w, draw_h);
 }
 
-static void render_current_frame(NaiMetalWindow *w);
+static void release_mapped_ring(NaiMetalWindow *w) {
+    for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
+        w->ring_textures[i] = nil;
+        if (w->ring_surfaces[i]) {
+            CFRelease(w->ring_surfaces[i]);
+            w->ring_surfaces[i] = NULL;
+        }
+    }
+    w->mapped_epoch = 0;
+    w->mapped_width = 0;
+    w->mapped_height = 0;
+}
+
+static void refresh_active_cursor_on_main(NaiMetalWindow *w);
+
+/*
+ * Strictly validates every looked-up IOSurface against expected dimensions,
+ * pixel format, and stride BEFORE calling newTextureWithDescriptor:iosurface:plane:
+ * so Metal can never abort in _mtlValidateStrideTextureParameters on a stale
+ * or recycled global IOSurfaceID. Only replaces the active ring if all slots pass.
+ */
+static bool ensure_mapped_ring(NaiMetalWindow *w, const NaiDisplayFrameInfo *info) {
+    if (!w || !info || info->width == 0 || info->height == 0 || info->epoch == 0) return false;
+    if (w->mapped_epoch == info->epoch &&
+        w->mapped_width == info->width &&
+        w->mapped_height == info->height &&
+        w->ring_textures[0] != nil) {
+        return true;
+    }
+
+    size_t min_bpr = (size_t)info->width * 4;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                     width:info->width
+                                    height:info->height
+                                 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+
+    IOSurfaceRef   new_surfaces[NAI_PVG_RING_SLOTS] = { NULL };
+    id<MTLTexture> new_textures[NAI_PVG_RING_SLOTS] = { nil };
+    bool all_ok = true;
+
+    for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
+        uint32_t sid = info->surface_ids[i];
+        if (sid == 0) {
+            all_ok = false;
+            break;
+        }
+        IOSurfaceRef surf = IOSurfaceLookup(sid);
+        if (!surf) {
+            all_ok = false;
+            break;
+        }
+        if (IOSurfaceGetID(surf) != sid ||
+            IOSurfaceGetPixelFormat(surf) != kCVPixelFormatType_32BGRA ||
+            IOSurfaceGetWidth(surf) != info->width ||
+            IOSurfaceGetHeight(surf) != info->height ||
+            IOSurfaceGetBytesPerRow(surf) < min_bpr) {
+            CFRelease(surf);
+            all_ok = false;
+            break;
+        }
+        id<MTLTexture> tex = [w->mtl_device newTextureWithDescriptor:td iosurface:surf plane:0];
+        if (!tex) {
+            CFRelease(surf);
+            all_ok = false;
+            break;
+        }
+        new_surfaces[i] = surf;
+        new_textures[i] = tex;
+    }
+
+    if (!all_ok) {
+        for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
+            new_textures[i] = nil;
+            if (new_surfaces[i]) {
+                CFRelease(new_surfaces[i]);
+                new_surfaces[i] = NULL;
+            }
+        }
+        return false;
+    }
+
+    release_mapped_ring(w);
+    for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
+        w->ring_surfaces[i] = new_surfaces[i];
+        w->ring_textures[i] = new_textures[i];
+    }
+    w->mapped_epoch = info->epoch;
+    w->mapped_width = info->width;
+    w->mapped_height = info->height;
+
+    uint32_t prev_w = atomic_exchange_explicit(&w->guest_width, info->width, memory_order_acq_rel);
+    uint32_t prev_h = atomic_exchange_explicit(&w->guest_height, info->height, memory_order_acq_rel);
+    if (prev_w != info->width || prev_h != info->height) {
+        /* Guest resolution changed: refresh cursor scale / cursor rects on main thread. */
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!atomic_load_explicit(&w->closed, memory_order_acquire) && w->window && w->view) {
+                refresh_active_cursor_on_main(w);
+                [w->window invalidateCursorRectsForView:w->view];
+            }
+        });
+    }
+    return true;
+}
+
+static void render_frame_on_worker(NaiMetalWindow *w, const NaiDisplayFrameInfo *info) {
+    if (!w || !info || atomic_load_explicit(&w->closed, memory_order_acquire)) return;
+
+    if (!ensure_mapped_ring(w, info)) {
+        /* Stale or mismatched epoch: keep previous valid frame on screen until next epoch. */
+        return;
+    }
+
+    uint32_t slot = info->active_slot % NAI_PVG_RING_SLOTS;
+    id<MTLTexture> srcTex = w->ring_textures[slot];
+    if (!srcTex) return;
+
+    CAMetalLayer *ml = w->metal_layer;
+    if (!ml) return;
+
+    @autoreleasepool {
+        id<CAMetalDrawable> drawable = [ml nextDrawable];
+        if (!drawable) return;
+
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = drawable.texture;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+
+        id<MTLCommandBuffer> cb = [w->cmd_queue commandBuffer];
+        if (!cb) return;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        if (!enc) return;
+
+        CGSize ds = CGSizeMake((CGFloat)drawable.texture.width, (CGFloat)drawable.texture.height);
+        NSRect fit = compute_fit_rect(
+            NSMakeSize(ds.width, ds.height),
+            w->mapped_width,
+            w->mapped_height
+        );
+        MTLViewport vp = {
+            .originX = fit.origin.x,
+            .originY = fit.origin.y,
+            .width   = fit.size.width,
+            .height  = fit.size.height,
+            .znear   = 0.0,
+            .zfar    = 1.0,
+        };
+        [enc setViewport:vp];
+        [enc setRenderPipelineState:w->pipeline];
+        [enc setFragmentTexture:srcTex atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+
+        [cb presentDrawable:drawable];
+        [cb commit];
+    }
+}
+
+static void *render_thread_main(void *arg) {
+    NaiMetalWindow *w = (NaiMetalWindow *)arg;
+    pthread_setname_np("nai-metal-render");
+
+    pthread_mutex_lock(&w->render_mutex);
+    while (!w->stop_render) {
+        while (!w->stop_render && (!w->render_dirty || !w->window_visible || !w->has_pending)) {
+            pthread_cond_wait(&w->render_cond, &w->render_mutex);
+        }
+        if (w->stop_render) break;
+        NaiDisplayFrameInfo info = w->pending_info;
+        w->render_dirty = false;
+        pthread_mutex_unlock(&w->render_mutex);
+
+        render_frame_on_worker(w, &info);
+
+        pthread_mutex_lock(&w->render_mutex);
+    }
+    pthread_mutex_unlock(&w->render_mutex);
+
+    @autoreleasepool {
+        release_mapped_ring(w);
+    }
+    return NULL;
+}
+
+static void wake_render_thread_dirty(NaiMetalWindow *w) {
+    if (!w) return;
+    pthread_mutex_lock(&w->render_mutex);
+    w->render_dirty = true;
+    pthread_cond_signal(&w->render_cond);
+    pthread_mutex_unlock(&w->render_mutex);
+}
+
+static NSCursor *build_nscursor_from_rgba(
+    const uint8_t *rgba,
+    size_t         rgba_len,
+    uint32_t       cw,
+    uint32_t       ch,
+    uint32_t       hot_x,
+    uint32_t       hot_y,
+    bool           non_premultiplied,
+    double         ppp
+) {
+    if (!rgba || cw == 0 || ch == 0 || cw > 512 || ch > 512) return nil;
+    size_t expected = (size_t)cw * (size_t)ch * 4;
+    if (rgba_len < expected) return nil;
+
+    NSBitmapFormat fmt = non_premultiplied ? NSBitmapFormatAlphaNonpremultiplied : 0;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL
+                      pixelsWide:(NSInteger)cw
+                      pixelsHigh:(NSInteger)ch
+                   bitsPerSample:8
+                 samplesPerPixel:4
+                        hasAlpha:YES
+                        isPlanar:NO
+                  colorSpaceName:NSDeviceRGBColorSpace
+                    bitmapFormat:fmt
+                     bytesPerRow:(NSInteger)cw * 4
+                    bitsPerPixel:32];
+    if (!rep || !rep.bitmapData) return nil;
+    memcpy(rep.bitmapData, rgba, expected);
+
+    double pt_w = fmax(1.0, (double)cw * ppp);
+    double pt_h = fmax(1.0, (double)ch * ppp);
+    double hx = fmin(fmax(0.0, (double)hot_x * ppp), pt_w);
+    double hy = fmin(fmax(0.0, (double)hot_y * ppp), pt_h);
+
+    NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(pt_w, pt_h)];
+    [img addRepresentation:rep];
+    return [[NSCursor alloc] initWithImage:img hotSpot:NSMakePoint(hx, hy)];
+}
+
+static NSCursor *get_invisible_cursor(NaiMetalWindow *w) {
+    if (!w->invisible_cursor) {
+        static const uint8_t kTransparentPx[4] = { 0, 0, 0, 0 };
+        w->invisible_cursor = build_nscursor_from_rgba(
+            kTransparentPx, sizeof(kTransparentPx), 1, 1, 0, 0, true, 1.0
+        );
+    }
+    return w->invisible_cursor;
+}
 
 @interface NaiMetalView : NSView {
 @public
@@ -202,6 +488,19 @@ static void render_current_frame(NaiMetalWindow *w);
     return YES;
 }
 
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    if (!_owner) return;
+    NSCursor *cur = _owner->active_cursor;
+    if (!cur) return;
+    uint32_t gw = (uint32_t)atomic_load_explicit(&_owner->guest_width, memory_order_relaxed);
+    uint32_t gh = (uint32_t)atomic_load_explicit(&_owner->guest_height, memory_order_relaxed);
+    NSRect fit = compute_fit_rect(self.bounds.size, gw, gh);
+    if (fit.size.width > 0.0 && fit.size.height > 0.0) {
+        [self addCursorRect:fit cursor:cur];
+    }
+}
+
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (_trackingArea) {
@@ -235,7 +534,8 @@ static void render_current_frame(NaiMetalWindow *w);
     [super setFrameSize:newSize];
     [self syncDrawableSize];
     if (_owner) {
-        render_current_frame(_owner);
+        refresh_active_cursor_on_main(_owner);
+        wake_render_thread_dirty(_owner);
     }
 }
 
@@ -243,13 +543,16 @@ static void render_current_frame(NaiMetalWindow *w);
     [super viewDidChangeBackingProperties];
     [self syncDrawableSize];
     if (_owner) {
-        render_current_frame(_owner);
+        refresh_active_cursor_on_main(_owner);
+        wake_render_thread_dirty(_owner);
     }
 }
 
 - (void)mapPoint:(NSPoint)pt toNormX:(int32_t *)outX normY:(int32_t *)outY {
-    uint32_t gw = _owner && _owner->guest_width ? _owner->guest_width : 1280;
-    uint32_t gh = _owner && _owner->guest_height ? _owner->guest_height : 800;
+    uint32_t gw = _owner ? (uint32_t)atomic_load_explicit(&_owner->guest_width, memory_order_relaxed) : 1280;
+    uint32_t gh = _owner ? (uint32_t)atomic_load_explicit(&_owner->guest_height, memory_order_relaxed) : 800;
+    if (gw == 0) gw = 1280;
+    if (gh == 0) gh = 800;
     NSRect fit = compute_fit_rect(self.bounds.size, gw, gh);
     double nx = (fit.size.width > 0.0) ? ((pt.x - fit.origin.x) / fit.size.width) : 0.0;
     /* AppKit Y is bottom-up; macOS guest desktop Y is top-down. */
@@ -267,6 +570,8 @@ static void render_current_frame(NaiMetalWindow *w);
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     int32_t nx = 0, ny = 0;
     [self mapPoint:pt toNormX:&nx normY:&ny];
+    _owner->last_norm_x = nx;
+    _owner->last_norm_y = ny;
     NaiWindowInputEvent ev = { .kind = NAI_INPUT_MOUSE_MOVE, .a = nx, .b = ny, .c = 0, .d = 0 };
     emit_input(_owner, ev);
 }
@@ -279,8 +584,7 @@ static void render_current_frame(NaiMetalWindow *w);
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     int32_t nx = 0, ny = 0;
     [self mapPoint:pt toNormX:&nx normY:&ny];
-    NaiWindowInputEvent ev = { .kind = NAI_INPUT_MOUSE_BUTTON, .a = btn, .b = pressed, .c = nx, .d = ny };
-    emit_input(_owner, ev);
+    emit_button_tracked(_owner, btn, pressed, nx, ny);
 }
 
 - (void)mouseMoved:(NSEvent *)event { [self handlePointerMove:event]; }
@@ -325,12 +629,6 @@ static int32_t map_ns_momentum_to_iohid(NSEventPhase momentum) {
     int32_t phase = map_ns_phase_to_iohid(event.phase);
     int32_t momentum = map_ns_momentum_to_iohid(event.momentumPhase);
     if (event.hasPreciseScrollingDeltas || phase != 0 || momentum != 0) {
-        /*
-         * Native macOS trackpad smooth scroll: forward exact line + pixel deltas,
-         * gesture phase, and momentum to AppleVirtualPlatformHIDBridge Virtual Trackpad.
-         * Undo host Natural Scrolling inversion so guest WindowServer applies its own
-         * scroll direction setting cleanly without double-inversion.
-         */
         double sign = event.isDirectionInvertedFromDevice ? -1.0 : 1.0;
         double dx_px = (double)event.scrollingDeltaX * sign;
         double dy_px = (double)event.scrollingDeltaY * sign;
@@ -417,19 +715,20 @@ static int32_t map_ns_momentum_to_iohid(NSEventPhase momentum) {
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     /*
      * Host escape chord: Ctrl+Option+Q closes the viewer window cleanly.
-     * Every other Command/Option chord (Cmd+Space, Cmd+C, Cmd+V, Cmd+Q, Cmd+W)
-     * is forwarded directly to the macOS guest!
+     * Release any held modifiers/keys first so Ctrl+Option do not stick in guest.
      */
     NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
     if ((mods & (NSEventModifierFlagControl | NSEventModifierFlagOption)) ==
         (NSEventModifierFlagControl | NSEventModifierFlagOption) &&
         event.keyCode == 0x0c /* Q */) {
+        if (_owner) {
+            release_all_held_inputs(_owner);
+        }
         [self.window performClose:nil];
         return YES;
     }
     if (_owner && !event.isARepeat) {
-        NaiWindowInputEvent ev = { .kind = NAI_INPUT_KEY, .a = (int32_t)event.keyCode, .b = 1, .c = 0, .d = 0 };
-        emit_input(_owner, ev);
+        emit_key_tracked(_owner, event.keyCode, 1);
     }
     return YES;
 }
@@ -437,14 +736,12 @@ static int32_t map_ns_momentum_to_iohid(NSEventPhase momentum) {
 - (void)keyDown:(NSEvent *)event {
     if (!_owner) return;
     if (event.isARepeat) return;
-    NaiWindowInputEvent ev = { .kind = NAI_INPUT_KEY, .a = (int32_t)event.keyCode, .b = 1, .c = 0, .d = 0 };
-    emit_input(_owner, ev);
+    emit_key_tracked(_owner, event.keyCode, 1);
 }
 
 - (void)keyUp:(NSEvent *)event {
     if (!_owner) return;
-    NaiWindowInputEvent ev = { .kind = NAI_INPUT_KEY, .a = (int32_t)event.keyCode, .b = 0, .c = 0, .d = 0 };
-    emit_input(_owner, ev);
+    emit_key_tracked(_owner, event.keyCode, 0);
 }
 
 - (void)flagsChanged:(NSEvent *)event {
@@ -475,11 +772,96 @@ static int32_t map_ns_momentum_to_iohid(NSEventPhase momentum) {
         default:
             return;
     }
-    NaiWindowInputEvent ev = { .kind = NAI_INPUT_KEY, .a = (int32_t)vk, .b = pressed, .c = 0, .d = 0 };
-    emit_input(_owner, ev);
+    emit_key_tracked(_owner, vk, pressed);
 }
 
 @end
+
+static void refresh_active_cursor_on_main(NaiMetalWindow *w) {
+    if (!w || !w->window || !w->view || atomic_load_explicit(&w->closed, memory_order_acquire)) return;
+
+    NSCursor *chosen = nil;
+    if (!w->cursor_has_glyph) {
+        chosen = nil;
+    } else if (!w->cursor_visible) {
+        chosen = get_invisible_cursor(w);
+    } else if (w->cursor_rgba && w->cursor_w > 0 && w->cursor_h > 0) {
+        uint32_t gw = (uint32_t)atomic_load_explicit(&w->guest_width, memory_order_relaxed);
+        uint32_t gh = (uint32_t)atomic_load_explicit(&w->guest_height, memory_order_relaxed);
+        if (gw == 0) gw = 1280;
+        if (gh == 0) gh = 800;
+        NSRect fit = compute_fit_rect(w->view.bounds.size, gw, gh);
+        double raw_ppp = (fit.size.width > 0.0) ? (fit.size.width / (double)gw) : 1.0;
+        if (raw_ppp < 0.25) raw_ppp = 0.25;
+        if (raw_ppp > 4.0)  raw_ppp = 4.0;
+        /* Quantize points-per-pixel to 1/64 to maximize LRU cache hits. */
+        double q_ppp = round(raw_ppp * 64.0) / 64.0;
+
+        w->cursor_lru_clock += 1;
+        int lru_idx = 0;
+        uint64_t lru_min = UINT64_MAX;
+        for (int i = 0; i < NAI_CURSOR_CACHE_CAP; i++) {
+            NaiCursorCacheEntry *e = &w->cursor_cache[i];
+            if (e->cursor && e->hash == w->cursor_hash && e->ppp == q_ppp) {
+                e->last_used = w->cursor_lru_clock;
+                chosen = e->cursor;
+                break;
+            }
+            if (!e->cursor) {
+                lru_idx = i;
+                lru_min = 0;
+            } else if (e->last_used < lru_min) {
+                lru_min = e->last_used;
+                lru_idx = i;
+            }
+        }
+        if (!chosen) {
+            chosen = build_nscursor_from_rgba(
+                (const uint8_t *)w->cursor_rgba.bytes,
+                w->cursor_rgba.length,
+                w->cursor_w,
+                w->cursor_h,
+                w->cursor_hot_x,
+                w->cursor_hot_y,
+                w->cursor_non_premultiplied,
+                q_ppp
+            );
+            if (chosen) {
+                w->cursor_cache[lru_idx].hash = w->cursor_hash;
+                w->cursor_cache[lru_idx].ppp = q_ppp;
+                w->cursor_cache[lru_idx].last_used = w->cursor_lru_clock;
+                w->cursor_cache[lru_idx].cursor = chosen;
+            }
+        }
+    }
+
+    if (w->active_cursor != chosen) {
+        w->active_cursor = chosen;
+        [w->window invalidateCursorRectsForView:w->view];
+    }
+}
+
+static void emit_resize_if_needed(NaiMetalWindow *w) {
+    if (!w || !w->view || atomic_load_explicit(&w->closed, memory_order_acquire)) return;
+    NSSize sz = w->view.bounds.size;
+    int32_t tw = (int32_t)llround(sz.width);
+    int32_t th = (int32_t)llround(sz.height);
+    if (tw < 640) tw = 640;
+    if (tw > 3840) tw = 3840;
+    if (th < 400) th = 400;
+    if (th > 2400) th = 2400;
+    tw &= ~1;
+    th &= ~1;
+    uint32_t cur_w = (uint32_t)atomic_load_explicit(&w->guest_width, memory_order_relaxed);
+    uint32_t cur_h = (uint32_t)atomic_load_explicit(&w->guest_height, memory_order_relaxed);
+    if ((uint32_t)tw == cur_w && (uint32_t)th == cur_h) return;
+    NaiWindowInputEvent ev = {
+        .kind = NAI_INPUT_DISPLAY_RESIZE,
+        .a = tw,
+        .b = th,
+    };
+    emit_input(w, ev);
+}
 
 @interface NaiWindowDelegate : NSObject <NSWindowDelegate> {
 @public
@@ -489,9 +871,69 @@ static int32_t map_ns_momentum_to_iohid(NSEventPhase momentum) {
 
 @implementation NaiWindowDelegate
 
+- (void)windowDidResignKey:(__unused NSNotification *)notification {
+    if (_owner) {
+        release_all_held_inputs(_owner);
+    }
+}
+
+- (void)windowDidChangeOcclusionState:(NSNotification *)notification {
+    if (!_owner) return;
+    NSWindow *win = (NSWindow *)notification.object;
+    bool vis = ((win.occlusionState & NSWindowOcclusionStateVisible) != 0) && !win.isMiniaturized;
+    pthread_mutex_lock(&_owner->render_mutex);
+    bool was_vis = _owner->window_visible;
+    _owner->window_visible = vis;
+    if (vis && !was_vis) {
+        _owner->render_dirty = true;
+        pthread_cond_signal(&_owner->render_cond);
+    }
+    pthread_mutex_unlock(&_owner->render_mutex);
+}
+
+- (void)windowDidMiniaturize:(__unused NSNotification *)notification {
+    if (!_owner) return;
+    release_all_held_inputs(_owner);
+    pthread_mutex_lock(&_owner->render_mutex);
+    _owner->window_visible = false;
+    pthread_mutex_unlock(&_owner->render_mutex);
+}
+
+- (void)windowDidDeminiaturize:(__unused NSNotification *)notification {
+    if (!_owner) return;
+    pthread_mutex_lock(&_owner->render_mutex);
+    _owner->window_visible = true;
+    _owner->render_dirty = true;
+    pthread_cond_signal(&_owner->render_cond);
+    pthread_mutex_unlock(&_owner->render_mutex);
+}
+
+- (void)windowDidEndLiveResize:(__unused NSNotification *)notification {
+    if (_owner) {
+        emit_resize_if_needed(_owner);
+    }
+}
+
+- (void)windowDidEnterFullScreen:(__unused NSNotification *)notification {
+    if (_owner) {
+        emit_resize_if_needed(_owner);
+    }
+}
+
+- (void)windowDidExitFullScreen:(__unused NSNotification *)notification {
+    if (_owner) {
+        emit_resize_if_needed(_owner);
+    }
+}
+
 - (void)windowWillClose:(__unused NSNotification *)notification {
     if (_owner) {
+        release_all_held_inputs(_owner);
         atomic_store_explicit(&_owner->closed, true, memory_order_release);
+        pthread_mutex_lock(&_owner->render_mutex);
+        _owner->window_visible = false;
+        pthread_cond_broadcast(&_owner->render_cond);
+        pthread_mutex_unlock(&_owner->render_mutex);
     }
     [NSApp stop:nil];
     NSEvent *wakeup = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
@@ -507,66 +949,6 @@ static int32_t map_ns_momentum_to_iohid(NSEventPhase momentum) {
 }
 
 @end
-
-static void render_current_frame(NaiMetalWindow *w) {
-    if (!w || atomic_load_explicit(&w->closed, memory_order_acquire)) return;
-
-    NaiDisplayFrameInfo info;
-    bool have_info = false;
-    os_unfair_lock_lock(&w->pending_lock);
-    if (w->has_pending) {
-        info = w->pending_info;
-        have_info = true;
-    }
-    os_unfair_lock_unlock(&w->pending_lock);
-
-    if (have_info) {
-        ensure_mapped_ring(w, &info);
-    }
-
-    uint32_t slot = have_info ? (info.active_slot % NAI_PVG_RING_SLOTS) : 0;
-    id<MTLTexture> srcTex = w->ring_textures[slot];
-    if (!srcTex) return;
-
-    [w->view syncDrawableSize];
-    CAMetalLayer *ml = [w->view metalLayer];
-    if (!ml) return;
-
-    @autoreleasepool {
-        id<CAMetalDrawable> drawable = [ml nextDrawable];
-        if (!drawable) return;
-
-        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = drawable.texture;
-        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
-
-        id<MTLCommandBuffer> cb = [w->cmd_queue commandBuffer];
-        if (!cb) return;
-        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-        if (!enc) return;
-
-        CGSize ds = CGSizeMake((CGFloat)drawable.texture.width, (CGFloat)drawable.texture.height);
-        NSRect fit = compute_fit_rect(NSMakeSize(ds.width, ds.height), w->guest_width, w->guest_height);
-        MTLViewport vp = {
-            .originX = fit.origin.x,
-            .originY = fit.origin.y,
-            .width   = fit.size.width,
-            .height  = fit.size.height,
-            .znear   = 0.0,
-            .zfar    = 1.0,
-        };
-        [enc setViewport:vp];
-        [enc setRenderPipelineState:w->pipeline];
-        [enc setFragmentTexture:srcTex atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [enc endEncoding];
-
-        [cb presentDrawable:drawable];
-        [cb commit];
-    }
-}
 
 NaiMetalWindow *nai_metal_window_create(
     const NaiMetalWindowConfig *cfg,
@@ -621,16 +1003,18 @@ NaiMetalWindow *nai_metal_window_create(
         w->mtl_device = mtl;
         w->cmd_queue = cq;
         w->pipeline = pipe;
-        w->pending_lock = OS_UNFAIR_LOCK_INIT;
-        atomic_init(&w->redraw_scheduled, false);
+        pthread_mutex_init(&w->render_mutex, NULL);
+        pthread_cond_init(&w->render_cond, NULL);
+        w->window_visible = true;
+        w->cursor_visible = true;
         atomic_init(&w->closed, false);
         w->input_cb = cfg->input_cb;
         w->input_ctx = cfg->input_ctx;
 
         uint32_t iw = cfg->initial_width ? cfg->initial_width : 1280;
         uint32_t ih = cfg->initial_height ? cfg->initial_height : 800;
-        w->guest_width = iw;
-        w->guest_height = ih;
+        atomic_init(&w->guest_width, iw);
+        atomic_init(&w->guest_height, ih);
 
         /* Fit neatly inside the visible main screen while preserving aspect ratio. */
         NSScreen *screen = [NSScreen mainScreen];
@@ -661,7 +1045,8 @@ NaiMetalWindow *nai_metal_window_create(
         win.acceptsMouseMovedEvents = YES;
 
         NaiMetalView *view = [[NaiMetalView alloc] initWithFrame:rect owner:w];
-        [view metalLayer].device = mtl;
+        CAMetalLayer *ml = [view metalLayer];
+        ml.device = mtl;
         win.contentView = view;
         [win makeFirstResponder:view];
 
@@ -677,6 +1062,11 @@ NaiMetalWindow *nai_metal_window_create(
         w->window = win;
         w->view = view;
         w->delegate = del;
+        w->metal_layer = ml;
+
+        if (pthread_create(&w->render_thread, NULL, render_thread_main, w) == 0) {
+            w->render_thread_started = true;
+        }
         return w;
     }
 }
@@ -687,18 +1077,47 @@ void nai_metal_window_update_frame(
 ) {
     if (!w || !info || atomic_load_explicit(&w->closed, memory_order_acquire)) return;
 
-    os_unfair_lock_lock(&w->pending_lock);
+    pthread_mutex_lock(&w->render_mutex);
     w->pending_info = *info;
     w->has_pending = true;
-    os_unfair_lock_unlock(&w->pending_lock);
+    w->render_dirty = true;
+    pthread_cond_signal(&w->render_cond);
+    pthread_mutex_unlock(&w->render_mutex);
+}
 
-    bool expected = false;
-    if (atomic_compare_exchange_strong(&w->redraw_scheduled, &expected, true)) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            atomic_store_explicit(&w->redraw_scheduled, false, memory_order_release);
-            render_current_frame(w);
-        });
-    }
+void nai_metal_window_update_cursor(
+    NaiMetalWindow *w,
+    bool            visible,
+    bool            has_glyph,
+    bool            non_premultiplied,
+    uint32_t        width,
+    uint32_t        height,
+    uint32_t        hot_x,
+    uint32_t        hot_y,
+    uint64_t        glyph_hash,
+    const uint8_t  *rgba_data,
+    size_t          rgba_len
+) {
+    if (!w || atomic_load_explicit(&w->closed, memory_order_acquire)) return;
+    NSData *rgba_copy = (has_glyph && rgba_data && rgba_len > 0)
+        ? [NSData dataWithBytes:rgba_data length:rgba_len]
+        : nil;
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (atomic_load_explicit(&w->closed, memory_order_acquire)) return;
+        w->cursor_visible = visible;
+        if (has_glyph && rgba_copy && width > 0 && height > 0) {
+            w->cursor_has_glyph = true;
+            w->cursor_non_premultiplied = non_premultiplied;
+            w->cursor_w = width;
+            w->cursor_h = height;
+            w->cursor_hot_x = hot_x;
+            w->cursor_hot_y = hot_y;
+            w->cursor_hash = glyph_hash;
+            w->cursor_rgba = rgba_copy;
+        }
+        refresh_active_cursor_on_main(w);
+    });
 }
 
 void nai_metal_window_set_title(NaiMetalWindow *w, const char *title_utf8) {
@@ -715,6 +1134,11 @@ void nai_metal_window_set_title(NaiMetalWindow *w, const char *title_utf8) {
 void nai_metal_window_close(NaiMetalWindow *w) {
     if (!w) return;
     atomic_store_explicit(&w->closed, true, memory_order_release);
+    pthread_mutex_lock(&w->render_mutex);
+    w->window_visible = false;
+    pthread_cond_broadcast(&w->render_cond);
+    pthread_mutex_unlock(&w->render_mutex);
+
     dispatch_async(dispatch_get_main_queue(), ^{
         if (w->window) {
             [w->window close];
@@ -752,7 +1176,21 @@ void nai_metal_window_destroy(NaiMetalWindow *w) {
     if (!w) return;
     @autoreleasepool {
         atomic_store_explicit(&w->closed, true, memory_order_release);
-        release_mapped_ring(w);
+
+        if (w->render_thread_started) {
+            pthread_mutex_lock(&w->render_mutex);
+            w->stop_render = true;
+            pthread_cond_broadcast(&w->render_cond);
+            pthread_mutex_unlock(&w->render_mutex);
+            pthread_join(w->render_thread, NULL);
+            w->render_thread_started = false;
+        } else {
+            release_mapped_ring(w);
+        }
+
+        pthread_cond_destroy(&w->render_cond);
+        pthread_mutex_destroy(&w->render_mutex);
+
         if (w->view) {
             w->view->_owner = NULL;
         }
@@ -763,6 +1201,13 @@ void nai_metal_window_destroy(NaiMetalWindow *w) {
             w->window.delegate = nil;
             [w->window close];
         }
+        for (int i = 0; i < NAI_CURSOR_CACHE_CAP; i++) {
+            w->cursor_cache[i].cursor = nil;
+        }
+        w->invisible_cursor = nil;
+        w->active_cursor = nil;
+        w->cursor_rgba = nil;
+        w->metal_layer = nil;
         w->window = nil;
         w->view = nil;
         w->delegate = nil;

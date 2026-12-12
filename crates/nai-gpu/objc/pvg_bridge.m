@@ -1,5 +1,6 @@
 #import "pvg_bridge.h"
 
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
@@ -10,6 +11,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <dispatch/dispatch.h>
 #import <dlfcn.h>
+#import <objc/message.h>
 #import <os/lock.h>
 #import <stdatomic.h>
 #import <stdio.h>
@@ -77,6 +79,21 @@ struct NaiPvgHandle {
     uint64_t        frame_seq;
     atomic_bool     frame_in_flight;
     atomic_bool     frame_pending;
+    atomic_int      active_viewers;
+
+    /* Separate hardware cursor channel (glyph + show/hide). */
+    os_unfair_lock  cursor_lock;
+    uint64_t        cursor_seq;
+    bool            cursor_visible;
+    bool            cursor_has_glyph;
+    bool            cursor_non_premultiplied;
+    uint32_t        cursor_width;
+    uint32_t        cursor_height;
+    uint32_t        cursor_hot_x;
+    uint32_t        cursor_hot_y;
+    uint64_t        cursor_glyph_hash;
+    uint8_t        *cursor_rgba;
+    size_t          cursor_rgba_len;
 
     atomic_uint_fast64_t gfx_irq_count;
     atomic_uint_fast64_t iosfc_irq_count;
@@ -129,6 +146,120 @@ static NSArray<PGDisplayMode *> *build_mode_list(uint32_t w, uint32_t h, uint32_
     return modes;
 }
 
+static uint64_t fnv1a_cursor_hash(
+    uint32_t       w,
+    uint32_t       hp,
+    uint32_t       hot_x,
+    uint32_t       hot_y,
+    bool           non_premultiplied,
+    const uint8_t *rgba,
+    size_t         len
+) {
+    uint64_t hash = 14695981039346656037ULL;
+    uint32_t hdr[5] = { w, hp, hot_x, hot_y, non_premultiplied ? 1u : 0u };
+    const uint8_t *hp_bytes = (const uint8_t *)hdr;
+    for (size_t i = 0; i < sizeof(hdr); i++) {
+        hash ^= (uint64_t)hp_bytes[i];
+        hash *= 1099511628211ULL;
+    }
+    for (size_t i = 0; i < len; i++) {
+        hash ^= (uint64_t)rgba[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+static void notify_cursor_locked(NaiPvgHandle *h, NaiCursorCallback cb, void *ctx) {
+    if (!cb) return;
+    NaiCursorInfo info = {
+        .seq = h->cursor_seq,
+        .visible = h->cursor_visible,
+        .has_glyph = h->cursor_has_glyph,
+        .non_premultiplied = h->cursor_non_premultiplied,
+        .width = h->cursor_width,
+        .height = h->cursor_height,
+        .hot_x = h->cursor_hot_x,
+        .hot_y = h->cursor_hot_y,
+        .glyph_hash = h->cursor_glyph_hash,
+        .rgba_data = h->cursor_rgba,
+        .rgba_len = h->cursor_rgba_len,
+    };
+    cb(ctx, &info);
+}
+
+static void handle_cursor_glyph(
+    NaiPvgHandle     *h,
+    NSBitmapImageRep *glyph,
+    PGDisplayCoord_t  hotSpot
+) {
+    if (!h || !glyph || !atomic_load_explicit(&h->alive, memory_order_acquire)) return;
+    NSInteger pw = glyph.pixelsWide;
+    NSInteger ph = glyph.pixelsHigh;
+    NSInteger bpp = glyph.bitsPerPixel;
+    NSInteger bpr = glyph.bytesPerRow;
+    const uint8_t *src = glyph.bitmapData;
+    if (!src || pw <= 0 || ph <= 0 || pw > 512 || ph > 512 || bpp != 32) {
+        return;
+    }
+    uint32_t w = (uint32_t)pw;
+    uint32_t hp = (uint32_t)ph;
+    size_t row_bytes = (size_t)w * 4;
+    if ((size_t)bpr < row_bytes) {
+        return;
+    }
+    size_t total_len = row_bytes * (size_t)hp;
+    uint8_t *packed = (uint8_t *)malloc(total_len);
+    if (!packed) return;
+    for (uint32_t y = 0; y < hp; y++) {
+        memcpy(packed + (size_t)y * row_bytes, src + (size_t)y * (size_t)bpr, row_bytes);
+    }
+
+    bool non_premult = (glyph.bitmapFormat & NSBitmapFormatAlphaNonpremultiplied) != 0;
+    uint32_t hot_x = (uint32_t)hotSpot.x;
+    uint32_t hot_y = (uint32_t)hotSpot.y;
+    uint64_t ghash = fnv1a_cursor_hash(w, hp, hot_x, hot_y, non_premult, packed, total_len);
+
+    NaiCursorCallback cb = h->cfg.cursor_cb;
+    void *ctx = h->cfg.cursor_ctx;
+
+    os_unfair_lock_lock(&h->cursor_lock);
+    if (h->cursor_has_glyph && h->cursor_glyph_hash == ghash && h->cursor_rgba_len == total_len) {
+        os_unfair_lock_unlock(&h->cursor_lock);
+        free(packed);
+        return;
+    }
+    free(h->cursor_rgba);
+    h->cursor_rgba = packed;
+    h->cursor_rgba_len = total_len;
+    h->cursor_has_glyph = true;
+    h->cursor_non_premultiplied = non_premult;
+    h->cursor_width = w;
+    h->cursor_height = hp;
+    h->cursor_hot_x = hot_x;
+    h->cursor_hot_y = hot_y;
+    h->cursor_glyph_hash = ghash;
+    h->cursor_seq += 1;
+    notify_cursor_locked(h, cb, ctx);
+    os_unfair_lock_unlock(&h->cursor_lock);
+}
+
+static void handle_cursor_show(NaiPvgHandle *h, BOOL show) {
+    if (!h || !atomic_load_explicit(&h->alive, memory_order_acquire)) return;
+    bool vis = show ? true : false;
+    NaiCursorCallback cb = h->cfg.cursor_cb;
+    void *ctx = h->cfg.cursor_ctx;
+
+    os_unfair_lock_lock(&h->cursor_lock);
+    if (h->cursor_visible == vis) {
+        os_unfair_lock_unlock(&h->cursor_lock);
+        return;
+    }
+    h->cursor_visible = vis;
+    h->cursor_seq += 1;
+    notify_cursor_locked(h, cb, ctx);
+    os_unfair_lock_unlock(&h->cursor_lock);
+}
+
 static void release_ring_locked(NaiPvgHandle *h) {
     for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
         h->ring_textures[i] = nil;
@@ -142,13 +273,35 @@ static void release_ring_locked(NaiPvgHandle *h) {
     h->ring_height = 0;
 }
 
+static void retire_surfaces_delayed(IOSurfaceRef old_surfaces[NAI_PVG_RING_SLOTS]) {
+    NSMutableArray *batch = [NSMutableArray arrayWithCapacity:NAI_PVG_RING_SLOTS];
+    for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
+        if (old_surfaces[i]) {
+            [batch addObject:CFBridgingRelease(old_surfaces[i])];
+            old_surfaces[i] = NULL;
+        }
+    }
+    if (batch.count == 0) return;
+    /*
+     * Keep retired IOSurfaces alive for 2 seconds with zero reference to `h`
+     * so the kernel cannot recycle their global IOSurfaceIDs while detached
+     * viewers are still processing in-flight frames from the previous epoch.
+     */
+    NSArray *keep = [batch copy];
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+        ^{
+            (void)keep;
+        }
+    );
+}
+
 static bool ensure_ring_locked(NaiPvgHandle *h, uint32_t w, uint32_t hp, MTLTextureUsage min_usage) {
     if (w == 0 || hp == 0) return false;
     if (h->ring_width == w && h->ring_height == hp && h->ring_textures[0] != nil) {
         return true;
     }
-
-    release_ring_locked(h);
 
     size_t bpr = (((size_t)w * 4) + 63) & ~(size_t)63;
     NSDictionary *props = @{
@@ -168,21 +321,43 @@ static bool ensure_ring_locked(NaiPvgHandle *h, uint32_t w, uint32_t hp, MTLText
     td.storageMode = MTLStorageModeShared;
     td.usage = min_usage | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
 
+    /*
+     * Allocate the new ring BEFORE retiring the old ring so the kernel assigns
+     * strictly disjoint IOSurfaceIDs that can never collide with the previous epoch.
+     */
+    IOSurfaceRef new_surfaces[NAI_PVG_RING_SLOTS] = { NULL };
+    uint32_t     new_ids[NAI_PVG_RING_SLOTS] = { 0 };
+    id<MTLTexture> new_textures[NAI_PVG_RING_SLOTS] = { nil };
+
     for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
         IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
         if (!surf) {
-            release_ring_locked(h);
+            for (int j = 0; j < i; j++) {
+                new_textures[j] = nil;
+                CFRelease(new_surfaces[j]);
+            }
             return false;
         }
         id<MTLTexture> tex = [h->mtl_device newTextureWithDescriptor:td iosurface:surf plane:0];
         if (!tex) {
             CFRelease(surf);
-            release_ring_locked(h);
+            for (int j = 0; j < i; j++) {
+                new_textures[j] = nil;
+                CFRelease(new_surfaces[j]);
+            }
             return false;
         }
-        h->ring_surfaces[i] = surf;
-        h->ring_surface_ids[i] = IOSurfaceGetID(surf);
-        h->ring_textures[i] = tex;
+        new_surfaces[i] = surf;
+        new_ids[i] = IOSurfaceGetID(surf);
+        new_textures[i] = tex;
+    }
+
+    IOSurfaceRef old_surfaces[NAI_PVG_RING_SLOTS] = { NULL };
+    for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
+        old_surfaces[i] = h->ring_surfaces[i];
+        h->ring_surfaces[i] = new_surfaces[i];
+        h->ring_surface_ids[i] = new_ids[i];
+        h->ring_textures[i] = new_textures[i];
     }
 
     h->ring_width = w;
@@ -190,6 +365,8 @@ static bool ensure_ring_locked(NaiPvgHandle *h, uint32_t w, uint32_t hp, MTLText
     h->ring_epoch += 1;
     h->active_slot = 0;
     h->next_write_slot = 0;
+
+    retire_surfaces_delayed(old_surfaces);
     return true;
 }
 
@@ -204,8 +381,11 @@ static void fill_frame_info_locked(NaiPvgHandle *h, NaiDisplayFrameInfo *out) {
     }
 }
 
-static void encode_latest_frame_async(NaiPvgHandle *h) {
+static void encode_latest_frame_async(NaiPvgHandle *h, bool force) {
     if (!atomic_load_explicit(&h->alive, memory_order_acquire)) return;
+    if (!force && atomic_load_explicit(&h->active_viewers, memory_order_acquire) <= 0) {
+        return;
+    }
     bool expected = false;
     if (!atomic_compare_exchange_strong(&h->frame_in_flight, &expected, true)) {
         atomic_store_explicit(&h->frame_pending, true, memory_order_release);
@@ -272,7 +452,7 @@ static void encode_latest_frame_async(NaiPvgHandle *h) {
         }
         if (atomic_exchange_explicit(&h->frame_pending, false, memory_order_acq_rel)) {
             dispatch_async(h->disp_queue, ^{
-                encode_latest_frame_async(h);
+                encode_latest_frame_async(h, false);
             });
         }
     }];
@@ -372,22 +552,44 @@ static bool build_devices_locked(
     dd.sizeInMillimeters = NSMakeSize(400.0, 250.0);
     dd.queue = h->disp_queue;
     dd.modeChangeHandler = ^(PGDisplayCoord_t sizeInPixels, __unused OSType pixelFormat) {
-        os_unfair_lock_lock(&h->frame_lock);
-        if (sizeInPixels.x != h->cur_width || sizeInPixels.y != h->cur_height) {
-            h->cur_width = sizeInPixels.x;
-            h->cur_height = sizeInPixels.y;
-            release_ring_locked(h);
+        if (sizeInPixels.x == 0 || sizeInPixels.y == 0) {
+            return;
         }
+        os_unfair_lock_lock(&h->frame_lock);
+        /*
+         * Only record the new target dimensions here — do NOT release the
+         * existing IOSurface ring until ensure_ring_locked allocates the new
+         * ring and retires the old surfaces with a grace delay.
+         */
+        h->cur_width = sizeInPixels.x;
+        h->cur_height = sizeInPixels.y;
         os_unfair_lock_unlock(&h->frame_lock);
     };
     dd.newFrameEventHandler = ^{
-        encode_latest_frame_async(h);
+        encode_latest_frame_async(h, false);
     };
     /*
-     * Intentionally leave cursorShowHandler and cursorGlyphHandler nil so
-     * ParavirtualizedGraphics pre-composites the native macOS cursor directly
-     * into the presented IOSurface frame texture (zero extra cursor passes).
+     * Bind the separate hardware cursor channel so macOS renders cursor glyphs
+     * out-of-band (native host NSCursor at 120Hz) instead of pre-compositing
+     * them into the framebuffer or triggering cursor-layer mode swaps.
+     * Use objc_msgSend for setCursorGlyphHandler: so this compiles cleanly on
+     * SDK 27+ (where PGDisplay.h marks cursorGlyphHandler API_OBSOLETED) while
+     * still binding cleanly at runtime on macOS 15–26.
      */
+    SEL setGlyphSel = @selector(setCursorGlyphHandler:);
+    if ([dd respondsToSelector:setGlyphSel]) {
+        typedef void (^NaiCursorGlyphBlock)(NSBitmapImageRep * _Nonnull glyph, PGDisplayCoord_t hotSpot);
+        NaiCursorGlyphBlock glyphBlock = ^(NSBitmapImageRep *glyph, PGDisplayCoord_t hotSpot) {
+            handle_cursor_glyph(h, glyph, hotSpot);
+        };
+        ((void (*)(id, SEL, NaiCursorGlyphBlock))objc_msgSend)(dd, setGlyphSel, glyphBlock);
+    }
+    dd.cursorShowHandler = ^(BOOL show) {
+        handle_cursor_show(h, show);
+    };
+    dd.cursorMoveHandler = ^{
+        /* Absolute pointer viewers track the host NSCursor directly at zero latency. */
+    };
 
     id<PGDisplay> disp = [pgdev newDisplayWithDescriptor:dd port:0 serialNum:0x4e414901];
     if (!disp) {
@@ -438,6 +640,8 @@ NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_
         }
         h->lock = OS_UNFAIR_LOCK_INIT;
         h->frame_lock = OS_UNFAIR_LOCK_INIT;
+        h->cursor_lock = OS_UNFAIR_LOCK_INIT;
+        h->cursor_visible = true;
         h->cfg = *cfg;
         h->mtl_device = mtl;
         h->cmd_queue = cq;
@@ -446,6 +650,7 @@ NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_
         h->cur_height = cfg->display_height ? cfg->display_height : 800;
         atomic_init(&h->frame_in_flight, false);
         atomic_init(&h->frame_pending, false);
+        atomic_init(&h->active_viewers, 0);
         atomic_init(&h->gfx_irq_count, 0);
         atomic_init(&h->iosfc_irq_count, 0);
         atomic_init(&h->alive, true);
@@ -500,6 +705,12 @@ void nai_pvg_destroy(NaiPvgHandle *h) {
         os_unfair_lock_lock(&h->frame_lock);
         release_ring_locked(h);
         os_unfair_lock_unlock(&h->frame_lock);
+
+        os_unfair_lock_lock(&h->cursor_lock);
+        free(h->cursor_rgba);
+        h->cursor_rgba = NULL;
+        h->cursor_rgba_len = 0;
+        os_unfair_lock_unlock(&h->cursor_lock);
 
         h->cmd_queue  = nil;
         h->mtl_device = nil;
@@ -681,9 +892,62 @@ bool nai_pvg_get_display_info(NaiPvgHandle *h, NaiDisplayFrameInfo *out_info) {
 
         if (kick_encode) {
             dispatch_async(h->disp_queue, ^{
-                encode_latest_frame_async(h);
+                encode_latest_frame_async(h, true);
             });
         }
+        return true;
+    }
+}
+
+void nai_pvg_viewer_attach(NaiPvgHandle *h) {
+    if (!h || !atomic_load_explicit(&h->alive, memory_order_acquire)) return;
+    atomic_fetch_add_explicit(&h->active_viewers, 1, memory_order_acq_rel);
+    dispatch_async(h->disp_queue, ^{
+        encode_latest_frame_async(h, true);
+    });
+}
+
+void nai_pvg_viewer_detach(NaiPvgHandle *h) {
+    if (!h) return;
+    int prev = atomic_load_explicit(&h->active_viewers, memory_order_acquire);
+    while (prev > 0) {
+        if (atomic_compare_exchange_weak_explicit(
+                &h->active_viewers, &prev, prev - 1,
+                memory_order_acq_rel, memory_order_acquire)) {
+            break;
+        }
+    }
+}
+
+bool nai_pvg_set_display_mode(
+    NaiPvgHandle *h,
+    uint32_t      width,
+    uint32_t      height,
+    uint32_t      refresh_hz
+) {
+    if (!h || !atomic_load_explicit(&h->alive, memory_order_acquire)) return false;
+    if (width < 640) width = 640;
+    if (width > 3840) width = 3840;
+    if (height < 400) height = 400;
+    if (height > 2400) height = 2400;
+    width &= ~1u;
+    height &= ~1u;
+    if (refresh_hz == 0) refresh_hz = 60;
+
+    @autoreleasepool {
+        os_unfair_lock_lock(&h->lock);
+        id<PGDisplay> disp = h->display;
+        h->cfg.display_width = width;
+        h->cfg.display_height = height;
+        h->cfg.display_refresh_hz = refresh_hz;
+        os_unfair_lock_unlock(&h->lock);
+        if (!disp) return false;
+
+        NSArray<PGDisplayMode *> *modes = build_mode_list(width, height, refresh_hz);
+        dispatch_async(h->disp_queue, ^{
+            if (!atomic_load_explicit(&h->alive, memory_order_acquire)) return;
+            disp.modeList = modes;
+        });
         return true;
     }
 }
