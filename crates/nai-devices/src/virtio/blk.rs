@@ -6,6 +6,7 @@ use super::{
 };
 use crate::bus::GuestMemory;
 use nai_storage::BlockBackend;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Apple `vmapple` `virtio-blk` variant tag (`1 = root`, `2 = aux`).
@@ -26,6 +27,9 @@ pub struct VirtioBlkBackend {
     disk: Arc<dyn BlockBackend>,
     kind: BlkDeviceKind,
     serial: String,
+    discard_ops: AtomicU64,
+    discard_bytes: AtomicU64,
+    write_zeroes_ops: AtomicU64,
 }
 
 impl VirtioBlkBackend {
@@ -39,6 +43,9 @@ impl VirtioBlkBackend {
             disk,
             kind: BlkDeviceKind::Apple(variant),
             serial: serial.into(),
+            discard_ops: AtomicU64::new(0),
+            discard_bytes: AtomicU64::new(0),
+            write_zeroes_ops: AtomicU64::new(0),
         }
     }
 
@@ -55,6 +62,9 @@ impl VirtioBlkBackend {
                 read_only: effective_ro,
             },
             serial: serial.into(),
+            discard_ops: AtomicU64::new(0),
+            discard_bytes: AtomicU64::new(0),
+            write_zeroes_ops: AtomicU64::new(0),
         }
     }
 
@@ -121,7 +131,14 @@ impl VirtioBackend for VirtioBlkBackend {
             | VIRTIO_BLK_F_BLK_SIZE
             | VIRTIO_BLK_F_FLUSH;
         match self.kind {
-            BlkDeviceKind::Apple(_) => base | VIRTIO_BLK_F_ZONED,
+            BlkDeviceKind::Apple(AppleBlkVariant::Root) => {
+                if self.disk.is_read_only() {
+                    base | VIRTIO_BLK_F_ZONED | VIRTIO_BLK_F_RO
+                } else {
+                    base | VIRTIO_BLK_F_ZONED | VIRTIO_BLK_F_DISCARD | VIRTIO_BLK_F_WRITE_ZEROES
+                }
+            }
+            BlkDeviceKind::Apple(AppleBlkVariant::Aux) => base | VIRTIO_BLK_F_ZONED,
             BlkDeviceKind::Standard { read_only } => {
                 if read_only || self.disk.is_read_only() {
                     base | VIRTIO_BLK_F_RO
@@ -144,6 +161,16 @@ impl VirtioBackend for VirtioBlkBackend {
         cfg[0x14..0x18].copy_from_slice(&blk_size.to_le_bytes());
         match self.kind {
             BlkDeviceKind::Apple(variant) => {
+                if variant == AppleBlkVariant::Root && !self.disk.is_read_only() {
+                    // Standard VirtIO 1.1 discard + write_zeroes geometry (0x24..0x39).
+                    // Does not overlap Apple's hijacked `apple_type` field at 0x3c..0x40.
+                    cfg[0x24..0x28].copy_from_slice(&32768u32.to_le_bytes()); // max_discard_sectors (16 MiB)
+                    cfg[0x28..0x2c].copy_from_slice(&16u32.to_le_bytes()); // max_discard_seg
+                    cfg[0x2c..0x30].copy_from_slice(&8u32.to_le_bytes()); // discard_sector_alignment (4 KiB)
+                    cfg[0x30..0x34].copy_from_slice(&32768u32.to_le_bytes()); // max_write_zeroes_sectors
+                    cfg[0x34..0x38].copy_from_slice(&16u32.to_le_bytes()); // max_write_zeroes_seg
+                    cfg[0x38] = 1; // write_zeroes_may_unmap
+                }
                 // CRITICAL (QEMU hw/vmapple/virtio-blk.c):
                 // Apple hijacks `virtio_blk_config.max_secure_erase_sectors` at byte offset 0x3C (60)
                 // to distinguish Root (1) vs Aux (2) volumes!
@@ -269,9 +296,46 @@ impl VirtioBackend for VirtioBlkBackend {
                             let byte_off = seg_sector.saturating_mul(512);
                             let byte_len = (num_sectors as usize).saturating_mul(512);
                             let res = if req_type == 11 {
-                                self.disk.discard(byte_off, byte_len)
+                                let r = self.disk.discard(byte_off, byte_len);
+                                if r.is_ok() {
+                                    let ops = self.discard_ops.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let total = self
+                                        .discard_bytes
+                                        .fetch_add(byte_len as u64, Ordering::Relaxed)
+                                        + byte_len as u64;
+                                    if ops == 1 {
+                                        tracing::info!(
+                                            serial = %self.serial,
+                                            kind = ?self.kind,
+                                            discard_bytes = total,
+                                            "virtio-blk DISCARD negotiated and active"
+                                        );
+                                    } else if ops % 4096 == 0 {
+                                        tracing::debug!(
+                                            serial = %self.serial,
+                                            kind = ?self.kind,
+                                            discard_ops = ops,
+                                            discard_bytes = total,
+                                            "virtio-blk DISCARD progress"
+                                        );
+                                    }
+                                }
+                                r
                             } else {
-                                self.disk.write_zeroes(byte_off, byte_len)
+                                let r = self.disk.write_zeroes(byte_off, byte_len);
+                                if r.is_ok() {
+                                    let ops =
+                                        self.write_zeroes_ops.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if ops == 1 || ops % 256 == 0 {
+                                        tracing::info!(
+                                            serial = %self.serial,
+                                            kind = ?self.kind,
+                                            write_zeroes_ops = ops,
+                                            "virtio-blk WRITE_ZEROES processed"
+                                        );
+                                    }
+                                }
+                                r
                             };
                             if res.is_err() {
                                 ok = false;

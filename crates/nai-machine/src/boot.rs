@@ -122,16 +122,72 @@ impl VmMachine {
 }
 
 fn build_ambrosia_boot_args_cpio(boot_args: &str) -> Vec<u8> {
-    let escaped = boot_args
+    let unsealed_ssv = boot_args.split_whitespace().any(|t| t == "naios.unsealed_ssv=1");
+    let cleaned_args: String = boot_args
+        .split_whitespace()
+        .filter(|t| *t != "naios.unsealed_ssv=1")
+        .collect::<Vec<_>>()
+        .join(" ");
+    let escaped = cleaned_args
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
+    let kernel_patch_xml = if unsealed_ssv {
+        // Opt-in Ambrosia Kernel.Patch for unsealed naios/core APFS rootfs on stock Darwin 27.2:
+        // 1. _csr_check -> `mov w0, #0; ret` (allows CSR_ALLOW_UNAUTHENTICATED_ROOT)
+        // 2. bsd_init rootvp auth check -> NOP branch to panic("rootvp not authenticated after mounting")
+        "  <key>Kernel</key>\n\
+           <dict>\n\
+             <key>Patch</key>\n\
+             <array>\n\
+               <dict>\n\
+                 <key>Enabled</key>\n\
+                 <true/>\n\
+                 <key>Identifier</key>\n\
+                 <string>com.apple.kernel</string>\n\
+                 <key>Find</key>\n\
+                 <data>6KX+sAj5Q7kJMQASKgEdMg==</data>\n\
+                 <key>Replace</key>\n\
+                 <data>AACAUsADX9YJMQASKgEdMg==</data>\n\
+                 <key>Count</key>\n\
+                 <integer>1</integer>\n\
+               </dict>\n\
+               <dict>\n\
+                 <key>Enabled</key>\n\
+                 <true/>\n\
+                 <key>Identifier</key>\n\
+                 <string>com.apple.kernel</string>\n\
+                 <key>Find</key>\n\
+                 <data>4AMUqh8gA9VoQQA1GQEANw==</data>\n\
+                 <key>Replace</key>\n\
+                 <data>4AMUqh8gA9UfIAPVGQEANw==</data>\n\
+                 <key>Count</key>\n\
+                 <integer>1</integer>\n\
+               </dict>\n\
+               <dict>\n\
+                 <key>Enabled</key>\n\
+                 <true/>\n\
+                 <key>Identifier</key>\n\
+                 <string>com.apple.filesystems.apfs</string>\n\
+                 <key>Find</key>\n\
+                 <data>XyQD1X8jA9X/AwLR+F8EqfZXBan0Twap/XsHqf3DAZHzAwGq9gMAqgACgFJv+QKU</data>\n\
+                 <key>Replace</key>\n\
+                 <data>XyQD1QAAgFLAA1/W+F8EqfZXBan0Twap/XsHqf3DAZHzAwGq9gMAqgACgFJv+QKU</data>\n\
+                 <key>Count</key>\n\
+                 <integer>1</integer>\n\
+               </dict>\n\
+             </array>\n\
+           </dict>\n"
+    } else {
+        ""
+    };
     let plist = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <plist version=\"1.0\">\n\
          <dict>\n\
            <key>BootArgs</key>\n\
            <string>{escaped}</string>\n\
+         {kernel_patch_xml}\
          </dict>\n\
          </plist>\n"
     );

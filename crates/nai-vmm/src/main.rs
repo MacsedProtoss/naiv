@@ -62,6 +62,10 @@ struct Args {
     #[arg(long)]
     import_out: Option<PathBuf>,
 
+    /// OverlayBD zfile compression for `--import-raw` (`none`, `lz4`, or `zstd`).
+    #[arg(long, default_value = "none")]
+    import_compression: String,
+
     /// Open a detached zero-copy native Metal window attached to this VM's display.
     #[arg(long)]
     window: bool,
@@ -103,7 +107,7 @@ async fn async_main(args: Args) -> Result<()> {
             .import_out
             .context("--import-out is required with --import-raw")?;
         let t0 = std::time::Instant::now();
-        let vsz = nai_storage::import_raw_to_layer(&raw_path, &out_path, "none")?;
+        let vsz = nai_storage::import_raw_to_layer(&raw_path, &out_path, &args.import_compression)?;
         let out_len = std::fs::metadata(&out_path)?.len();
         println!(
             "imported {} -> {} (virtual={} bytes, layer={} bytes, elapsed={:.2}s)",
