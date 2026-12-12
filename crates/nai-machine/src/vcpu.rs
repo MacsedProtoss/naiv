@@ -1,0 +1,518 @@
+//! Multi-vCPU HVF execution loop, PSCI/WFI/sysreg trap handling, and ISV=1/ISV=0 MMIO emulation.
+
+use crate::memory::SecondaryStart;
+use crate::VmMachine;
+use anyhow::{bail, Context, Result};
+use nai_hvf::ffi::{
+    hv_exit_reason_t, HV_REG_CPSR, HV_SYS_REG_SCTLR_EL1, HV_SYS_REG_TCR_EL1, HV_SYS_REG_TTBR0_EL1,
+    HV_SYS_REG_TTBR1_EL1,
+};
+use nai_hvf::{
+    decode_arm64_mmio, handle_psci, El1TranslationRegs, GuestPhysReader, HvfVcpu, MmioRegKind,
+    PsciAction, SyndromeDataAbort, VcpuState,
+};
+use nai_snapshot::VmStateBlob;
+use parking_lot::{Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+impl VmMachine {
+    /// Execute ALL vCPUs (`0..config.cpus`) concurrently until shutdown or error,
+    /// honoring `PSCI CPU_ON` (with 5-key PAC inheritance) and live pause/snapshot/resume.
+    pub fn run_live(
+        self: &Arc<Self>,
+        entry_pc: u64,
+        restored_blob: Option<VmStateBlob>,
+    ) -> Result<()> {
+        let nr_cpus = self.config.cpus.max(1) as usize;
+        let restored_vcpus: Vec<Option<VcpuState>> = if let Some(ref blob) = restored_blob {
+            let mut v = vec![None; nr_cpus];
+            for st in &blob.vcpus {
+                if (st.index as usize) < nr_cpus {
+                    v[st.index as usize] = Some(st.clone());
+                }
+            }
+            v
+        } else {
+            vec![None; nr_cpus]
+        };
+
+        // Ordered creation gate so vCPU 0..nr_cpus call `hv_vcpu_create` in strict ascending index order
+        let create_turn = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let created_barrier = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let gic_ready = Arc::new((Mutex::new(false), Condvar::new()));
+        let vtimer_shift = Arc::new(AtomicU64::new(0));
+
+        let mut threads = Vec::with_capacity(nr_cpus);
+        for cpu_idx in 0..nr_cpus {
+            let machine = Arc::clone(self);
+            let saved_vcpu = restored_vcpus[cpu_idx].clone();
+            let create_t = Arc::clone(&create_turn);
+            let created_b = Arc::clone(&created_barrier);
+            let gic_r = Arc::clone(&gic_ready);
+            let vt_shift = Arc::clone(&vtimer_shift);
+            let blob_for_cpu0 = if cpu_idx == 0 {
+                restored_blob.clone()
+            } else {
+                None
+            };
+
+            let handle = std::thread::Builder::new()
+                .name(format!("nai-vcpu-{cpu_idx}"))
+                .spawn(move || -> Result<()> {
+                    {
+                        let (mu, cv) = &*create_t;
+                        let mut turn = mu.lock();
+                        while *turn != cpu_idx {
+                            cv.wait(&mut turn);
+                        }
+                    }
+                    let vcpu = HvfVcpu::create(cpu_idx as u32, machine.vm.has_gic())
+                        .with_context(|| format!("create vCPU {cpu_idx}"))?;
+                    // Ensure MPIDR_EL1 Aff0 matches cpu_idx (AppleARMGICv3 matches GICR_TYPER affinity)
+                    let mpidr = 0x8000_0000u64 | (cpu_idx as u64);
+                    let _ = vcpu.set_sys_reg(nai_hvf::ffi::HV_SYS_REG_MPIDR_EL1, mpidr);
+                    let actual_mpidr = vcpu
+                        .get_sys_reg(nai_hvf::ffi::HV_SYS_REG_MPIDR_EL1)
+                        .unwrap_or(0);
+                    let mut redist_base: u64 = 0;
+                    let rrc = unsafe {
+                        nai_hvf::ffi::hv_gic_get_redistributor_base(
+                            vcpu.raw_handle(),
+                            &mut redist_base,
+                        )
+                    };
+                    tracing::info!(
+                        cpu = cpu_idx,
+                        handle = vcpu.raw_handle(),
+                        mpidr = format_args!("{actual_mpidr:#x}"),
+                        redist_base = format_args!("{redist_base:#x}"),
+                        redist_rc = rrc,
+                        "vCPU created"
+                    );
+                    machine.control.register_handle(cpu_idx, vcpu.raw_handle());
+                    {
+                        let (mu, cv) = &*create_t;
+                        let mut turn = mu.lock();
+                        *turn += 1;
+                        cv.notify_all();
+                    }
+
+                    // Wait for all vCPUs to exist before restoring GIC state
+                    {
+                        let (mu, cv) = &*created_b;
+                        let mut c = mu.lock();
+                        *c += 1;
+                        cv.notify_all();
+                        if cpu_idx == 0 {
+                            while *c < nr_cpus {
+                                cv.wait(&mut c);
+                            }
+                        }
+                    }
+
+                    if cpu_idx == 0 {
+                        if let Some(ref blob) = blob_for_cpu0 {
+                            if !blob.gic_state.is_empty() {
+                                if let Err(e) = machine.vm.restore_gic_state(&blob.gic_state) {
+                                    tracing::warn!(error = %e, len = blob.gic_state.len(), "restore_gic_state failed");
+                                } else {
+                                    tracing::info!(len = blob.gic_state.len(), "GICv3 state restored");
+                                }
+                            }
+                            if blob.saved_host_cntpct != 0 {
+                                let shift = host_cntpct().wrapping_sub(blob.saved_host_cntpct);
+                                vt_shift.store(shift, Ordering::Release);
+                                tracing::info!(
+                                    shift_ticks = shift,
+                                    shift_secs = shift as f64 / 24_000_000.0,
+                                    "shifted vtimer_offset for seamless CNTVCT_EL0 continuity"
+                                );
+                            }
+                        }
+                        let (mu, cv) = &*gic_r;
+                        *mu.lock() = true;
+                        cv.notify_all();
+                    } else {
+                        let (mu, cv) = &*gic_r;
+                        let mut ready = mu.lock();
+                        while !*ready {
+                            cv.wait(&mut ready);
+                        }
+                    }
+
+                    let mut powered_on = if let Some(ref st) = saved_vcpu {
+                        vcpu.restore_state(st)?;
+                        let shift = vt_shift.load(Ordering::Acquire);
+                        if shift != 0 {
+                            vcpu.set_vtimer_offset(st.vtimer_offset.wrapping_add(shift))?;
+                        }
+                        st.powered_on
+                    } else if cpu_idx == 0 {
+                        vcpu.set_pc(entry_pc)?;
+                        vcpu.set_reg(HV_REG_CPSR, 0x3c5)?; // EL1h, DAIF masked
+                        true
+                    } else {
+                        false
+                    };
+
+                    while !machine.shutdown_flag.load(Ordering::Relaxed) {
+                        machine.control.check_pause_point(&vcpu, &machine.vcpu_states, powered_on);
+                        if machine.shutdown_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+
+                        if !powered_on {
+                            // Secondary vCPU waits for PSCI CPU_ON or pause/shutdown
+                            let (mu, cv) = &*machine.secondary_starts;
+                            let mut starts = mu.lock();
+                            if let Some(start) = starts[cpu_idx].take() {
+                                drop(starts);
+                                vcpu.set_reg(HV_REG_CPSR, 0x3c5)?;
+                                vcpu.set_pc(start.entry_point)?;
+                                vcpu.set_x(0, start.context_id)?;
+                                let _ = vcpu.set_pac_keys(&start.pac_keys);
+                                powered_on = true;
+                                tracing::info!(
+                                    cpu = cpu_idx,
+                                    entry = format_args!("{:#x}", start.entry_point),
+                                    "secondary vCPU powered on via PSCI CPU_ON (PAC keys inherited)"
+                                );
+                            } else {
+                                cv.wait_for(&mut starts, Duration::from_millis(20));
+                                continue;
+                            }
+                        }
+
+                        let keep_going = machine.step_vcpu(&vcpu, cpu_idx, &mut powered_on)?;
+                        if !keep_going {
+                            break;
+                        }
+                    }
+
+                    // Final register capture on exit
+                    if let Ok(st) = vcpu.save_state(powered_on) {
+                        machine.vcpu_states.lock()[cpu_idx] = Some(st);
+                    }
+                    Ok(())
+                })?;
+            threads.push(handle);
+        }
+
+        let mut first_err = None;
+        for t in threads {
+            match t.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::error!(error = %e, "vCPU thread error");
+                    machine_err_capture(&mut first_err, e);
+                }
+                Err(_) => {
+                    machine_err_capture(&mut first_err, anyhow::anyhow!("vCPU thread panicked"));
+                }
+            }
+        }
+
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Execute one `hv_vcpu_run` iteration and handle the exit reason.
+    /// Returns `Ok(false)` when this vCPU should terminate.
+    fn step_vcpu(&self, vcpu: &HvfVcpu, cpu_idx: usize, powered_on: &mut bool) -> Result<bool> {
+        let exit = vcpu.run()?;
+        match exit.reason {
+            hv_exit_reason_t::Canceled => Ok(true),
+            hv_exit_reason_t::VtimerActivated => {
+                // With native HVF GICv3, vtimer PPI is handled automatically; if triggered
+                // directly, unmasking prevents a stuck timer loop.
+                let _ = vcpu.set_vtimer_mask(false);
+                Ok(true)
+            }
+            hv_exit_reason_t::Exception => {
+                let syn = exit.exception.syndrome;
+                let ec = ((syn >> 26) & 0x3f) as u8;
+                match ec {
+                    0x24 => {
+                        // Data Abort from lower EL -> MMIO
+                        let da = SyndromeDataAbort::parse(syn);
+                        let gpa = exit.exception.physical_address;
+                        if da.isv {
+                            self.handle_isv1_mmio(vcpu, gpa, da)?;
+                        } else {
+                            self.handle_isv0_mmio(vcpu, gpa)?;
+                        }
+                    }
+                    0x16 | 0x17 => {
+                        // Deterministic self-test checkpoint (`hvc #0x4e41` = "NA")
+                        if ec == 0x16 && (syn & 0xffff) == 0x4e41 {
+                            return Ok(false);
+                        }
+                        // HVC64 / SMC64 -> PSCI / SMCCC
+                        let x0 = vcpu.get_x(0)?;
+                        let x1 = vcpu.get_x(1)?;
+                        let x2 = vcpu.get_x(2)?;
+                        let x3 = vcpu.get_x(3)?;
+                        let pac = vcpu.get_pac_keys().unwrap_or_default();
+                        match handle_psci(x0, x1, x2, x3, pac) {
+                            PsciAction::Reply(ret) => {
+                                vcpu.set_x(0, ret)?;
+                                if ec == 0x17 {
+                                    vcpu.advance_pc(4)?;
+                                }
+                            }
+                            PsciAction::AffinityInfo { target_mpidr } => {
+                                let target_idx = (target_mpidr & 0xff) as usize;
+                                let nr_cpus = self.config.cpus.max(1) as usize;
+                                let ret = if target_idx < nr_cpus { 0u64 } else { (-2i64) as u64 };
+                                vcpu.set_x(0, ret)?;
+                                if ec == 0x17 {
+                                    vcpu.advance_pc(4)?;
+                                }
+                            }
+                            PsciAction::CpuOn {
+                                target_mpidr,
+                                entry_point,
+                                context_id,
+                                caller_pac_keys,
+                            } => {
+                                let target_idx = (target_mpidr & 0xff) as usize;
+                                let nr_cpus = self.config.cpus.max(1) as usize;
+                                if target_idx == 0 || target_idx >= nr_cpus {
+                                    vcpu.set_x(0, (-2i64) as u64)?; // PSCI_INVALID_PARAMETERS
+                                } else {
+                                    let (mu, cv) = &*self.secondary_starts;
+                                    let mut starts = mu.lock();
+                                    starts[target_idx] = Some(SecondaryStart {
+                                        entry_point,
+                                        context_id,
+                                        pac_keys: caller_pac_keys,
+                                    });
+                                    cv.notify_all();
+                                    vcpu.set_x(0, 0)?; // PSCI_SUCCESS
+                                }
+                                if ec == 0x17 {
+                                    vcpu.advance_pc(4)?;
+                                }
+                            }
+                            PsciAction::CpuOff => {
+                                tracing::info!(vcpu = cpu_idx, "PSCI CPU_OFF");
+                                *powered_on = false;
+                                vcpu.set_x(0, 0)?;
+                            }
+                            PsciAction::SystemOff | PsciAction::SystemReset => {
+                                let pc = vcpu.get_pc().unwrap_or(0);
+                                tracing::info!(
+                                    vcpu = cpu_idx,
+                                    pc = format_args!("{:#x}", pc),
+                                    x0 = format_args!("{:#x}", x0),
+                                    "PSCI SYSTEM_OFF / SYSTEM_RESET"
+                                );
+                                self.shutdown_flag.store(true, Ordering::SeqCst);
+                                self.control.request_shutdown();
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    0x18 => {
+                        // Trapped MSR/MRS (Apple IMPDEF / PMU / debug sysregs):
+                        // ISS bit 0: direction (1 = MRS read, 0 = MSR write), bits [9:5] = Rt
+                        let iss = (syn & 0x01ff_ffff) as u32;
+                        let is_read = (iss & 1) != 0;
+                        let rt = ((iss >> 5) & 0x1f) as u8;
+                        if is_read && rt != 31 {
+                            vcpu.set_x(rt, 0)?;
+                        }
+                        vcpu.advance_pc(4)?;
+                    }
+                    0x3c => {
+                        // BRK #imm -> debug halt / clean snapshot point
+                        tracing::info!(
+                            cpu = cpu_idx,
+                            pc = format_args!("{:#x}", vcpu.get_pc()?),
+                            "guest hit BRK"
+                        );
+                        vcpu.advance_pc(4)?;
+                        return Ok(false);
+                    }
+                    0x01 => {
+                        // WFI/WFE trapped: advance PC and yield briefly so we don't busy-burn CPU
+                        vcpu.advance_pc(4)?;
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    other => {
+                        let pc = vcpu.get_pc()?;
+                        bail!(
+                            "unhandled vCPU {cpu_idx} exception EC={other:#x} syndrome={syn:#x} pc={pc:#x} ipa={:#x}",
+                            exit.exception.physical_address
+                        );
+                    }
+                }
+                Ok(true)
+            }
+            hv_exit_reason_t::Unknown => {
+                bail!("HVF returned HV_EXIT_REASON_UNKNOWN on vCPU {cpu_idx}");
+            }
+        }
+    }
+
+    /// Execute vCPU 0 synchronously until it halts (`SYSTEM_OFF`, `BRK`, or `max_exits`).
+    /// Used by `--self-test-hvf` deterministic single-vCPU verification.
+    pub fn run_vcpu0_until_stop(
+        &self,
+        entry_pc: u64,
+        restore_state: Option<&VcpuState>,
+        max_exits: u64,
+    ) -> Result<VcpuState> {
+        let vcpu = HvfVcpu::create(0, self.vm.has_gic()).context("create vCPU 0")?;
+        if let Some(st) = restore_state {
+            vcpu.restore_state(st)?;
+        } else {
+            vcpu.set_pc(entry_pc)?;
+            vcpu.set_reg(HV_REG_CPSR, 0x3c5)?;
+        }
+
+        let mut powered_on = true;
+        for _ in 0..max_exits {
+            if self.shutdown_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            if !self.step_vcpu(&vcpu, 0, &mut powered_on)? {
+                break;
+            }
+        }
+
+        let saved = vcpu.save_state(true)?;
+        self.vcpu_states.lock()[0] = Some(saved.clone());
+        Ok(saved)
+    }
+
+    fn handle_isv1_mmio(&self, vcpu: &HvfVcpu, gpa: u64, da: SyndromeDataAbort) -> Result<()> {
+        if da.is_write {
+            let val = if da.srt == 31 { 0 } else { vcpu.get_x(da.srt)? };
+            self.bus.write(gpa, da.access_size, val);
+        } else {
+            let mut val = self.bus.read(gpa, da.access_size);
+            if da.sign_extend {
+                val = sign_extend(val, da.access_size, da.sf);
+            }
+            if da.srt != 31 {
+                vcpu.set_x(da.srt, val)?;
+            }
+        }
+        vcpu.advance_pc(4)?;
+        Ok(())
+    }
+
+    fn handle_isv0_mmio(&self, vcpu: &HvfVcpu, gpa: u64) -> Result<()> {
+        let pc = vcpu.get_pc()?;
+        let regs = El1TranslationRegs {
+            sctlr_el1: vcpu.get_sys_reg(HV_SYS_REG_SCTLR_EL1)?,
+            ttbr0_el1: vcpu.get_sys_reg(HV_SYS_REG_TTBR0_EL1)?,
+            ttbr1_el1: vcpu.get_sys_reg(HV_SYS_REG_TTBR1_EL1)?,
+            tcr_el1: vcpu.get_sys_reg(HV_SYS_REG_TCR_EL1)?,
+        };
+        let pc_gpa = regs
+            .translate_va(pc, self.memory.as_ref())
+            .with_context(|| format!("translate EL1 PC VA {pc:#x} for ISV=0 MMIO"))?;
+        let insn = GuestPhysReader::read_u32(self.memory.as_ref(), pc_gpa)
+            .with_context(|| format!("fetch guest instruction at GPA {pc_gpa:#x}"))?;
+        let decoded = decode_arm64_mmio(insn, gpa)
+            .with_context(|| format!("decode ISV=0 insn {insn:#010x} at PC {pc:#x}"))?;
+
+        for op in &decoded.ops {
+            let addr = gpa.wrapping_add_signed(op.addr_delta);
+            match op.reg {
+                MmioRegKind::Gpr(rt) => {
+                    if op.is_write {
+                        let val = if rt == 31 { 0 } else { vcpu.get_x(rt)? };
+                        self.bus.write(addr, op.size, val);
+                    } else {
+                        let mut val = self.bus.read(addr, op.size);
+                        if op.sign_extend {
+                            val = sign_extend(val, op.size, op.sign_extend_64);
+                        }
+                        if rt != 31 {
+                            vcpu.set_x(rt, val)?;
+                        }
+                    }
+                }
+                MmioRegKind::Simd(rt) => {
+                    if op.is_write {
+                        let bytes = vcpu.get_simd_q(rt)?;
+                        if op.size == 16 {
+                            let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                            let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                            self.bus.write(addr, 8, lo);
+                            self.bus.write(addr + 8, 8, hi);
+                        } else {
+                            let mut le = [0u8; 8];
+                            let n = (op.size as usize).min(8);
+                            le[..n].copy_from_slice(&bytes[..n]);
+                            self.bus.write(addr, op.size, u64::from_le_bytes(le));
+                        }
+                    } else if op.size == 16 {
+                        let lo = self.bus.read(addr, 8).to_le_bytes();
+                        let hi = self.bus.read(addr + 8, 8).to_le_bytes();
+                        let mut bytes = [0u8; 16];
+                        bytes[0..8].copy_from_slice(&lo);
+                        bytes[8..16].copy_from_slice(&hi);
+                        vcpu.set_simd_q(rt, bytes)?;
+                    } else {
+                        let v = self.bus.read(addr, op.size).to_le_bytes();
+                        let mut bytes = [0u8; 16];
+                        let n = (op.size as usize).min(8);
+                        bytes[..n].copy_from_slice(&v[..n]);
+                        vcpu.set_simd_q(rt, bytes)?;
+                    }
+                }
+            }
+        }
+
+        if let Some(wb) = decoded.writeback {
+            if wb.rn != 31 {
+                let base = vcpu.get_x(wb.rn)?;
+                vcpu.set_x(wb.rn, base.wrapping_add_signed(wb.signed_offset))?;
+            }
+        }
+
+        vcpu.advance_pc(4)?;
+        Ok(())
+    }
+}
+
+fn machine_err_capture(slot: &mut Option<anyhow::Error>, err: anyhow::Error) {
+    if slot.is_none() {
+        *slot = Some(err);
+    }
+}
+
+fn sign_extend(val: u64, size_bytes: u8, to_64bit: bool) -> u64 {
+    let bits = (size_bytes as u32) * 8;
+    let shifted = ((val << (64 - bits)) as i64) >> (64 - bits);
+    if to_64bit {
+        shifted as u64
+    } else {
+        (shifted as u32) as u64
+    }
+}
+
+/// Read the host ARM64 virtual/physical generic counter (`CNTVCT_EL0`, 24 MHz on Apple Silicon).
+#[inline]
+pub(crate) fn host_cntpct() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let cnt: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, cntvct_el0", out(reg) cnt, options(nomem, nostack, preserves_flags));
+        }
+        cnt
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        0
+    }
+}
