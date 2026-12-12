@@ -198,6 +198,50 @@ enum InputCmd {
         #[arg(allow_hyphen_values = true)]
         dy: i32,
     },
+    /// Send native macOS trackpad smooth pixel scroll (`AppleVirtualPlatformHIDBridge` Virtual Trackpad).
+    ScrollPrecise {
+        #[arg(allow_hyphen_values = true)]
+        dx_pixels: f64,
+        #[arg(allow_hyphen_values = true)]
+        dy_pixels: f64,
+        /// Optional gesture phase (began|changed|ended|cancelled|may_begin|none). Omit for full gesture.
+        #[arg(long)]
+        phase: Option<String>,
+        /// Optional scroll momentum (none|start|continue|end).
+        #[arg(long)]
+        momentum: Option<String>,
+        /// Number of smooth interpolation steps when `--phase` is omitted.
+        #[arg(long, default_value_t = 4)]
+        steps: u32,
+    },
+    /// Send native macOS trackpad pinch-to-zoom (`Scale`) gesture.
+    Magnify {
+        #[arg(allow_hyphen_values = true)]
+        magnification: f64,
+        #[arg(long)]
+        phase: Option<String>,
+    },
+    /// Send native macOS trackpad two-finger rotation (`Rotation`) gesture in degrees.
+    Rotate {
+        #[arg(allow_hyphen_values = true)]
+        degrees: f64,
+        #[arg(long)]
+        phase: Option<String>,
+    },
+    /// Send native macOS trackpad two-finger double-tap Smart Zoom (`ZoomToggle`) gesture.
+    SmartMagnify,
+    /// Send native macOS multi-finger swipe (`navigation` or `dock`) gesture.
+    Swipe {
+        /// Swipe direction: up, down, left, or right.
+        direction: String,
+        /// Swipe class: `navigation` (app/browser) or `dock` (Spaces/Mission Control).
+        #[arg(long, default_value = "navigation")]
+        kind: String,
+        #[arg(long)]
+        phase: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        progress: f64,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -474,6 +518,62 @@ async fn async_main(cli: Cli, data_dir: PathBuf) -> Result<()> {
                     }
                     InputCmd::Scroll { dx, dy } => {
                         send_rpc(&ctrl, "input_mouse_scroll", json!({ "dx": dx, "dy": dy })).await?
+                    }
+                    InputCmd::ScrollPrecise {
+                        dx_pixels,
+                        dy_pixels,
+                        phase,
+                        momentum,
+                        steps,
+                    } => {
+                        let mut params = json!({
+                            "dx_pixels": dx_pixels,
+                            "dy_pixels": dy_pixels,
+                            "steps": steps,
+                        });
+                        if let Some(p) = phase {
+                            params["phase"] = json!(p);
+                        }
+                        if let Some(m) = momentum {
+                            params["momentum"] = json!(m);
+                        }
+                        send_rpc(&ctrl, "input_scroll_precise", params).await?
+                    }
+                    InputCmd::Magnify {
+                        magnification,
+                        phase,
+                    } => {
+                        let mut params = json!({ "magnification": magnification });
+                        if let Some(p) = phase {
+                            params["phase"] = json!(p);
+                        }
+                        send_rpc(&ctrl, "input_magnify", params).await?
+                    }
+                    InputCmd::Rotate { degrees, phase } => {
+                        let mut params = json!({ "rotation": degrees });
+                        if let Some(p) = phase {
+                            params["phase"] = json!(p);
+                        }
+                        send_rpc(&ctrl, "input_rotate", params).await?
+                    }
+                    InputCmd::SmartMagnify => {
+                        send_rpc(&ctrl, "input_smart_magnify", json!({})).await?
+                    }
+                    InputCmd::Swipe {
+                        direction,
+                        kind,
+                        phase,
+                        progress,
+                    } => {
+                        let mut params = json!({
+                            "direction": direction,
+                            "kind": kind,
+                            "progress": progress,
+                        });
+                        if let Some(p) = phase {
+                            params["phase"] = json!(p);
+                        }
+                        send_rpc(&ctrl, "input_swipe", params).await?
                     }
                 };
                 println!("{}", serde_json::to_string_pretty(&resp)?);

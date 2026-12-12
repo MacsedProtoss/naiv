@@ -12,8 +12,8 @@
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use nai_devices::{
-    ascii_char_to_evdev, key_name_to_evdev, macos_vk_to_evdev, pixels_to_abs, GuestMemory,
-    MouseButton,
+    ascii_char_to_evdev, key_name_to_evdev, macos_vk_to_evdev, pixels_to_abs, GesturePhase,
+    GuestMemory, MouseButton, ScrollMomentum, SwipeDirection, SwipeKind,
 };
 use nai_machine::VmMachine;
 use nai_net::VmUserspaceNat;
@@ -530,6 +530,7 @@ async fn handle_control_rpc(
                     "gpu": gpu,
                     "input": {
                         "keyboard": machine.input_kbd.is_some(),
+                        "trackpad": machine.input_trackpad().is_some(),
                         "pointer": machine.input_ptr.is_some(),
                     },
                 }),
@@ -729,6 +730,227 @@ async fn handle_control_rpc(
                 .unwrap_or(0) as i32;
             ptr.send_mouse_scroll(dx, dy);
             RpcResponse::ok(req.id, serde_json::json!({ "ok": true, "dx": dx, "dy": dy }))
+        }
+        "input_scroll_precise" => {
+            let Some(tp) = machine.input_trackpad() else {
+                return RpcResponse::err(req.id, -32000, "avp-hid virtual trackpad not attached");
+            };
+            let dx_px = req
+                .params
+                .get("dx_pixels")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let dy_px = req
+                .params
+                .get("dy_pixels")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let dx_lines = req
+                .params
+                .get("dx_lines")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(dx_px / 10.0);
+            let dy_lines = req
+                .params
+                .get("dy_lines")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(dy_px / 10.0);
+            let phase_opt = req.params.get("phase").and_then(|v| {
+                v.as_u64()
+                    .map(|n| GesturePhase::from_u8(n as u8))
+                    .or_else(|| v.as_str().and_then(GesturePhase::from_name))
+            });
+            let momentum = req
+                .params
+                .get("momentum")
+                .and_then(|v| {
+                    v.as_u64()
+                        .map(|n| ScrollMomentum::from_u8(n as u8))
+                        .or_else(|| v.as_str().and_then(ScrollMomentum::from_name))
+                })
+                .unwrap_or(ScrollMomentum::None);
+
+            if let Some(phase) = phase_opt {
+                tp.send_scroll_precise(dx_lines, dy_lines, dx_px, dy_px, phase, momentum);
+                RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({
+                        "ok": true,
+                        "dx_pixels": dx_px,
+                        "dy_pixels": dy_px,
+                        "phase": phase.as_str(),
+                        "momentum": momentum.as_str(),
+                    }),
+                )
+            } else {
+                let steps = req
+                    .params
+                    .get("steps")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(4)
+                    .clamp(1, 60) as usize;
+                let tp = tp.clone();
+                let sx_px = dx_px / (steps as f64);
+                let sy_px = dy_px / (steps as f64);
+                let sx_ln = dx_lines / (steps as f64);
+                let sy_ln = dy_lines / (steps as f64);
+                let _ = tokio::task::spawn_blocking(move || {
+                    tp.send_scroll_precise(0.0, 0.0, 0.0, 0.0, GesturePhase::MayBegin, ScrollMomentum::None);
+                    std::thread::sleep(Duration::from_millis(8));
+                    tp.send_scroll_precise(sx_ln, sy_ln, sx_px, sy_px, GesturePhase::Began, ScrollMomentum::None);
+                    for _ in 1..steps {
+                        std::thread::sleep(Duration::from_millis(12));
+                        tp.send_scroll_precise(sx_ln, sy_ln, sx_px, sy_px, GesturePhase::Changed, ScrollMomentum::None);
+                    }
+                    std::thread::sleep(Duration::from_millis(8));
+                    tp.send_scroll_precise(0.0, 0.0, 0.0, 0.0, GesturePhase::Ended, ScrollMomentum::None);
+                })
+                .await;
+                RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({ "ok": true, "dx_pixels": dx_px, "dy_pixels": dy_px, "steps": steps }),
+                )
+            }
+        }
+        "input_magnify" => {
+            let Some(tp) = machine.input_trackpad() else {
+                return RpcResponse::err(req.id, -32000, "avp-hid virtual trackpad not attached");
+            };
+            let mag = req
+                .params
+                .get("magnification")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let phase_opt = req.params.get("phase").and_then(|v| {
+                v.as_u64()
+                    .map(|n| GesturePhase::from_u8(n as u8))
+                    .or_else(|| v.as_str().and_then(GesturePhase::from_name))
+            });
+            if let Some(phase) = phase_opt {
+                tp.send_magnify(mag, phase);
+                RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({ "ok": true, "magnification": mag, "phase": phase.as_str() }),
+                )
+            } else {
+                let tp = tp.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    tp.send_magnify(0.0, GesturePhase::Began);
+                    std::thread::sleep(Duration::from_millis(12));
+                    tp.send_magnify(mag, GesturePhase::Changed);
+                    std::thread::sleep(Duration::from_millis(12));
+                    tp.send_magnify(0.0, GesturePhase::Ended);
+                })
+                .await;
+                RpcResponse::ok(req.id, serde_json::json!({ "ok": true, "magnification": mag }))
+            }
+        }
+        "input_rotate" => {
+            let Some(tp) = machine.input_trackpad() else {
+                return RpcResponse::err(req.id, -32000, "avp-hid virtual trackpad not attached");
+            };
+            let rot = req
+                .params
+                .get("rotation")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let phase_opt = req.params.get("phase").and_then(|v| {
+                v.as_u64()
+                    .map(|n| GesturePhase::from_u8(n as u8))
+                    .or_else(|| v.as_str().and_then(GesturePhase::from_name))
+            });
+            if let Some(phase) = phase_opt {
+                tp.send_rotate(rot, phase);
+                RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({ "ok": true, "rotation": rot, "phase": phase.as_str() }),
+                )
+            } else {
+                let tp = tp.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    tp.send_rotate(0.0, GesturePhase::Began);
+                    std::thread::sleep(Duration::from_millis(12));
+                    tp.send_rotate(rot, GesturePhase::Changed);
+                    std::thread::sleep(Duration::from_millis(12));
+                    tp.send_rotate(0.0, GesturePhase::Ended);
+                })
+                .await;
+                RpcResponse::ok(req.id, serde_json::json!({ "ok": true, "rotation": rot }))
+            }
+        }
+        "input_smart_magnify" => {
+            let Some(tp) = machine.input_trackpad() else {
+                return RpcResponse::err(req.id, -32000, "avp-hid virtual trackpad not attached");
+            };
+            tp.send_smart_magnify();
+            RpcResponse::ok(req.id, serde_json::json!({ "ok": true }))
+        }
+        "input_swipe" => {
+            let Some(tp) = machine.input_trackpad() else {
+                return RpcResponse::err(req.id, -32000, "avp-hid virtual trackpad not attached");
+            };
+            let kind = req
+                .params
+                .get("kind")
+                .and_then(|v| {
+                    v.as_u64()
+                        .and_then(|n| SwipeKind::from_u8(n as u8))
+                        .or_else(|| v.as_str().and_then(SwipeKind::from_name))
+                })
+                .unwrap_or(SwipeKind::Navigation);
+            let Some(direction) = req.params.get("direction").and_then(|v| {
+                v.as_u64()
+                    .and_then(|n| SwipeDirection::from_u8(n as u8))
+                    .or_else(|| v.as_str().and_then(SwipeDirection::from_name))
+            }) else {
+                return RpcResponse::err(
+                    req.id,
+                    -32602,
+                    "input_swipe requires direction (up|down|left|right or 1|2|4|8)",
+                );
+            };
+            let progress = req
+                .params
+                .get("progress")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0);
+            let phase_opt = req.params.get("phase").and_then(|v| {
+                v.as_u64()
+                    .map(|n| GesturePhase::from_u8(n as u8))
+                    .or_else(|| v.as_str().and_then(GesturePhase::from_name))
+            });
+            if let Some(phase) = phase_opt {
+                tp.send_swipe(kind, direction, phase, progress);
+                RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({
+                        "ok": true,
+                        "kind": kind.as_str(),
+                        "direction": direction.as_str(),
+                        "phase": phase.as_str(),
+                        "progress": progress,
+                    }),
+                )
+            } else {
+                let tp = tp.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    tp.send_swipe(kind, direction, GesturePhase::Began, 0.0);
+                    std::thread::sleep(Duration::from_millis(16));
+                    tp.send_swipe(kind, direction, GesturePhase::Changed, progress * 0.5);
+                    std::thread::sleep(Duration::from_millis(16));
+                    tp.send_swipe(kind, direction, GesturePhase::Ended, progress);
+                })
+                .await;
+                RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({
+                        "ok": true,
+                        "kind": kind.as_str(),
+                        "direction": direction.as_str(),
+                        "progress": progress,
+                    }),
+                )
+            }
         }
         "screenshot" => {
             let out_path = req

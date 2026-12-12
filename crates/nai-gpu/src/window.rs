@@ -22,6 +22,10 @@ struct RawWindowInputEvent {
     b: i32,
     c: i32,
     d: i32,
+    f0: f64,
+    f1: f64,
+    f2: f64,
+    f3: f64,
 }
 
 type NaiWindowInputCallback = extern "C" fn(ctx: *mut c_void, ev: *const RawWindowInputEvent);
@@ -49,7 +53,7 @@ unsafe extern "C" {
 }
 
 /// Live user input event captured inside the native Metal viewer window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WindowInputEvent {
     /// macOS Carbon/AppKit virtual keyCode (`kVK_*`) press/release.
     Key { macos_vk: u16, pressed: bool },
@@ -62,8 +66,30 @@ pub enum WindowInputEvent {
         x_norm: u32,
         y_norm: u32,
     },
-    /// Scroll wheel delta (`dy > 0` scrolls up).
+    /// Discrete mouse scroll wheel delta (`dy > 0` scrolls up).
     MouseScroll { dx: i32, dy: i32 },
+    /// Native macOS trackpad smooth scroll (line + pixel deltas, IOHID phase & momentum bits).
+    ScrollPrecise {
+        dx_lines: f64,
+        dy_lines: f64,
+        dx_pixels: f64,
+        dy_pixels: f64,
+        phase: u8,
+        momentum: u8,
+    },
+    /// Native macOS trackpad pinch-to-zoom (`magnification` delta + IOHID phase).
+    Magnify { magnification: f64, phase: u8 },
+    /// Native macOS trackpad two-finger rotation (`rotation_deg` + IOHID phase).
+    Rotate { rotation_deg: f64, phase: u8 },
+    /// Native macOS trackpad two-finger double-tap Smart Zoom (`ZoomToggle`).
+    SmartMagnify,
+    /// Native macOS multi-finger swipe (`kind`: 1=Navigation, 2=Dock; `direction`: 1=U,2=D,4=L,8=R).
+    Swipe {
+        kind: u8,
+        direction: u8,
+        phase: u8,
+        progress: f64,
+    },
 }
 
 struct InputCtx {
@@ -92,6 +118,29 @@ extern "C" fn on_window_input(ctx: *mut c_void, raw: *const RawWindowInputEvent)
             y_norm: r.d.max(0) as u32,
         },
         4 => WindowInputEvent::MouseScroll { dx: r.a, dy: r.b },
+        5 => WindowInputEvent::ScrollPrecise {
+            dx_lines: r.f0,
+            dy_lines: r.f1,
+            dx_pixels: r.f2,
+            dy_pixels: r.f3,
+            phase: r.a.max(0) as u8,
+            momentum: r.b.max(0) as u8,
+        },
+        6 => WindowInputEvent::Magnify {
+            magnification: r.f0,
+            phase: r.a.max(0) as u8,
+        },
+        7 => WindowInputEvent::Rotate {
+            rotation_deg: r.f0,
+            phase: r.a.max(0) as u8,
+        },
+        8 => WindowInputEvent::SmartMagnify,
+        9 => WindowInputEvent::Swipe {
+            kind: r.a.max(0) as u8,
+            direction: r.b.max(0) as u8,
+            phase: r.c.max(0) as u8,
+            progress: r.f0,
+        },
         _ => return,
     };
     (ctx.handler)(ev);
@@ -431,6 +480,61 @@ fn send_input_rpc(
             "id": id,
             "method": "input_mouse_scroll",
             "params": { "dx": dx, "dy": dy }
+        }),
+        WindowInputEvent::ScrollPrecise {
+            dx_lines,
+            dy_lines,
+            dx_pixels,
+            dy_pixels,
+            phase,
+            momentum,
+        } => serde_json::json!({
+            "id": id,
+            "method": "input_scroll_precise",
+            "params": {
+                "dx_lines": dx_lines,
+                "dy_lines": dy_lines,
+                "dx_pixels": dx_pixels,
+                "dy_pixels": dy_pixels,
+                "phase": phase,
+                "momentum": momentum,
+            }
+        }),
+        WindowInputEvent::Magnify {
+            magnification,
+            phase,
+        } => serde_json::json!({
+            "id": id,
+            "method": "input_magnify",
+            "params": { "magnification": magnification, "phase": phase }
+        }),
+        WindowInputEvent::Rotate {
+            rotation_deg,
+            phase,
+        } => serde_json::json!({
+            "id": id,
+            "method": "input_rotate",
+            "params": { "rotation": rotation_deg, "phase": phase }
+        }),
+        WindowInputEvent::SmartMagnify => serde_json::json!({
+            "id": id,
+            "method": "input_smart_magnify",
+            "params": {}
+        }),
+        WindowInputEvent::Swipe {
+            kind,
+            direction,
+            phase,
+            progress,
+        } => serde_json::json!({
+            "id": id,
+            "method": "input_swipe",
+            "params": {
+                "kind": kind,
+                "direction": direction,
+                "phase": phase,
+                "progress": progress,
+            }
         }),
     };
     writeln!(wr, "{req}")?;

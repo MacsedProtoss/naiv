@@ -634,6 +634,81 @@ impl VirtioInputHandle {
         }
         self.send_frame(&evs)
     }
+
+    /// Returns `true` when this handle is backed by `AppleVirtualPlatformHIDBridge`
+    /// with a native macOS Virtual Trackpad (`device_index = 1`).
+    pub fn has_avp_trackpad(&self) -> bool {
+        matches!(self.backend, InputBackendHandle::AvpHidKeyboard(_))
+    }
+
+    /// Inject a native macOS trackpad smooth scroll event (line + pixel deltas, phase, momentum).
+    pub fn send_scroll_precise(
+        &self,
+        dx_lines: f64,
+        dy_lines: f64,
+        dx_pixels: f64,
+        dy_pixels: f64,
+        phase: crate::avp_hid::GesturePhase,
+        momentum: crate::avp_hid::ScrollMomentum,
+    ) -> usize {
+        match &self.backend {
+            InputBackendHandle::AvpHidKeyboard(b) => {
+                b.push_scroll_precise(dx_lines, dy_lines, dx_pixels, dy_pixels, phase, momentum);
+                self.device.pump_rx()
+            }
+            InputBackendHandle::Virtio(_) => 0,
+        }
+    }
+
+    /// Inject a native macOS pinch-to-zoom (`Scale`) gesture event.
+    pub fn send_magnify(&self, magnification: f64, phase: crate::avp_hid::GesturePhase) -> usize {
+        match &self.backend {
+            InputBackendHandle::AvpHidKeyboard(b) => {
+                b.push_magnify(magnification, phase);
+                self.device.pump_rx()
+            }
+            InputBackendHandle::Virtio(_) => 0,
+        }
+    }
+
+    /// Inject a native macOS two-finger rotation (`Rotation`) gesture event (in degrees).
+    pub fn send_rotate(&self, rotation_deg: f64, phase: crate::avp_hid::GesturePhase) -> usize {
+        match &self.backend {
+            InputBackendHandle::AvpHidKeyboard(b) => {
+                b.push_rotate(rotation_deg, phase);
+                self.device.pump_rx()
+            }
+            InputBackendHandle::Virtio(_) => 0,
+        }
+    }
+
+    /// Inject a native macOS two-finger double-tap Smart Zoom (`ZoomToggle`) gesture event.
+    pub fn send_smart_magnify(&self) -> usize {
+        match &self.backend {
+            InputBackendHandle::AvpHidKeyboard(b) => {
+                b.push_smart_magnify();
+                self.device.pump_rx()
+            }
+            InputBackendHandle::Virtio(_) => 0,
+        }
+    }
+
+    /// Inject a native macOS multi-finger swipe (`NavigationSwipe` or `DockSwipe`) gesture event.
+    pub fn send_swipe(
+        &self,
+        kind: crate::avp_hid::SwipeKind,
+        direction: crate::avp_hid::SwipeDirection,
+        phase: crate::avp_hid::GesturePhase,
+        progress: f64,
+    ) -> usize {
+        match &self.backend {
+            InputBackendHandle::AvpHidKeyboard(b) => {
+                b.push_swipe(kind, direction, phase, progress);
+                self.device.pump_rx()
+            }
+            InputBackendHandle::Virtio(_) => 0,
+        }
+    }
 }
 
 /// Convert display pixel coordinates `(x, y)` inside `(width, height)` into

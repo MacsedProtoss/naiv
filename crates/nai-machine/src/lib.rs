@@ -439,8 +439,9 @@ impl VmMachine {
         let net_dev = add_virtio(Arc::new(VirtioNetBackend::new(GUEST_FIXED_MAC, net_channel)));
 
         // 4. Guest HID input for `macos-gui`:
-        //    - Slot 4: `AppleVirtualPlatformHIDBridge` (`0x106b:0x1a04`) virtual Apple Keyboard
-        //      (binds directly to macOS `WindowServer` via `IOHIDEventService`).
+        //    - Slot 4: `AppleVirtualPlatformHIDBridge` (`0x106b:0x1a04`) multiplexing Virtual
+        //      Apple Keyboard (`device_index=0`) + Virtual Apple Trackpad (`device_index=1`)
+        //      directly to macOS `WindowServer` via `IOHIDEventService` (keys + native trackpad gestures).
         //    - Slot 5: `virtio-input` (`0x1af4:0x1052`) Absolute Pointer/Tablet
         //      (`AppleVirtIOInputTrackpad` -> `AppleUserHIDEventDriver` -> `WindowServer`).
         let (input_kbd, input_ptr) = if config.profile == MachineProfile::MacosGui {
@@ -451,7 +452,7 @@ impl VmMachine {
             tracing::info!(
                 kbd_slot = kbd_dev.dev_index,
                 ptr_slot = ptr_dev.dev_index,
-                "registered avp-hid keyboard (0x106b:0x1a04) and virtio-input absolute tablet (0x1af4:0x1052)"
+                "registered avp-hid keyboard+trackpad bridge (0x106b:0x1a04) and virtio-input absolute tablet (0x1af4:0x1052)"
             );
             (
                 Some(VirtioInputHandle::new_avp_keyboard(kbd_backend, kbd_dev)),
@@ -514,6 +515,11 @@ impl VmMachine {
             n += p.pump();
         }
         n
+    }
+
+    /// Return the native Apple Virtual Platform HID Trackpad handle when attached (`macos-gui`).
+    pub fn input_trackpad(&self) -> Option<&VirtioInputHandle> {
+        self.input_kbd.as_ref().filter(|h| h.has_avp_trackpad())
     }
 
     /// Load boot payload according to `BootMode` (`Ambrosia` firmware or `DirectKernel`).

@@ -171,6 +171,8 @@ static void render_current_frame(NaiMetalWindow *w);
         _owner = owner;
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+        self.allowedTouchTypes = NSTouchTypeMaskIndirect;
+        self.wantsRestingTouches = NO;
     }
     return self;
 }
@@ -299,25 +301,117 @@ static void render_current_frame(NaiMetalWindow *w);
     [self handlePointerButton:event button:btn pressed:0];
 }
 
+static int32_t map_ns_phase_to_iohid(NSEventPhase phase) {
+    if (phase & NSEventPhaseBegan)      return 0x01; /* kIOHIDEventPhaseBegan */
+    if (phase & NSEventPhaseChanged)    return 0x02; /* kIOHIDEventPhaseChanged */
+    if (phase & NSEventPhaseStationary) return 0x02; /* treat stationary as changed */
+    if (phase & NSEventPhaseEnded)      return 0x04; /* kIOHIDEventPhaseEnded */
+    if (phase & NSEventPhaseCancelled)  return 0x08; /* kIOHIDEventPhaseCancelled */
+    if (phase & NSEventPhaseMayBegin)   return 0x80; /* kIOHIDEventPhaseMayBegin */
+    return 0x00;
+}
+
+static int32_t map_ns_momentum_to_iohid(NSEventPhase momentum) {
+    if (momentum & NSEventPhaseBegan)      return 0x02; /* kIOHIDEventScrollMomentumStart */
+    if (momentum & NSEventPhaseChanged)    return 0x01; /* kIOHIDEventScrollMomentumContinue */
+    if (momentum & NSEventPhaseStationary) return 0x01;
+    if (momentum & NSEventPhaseEnded)      return 0x04; /* kIOHIDEventScrollMomentumEnd */
+    if (momentum & NSEventPhaseCancelled)  return 0x04;
+    return 0x00;
+}
+
 - (void)scrollWheel:(NSEvent *)event {
     if (!_owner) return;
-    int32_t dx = 0;
-    int32_t dy = 0;
-    if (event.hasPreciseScrollingDeltas) {
-        _owner->scroll_accum_x += event.scrollingDeltaX / 12.0;
-        _owner->scroll_accum_y += event.scrollingDeltaY / 12.0;
-        dx = (int32_t)trunc(_owner->scroll_accum_x);
-        dy = (int32_t)trunc(_owner->scroll_accum_y);
-        _owner->scroll_accum_x -= dx;
-        _owner->scroll_accum_y -= dy;
-    } else {
-        dx = (int32_t)llround(event.scrollingDeltaX);
-        dy = (int32_t)llround(event.scrollingDeltaY);
+    int32_t phase = map_ns_phase_to_iohid(event.phase);
+    int32_t momentum = map_ns_momentum_to_iohid(event.momentumPhase);
+    if (event.hasPreciseScrollingDeltas || phase != 0 || momentum != 0) {
+        /*
+         * Native macOS trackpad smooth scroll: forward exact line + pixel deltas,
+         * gesture phase, and momentum to AppleVirtualPlatformHIDBridge Virtual Trackpad.
+         * Undo host Natural Scrolling inversion so guest WindowServer applies its own
+         * scroll direction setting cleanly without double-inversion.
+         */
+        double sign = event.isDirectionInvertedFromDevice ? -1.0 : 1.0;
+        double dx_px = (double)event.scrollingDeltaX * sign;
+        double dy_px = (double)event.scrollingDeltaY * sign;
+        double dx_lines = (double)event.deltaX * sign;
+        double dy_lines = (double)event.deltaY * sign;
+        if (dx_lines == 0.0 && dx_px != 0.0) dx_lines = dx_px / 10.0;
+        if (dy_lines == 0.0 && dy_px != 0.0) dy_lines = dy_px / 10.0;
+        NaiWindowInputEvent ev = {
+            .kind = NAI_INPUT_SCROLL_PRECISE,
+            .a = phase,
+            .b = momentum,
+            .c = 0,
+            .d = 0,
+            .f0 = dx_lines,
+            .f1 = dy_lines,
+            .f2 = dx_px,
+            .f3 = dy_px,
+        };
+        emit_input(_owner, ev);
+        return;
     }
+
+    int32_t dx = (int32_t)llround(event.scrollingDeltaX);
+    int32_t dy = (int32_t)llround(event.scrollingDeltaY);
     if (dx != 0 || dy != 0) {
         NaiWindowInputEvent ev = { .kind = NAI_INPUT_MOUSE_SCROLL, .a = dx, .b = dy, .c = 0, .d = 0 };
         emit_input(_owner, ev);
     }
+}
+
+- (void)magnifyWithEvent:(NSEvent *)event {
+    if (!_owner) return;
+    NaiWindowInputEvent ev = {
+        .kind = NAI_INPUT_MAGNIFY,
+        .a = map_ns_phase_to_iohid(event.phase),
+        .b = 0,
+        .c = 0,
+        .d = 0,
+        .f0 = (double)event.magnification,
+    };
+    emit_input(_owner, ev);
+}
+
+- (void)rotateWithEvent:(NSEvent *)event {
+    if (!_owner) return;
+    NaiWindowInputEvent ev = {
+        .kind = NAI_INPUT_ROTATE,
+        .a = map_ns_phase_to_iohid(event.phase),
+        .b = 0,
+        .c = 0,
+        .d = 0,
+        .f0 = (double)event.rotation,
+    };
+    emit_input(_owner, ev);
+}
+
+- (void)smartMagnifyWithEvent:(__unused NSEvent *)event {
+    if (!_owner) return;
+    NaiWindowInputEvent ev = { .kind = NAI_INPUT_SMART_MAGNIFY };
+    emit_input(_owner, ev);
+}
+
+- (void)swipeWithEvent:(NSEvent *)event {
+    if (!_owner) return;
+    int32_t dir = 0;
+    if (event.deltaX > 0.0)      dir = 0x04; /* Left  */
+    else if (event.deltaX < 0.0) dir = 0x08; /* Right */
+    else if (event.deltaY > 0.0) dir = 0x01; /* Up    */
+    else if (event.deltaY < 0.0) dir = 0x02; /* Down  */
+    if (dir == 0) return;
+    int32_t phase = map_ns_phase_to_iohid(event.phase);
+    if (phase == 0) phase = 0x01; /* Began */
+    NaiWindowInputEvent ev = {
+        .kind = NAI_INPUT_SWIPE,
+        .a = 1, /* NavigationSwipe */
+        .b = dir,
+        .c = phase,
+        .d = 0,
+        .f0 = 1.0,
+    };
+    emit_input(_owner, ev);
 }
 
 - (BOOL)performKeyEquivalent:(NSEvent *)event {

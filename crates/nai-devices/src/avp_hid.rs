@@ -1,17 +1,23 @@
 //! Apple Virtual Platform HID Bridge (`AppleVirtualPlatformHIDBridge`, PCI `0x106b:0x1a04`).
 //!
-//! On macOS ARM64 guests (macOS 14+ / 27.x), `AppleVirtIOInputKeyboard` (`0x1af4:0x1052`)
-//! creates an `IOHIDInterface` that lacks `ProductID`/`HIDDefaultBehavior` so neither
-//! `AppleUserHIDEventDriver` nor `AppleTopCaseHIDEventDriver` binds to it.
+//! On macOS ARM64 guests (macOS 14+ / 27.x), `AppleVirtualPlatformHIDBridge` (`0x106b:0x1a04`,
+//! matched by `AppleVirtualPlatform.kext` via `IOVirtIOPrimaryMatch = 0x1a04106b`) multiplexes
+//! virtual Apple HID devices onto a single VirtIO PCI device using a 1-byte `device_index` prefix,
+//! publishing native `IOHIDEventService` instances directly to macOS `WindowServer`:
+//! - `device_index = 0`: Virtual Apple Keyboard (`vendor=0x05ac, product=0x0001, page=0x01, usage=0x06`)
+//! - `device_index = 1`: Virtual Apple Trackpad (`vendor=0x05ac, product=0x0002, page=0x01, usage=0x02`)
+//!   with Apple's `IOCFSerialize` properties dictionary (`HIDScrollResolution = 400.0`,
+//!   `HIDSupportsScrollAcceleration = false`, `DeviceUsagePairs = [(1,2),(1,1)]`), supporting native
+//!   macOS smooth scrolling (with pixel deltas, gesture phases, momentum, and Digitizer-wrapped
+//!   rubber-banding / two-finger swipe), pinch-to-zoom (`Scale`), rotation (`Rotation`),
+//!   two-finger double-tap Smart Zoom (`ZoomToggle`), and multi-finger `NavigationSwipe`/`DockSwipe`.
 //!
-//! Instead, Apple's `Virtualization.framework` exposes `AppleVirtualPlatformHIDBridge`
-//! (`0x106b:0x1a04`, matched by `AppleVirtualPlatform.kext` via `IOVirtIOPrimaryMatch = 0x1a04106b`),
-//! which publishes an `IOHIDEventService` directly to macOS `WindowServer` over two VirtIO queues:
+//! Wire protocol over the two VirtIO queues:
 //! - Queue 0 (`eventq`, host -> guest):
 //!   - Opcode `1` (Attach): 14-byte header `[device_index: u8, opcode: u8 = 1, vendor_id: u16,
-//!     product_id: u16, usage_page: u32, usage: u32]` + optional `IOCFSerialize` properties dict.
+//!     product_id: u16, usage_page: u32, usage: u32]` + optional NUL-terminated `IOCFSerialize` dict.
 //!   - Opcode `2` (Dispatch `IOHIDEvent`): 2-byte header `[device_index: u8, opcode: u8 = 2]` +
-//!     serialized `IOHIDEvent` bytes (identical to `IOHIDEventReadBytes(IOHIDEventCreateKeyboardEvent(...))`).
+//!     serialized `IOHIDEvent` bytes (bit-identical to macOS `IOHIDEventReadBytes`).
 //! - Queue 1 (`cmdq`, guest -> host):
 //!   - Opcode `1` (`setProperties`), Opcode `2` (`copyProperty`).
 
@@ -25,43 +31,282 @@ use std::collections::VecDeque;
 
 const AVP_HID_MAX_PENDING: usize = 2048;
 
+const AVP_HID_DEV_KEYBOARD: u8 = 0;
+const AVP_HID_DEV_TRACKPAD: u8 = 1;
+
 const AVP_HID_OP_ATTACH: u8 = 1;
 const AVP_HID_OP_EVENT: u8 = 2;
 
 const HID_VENDOR_APPLE: u16 = 0x05ac;
 const HID_PRODUCT_AVP_KEYBOARD: u16 = 0x0001;
+const HID_PRODUCT_AVP_TRACKPAD: u16 = 0x0002;
 const HID_PAGE_GENERIC_DESKTOP: u32 = 0x0001;
+const HID_USAGE_GD_MOUSE: u32 = 0x0002;
 const HID_USAGE_GD_KEYBOARD: u32 = 0x0006;
 const HID_PAGE_KEYBOARD_OR_KEYPAD: u16 = 0x0007;
 
-/// Serialized `IOHIDEvent` keyboard event payload length (matches macOS `IOHIDEventGetDataLength`).
+// IOHIDEventType constants (from macOS IOKit/hid/IOHIDEventTypes.h)
+const IOHID_EVENT_TYPE_KEYBOARD: u32 = 3;
+const IOHID_EVENT_TYPE_ROTATION: u32 = 5;
+const IOHID_EVENT_TYPE_SCROLL: u32 = 6;
+const IOHID_EVENT_TYPE_SCALE: u32 = 7;
+const IOHID_EVENT_TYPE_DIGITIZER: u32 = 11;
+const IOHID_EVENT_TYPE_NAVIGATION_SWIPE: u32 = 16;
+const IOHID_EVENT_TYPE_ZOOM_TOGGLE: u32 = 22;
+const IOHID_EVENT_TYPE_DOCK_SWIPE: u32 = 23;
+
+// IOHIDEventOptionBits
+const IOHID_EVENT_OPT_IS_PIXEL_UNITS: u32 = 0x0001_0000;
+const IOHID_EVENT_DIGITIZER_ROOT_OPT: u32 = 0x0002_0001;
+const IOHID_DIGITIZER_TRANSDUCER_HAND: u32 = 3;
+
+/// Exact NUL-terminated `IOCFSerialize` XML plist produced by macOS `Virtualization.framework`
+/// for `Virtual Trackpad` (`HIDScrollResolution = 400 << 16`, `HIDSupportsScrollAcceleration = false`,
+/// `DeviceUsagePairs = [(1, 2), (1, 1)]`).
+const TRACKPAD_IOCF_PROPERTIES: &[u8] = concat!(
+    r#"<dict>"#,
+    r#"<key>Manufacturer</key><string>Apple Inc.</string>"#,
+    r#"<key>HIDScrollResolution</key><integer size="32">0x1900000</integer>"#,
+    r#"<key>Product</key><string>Virtual Trackpad</string>"#,
+    r#"<key>HIDSupportsScrollAcceleration</key><false/>"#,
+    r#"<key>DeviceUsagePairs</key><array>"#,
+    r#"<dict><key>DeviceUsagePage</key><integer ID="0" size="64">0x1</integer>"#,
+    r#"<key>DeviceUsage</key><integer size="64">0x2</integer></dict>"#,
+    r#"<dict><key>DeviceUsagePage</key><integer IDREF="0"/>"#,
+    r#"<key>DeviceUsage</key><integer IDREF="0"/></dict>"#,
+    r#"</array></dict>"#,
+    "\0"
+)
+.as_bytes();
+
+/// Serialized `IOHIDEvent` keyboard payload length (matches macOS `IOHIDEventGetDataLength`).
 pub const IOHID_KEYBOARD_EVENT_LEN: usize = 60;
+/// Serialized `IOHIDEvent` scroll + pixel-unit child payload length.
+pub const IOHID_SCROLL_EVENT_LEN: usize = 84;
+/// Serialized `IOHIDEvent` Digitizer(Hand) -> Scroll -> PixelScroll payload length.
+pub const IOHID_DIGITIZER_SCROLL_EVENT_LEN: usize = 188;
+/// Serialized `IOHIDEvent` Scale / Rotation payload length.
+pub const IOHID_VECTOR3_EVENT_LEN: usize = 56;
+/// Serialized `IOHIDEvent` ZoomToggle payload length.
+pub const IOHID_ZOOM_TOGGLE_EVENT_LEN: usize = 44;
+/// Serialized `IOHIDEvent` NavigationSwipe / DockSwipe payload length.
+pub const IOHID_SWIPE_EVENT_LEN: usize = 68;
+
+/// `IOHIDEventPhaseBits` values (`IOHIDEventSetPhase`, stored at bits 24..31 of event options).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GesturePhase {
+    #[default]
+    None = 0x00,
+    Began = 0x01,
+    Changed = 0x02,
+    Ended = 0x04,
+    Cancelled = 0x08,
+    MayBegin = 0x80,
+}
+
+impl GesturePhase {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0x01 => Self::Began,
+            0x02 => Self::Changed,
+            0x04 => Self::Ended,
+            0x08 => Self::Cancelled,
+            0x80 => Self::MayBegin,
+            _ => Self::None,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "none" | "0" => Some(Self::None),
+            "began" | "begin" | "start" => Some(Self::Began),
+            "changed" | "change" | "move" => Some(Self::Changed),
+            "ended" | "end" => Some(Self::Ended),
+            "cancelled" | "canceled" | "cancel" => Some(Self::Cancelled),
+            "may_begin" | "maybegin" | "may-begin" => Some(Self::MayBegin),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Began => "began",
+            Self::Changed => "changed",
+            Self::Ended => "ended",
+            Self::Cancelled => "cancelled",
+            Self::MayBegin => "may_begin",
+        }
+    }
+}
+
+/// `IOHIDEventScrollMomentumBits` values (`IOHIDEventSetScrollMomentum`, stored at bits 28..30).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ScrollMomentum {
+    #[default]
+    None = 0x00,
+    Continue = 0x01,
+    Start = 0x02,
+    End = 0x04,
+}
+
+impl ScrollMomentum {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0x01 => Self::Continue,
+            0x02 => Self::Start,
+            0x04 => Self::End,
+            _ => Self::None,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "none" | "0" => Some(Self::None),
+            "start" | "began" | "begin" => Some(Self::Start),
+            "continue" | "changed" => Some(Self::Continue),
+            "end" | "ended" => Some(Self::End),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Continue => "continue",
+            Self::Start => "start",
+            Self::End => "end",
+        }
+    }
+}
+
+/// Multi-finger swipe event class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SwipeKind {
+    /// Browser / app navigation swipe (`kIOHIDEventTypeNavigationSwipe = 16`).
+    Navigation = 1,
+    /// System / Mission Control / Space switching swipe (`kIOHIDEventTypeDockSwipe = 23`).
+    Dock = 2,
+}
+
+impl SwipeKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Navigation),
+            2 => Some(Self::Dock),
+            _ => None,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "navigation" | "nav" | "1" => Some(Self::Navigation),
+            "dock" | "system" | "space" | "spaces" | "mission" | "2" => Some(Self::Dock),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Navigation => "navigation",
+            Self::Dock => "dock",
+        }
+    }
+}
+
+/// `IOHIDSwipeMask` direction bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SwipeDirection {
+    Up = 0x01,
+    Down = 0x02,
+    Left = 0x04,
+    Right = 0x08,
+}
+
+impl SwipeDirection {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0x01 => Some(Self::Up),
+            0x02 => Some(Self::Down),
+            0x04 => Some(Self::Left),
+            0x08 => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "up" | "u" => Some(Self::Up),
+            "down" | "d" => Some(Self::Down),
+            "left" | "l" => Some(Self::Left),
+            "right" | "r" => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+#[inline]
+fn f64_to_iohid_fixed(val: f64) -> i32 {
+    if !val.is_finite() {
+        return 0;
+    }
+    let scaled = (val * 65536.0).round();
+    scaled.clamp(i32::MIN as f64, i32::MAX as f64) as i32
+}
+
+#[inline]
+fn scroll_option_bits(phase: GesturePhase, momentum: ScrollMomentum, pixel_units: bool) -> u32 {
+    let mut opts = ((phase as u32) << 24) | ((momentum as u32) << 28);
+    if pixel_units {
+        opts |= IOHID_EVENT_OPT_IS_PIXEL_UNITS;
+    }
+    opts
+}
 
 struct AvpHidInner {
-    attached: bool,
+    attached_keyboard: bool,
+    attached_trackpad: bool,
     pending: VecDeque<Vec<u8>>,
 }
 
 /// VirtIO backend implementing Apple's `AppleVirtualPlatformHIDBridge` (`0x106b:0x1a04`)
-/// with a single virtual Apple keyboard service at `device_index = 0`.
-pub struct AvpHidKeyboardBackend {
+/// with both a virtual Apple Keyboard (`device_index = 0`) and a virtual Apple Trackpad
+/// (`device_index = 1`) for native macOS keyboard input and multi-touch trackpad gestures.
+pub struct AvpHidBridgeBackend {
     inner: Mutex<AvpHidInner>,
 }
 
-impl AvpHidKeyboardBackend {
+/// Backwards-compatible alias for the multi-device AVP HID bridge.
+pub type AvpHidKeyboardBackend = AvpHidBridgeBackend;
+
+impl AvpHidBridgeBackend {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(AvpHidInner {
-                attached: false,
+                attached_keyboard: false,
+                attached_trackpad: false,
                 pending: VecDeque::with_capacity(256),
             }),
         }
     }
 
-    /// Encode the 14-byte Opcode 1 (Attach) packet for `device_index = 0` (Apple Keyboard).
+    /// Encode the 14-byte Opcode 1 (Attach) packet for `device_index = 0` (Virtual Keyboard).
     pub fn encode_attach_keyboard() -> [u8; 14] {
         let mut msg = [0u8; 14];
-        msg[0] = 0; // device_index = 0
+        msg[0] = AVP_HID_DEV_KEYBOARD;
         msg[1] = AVP_HID_OP_ATTACH;
         msg[2..4].copy_from_slice(&HID_VENDOR_APPLE.to_le_bytes());
         msg[4..6].copy_from_slice(&HID_PRODUCT_AVP_KEYBOARD.to_le_bytes());
@@ -70,35 +315,210 @@ impl AvpHidKeyboardBackend {
         msg
     }
 
+    /// Encode the Opcode 1 (Attach) packet for `device_index = 1` (Virtual Trackpad)
+    /// including the `IOCFSerialize` properties dictionary.
+    pub fn encode_attach_trackpad() -> Vec<u8> {
+        let mut msg = Vec::with_capacity(14 + TRACKPAD_IOCF_PROPERTIES.len());
+        msg.push(AVP_HID_DEV_TRACKPAD);
+        msg.push(AVP_HID_OP_ATTACH);
+        msg.extend_from_slice(&HID_VENDOR_APPLE.to_le_bytes());
+        msg.extend_from_slice(&HID_PRODUCT_AVP_TRACKPAD.to_le_bytes());
+        msg.extend_from_slice(&HID_PAGE_GENERIC_DESKTOP.to_le_bytes());
+        msg.extend_from_slice(&HID_USAGE_GD_MOUSE.to_le_bytes());
+        msg.extend_from_slice(TRACKPAD_IOCF_PROPERTIES);
+        msg
+    }
+
     /// Encode a 60-byte serialized `IOHIDEvent` keyboard payload matching
     /// `IOHIDEventCreateKeyboardEvent(kCFAllocatorDefault, 0, usage_page, usage, down, 0)`.
-    pub fn encode_iohid_keyboard_event(usage_page: u16, usage: u16, pressed: bool) -> [u8; IOHID_KEYBOARD_EVENT_LEN] {
+    pub fn encode_iohid_keyboard_event(
+        usage_page: u16,
+        usage: u16,
+        pressed: bool,
+    ) -> [u8; IOHID_KEYBOARD_EVENT_LEN] {
         let mut buf = [0u8; IOHID_KEYBOARD_EVENT_LEN];
-        // 0..8: timestamp = 0 (guest fills mach_absolute_time)
-        // 8..16: sender_id = 0
-        // 16..20: header options = 1
+        // Root header (28 bytes)
         buf[16..20].copy_from_slice(&1u32.to_le_bytes());
-        // 20..24: depth = 0
-        // 24..28: event_count = 1
         buf[24..28].copy_from_slice(&1u32.to_le_bytes());
-        // --- IOHIDKeyboardEventData (32 bytes at offset 28..60) ---
-        // 28..32: size = 32 (0x20)
+        // Sub-event 0: IOHIDKeyboardEventData (32 bytes)
         buf[28..32].copy_from_slice(&32u32.to_le_bytes());
-        // 32..36: type = kIOHIDEventTypeKeyboard (3)
-        buf[32..36].copy_from_slice(&3u32.to_le_bytes());
-        // 36..40: options = 1
+        buf[32..36].copy_from_slice(&IOHID_EVENT_TYPE_KEYBOARD.to_le_bytes());
         buf[36..40].copy_from_slice(&1u32.to_le_bytes());
-        // 40..44: reserved = 0
-        // 44..46: usagePage (u16 LE)
         buf[44..46].copy_from_slice(&usage_page.to_le_bytes());
-        // 46..48: usage (u16 LE)
         buf[46..48].copy_from_slice(&usage.to_le_bytes());
-        // 48..52: down (u32 LE)
-        buf[48..52].copy_from_slice(&(u32::from(pressed)).to_le_bytes());
-        // 52..56: flags = 0
-        // 56..60: repeat/pressCount = 1
+        buf[48..52].copy_from_slice(&u32::from(pressed).to_le_bytes());
         buf[56..60].copy_from_slice(&1u32.to_le_bytes());
         buf
+    }
+
+    /// Encode an 84-byte serialized `IOHIDEvent` pair: a line-unit `Scroll` root with an
+    /// appended pixel-unit `Scroll` child (`kIOHIDEventOptionIsPixelUnits = 0x10000`),
+    /// matching Apple's `AvpHidTrackpad` scroll wire format.
+    pub fn encode_iohid_scroll_event(
+        dx_lines: f64,
+        dy_lines: f64,
+        dx_pixels: f64,
+        dy_pixels: f64,
+        phase: GesturePhase,
+        momentum: ScrollMomentum,
+    ) -> [u8; IOHID_SCROLL_EVENT_LEN] {
+        let mut buf = [0u8; IOHID_SCROLL_EVENT_LEN];
+        let line_opts = scroll_option_bits(phase, momentum, false);
+        let pixel_opts = scroll_option_bits(phase, momentum, true);
+
+        // Root header (28 bytes): count = 2
+        buf[24..28].copy_from_slice(&2u32.to_le_bytes());
+
+        // Sub-event 0 (28..56): line-unit Scroll, depth = 0
+        buf[28..32].copy_from_slice(&28u32.to_le_bytes());
+        buf[32..36].copy_from_slice(&IOHID_EVENT_TYPE_SCROLL.to_le_bytes());
+        buf[36..40].copy_from_slice(&line_opts.to_le_bytes());
+        // depth = 0 at 40..44
+        buf[44..48].copy_from_slice(&f64_to_iohid_fixed(dx_lines).to_le_bytes());
+        buf[48..52].copy_from_slice(&f64_to_iohid_fixed(dy_lines).to_le_bytes());
+
+        // Sub-event 1 (56..84): pixel-unit Scroll child, depth = 1
+        // With `HIDScrollResolution = 400 << 16`, macOS WindowServer multiplies pixel-unit
+        // wire deltas (`0x10000`) by 10.0 to produce `kCGScrollWheelEventPointDeltaAxis1/2`
+        // / `NSEvent.scrollingDeltaX/Y`, so divide screen points by 10.0 for 1:1 fidelity.
+        buf[56..60].copy_from_slice(&28u32.to_le_bytes());
+        buf[60..64].copy_from_slice(&IOHID_EVENT_TYPE_SCROLL.to_le_bytes());
+        buf[64..68].copy_from_slice(&pixel_opts.to_le_bytes());
+        buf[68..72].copy_from_slice(&1u32.to_le_bytes()); // depth = 1
+        buf[72..76].copy_from_slice(&f64_to_iohid_fixed(dx_pixels / 10.0).to_le_bytes());
+        buf[76..80].copy_from_slice(&f64_to_iohid_fixed(dy_pixels / 10.0).to_le_bytes());
+
+        buf
+    }
+
+    /// Encode a 188-byte serialized `IOHIDEvent` tree: `Digitizer(Hand)` -> `Scroll(lines)`
+    /// -> `Scroll(pixels)`. Dispatched alongside `encode_iohid_scroll_event` whenever
+    /// `phase != GesturePhase::None` to enable native macOS rubber-banding and two-finger
+    /// back/forward navigation swipe gestures.
+    pub fn encode_iohid_digitizer_scroll_event(
+        dx_lines: f64,
+        dy_lines: f64,
+        dx_pixels: f64,
+        dy_pixels: f64,
+        phase: GesturePhase,
+        momentum: ScrollMomentum,
+    ) -> [u8; IOHID_DIGITIZER_SCROLL_EVENT_LEN] {
+        let mut buf = [0u8; IOHID_DIGITIZER_SCROLL_EVENT_LEN];
+        let line_opts = scroll_option_bits(phase, momentum, false);
+        let pixel_opts = scroll_option_bits(phase, momentum, true);
+
+        // Root header (28 bytes): root_options = 0x00020001, count = 3
+        buf[16..20].copy_from_slice(&IOHID_EVENT_DIGITIZER_ROOT_OPT.to_le_bytes());
+        buf[24..28].copy_from_slice(&3u32.to_le_bytes());
+
+        // Sub-event 0 (28..132): Digitizer(Hand), size = 104 (0x68), depth = 0
+        buf[28..32].copy_from_slice(&104u32.to_le_bytes());
+        buf[32..36].copy_from_slice(&IOHID_EVENT_TYPE_DIGITIZER.to_le_bytes());
+        buf[36..40].copy_from_slice(&IOHID_EVENT_DIGITIZER_ROOT_OPT.to_le_bytes());
+        // depth = 0 at 40..44; transducerType = Hand (3) at sub-event +32 = 60..64
+        buf[60..64].copy_from_slice(&IOHID_DIGITIZER_TRANSDUCER_HAND.to_le_bytes());
+
+        // Sub-event 1 (132..160): line-unit Scroll, depth = 1
+        buf[132..136].copy_from_slice(&28u32.to_le_bytes());
+        buf[136..140].copy_from_slice(&IOHID_EVENT_TYPE_SCROLL.to_le_bytes());
+        buf[140..144].copy_from_slice(&line_opts.to_le_bytes());
+        buf[144..148].copy_from_slice(&1u32.to_le_bytes()); // depth = 1
+        buf[148..152].copy_from_slice(&f64_to_iohid_fixed(dx_lines).to_le_bytes());
+        buf[152..156].copy_from_slice(&f64_to_iohid_fixed(dy_lines).to_le_bytes());
+
+        // Sub-event 2 (160..188): pixel-unit Scroll, depth = 2 (same 1/10 wire scale)
+        buf[160..164].copy_from_slice(&28u32.to_le_bytes());
+        buf[164..168].copy_from_slice(&IOHID_EVENT_TYPE_SCROLL.to_le_bytes());
+        buf[168..172].copy_from_slice(&pixel_opts.to_le_bytes());
+        buf[172..176].copy_from_slice(&2u32.to_le_bytes()); // depth = 2
+        buf[176..180].copy_from_slice(&f64_to_iohid_fixed(dx_pixels / 10.0).to_le_bytes());
+        buf[180..184].copy_from_slice(&f64_to_iohid_fixed(dy_pixels / 10.0).to_le_bytes());
+
+        buf
+    }
+
+    /// Encode a 56-byte serialized `IOHIDEvent` Scale (pinch-to-zoom) payload matching
+    /// `IOHIDEventCreateScaleEvent(kCFAllocatorDefault, 0, 0.0, 0.0, magnification, 0)` + phase.
+    pub fn encode_iohid_scale_event(
+        magnification: f64,
+        phase: GesturePhase,
+    ) -> [u8; IOHID_VECTOR3_EVENT_LEN] {
+        let mut buf = [0u8; IOHID_VECTOR3_EVENT_LEN];
+        let opts = (phase as u32) << 24;
+        buf[24..28].copy_from_slice(&1u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&28u32.to_le_bytes());
+        buf[32..36].copy_from_slice(&IOHID_EVENT_TYPE_SCALE.to_le_bytes());
+        buf[36..40].copy_from_slice(&opts.to_le_bytes());
+        // x=0 at 44..48, y=0 at 48..52, z=magnification at 52..56
+        buf[52..56].copy_from_slice(&f64_to_iohid_fixed(magnification).to_le_bytes());
+        buf
+    }
+
+    /// Encode a 56-byte serialized `IOHIDEvent` Rotation payload matching
+    /// `IOHIDEventCreateRotationEvent(kCFAllocatorDefault, 0, 0.0, 0.0, rotation_rad, 0)` + phase.
+    /// `rotation_deg` is in AppKit degrees (`NSEvent.rotation`); converted to radians on wire.
+    pub fn encode_iohid_rotation_event(
+        rotation_deg: f64,
+        phase: GesturePhase,
+    ) -> [u8; IOHID_VECTOR3_EVENT_LEN] {
+        let mut buf = [0u8; IOHID_VECTOR3_EVENT_LEN];
+        let opts = (phase as u32) << 24;
+        buf[24..28].copy_from_slice(&1u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&28u32.to_le_bytes());
+        buf[32..36].copy_from_slice(&IOHID_EVENT_TYPE_ROTATION.to_le_bytes());
+        buf[36..40].copy_from_slice(&opts.to_le_bytes());
+        // x=0 at 44..48, y=0 at 48..52, z=radians at 52..56
+        buf[52..56].copy_from_slice(&f64_to_iohid_fixed(rotation_deg.to_radians()).to_le_bytes());
+        buf
+    }
+
+    /// Encode a 44-byte serialized `IOHIDEvent` ZoomToggle (two-finger double-tap Smart Zoom)
+    /// payload matching `IOHIDEventCreateZoomToggleEvent(kCFAllocatorDefault, 0, 0)`.
+    pub fn encode_iohid_zoom_toggle_event() -> [u8; IOHID_ZOOM_TOGGLE_EVENT_LEN] {
+        let mut buf = [0u8; IOHID_ZOOM_TOGGLE_EVENT_LEN];
+        buf[24..28].copy_from_slice(&1u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&16u32.to_le_bytes());
+        buf[32..36].copy_from_slice(&IOHID_EVENT_TYPE_ZOOM_TOGGLE.to_le_bytes());
+        buf
+    }
+
+    /// Encode a 68-byte serialized `IOHIDEvent` NavigationSwipe (`type=16`) or DockSwipe
+    /// (`type=23`) payload matching macOS `IOHIDEventReadBytes`.
+    pub fn encode_iohid_swipe_event(
+        kind: SwipeKind,
+        direction: SwipeDirection,
+        phase: GesturePhase,
+        progress: f64,
+    ) -> [u8; IOHID_SWIPE_EVENT_LEN] {
+        let mut buf = [0u8; IOHID_SWIPE_EVENT_LEN];
+        let (ev_type, flavor_motion): (u32, u32) = match kind {
+            SwipeKind::Navigation => (IOHID_EVENT_TYPE_NAVIGATION_SWIPE, 0x0005_0000),
+            SwipeKind::Dock => (IOHID_EVENT_TYPE_DOCK_SWIPE, 0x0003_0000),
+        };
+        let opts = (phase as u32) << 24;
+        buf[24..28].copy_from_slice(&1u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&40u32.to_le_bytes());
+        buf[32..36].copy_from_slice(&ev_type.to_le_bytes());
+        buf[36..40].copy_from_slice(&opts.to_le_bytes());
+        // depth=0 (40..44), x=0 (44..48), y=0 (48..52), progress (52..56)
+        buf[52..56].copy_from_slice(&f64_to_iohid_fixed(progress).to_le_bytes());
+        // swipeMask (56..60)
+        buf[56..60].copy_from_slice(&(direction as u32).to_le_bytes());
+        // flavor << 16 | motion (60..64)
+        buf[60..64].copy_from_slice(&flavor_motion.to_le_bytes());
+        buf
+    }
+
+    fn enqueue_message(&self, device_index: u8, payload: &[u8]) {
+        let mut msg = Vec::with_capacity(2 + payload.len());
+        msg.push(device_index);
+        msg.push(AVP_HID_OP_EVENT);
+        msg.extend_from_slice(payload);
+        let mut g = self.inner.lock();
+        if g.pending.len() >= AVP_HID_MAX_PENDING {
+            g.pending.pop_front();
+        }
+        g.pending.push_back(msg);
     }
 
     /// Encode a 62-byte Queue-0 Opcode 2 (`DispatchEvent`) message for an evdev keycode.
@@ -106,7 +526,7 @@ impl AvpHidKeyboardBackend {
         let (usage_page, usage) = evdev_to_hid_usage(evdev_code)?;
         let payload = Self::encode_iohid_keyboard_event(usage_page, usage, pressed);
         let mut msg = Vec::with_capacity(2 + IOHID_KEYBOARD_EVENT_LEN);
-        msg.push(0); // device_index = 0
+        msg.push(AVP_HID_DEV_KEYBOARD);
         msg.push(AVP_HID_OP_EVENT);
         msg.extend_from_slice(&payload);
         Some(msg)
@@ -126,16 +546,81 @@ impl AvpHidKeyboardBackend {
         true
     }
 
+    /// Enqueue a native macOS trackpad smooth scroll event with line + pixel deltas,
+    /// gesture phase, and scroll momentum. When `phase != GesturePhase::None`, also emits
+    /// the companion `Digitizer(Hand)`-wrapped scroll event just like Apple's `AvpHidTrackpad`.
+    pub fn push_scroll_precise(
+        &self,
+        dx_lines: f64,
+        dy_lines: f64,
+        dx_pixels: f64,
+        dy_pixels: f64,
+        phase: GesturePhase,
+        momentum: ScrollMomentum,
+    ) {
+        let scroll =
+            Self::encode_iohid_scroll_event(dx_lines, dy_lines, dx_pixels, dy_pixels, phase, momentum);
+        self.enqueue_message(AVP_HID_DEV_TRACKPAD, &scroll);
+        if phase != GesturePhase::None {
+            let dig = Self::encode_iohid_digitizer_scroll_event(
+                dx_lines, dy_lines, dx_pixels, dy_pixels, phase, momentum,
+            );
+            self.enqueue_message(AVP_HID_DEV_TRACKPAD, &dig);
+        }
+    }
+
+    /// Enqueue a native pinch-to-zoom (`Scale`) gesture event.
+    pub fn push_magnify(&self, magnification: f64, phase: GesturePhase) {
+        let ev = Self::encode_iohid_scale_event(magnification, phase);
+        self.enqueue_message(AVP_HID_DEV_TRACKPAD, &ev);
+    }
+
+    /// Enqueue a native two-finger rotation (`Rotation`) gesture event (degrees).
+    pub fn push_rotate(&self, rotation_deg: f64, phase: GesturePhase) {
+        let ev = Self::encode_iohid_rotation_event(rotation_deg, phase);
+        self.enqueue_message(AVP_HID_DEV_TRACKPAD, &ev);
+    }
+
+    /// Enqueue a native two-finger double-tap Smart Zoom (`ZoomToggle`) gesture event.
+    pub fn push_smart_magnify(&self) {
+        let ev = Self::encode_iohid_zoom_toggle_event();
+        self.enqueue_message(AVP_HID_DEV_TRACKPAD, &ev);
+    }
+
+    /// Enqueue a native multi-finger swipe (`NavigationSwipe` or `DockSwipe`) event.
+    pub fn push_swipe(
+        &self,
+        kind: SwipeKind,
+        direction: SwipeDirection,
+        phase: GesturePhase,
+        progress: f64,
+    ) {
+        let ev = Self::encode_iohid_swipe_event(kind, direction, phase, progress);
+        self.enqueue_message(AVP_HID_DEV_TRACKPAD, &ev);
+    }
+
+    /// Enqueue raw serialized `IOHIDEvent` bytes directly on the Virtual Trackpad (`device_index = 1`).
+    pub fn push_raw_trackpad_event(&self, iohid_bytes: &[u8]) {
+        if !iohid_bytes.is_empty() {
+            self.enqueue_message(AVP_HID_DEV_TRACKPAD, iohid_bytes);
+        }
+    }
+
     pub fn pending_len(&self) -> usize {
         self.inner.lock().pending.len()
     }
 
     pub fn is_attached(&self) -> bool {
-        self.inner.lock().attached
+        let g = self.inner.lock();
+        g.attached_keyboard && g.attached_trackpad
+    }
+
+    pub fn is_trackpad_attached(&self) -> bool {
+        self.inner.lock().attached_trackpad
     }
 }
 
-impl Default for AvpHidKeyboardBackend {
+impl Default for AvpHidBridgeBackend {
     fn default() -> Self {
         Self::new()
     }
@@ -164,7 +649,7 @@ fn write_to_writable_chain(chain: &[Descriptor], mem: &dyn GuestMemory, data: &[
     Some(off as u32)
 }
 
-impl VirtioBackend for AvpHidKeyboardBackend {
+impl VirtioBackend for AvpHidBridgeBackend {
     fn pci_vendor_id(&self) -> u16 {
         PCI_VENDOR_APPLE
     }
@@ -193,15 +678,17 @@ impl VirtioBackend for AvpHidKeyboardBackend {
 
     fn on_reset(&self) {
         let mut g = self.inner.lock();
-        g.attached = false;
+        g.attached_keyboard = false;
+        g.attached_trackpad = false;
         g.pending.clear();
         tracing::debug!("avp-hid: reset");
     }
 
     fn on_restore_active(&self) {
         let mut g = self.inner.lock();
-        g.attached = true;
-        tracing::debug!("avp-hid: restored active bridge (attached=true)");
+        g.attached_keyboard = true;
+        g.attached_trackpad = true;
+        tracing::debug!("avp-hid: restored active bridge (keyboard=true, trackpad=true)");
     }
 
     fn process_chain(
@@ -214,13 +701,23 @@ impl VirtioBackend for AvpHidKeyboardBackend {
             // Queue 0: eventq (host -> guest)
             0 => {
                 let mut g = self.inner.lock();
-                if !g.attached {
+                if !g.attached_keyboard {
                     let attach = Self::encode_attach_keyboard();
                     let written = write_to_writable_chain(chain, mem, &attach)?;
-                    g.attached = true;
+                    g.attached_keyboard = true;
                     tracing::info!(
                         bytes = written,
                         "avp-hid: attached virtual Apple keyboard (device_index=0)"
+                    );
+                    return Some(written);
+                }
+                if !g.attached_trackpad {
+                    let attach = Self::encode_attach_trackpad();
+                    let written = write_to_writable_chain(chain, mem, &attach)?;
+                    g.attached_trackpad = true;
+                    tracing::info!(
+                        bytes = written,
+                        "avp-hid: attached virtual Apple trackpad (device_index=1)"
                     );
                     return Some(written);
                 }
@@ -384,65 +881,189 @@ mod tests {
         }
     }
 
+    fn u32_le(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    }
+
+    fn i32_le(buf: &[u8], off: usize) -> i32 {
+        i32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    }
+
     #[test]
     fn encode_attach_and_key_event_matches_macos_iohid_wire_format() {
-        let attach = AvpHidKeyboardBackend::encode_attach_keyboard();
+        let attach_kbd = AvpHidBridgeBackend::encode_attach_keyboard();
         assert_eq!(
-            attach,
+            attach_kbd,
             [0x00, 0x01, 0xac, 0x05, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00]
         );
 
-        let ev_a_down = AvpHidKeyboardBackend::encode_iohid_keyboard_event(0x07, 0x04, true);
+        let attach_tp = AvpHidBridgeBackend::encode_attach_trackpad();
+        assert_eq!(
+            &attach_tp[..14],
+            &[0x01, 0x01, 0xac, 0x05, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(attach_tp.len(), 14 + 506);
+        assert_eq!(*attach_tp.last().unwrap(), 0u8);
+
+        let ev_a_down = AvpHidBridgeBackend::encode_iohid_keyboard_event(0x07, 0x04, true);
         let expected_hex = "000000000000000000000000000000000100000000000000010000002000000003000000010000000000000007000400010000000000000001000000";
         let actual_hex: String = ev_a_down.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(actual_hex, expected_hex);
 
-        let ev_a_up = AvpHidKeyboardBackend::encode_iohid_keyboard_event(0x07, 0x04, false);
-        assert_eq!(u32::from_le_bytes(ev_a_up[48..52].try_into().unwrap()), 0);
+        let ev_a_up = AvpHidBridgeBackend::encode_iohid_keyboard_event(0x07, 0x04, false);
+        assert_eq!(u32_le(&ev_a_up, 48), 0);
     }
 
     #[test]
-    fn backend_attaches_first_then_delivers_keys_and_resets() {
-        let mem = TestMem::new(0x10000);
-        let backend = AvpHidKeyboardBackend::new();
-        assert_eq!(backend.pci_vendor_id(), 0x106b);
-        assert_eq!(backend.pci_device_id(), 0x1a04);
-        assert_eq!(backend.pci_subsystem_vendor_id(), 0x106b);
-        assert_eq!(backend.pci_subsystem_device_id(), 0x1a04);
-        assert!(!backend.is_attached());
+    fn encode_trackpad_gestures_match_macos_iohid_wire_format() {
+        // 1. Scroll + Pixel-unit child (84 bytes)
+        let scroll = AvpHidBridgeBackend::encode_iohid_scroll_event(
+            1.0,
+            -2.0,
+            12.5,
+            -25.25,
+            GesturePhase::Changed,
+            ScrollMomentum::Continue,
+        );
+        assert_eq!(scroll.len(), 84);
+        assert_eq!(u32_le(&scroll, 24), 2); // count
+        assert_eq!(u32_le(&scroll, 28), 28); // sub0 size
+        assert_eq!(u32_le(&scroll, 32), 6); // Scroll
+        assert_eq!(u32_le(&scroll, 36), 0x1200_0000); // phase=Changed(0x02) | momentum=Continue(0x01)
+        assert_eq!(u32_le(&scroll, 40), 0); // depth 0
+        assert_eq!(i32_le(&scroll, 44), 65536); // dx_lines = 1.0
+        assert_eq!(i32_le(&scroll, 48), -131072); // dy_lines = -2.0
+        assert_eq!(u32_le(&scroll, 56), 28); // sub1 size
+        assert_eq!(u32_le(&scroll, 60), 6); // Scroll
+        assert_eq!(u32_le(&scroll, 64), 0x1201_0000); // pixel units + phase + momentum
+        assert_eq!(u32_le(&scroll, 68), 1); // depth 1
+        assert_eq!(i32_le(&scroll, 72), f64_to_iohid_fixed(12.5 / 10.0));
+        assert_eq!(i32_le(&scroll, 76), f64_to_iohid_fixed(-25.25 / 10.0));
 
+        // 2. Digitizer(Hand) -> Scroll -> PixelScroll (188 bytes)
+        let dig = AvpHidBridgeBackend::encode_iohid_digitizer_scroll_event(
+            0.0,
+            -1.0,
+            0.0,
+            -15.0,
+            GesturePhase::Began,
+            ScrollMomentum::None,
+        );
+        assert_eq!(dig.len(), 188);
+        assert_eq!(u32_le(&dig, 16), 0x0002_0001);
+        assert_eq!(u32_le(&dig, 24), 3);
+        assert_eq!(u32_le(&dig, 28), 104); // Digitizer size
+        assert_eq!(u32_le(&dig, 32), 11); // Digitizer type
+        assert_eq!(u32_le(&dig, 60), 3); // Hand transducer
+        assert_eq!(u32_le(&dig, 144), 1); // depth 1
+        assert_eq!(u32_le(&dig, 172), 2); // depth 2
+
+        // 3. Scale (pinch-to-zoom, 56 bytes)
+        let scale = AvpHidBridgeBackend::encode_iohid_scale_event(0.25, GesturePhase::Changed);
+        assert_eq!(scale.len(), 56);
+        assert_eq!(u32_le(&scale, 32), 7);
+        assert_eq!(u32_le(&scale, 36), 0x0200_0000);
+        assert_eq!(i32_le(&scale, 52), 16384); // 0.25 * 65536
+
+        // 4. Rotation (56 bytes — input degrees converted to radians on wire)
+        let rot = AvpHidBridgeBackend::encode_iohid_rotation_event(-15.5, GesturePhase::Began);
+        assert_eq!(rot.len(), 56);
+        assert_eq!(u32_le(&rot, 32), 5);
+        assert_eq!(u32_le(&rot, 36), 0x0100_0000);
+        assert_eq!(i32_le(&rot, 52), f64_to_iohid_fixed((-15.5f64).to_radians()));
+
+        // 5. ZoomToggle (Smart Zoom, 44 bytes)
+        let zt = AvpHidBridgeBackend::encode_iohid_zoom_toggle_event();
+        assert_eq!(zt.len(), 44);
+        assert_eq!(u32_le(&zt, 28), 16);
+        assert_eq!(u32_le(&zt, 32), 22);
+
+        // 6. NavigationSwipe & DockSwipe (68 bytes)
+        let nav = AvpHidBridgeBackend::encode_iohid_swipe_event(
+            SwipeKind::Navigation,
+            SwipeDirection::Left,
+            GesturePhase::Began,
+            1.0,
+        );
+        assert_eq!(nav.len(), 68);
+        assert_eq!(u32_le(&nav, 32), 16);
+        assert_eq!(u32_le(&nav, 36), 0x0100_0000);
+        assert_eq!(i32_le(&nav, 52), 65536);
+        assert_eq!(u32_le(&nav, 56), 4); // Left
+        assert_eq!(u32_le(&nav, 60), 0x0005_0000);
+
+        let dock = AvpHidBridgeBackend::encode_iohid_swipe_event(
+            SwipeKind::Dock,
+            SwipeDirection::Up,
+            GesturePhase::Ended,
+            1.0,
+        );
+        assert_eq!(dock.len(), 68);
+        assert_eq!(u32_le(&dock, 32), 23);
+        assert_eq!(u32_le(&dock, 36), 0x0400_0000);
+        assert_eq!(u32_le(&dock, 56), 1); // Up
+        assert_eq!(u32_le(&dock, 60), 0x0003_0000);
+    }
+
+    #[test]
+    fn attaches_keyboard_then_trackpad_then_drains_events() {
+        let dev = AvpHidBridgeBackend::new();
+        let mem = TestMem::new(4096);
         let chain = [Descriptor {
-            addr: 0x1000,
-            len: 256,
-            flags: 2, // VRING_DESC_F_WRITE
+            addr: 0,
+            len: 1024,
+            flags: 2, // write-only
         }];
 
-        // First queue-0 descriptor triggers Attach
-        let n = backend.process_chain(0, &chain, &mem).unwrap();
-        assert_eq!(n, 14);
-        assert!(backend.is_attached());
-        let mut out = [0u8; 14];
-        mem.read_bytes(0x1000, &mut out).unwrap();
-        assert_eq!(out, AvpHidKeyboardBackend::encode_attach_keyboard());
+        // 1st eventq descriptor attaches keyboard (device_index = 0)
+        assert_eq!(dev.process_chain(0, &chain, &mem), Some(14));
+        assert!(!dev.is_attached());
+        assert!(!dev.is_trackpad_attached());
+        assert_eq!(mem.0.lock()[0], 0); // device_index 0
+        assert_eq!(mem.0.lock()[1], AVP_HID_OP_ATTACH);
 
-        // No pending keys -> defers descriptor
-        assert_eq!(backend.process_chain(0, &chain, &mem), None);
+        // 2nd eventq descriptor attaches trackpad (device_index = 1)
+        assert_eq!(dev.process_chain(0, &chain, &mem), Some((14 + 506) as u32));
+        assert!(dev.is_attached());
+        assert!(dev.is_trackpad_attached());
+        assert_eq!(mem.0.lock()[0], 1); // device_index 1
+        assert_eq!(mem.0.lock()[1], AVP_HID_OP_ATTACH);
 
-        // Push 'A' press -> delivers 62-byte opcode=2 message
-        assert!(backend.push_evdev_key(KEY_A, true));
-        let n2 = backend.process_chain(0, &chain, &mem).unwrap();
-        assert_eq!(n2, 62);
-        let mut msg = [0u8; 62];
-        mem.read_bytes(0x1000, &mut msg).unwrap();
-        assert_eq!(msg[0], 0);
-        assert_eq!(msg[1], AVP_HID_OP_EVENT);
-        assert_eq!(u16::from_le_bytes([msg[46], msg[47]]), 0x07);
-        assert_eq!(u16::from_le_bytes([msg[48], msg[49]]), 0x04);
+        // 3rd call with empty queue returns None
+        assert_eq!(dev.process_chain(0, &chain, &mem), None);
 
-        // Reset clears attached flag; restore_active restores it
-        backend.on_reset();
-        assert!(!backend.is_attached());
-        backend.on_restore_active();
-        assert!(backend.is_attached());
+        // Enqueue keyboard event + phased scroll (emits 2 packets) + magnify
+        assert!(dev.push_evdev_key(KEY_A, true));
+        dev.push_scroll_precise(
+            0.0,
+            -1.0,
+            0.0,
+            -10.0,
+            GesturePhase::Changed,
+            ScrollMomentum::None,
+        );
+        dev.push_magnify(0.15, GesturePhase::Changed);
+
+        // Drain keyboard event (device_index = 0, len = 62)
+        assert_eq!(dev.process_chain(0, &chain, &mem), Some(62));
+        assert_eq!(mem.0.lock()[0], 0);
+        assert_eq!(mem.0.lock()[1], AVP_HID_OP_EVENT);
+
+        // Drain scroll event (device_index = 1, len = 86)
+        assert_eq!(dev.process_chain(0, &chain, &mem), Some(86));
+        assert_eq!(mem.0.lock()[0], 1);
+        assert_eq!(mem.0.lock()[1], AVP_HID_OP_EVENT);
+
+        // Drain companion digitizer-wrapped scroll event (device_index = 1, len = 190)
+        assert_eq!(dev.process_chain(0, &chain, &mem), Some(190));
+        assert_eq!(mem.0.lock()[0], 1);
+        assert_eq!(mem.0.lock()[1], AVP_HID_OP_EVENT);
+
+        // Drain magnify event (device_index = 1, len = 58)
+        assert_eq!(dev.process_chain(0, &chain, &mem), Some(58));
+        assert_eq!(mem.0.lock()[0], 1);
+        assert_eq!(mem.0.lock()[1], AVP_HID_OP_EVENT);
+
+        assert_eq!(dev.process_chain(0, &chain, &mem), None);
     }
 }

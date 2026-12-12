@@ -10,7 +10,10 @@ pub mod platform;
 pub mod virtio;
 
 pub use aes::{Aes256, Aes2Device, AesDevice, AesState};
-pub use avp_hid::{evdev_to_hid_usage, AvpHidKeyboardBackend, IOHID_KEYBOARD_EVENT_LEN};
+pub use avp_hid::{
+    evdev_to_hid_usage, AvpHidBridgeBackend, AvpHidKeyboardBackend, GesturePhase, ScrollMomentum,
+    SwipeDirection, SwipeKind, IOHID_KEYBOARD_EVENT_LEN,
+};
 pub use bdif::BdifDevice;
 pub use bus::{
     DeviceStates, GpuSnapshotState, GuestMemory, IrqSink, MmioBus, MmioDevice, NetFrameChannel,

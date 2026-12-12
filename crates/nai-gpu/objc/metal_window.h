@@ -14,10 +14,15 @@ extern "C" {
 typedef struct NaiMetalWindow NaiMetalWindow;
 
 typedef enum NaiWindowInputKind {
-    NAI_INPUT_KEY          = 1, /* a = macos_vk, b = pressed (0|1) */
-    NAI_INPUT_MOUSE_MOVE   = 2, /* a = x_norm (0..32767), b = y_norm (0..32767) */
-    NAI_INPUT_MOUSE_BUTTON = 3, /* a = button (0=L,1=R,2=M,3=Side,4=Extra), b = pressed, c = x_norm, d = y_norm */
-    NAI_INPUT_MOUSE_SCROLL = 4, /* a = dx (signed), b = dy (signed) */
+    NAI_INPUT_KEY            = 1, /* a = macos_vk, b = pressed (0|1) */
+    NAI_INPUT_MOUSE_MOVE     = 2, /* a = x_norm (0..32767), b = y_norm (0..32767) */
+    NAI_INPUT_MOUSE_BUTTON   = 3, /* a = button (0=L,1=R,2=M,3=Side,4=Extra), b = pressed, c = x_norm, d = y_norm */
+    NAI_INPUT_MOUSE_SCROLL   = 4, /* a = dx (signed), b = dy (signed) (discrete mouse wheel) */
+    NAI_INPUT_SCROLL_PRECISE = 5, /* a = phase_u8, b = momentum_u8, f0..f3 = dx_lines, dy_lines, dx_px, dy_px */
+    NAI_INPUT_MAGNIFY        = 6, /* a = phase_u8, f0 = magnification */
+    NAI_INPUT_ROTATE         = 7, /* a = phase_u8, f0 = rotation_deg */
+    NAI_INPUT_SMART_MAGNIFY  = 8, /* two-finger double-tap Smart Zoom */
+    NAI_INPUT_SWIPE          = 9, /* a = swipe_kind (1=Nav,2=Dock), b = dir_mask (1=U,2=D,4=L,8=R), c = phase_u8, f0 = progress */
 } NaiWindowInputKind;
 
 typedef struct NaiWindowInputEvent {
@@ -26,6 +31,10 @@ typedef struct NaiWindowInputEvent {
     int32_t  b;
     int32_t  c;
     int32_t  d;
+    double   f0;
+    double   f1;
+    double   f2;
+    double   f3;
 } NaiWindowInputEvent;
 
 typedef void (*NaiWindowInputCallback)(void *ctx, const NaiWindowInputEvent *ev);
