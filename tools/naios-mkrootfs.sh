@@ -13,6 +13,12 @@
 #   gui-unsealed  : Unsealed 3-volume APFS container with pruned macOS 27 GUI userland
 #                   (WindowServer + Metal ParavirtGPU + AppKit/SkyLight/CoreUI + minimal
 #                   launchd.plist whitelist + auto-login admin + Terminal.app + nai-agent).
+#   preboot-base  : Layer 0 shared base containing GPT + Apple_APFS_ISC + empty APFS container
+#                   with Preboot (kernelcache + 2.7 GiB os.dmg dyld_shared_cache).
+#   layered       : Builds the full 3-layer OverlayBD stack in one pass:
+#                     Layer 0: naios-27-preboot.<comp>.obd (Preboot + os.dmg)
+#                     Layer 1: naios-27-core.<comp>.obd    (delta over Layer 0: headless core)
+#                     Layer 2: naios-27-gui.<comp>.obd     (delta over Layer 1: GUI desktop)
 #
 # Uses ONLY upstream OverlayBD native `zfile` compression (`nai-vmm --import-raw`).
 set -euo pipefail
@@ -30,20 +36,23 @@ KEEP_HOMEBREW=0
 KEEP_DEVELOPER=0
 EXTRACT_DYLD_CACHE=1
 WITH_OS_CRYPTEX=0
+BASE_RAW=""
 
 usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
   --source <path>         Source raw macOS 27 disk image (default: $SOURCE_IMG)
   --out-dir <dir>         Output directory (default: $OUT_DIR)
-  --mode <mode>           ssv-intact | core-unsealed | gui-unsealed (default: $MODE)
+  --mode <mode>           ssv-intact | core-unsealed | gui-unsealed | preboot-base | layered (default: $MODE)
   --compression <algo>    zstd | lz4 | none (default: $COMPRESSION)
-  --virtual-size-gib <N>  Virtual disk size in GiB for core-unsealed (default: $VIRTUAL_SIZE_GIB)
+  --virtual-size-gib <N>  Virtual disk size in GiB for unsealed/layered modes (default: $VIRTUAL_SIZE_GIB)
   --nai-vmm <path>        Path to nai-vmm binary (default: $NAI_VMM)
+  --base-raw <path>       Base raw image to CoW-clone and diff against (produces incremental OverlayBD layer)
   --keep-homebrew         Keep /opt/homebrew on Data volume
   --keep-developer        Keep /Library/Developer on Data volume
   --no-dyld-cache         Skip exporting standalone A1.3 dyld-cache.obd
   --with-os-cryptex       Include os.dmg (dyld_shared_cache) in Preboot for standalone core-unsealed boot
+  --keep-raw              Keep intermediate raw disk image(s) in --out-dir
   -h, --help              Show this help
 EOF
 }
@@ -56,6 +65,7 @@ while [[ $# -gt 0 ]]; do
     --compression) COMPRESSION="$2"; shift 2 ;;
     --virtual-size-gib) VIRTUAL_SIZE_GIB="$2"; shift 2 ;;
     --nai-vmm) NAI_VMM="$2"; shift 2 ;;
+    --base-raw) BASE_RAW="$2"; shift 2 ;;
     --keep-homebrew) KEEP_HOMEBREW=1; shift ;;
     --keep-developer) KEEP_DEVELOPER=1; shift ;;
     --no-dyld-cache) EXTRACT_DYLD_CACHE=0; shift ;;
@@ -847,34 +857,38 @@ NAI_RC_EOF
                 -type f \( -perm +0111 -o -name '*.dylib' \) -print0 2>/dev/null)
   echo "[naios-mkrootfs] stripped x86_64 from $thinned universal binaries (preserving arm64e/arm64 slices)"
 
-  # Stage minimal Preboot: ONLY <UUID>/boot/ (kernelcache + devicetree + trustcache + active = ~23 MB)
-  echo "[naios-mkrootfs] staging minimal Preboot (boot objects only)..."
-  local uuid_dir
-  uuid_dir="$(find "$WORK_MNT/src_preboot" -mindepth 1 -maxdepth 1 -type d -name '*-*-*-*-*' -print -quit 2>/dev/null || true)"
-  if [[ -n "$uuid_dir" ]]; then
-    local uuid_name
-    uuid_name="$(basename "$uuid_dir")"
-    mkdir -p "$stage/preboot/$uuid_name"
-    rsync -a --no-owner --no-group "$uuid_dir/boot" "$stage/preboot/$uuid_name/" 2>/dev/null || true
-    [[ -d "$uuid_dir/System" ]] && rsync -a --no-owner --no-group "$uuid_dir/System" "$stage/preboot/$uuid_name/" 2>/dev/null || true
-    if [[ "$WITH_OS_CRYPTEX" -eq 1 && -d "$uuid_dir/cryptex1/current" ]]; then
-      echo "[naios-mkrootfs] staging os.dmg (dyld_shared_cache) cryptex + Cryptexes mount roots into Preboot..."
-      mkdir -p "$stage/preboot/Cryptexes/OS" \
-               "$stage/preboot/Cryptexes/App" \
-               "$stage/preboot/Cryptexes/ExclaveOS" \
-               "$stage/preboot/Cryptexes/Rosetta" \
-               "$stage/preboot/Cryptexes/Incoming/OS" \
-               "$stage/preboot/Cryptexes/Incoming/App" \
-               "$stage/preboot/com.apple.security.cryptexd"
-      mkdir -p "$stage/preboot/$uuid_name/cryptex1/current"
-      for f in os.dmg os.dmg.root_hash os.dmg.trustcache BuildManifest.plist RestoreVersion.plist SystemVersion.plist; do
-        [[ -e "$uuid_dir/cryptex1/current/$f" ]] && cp -c "$uuid_dir/cryptex1/current/$f" "$stage/preboot/$uuid_name/cryptex1/current/$f" 2>/dev/null || \
-          cp "$uuid_dir/cryptex1/current/$f" "$stage/preboot/$uuid_name/cryptex1/current/$f" 2>/dev/null || true
-      done
-      for f in "$uuid_dir/cryptex1/current"/apticket*.im4m; do
-        [[ -e "$f" ]] && cp "$f" "$stage/preboot/$uuid_name/cryptex1/current/" 2>/dev/null || true
-      done
+  # Stage minimal Preboot ONLY when building a standalone image (layered builds inherit Preboot from --base-raw).
+  if [[ -z "$BASE_RAW" ]]; then
+    echo "[naios-mkrootfs] staging minimal Preboot (boot objects only)..."
+    local uuid_dir
+    uuid_dir="$(find "$WORK_MNT/src_preboot" -mindepth 1 -maxdepth 1 -type d -name '*-*-*-*-*' -print -quit 2>/dev/null || true)"
+    if [[ -n "$uuid_dir" ]]; then
+      local uuid_name
+      uuid_name="$(basename "$uuid_dir")"
+      mkdir -p "$stage/preboot/$uuid_name"
+      rsync -a --no-owner --no-group "$uuid_dir/boot" "$stage/preboot/$uuid_name/" 2>/dev/null || true
+      [[ -d "$uuid_dir/System" ]] && rsync -a --no-owner --no-group "$uuid_dir/System" "$stage/preboot/$uuid_name/" 2>/dev/null || true
+      if [[ "$WITH_OS_CRYPTEX" -eq 1 && -d "$uuid_dir/cryptex1/current" ]]; then
+        echo "[naios-mkrootfs] staging os.dmg (dyld_shared_cache) cryptex + Cryptexes mount roots into Preboot..."
+        mkdir -p "$stage/preboot/Cryptexes/OS" \
+                 "$stage/preboot/Cryptexes/App" \
+                 "$stage/preboot/Cryptexes/ExclaveOS" \
+                 "$stage/preboot/Cryptexes/Rosetta" \
+                 "$stage/preboot/Cryptexes/Incoming/OS" \
+                 "$stage/preboot/Cryptexes/Incoming/App" \
+                 "$stage/preboot/com.apple.security.cryptexd"
+        mkdir -p "$stage/preboot/$uuid_name/cryptex1/current"
+        for f in os.dmg os.dmg.root_hash os.dmg.trustcache BuildManifest.plist RestoreVersion.plist SystemVersion.plist; do
+          [[ -e "$uuid_dir/cryptex1/current/$f" ]] && cp -c "$uuid_dir/cryptex1/current/$f" "$stage/preboot/$uuid_name/cryptex1/current/$f" 2>/dev/null || \
+            cp "$uuid_dir/cryptex1/current/$f" "$stage/preboot/$uuid_name/cryptex1/current/$f" 2>/dev/null || true
+        done
+        for f in "$uuid_dir/cryptex1/current"/apticket*.im4m; do
+          [[ -e "$f" ]] && cp "$f" "$stage/preboot/$uuid_name/cryptex1/current/" 2>/dev/null || true
+        done
+      fi
     fi
+  else
+    echo "[naios-mkrootfs] incremental layer mode (--base-raw=$BASE_RAW): inheriting Preboot + os.dmg untouched"
   fi
 
   # Stage minimal Data volume
@@ -1158,6 +1172,101 @@ PYEOF
     done
   fi
 
+  if [[ -n "$BASE_RAW" ]]; then
+    if [[ ! -f "$BASE_RAW" ]]; then
+      echo "ERROR: --base-raw file not found: $BASE_RAW" >&2
+      exit 1
+    fi
+    # Detach source image BEFORE attaching cloned work_img so p1 (Apple_APFS_ISC) never collides
+    # with the source container's APFS UUID on the host.
+    diskutil unmount force "/dev/$src_sys" >/dev/null 2>&1 || umount -f "$WORK_MNT/src_sys" || true
+    diskutil unmount force "/dev/$src_preboot" >/dev/null 2>&1 || umount -f "$WORK_MNT/src_preboot" || true
+    diskutil unmount force "/dev/$src_data" >/dev/null 2>&1 || umount -f "$WORK_MNT/src_data" || true
+    hdiutil detach "$SRC_DEV" >/dev/null 2>&1 || true
+    SRC_DEV=""
+
+    echo "[naios-mkrootfs] CoW-cloning base raw image $BASE_RAW -> $work_img..."
+    cp -c "$BASE_RAW" "$work_img" 2>/dev/null || cp "$BASE_RAW" "$work_img"
+
+    ATTACHED_DEV="$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nobrowse -noverify -nomount "$work_img" | head -n 1 | awk '{print $1}')"
+    local dst_cont dst_sys dst_data
+    dst_cont="$(diskutil list "$ATTACHED_DEV" | awk '/Apple_APFS Container/{print $4; exit}')"
+    dst_sys="$(find_volume_by_role "$dst_cont" "System")"
+    dst_data="$(find_volume_by_role "$dst_cont" "Data")"
+
+    mkdir -p "$WORK_MNT/dst_sys" "$WORK_MNT/dst_data"
+    diskutil unmount "/dev/$dst_sys" >/dev/null 2>&1 || true
+    diskutil unmount "/dev/$dst_data" >/dev/null 2>&1 || true
+    diskutil mount -nobrowse -mountPoint "$WORK_MNT/dst_sys" "/dev/$dst_sys" >/dev/null
+    diskutil mount -nobrowse -mountPoint "$WORK_MNT/dst_data" "/dev/$dst_data" >/dev/null
+    touch "$WORK_MNT/dst_sys/.metadata_never_index" "$WORK_MNT/dst_data/.metadata_never_index" 2>/dev/null || true
+
+    # When layering gui-unsealed over core-unsealed, replace the 6 core Data-volume symlinks
+    # on naiOS-System with real directories before rsync so Seatbelt literal paths work.
+    if [[ "$is_gui" -eq 1 ]]; then
+      for d in Library Users Applications private/etc private/var private/tmp; do
+        if [[ -L "$WORK_MNT/dst_sys/$d" ]]; then
+          rm -f "$WORK_MNT/dst_sys/$d"
+        fi
+      done
+    fi
+
+    echo "[naios-mkrootfs] applying incremental checksum rsync into naiOS-System + Data (Preboot untouched)..."
+    rsync -a --no-owner --no-group --checksum "$stage/sys/" "$WORK_MNT/dst_sys/"
+    rsync -a --no-owner --no-group --checksum "$stage/data/" "$WORK_MNT/dst_data/"
+
+    echo "[naios-mkrootfs] layered APFS usage ($flavor):"
+    du -sh "$WORK_MNT/dst_sys" "$WORK_MNT/dst_data"
+
+    sync
+    for dev in "/dev/$dst_sys" "/dev/$dst_data"; do
+      local unmounted=0
+      for _try in 1 2 3 4 5 6 7 8; do
+        if diskutil unmount "$dev" >/dev/null 2>&1; then
+          unmounted=1
+          break
+        fi
+        sleep 1
+      done
+      if [[ "$unmounted" -eq 0 ]]; then
+        echo "[naios-mkrootfs] WARNING: clean unmount timed out for $dev; forcing unmount" >&2
+        diskutil unmount force "$dev" >/dev/null 2>&1 || true
+      fi
+    done
+    sync
+    echo "[naios-mkrootfs] verifying APFS container integrity (fsck_apfs -n /dev/$dst_cont)..."
+    fsck_apfs -n "/dev/$dst_cont" >/dev/null || { echo "ERROR: fsck_apfs failed on /dev/$dst_cont" >&2; exit 1; }
+    sync
+    local detached=0
+    for _try in 1 2 3 4 5; do
+      if hdiutil detach "$ATTACHED_DEV" >/dev/null 2>&1; then
+        detached=1
+        break
+      fi
+      sleep 1
+    done
+    if [[ "$detached" -eq 0 ]]; then
+      echo "ERROR: clean hdiutil detach failed for $ATTACHED_DEV" >&2
+      exit 1
+    fi
+    ATTACHED_DEV=""
+
+    echo "[naios-mkrootfs] importing incremental delta layer -> $out_obd (base=$BASE_RAW, compression=$COMPRESSION)"
+    rm -f "$out_obd"
+    "$NAI_VMM" \
+      --import-raw "$work_img" \
+      --import-base "$BASE_RAW" \
+      --import-out "$out_obd" \
+      --import-compression "$COMPRESSION"
+
+    if [[ "${KEEP_RAW:-0}" -eq 0 ]]; then
+      rm -f "$work_img"
+    fi
+    echo "[naios-mkrootfs] DONE:"
+    ls -lh "$out_obd"
+    return 0
+  fi
+
   # Now create a clean sparse raw disk image (default 64 GiB virtual capacity) with the exact
   # Apple Silicon vmapple GPT layout required by Ambrosia:
   #   p1 = Apple_APFS_ISC (LBA 40..1024040, byte-copied from source — only ~5.4 MB non-zero)
@@ -1345,8 +1454,254 @@ PYEOF
   ls -lh "$out_obd"
 }
 
+build_preboot_base() {
+  # Layer 0 shared base: GPT + Apple_APFS_ISC + empty APFS container (Data + naiOS-System + Preboot + VM)
+  # populated ONLY with Preboot (kernelcache + boot objects + 2.7 GiB os.dmg dyld_shared_cache).
+  local work_img="$OUT_DIR/work-preboot-base.raw"
+  local out_obd="$OUT_DIR/naios-27-preboot.${COMPRESSION}.obd"
+  rm -f "$work_img"
+
+  echo "[naios-mkrootfs] [Layer 0] attaching source image read-only: $SOURCE_IMG"
+  SRC_DEV="$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -readonly -nobrowse -noverify -nomount "$SOURCE_IMG" | head -n 1 | awk '{print $1}')"
+  local src_cont src_preboot
+  src_cont="$(diskutil list "$SRC_DEV" | awk '/Apple_APFS Container/{print $4; exit}')"
+  src_preboot="$(find_volume_by_role "$src_cont" "Preboot")"
+  mkdir -p "$WORK_MNT/src_preboot"
+  mount -t apfs -o rdonly,nobrowse "/dev/$src_preboot" "$WORK_MNT/src_preboot"
+
+  local stage="$WORK_MNT/stage_preboot"
+  mkdir -p "$stage/preboot"
+  echo "[naios-mkrootfs] [Layer 0] staging Preboot + os.dmg (dyld_shared_cache)..."
+  local uuid_dir
+  uuid_dir="$(find "$WORK_MNT/src_preboot" -mindepth 1 -maxdepth 1 -type d -name '*-*-*-*-*' -print -quit 2>/dev/null || true)"
+  if [[ -z "$uuid_dir" ]]; then
+    echo "ERROR: source Preboot UUID directory not found" >&2
+    exit 1
+  fi
+  local uuid_name
+  uuid_name="$(basename "$uuid_dir")"
+  mkdir -p "$stage/preboot/$uuid_name" \
+           "$stage/preboot/Cryptexes/OS" \
+           "$stage/preboot/Cryptexes/App" \
+           "$stage/preboot/Cryptexes/ExclaveOS" \
+           "$stage/preboot/Cryptexes/Rosetta" \
+           "$stage/preboot/Cryptexes/Incoming/OS" \
+           "$stage/preboot/Cryptexes/Incoming/App" \
+           "$stage/preboot/com.apple.security.cryptexd" \
+           "$stage/preboot/$uuid_name/cryptex1/current"
+  rsync -a --no-owner --no-group "$uuid_dir/boot" "$stage/preboot/$uuid_name/" 2>/dev/null || true
+  [[ -d "$uuid_dir/System" ]] && rsync -a --no-owner --no-group "$uuid_dir/System" "$stage/preboot/$uuid_name/" 2>/dev/null || true
+  for f in os.dmg os.dmg.root_hash os.dmg.trustcache BuildManifest.plist RestoreVersion.plist SystemVersion.plist; do
+    [[ -e "$uuid_dir/cryptex1/current/$f" ]] && cp -c "$uuid_dir/cryptex1/current/$f" "$stage/preboot/$uuid_name/cryptex1/current/$f" 2>/dev/null || \
+      cp "$uuid_dir/cryptex1/current/$f" "$stage/preboot/$uuid_name/cryptex1/current/$f" 2>/dev/null || true
+  done
+  for f in "$uuid_dir/cryptex1/current"/apticket*.im4m; do
+    [[ -e "$f" ]] && cp "$f" "$stage/preboot/$uuid_name/cryptex1/current/" 2>/dev/null || true
+  done
+
+  echo "[naios-mkrootfs] [Layer 0] creating fresh ${VIRTUAL_SIZE_GIB} GiB sparse disk with Apple_APFS_ISC + APFS..."
+  local total_bytes=$((VIRTUAL_SIZE_GIB * 1024 * 1024 * 1024))
+  truncate -s "$total_bytes" "$work_img"
+  dd if="$SOURCE_IMG" of="$work_img" bs=4096 skip=5 seek=5 count=128000 conv=notrunc,sparse status=none
+
+  python3 - "$work_img" "$total_bytes" <<'PYEOF'
+import struct, sys, uuid, zlib
+
+path, total_bytes = sys.argv[1], int(sys.argv[2])
+sectors = total_bytes // 512
+p1_start, p1_end = 40, 40 + 1024000 - 1
+p2_start, p2_end = 1024040, sectors - 34
+
+def guid_le(s):
+    return uuid.UUID(s).bytes_le
+
+mbr = bytearray(512)
+mbr[446:462] = struct.pack('<B3sB3sII', 0x00, b'\x00\x02\x00', 0xEE, b'\xff\xff\xff', 1, min(sectors - 1, 0xFFFFFFFF))
+mbr[510:512] = b'\x55\xaa'
+
+entries = bytearray(128 * 128)
+def put_entry(idx, type_guid, start_lba, end_lba, name):
+    e = bytearray(128)
+    e[0:16] = guid_le(type_guid)
+    e[16:32] = uuid.uuid4().bytes_le
+    struct.pack_into('<QQQ', e, 32, start_lba, end_lba, 0)
+    enc = name.encode('utf-16le')[:72]
+    e[56:56+len(enc)] = enc
+    entries[idx*128:(idx+1)*128] = e
+
+put_entry(0, '69646961-6700-11AA-AA11-00306543ECAC', p1_start, p1_end, 'iBootSystemContainer')
+put_entry(1, '7C3457EF-0000-11AA-AA11-00306543ECAC', p2_start, p2_end, 'Container')
+entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
+disk_guid = uuid.uuid4().bytes_le
+
+def make_hdr(my_lba, alt_lba, entries_lba):
+    h = bytearray(92)
+    struct.pack_into('<8sIIIIQQQQ16sQIII', h, 0,
+        b'EFI PART', 0x00010000, 92, 0, 0,
+        my_lba, alt_lba, 34, sectors - 34,
+        disk_guid, entries_lba, 128, 128, entries_crc)
+    crc = zlib.crc32(h) & 0xFFFFFFFF
+    struct.pack_into('<I', h, 16, crc)
+    return h + bytes(512 - 92)
+
+pri_hdr = make_hdr(1, sectors - 1, 2)
+sec_hdr = make_hdr(sectors - 1, 1, sectors - 33)
+
+with open(path, 'r+b') as f:
+    f.seek(0)
+    f.write(mbr)
+    f.write(pri_hdr)
+    f.write(entries)
+    f.seek((sectors - 33) * 512)
+    f.write(entries)
+    f.write(sec_hdr)
+PYEOF
+
+  diskutil unmount force "/dev/$src_preboot" >/dev/null 2>&1 || umount -f "$WORK_MNT/src_preboot" || true
+  hdiutil detach "$SRC_DEV" >/dev/null 2>&1 || true
+  SRC_DEV=""
+
+  ATTACHED_DEV="$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nobrowse -noverify -nomount "$work_img" | head -n 1 | awk '{print $1}')"
+  local raw_p2="/dev/r${ATTACHED_DEV#/dev/}s2"
+  newfs_apfs -C "$raw_p2" >/dev/null
+  hdiutil detach "$ATTACHED_DEV" >/dev/null 2>&1 || true
+  ATTACHED_DEV="$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nobrowse -noverify -nomount "$work_img" | head -n 1 | awk '{print $1}')"
+
+  local dst_isc_cont dst_cont dst_data dst_sys dst_preboot dst_vg_uuid
+  dst_isc_cont="$(diskutil list "$ATTACHED_DEV" | awk '/Apple_APFS_ISC/{print $4; exit}')"
+  dst_cont="$(diskutil list "$ATTACHED_DEV" | awk '/Apple_APFS Container/{print $4; exit}')"
+  diskutil apfs addVolume "$dst_cont" APFS "Data" -role D -nomount >/dev/null
+  dst_data="$(find_volume_by_role "$dst_cont" "Data")"
+  diskutil apfs addVolume "$dst_cont" APFS "naiOS-System" -role S -groupWith "$dst_data" -nomount >/dev/null
+  diskutil apfs addVolume "$dst_cont" APFS "Preboot" -role B -nomount >/dev/null
+  diskutil apfs addVolume "$dst_cont" APFS "VM" -role V -nomount >/dev/null
+  dst_sys="$(find_volume_by_role "$dst_cont" "System")"
+  dst_preboot="$(find_volume_by_role "$dst_cont" "Preboot")"
+  dst_vg_uuid="$(diskutil info "/dev/$dst_data" | awk '/Volume UUID:/{print $NF; exit}')"
+  echo "[naios-mkrootfs] [Layer 0] Volume Group (Data) UUID: $dst_vg_uuid"
+
+  mkdir -p "$WORK_MNT/dst_preboot" "$WORK_MNT/dst_isc"
+  diskutil unmount "/dev/$dst_preboot" >/dev/null 2>&1 || true
+  diskutil mount -nobrowse -mountPoint "$WORK_MNT/dst_preboot" "/dev/$dst_preboot" >/dev/null
+  diskutil mount -nobrowse -mountPoint "$WORK_MNT/dst_isc" "/dev/${dst_isc_cont}s1" >/dev/null
+  touch "$WORK_MNT/dst_preboot/.metadata_never_index" 2>/dev/null || true
+
+  echo "[naios-mkrootfs] [Layer 0] writing Preboot + os.dmg into fresh APFS container..."
+  mkdir -p "$WORK_MNT/dst_preboot/$dst_vg_uuid"
+  rsync -a --no-owner --no-group "$stage/preboot/$uuid_name/" "$WORK_MNT/dst_preboot/$dst_vg_uuid/"
+  rsync -a --no-owner --no-group "$stage/preboot/Cryptexes" "$WORK_MNT/dst_preboot/"
+  rsync -a --no-owner --no-group "$stage/preboot/com.apple.security.cryptexd" "$WORK_MNT/dst_preboot/"
+  if [[ -d "$WORK_MNT/dst_isc/$uuid_name/LocalPolicy" && "$uuid_name" != "$dst_vg_uuid" ]]; then
+    mkdir -p "$WORK_MNT/dst_isc/$dst_vg_uuid"
+    rsync -a --no-owner --no-group "$WORK_MNT/dst_isc/$uuid_name/" "$WORK_MNT/dst_isc/$dst_vg_uuid/"
+  fi
+
+  du -sh "$WORK_MNT/dst_preboot" "$WORK_MNT/dst_isc"
+  sync
+  for dev in "/dev/${dst_isc_cont}s1" "/dev/$dst_preboot"; do
+    local unmounted=0
+    for _try in 1 2 3 4 5 6 7 8; do
+      if diskutil unmount "$dev" >/dev/null 2>&1; then
+        unmounted=1
+        break
+      fi
+      sleep 1
+    done
+    if [[ "$unmounted" -eq 0 ]]; then
+      diskutil unmount force "$dev" >/dev/null 2>&1 || true
+    fi
+  done
+  sync
+  echo "[naios-mkrootfs] [Layer 0] verifying APFS container integrity (fsck_apfs -n /dev/$dst_cont)..."
+  fsck_apfs -n "/dev/$dst_cont" >/dev/null || { echo "ERROR: fsck_apfs failed on /dev/$dst_cont" >&2; exit 1; }
+  sync
+  local detached=0
+  for _try in 1 2 3 4 5; do
+    if hdiutil detach "$ATTACHED_DEV" >/dev/null 2>&1; then
+      detached=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$detached" -eq 0 ]]; then
+    echo "ERROR: clean hdiutil detach failed for $ATTACHED_DEV" >&2
+    exit 1
+  fi
+  ATTACHED_DEV=""
+
+  echo "[naios-mkrootfs] [Layer 0] importing base layer -> $out_obd (compression=$COMPRESSION)"
+  rm -f "$out_obd"
+  "$NAI_VMM" \
+    --import-raw "$work_img" \
+    --import-out "$out_obd" \
+    --import-compression "$COMPRESSION"
+
+  if [[ "${KEEP_RAW:-0}" -eq 0 ]]; then
+    rm -f "$work_img"
+  fi
+  echo "[naios-mkrootfs] [Layer 0] DONE:"
+  ls -lh "$out_obd"
+}
+
+build_layered() {
+  local self="${BASH_SOURCE[0]}"
+  local preboot_raw="$OUT_DIR/work-preboot-base.raw"
+  local core_raw="$OUT_DIR/work-core-unsealed.raw"
+  local gui_raw="$OUT_DIR/work-gui-unsealed.raw"
+
+  echo "================================================================"
+  echo "[naios-mkrootfs] Building 3-layer OverlayBD stack in $OUT_DIR"
+  echo "  Layer 0: naios-27-preboot.${COMPRESSION}.obd (shared Preboot + os.dmg)"
+  echo "  Layer 1: naios-27-core.${COMPRESSION}.obd    (headless core delta)"
+  echo "  Layer 2: naios-27-gui.${COMPRESSION}.obd     (GUI desktop delta)"
+  echo "================================================================"
+
+  "$self" --mode preboot-base \
+    --source "$SOURCE_IMG" \
+    --out-dir "$OUT_DIR" \
+    --compression "$COMPRESSION" \
+    --virtual-size-gib "$VIRTUAL_SIZE_GIB" \
+    --nai-vmm "$NAI_VMM" \
+    --no-dyld-cache \
+    --keep-raw
+
+  "$self" --mode core-unsealed \
+    --source "$SOURCE_IMG" \
+    --out-dir "$OUT_DIR" \
+    --compression "$COMPRESSION" \
+    --virtual-size-gib "$VIRTUAL_SIZE_GIB" \
+    --nai-vmm "$NAI_VMM" \
+    --base-raw "$preboot_raw" \
+    --no-dyld-cache \
+    --keep-raw
+
+  "$self" --mode gui-unsealed \
+    --source "$SOURCE_IMG" \
+    --out-dir "$OUT_DIR" \
+    --compression "$COMPRESSION" \
+    --virtual-size-gib "$VIRTUAL_SIZE_GIB" \
+    --nai-vmm "$NAI_VMM" \
+    --base-raw "$core_raw" \
+    --no-dyld-cache \
+    $([[ "${KEEP_RAW:-0}" -eq 1 ]] && echo "--keep-raw")
+
+  if [[ "${KEEP_RAW:-0}" -eq 0 ]]; then
+    rm -f "$preboot_raw" "$core_raw" "$gui_raw"
+  fi
+
+  echo "================================================================"
+  echo "[naios-mkrootfs] 3-layer OverlayBD stack COMPLETE:"
+  ls -lh \
+    "$OUT_DIR/naios-27-preboot.${COMPRESSION}.obd" \
+    "$OUT_DIR/naios-27-core.${COMPRESSION}.obd" \
+    "$OUT_DIR/naios-27-gui.${COMPRESSION}.obd"
+  echo "================================================================"
+}
+
 case "$MODE" in
   ssv-intact) build_ssv_intact ;;
   core-unsealed|gui-unsealed) build_core_unsealed ;;
-  *) echo "ERROR: unknown mode '$MODE' (expected ssv-intact, core-unsealed, or gui-unsealed)" >&2; exit 1 ;;
+  preboot-base) build_preboot_base ;;
+  layered) build_layered ;;
+  *) echo "ERROR: unknown mode '$MODE' (expected ssv-intact, core-unsealed, gui-unsealed, preboot-base, or layered)" >&2; exit 1 ;;
 esac

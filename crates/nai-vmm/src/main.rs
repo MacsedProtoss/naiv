@@ -58,6 +58,11 @@ struct Args {
     #[arg(long)]
     import_raw: Option<PathBuf>,
 
+    /// Optional base raw disk image for `--import-raw`: when provided, exports an incremental
+    /// OverlayBD delta layer containing only blocks that differ from `--import-base`.
+    #[arg(long)]
+    import_base: Option<PathBuf>,
+
     /// Output OverlayBD layer path for `--import-raw`.
     #[arg(long)]
     import_out: Option<PathBuf>,
@@ -107,16 +112,39 @@ async fn async_main(args: Args) -> Result<()> {
             .import_out
             .context("--import-out is required with --import-raw")?;
         let t0 = std::time::Instant::now();
-        let vsz = nai_storage::import_raw_to_layer(&raw_path, &out_path, &args.import_compression)?;
-        let out_len = std::fs::metadata(&out_path)?.len();
-        println!(
-            "imported {} -> {} (virtual={} bytes, layer={} bytes, elapsed={:.2}s)",
-            raw_path.display(),
-            out_path.display(),
-            vsz,
-            out_len,
-            t0.elapsed().as_secs_f64()
-        );
+        if let Some(base_path) = args.import_base {
+            let stats = nai_storage::import_raw_diff_to_layer(
+                &raw_path,
+                &base_path,
+                &out_path,
+                &args.import_compression,
+            )?;
+            let out_len = std::fs::metadata(&out_path)?.len();
+            println!(
+                "imported diff {} (base={}) -> {} (virtual={} bytes, written={} bytes, zeroed={} bytes, skipped={} bytes, layer={} bytes, elapsed={:.2}s)",
+                raw_path.display(),
+                base_path.display(),
+                out_path.display(),
+                stats.virtual_size,
+                stats.written_bytes,
+                stats.zeroed_bytes,
+                stats.skipped_bytes,
+                out_len,
+                t0.elapsed().as_secs_f64()
+            );
+        } else {
+            let vsz =
+                nai_storage::import_raw_to_layer(&raw_path, &out_path, &args.import_compression)?;
+            let out_len = std::fs::metadata(&out_path)?.len();
+            println!(
+                "imported {} -> {} (virtual={} bytes, layer={} bytes, elapsed={:.2}s)",
+                raw_path.display(),
+                out_path.display(),
+                vsz,
+                out_len,
+                t0.elapsed().as_secs_f64()
+            );
+        }
         return Ok(());
     }
 

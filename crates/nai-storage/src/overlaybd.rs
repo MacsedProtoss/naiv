@@ -499,6 +499,40 @@ impl BlockBackend for OverlayBdBackend {
     }
 }
 
+/// Statistics returned by [`import_raw_diff_to_layer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiffImportStats {
+    pub virtual_size: u64,
+    pub written_bytes: u64,
+    pub zeroed_bytes: u64,
+    pub skipped_bytes: u64,
+}
+
+#[cfg(unix)]
+fn next_data_offset(file: &File, offset: u64, file_len: u64) -> u64 {
+    use std::os::fd::AsRawFd;
+    if offset >= file_len {
+        return file_len;
+    }
+    // `SEEK_DATA` returns the next offset >= `offset` containing non-hole data,
+    // or `-1` with `ENXIO` if no data exists before EOF.
+    let res = unsafe { libc::lseek(file.as_raw_fd(), offset as libc::off_t, libc::SEEK_DATA) };
+    if res < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENXIO) {
+            return file_len;
+        }
+        // Fallback for filesystems without SEEK_DATA support
+        return offset;
+    }
+    (res as u64).min(file_len)
+}
+
+#[cfg(not(unix))]
+fn next_data_offset(_file: &File, offset: u64, file_len: u64) -> u64 {
+    offset.min(file_len)
+}
+
 /// Import a raw disk image file into a sealed read-only OverlayBD base layer file.
 pub fn import_raw_to_layer(raw_path: &Path, dest_layer: &Path, compression: &str) -> Result<u64> {
     let raw = File::open(raw_path)
@@ -506,6 +540,9 @@ pub fn import_raw_to_layer(raw_path: &Path, dest_layer: &Path, compression: &str
     let raw_size = raw.metadata()?.len();
     if raw_size == 0 || raw_size % 512 != 0 {
         bail!("raw disk size {raw_size} must be a non-zero multiple of 512 bytes");
+    }
+    if let Some(parent) = dest_layer.parent() {
+        std::fs::create_dir_all(parent)?;
     }
     let work_dir = dest_layer
         .parent()
@@ -520,6 +557,12 @@ pub fn import_raw_to_layer(raw_path: &Path, dest_layer: &Path, compression: &str
     const SUB_CHUNK: usize = 64 * 1024;
     let mut offset = 0u64;
     while offset < raw_size {
+        let data_off = next_data_offset(&raw, offset, raw_size);
+        if data_off >= raw_size {
+            break;
+        }
+        // Align down to 512-byte sector boundary
+        offset = (data_off / 512) * 512;
         let to_read = ((raw_size - offset) as usize).min(buf.len());
         raw.read_exact_at(&mut buf[..to_read], offset)?;
         let mut sub = 0usize;
@@ -536,6 +579,124 @@ pub fn import_raw_to_layer(raw_path: &Path, dest_layer: &Path, compression: &str
     backend.export_snapshot_layer(dest_layer)?;
     let _ = std::fs::remove_dir_all(&work_dir);
     Ok(raw_size)
+}
+
+/// Export an incremental OverlayBD delta layer containing only the block differences
+/// between `base_raw_path` (lower state) and `raw_path` (target upper state).
+///
+/// Unchanged blocks (such as an untouched 2.7 GiB `Preboot/os.dmg` cryptex) are omitted
+/// completely so they resolve from lower OverlayBD layers; blocks that became all-zero
+/// in `raw_path` are recorded via `discard_range()` zero-shadow mappings.
+pub fn import_raw_diff_to_layer(
+    raw_path: &Path,
+    base_raw_path: &Path,
+    dest_layer: &Path,
+    compression: &str,
+) -> Result<DiffImportStats> {
+    let raw = File::open(raw_path)
+        .with_context(|| format!("open target raw image {}", raw_path.display()))?;
+    let base = File::open(base_raw_path)
+        .with_context(|| format!("open base raw image {}", base_raw_path.display()))?;
+    let raw_size = raw.metadata()?.len();
+    let base_size = base.metadata()?.len();
+    if raw_size == 0 || raw_size % 512 != 0 {
+        bail!("raw disk size {raw_size} must be a non-zero multiple of 512 bytes");
+    }
+    ensure!(
+        raw_size == base_size,
+        "raw disk size mismatch: target={} bytes vs base={} bytes",
+        raw_size,
+        base_size
+    );
+    if let Some(parent) = dest_layer.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let work_dir = dest_layer
+        .parent()
+        .context("dest_layer must have parent dir")?
+        .join(format!(".import-diff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    let backend =
+        OverlayBdBackend::create_and_open(&work_dir, &[], raw_size, 512, compression, None)?;
+
+    let mut raw_buf = vec![0u8; OBD_MAX_IO];
+    let mut base_buf = vec![0u8; OBD_MAX_IO];
+    // 16 KiB diff granularity aligns with ARM64 guest pages, APFS 4 KiB blocks,
+    // and OverlayBD zfile 16 KiB compression blocks.
+    const DIFF_CHUNK: usize = 16 * 1024;
+
+    let mut written_bytes = 0u64;
+    let mut zeroed_bytes = 0u64;
+    let mut skipped_bytes = 0u64;
+    let mut offset = 0u64;
+
+    while offset < raw_size {
+        let next_raw = next_data_offset(&raw, offset, raw_size);
+        let next_base = next_data_offset(&base, offset, raw_size);
+        let next_any = next_raw.min(next_base);
+        if next_any >= raw_size {
+            skipped_bytes += raw_size - offset;
+            break;
+        }
+        let aligned_next = (next_any / 512) * 512;
+        if aligned_next > offset {
+            skipped_bytes += aligned_next - offset;
+            offset = aligned_next;
+        }
+
+        let to_read = ((raw_size - offset) as usize).min(raw_buf.len());
+        raw.read_exact_at(&mut raw_buf[..to_read], offset)?;
+        base.read_exact_at(&mut base_buf[..to_read], offset)?;
+
+        if raw_buf[..to_read] == base_buf[..to_read] {
+            skipped_bytes += to_read as u64;
+            offset += to_read as u64;
+            continue;
+        }
+
+        // Coalesce contiguous dirty writes within the 4 MiB window for high throughput.
+        let mut sub = 0usize;
+        let mut dirty_start: Option<usize> = None;
+        while sub < to_read {
+            let sub_end = (sub + DIFF_CHUNK).min(to_read);
+            let r_slice = &raw_buf[sub..sub_end];
+            let b_slice = &base_buf[sub..sub_end];
+            if r_slice == b_slice {
+                if let Some(ds) = dirty_start.take() {
+                    backend.write_at(offset + ds as u64, &raw_buf[ds..sub])?;
+                    written_bytes += (sub - ds) as u64;
+                }
+                skipped_bytes += (sub_end - sub) as u64;
+            } else if r_slice.iter().all(|&b| b == 0) {
+                if let Some(ds) = dirty_start.take() {
+                    backend.write_at(offset + ds as u64, &raw_buf[ds..sub])?;
+                    written_bytes += (sub - ds) as u64;
+                }
+                backend.write_zeroes(offset + sub as u64, sub_end - sub)?;
+                zeroed_bytes += (sub_end - sub) as u64;
+            } else if dirty_start.is_none() {
+                dirty_start = Some(sub);
+            }
+            sub = sub_end;
+        }
+        if let Some(ds) = dirty_start {
+            backend.write_at(offset + ds as u64, &raw_buf[ds..to_read])?;
+            written_bytes += (to_read - ds) as u64;
+        }
+        offset += to_read as u64;
+    }
+
+    backend.flush()?;
+    backend.export_snapshot_layer(dest_layer)?;
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    Ok(DiffImportStats {
+        virtual_size: raw_size,
+        written_bytes,
+        zeroed_bytes,
+        skipped_bytes,
+    })
 }
 
 /// Create an empty sealed read-only OverlayBD base layer file of `capacity_bytes`.
@@ -775,5 +936,70 @@ mod tests {
             stacked_ro.read_at(4096, &mut head).unwrap();
             assert_eq!(&head, b"COW_OVER_ZFILE!");
         }
+    }
+
+    #[test]
+    fn overlaybd_import_raw_diff_three_layer_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap: u64 = 12 * 1024 * 1024; // 12 MiB
+
+        // Layer 0 (simulated Preboot + os.dmg): 2 MiB pseudo-random block at offset 1 MiB
+        // and 1 MiB pattern at offset 4 MiB.
+        let mut raw0 = vec![0u8; cap as usize];
+        for (i, b) in raw0[1024 * 1024..3 * 1024 * 1024].iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(251) ^ (i >> 8)) & 0xff) as u8 | 1;
+        }
+        raw0[4 * 1024 * 1024..5 * 1024 * 1024].fill(0x5A);
+        let raw0_path = dir.path().join("raw0.img");
+        std::fs::write(&raw0_path, &raw0).unwrap();
+
+        // Layer 1 (simulated Core): keeps Layer 0's 2 MiB untouched, adds 256 KiB at offset 6 MiB,
+        // modifies 32 KiB inside offset 4 MiB, and zeroes 64 KiB inside offset 4 MiB.
+        let mut raw1 = raw0.clone();
+        raw1[6 * 1024 * 1024..6 * 1024 * 1024 + 256 * 1024].fill(0xC1);
+        raw1[4 * 1024 * 1024..4 * 1024 * 1024 + 32 * 1024].fill(0x77);
+        raw1[4 * 1024 * 1024 + 128 * 1024..4 * 1024 * 1024 + 192 * 1024].fill(0x00);
+        let raw1_path = dir.path().join("raw1.img");
+        std::fs::write(&raw1_path, &raw1).unwrap();
+
+        // Layer 2 (simulated GUI): keeps Layer 0 + most of Layer 1 untouched, adds 128 KiB at 9 MiB,
+        // and zeroes 32 KiB of Layer 1's 6 MiB region.
+        let mut raw2 = raw1.clone();
+        raw2[9 * 1024 * 1024..9 * 1024 * 1024 + 128 * 1024].fill(0xE2);
+        raw2[6 * 1024 * 1024..6 * 1024 * 1024 + 32 * 1024].fill(0x00);
+        let raw2_path = dir.path().join("raw2.img");
+        std::fs::write(&raw2_path, &raw2).unwrap();
+
+        let l0 = dir.path().join("layer0.zstd.obd");
+        let l1 = dir.path().join("layer1.zstd.obd");
+        let l2 = dir.path().join("layer2.zstd.obd");
+
+        assert_eq!(import_raw_to_layer(&raw0_path, &l0, "zstd").unwrap(), cap);
+        let s1 = import_raw_diff_to_layer(&raw1_path, &raw0_path, &l1, "zstd").unwrap();
+        assert_eq!(s1.written_bytes, (256 + 32) * 1024);
+        assert_eq!(s1.zeroed_bytes, 64 * 1024);
+
+        let s2 = import_raw_diff_to_layer(&raw2_path, &raw1_path, &l2, "zstd").unwrap();
+        assert_eq!(s2.written_bytes, 128 * 1024);
+        assert_eq!(s2.zeroed_bytes, 32 * 1024);
+
+        // Delta layers must be dramatically smaller than the 2 MiB base layer.
+        let l0_len = std::fs::metadata(&l0).unwrap().len();
+        let l1_len = std::fs::metadata(&l1).unwrap().len();
+        let l2_len = std::fs::metadata(&l2).unwrap().len();
+        assert!(l1_len < l0_len / 5, "l1 ({l1_len}) should not include l0 ({l0_len})");
+        assert!(l2_len < l0_len / 5, "l2 ({l2_len}) should not include l0 ({l0_len})");
+
+        // Verify [l0, l1] matches raw1 byte-for-byte.
+        let ro1 = OverlayBdBackend::open_read_only(&[l0.clone(), l1.clone()], 512, None).unwrap();
+        let mut buf1 = vec![0u8; cap as usize];
+        ro1.read_at(0, &mut buf1).unwrap();
+        assert_eq!(buf1, raw1);
+
+        // Verify [l0, l1, l2] matches raw2 byte-for-byte (including zero-shadows across layers).
+        let ro2 = OverlayBdBackend::open_read_only(&[l0, l1, l2], 512, None).unwrap();
+        let mut buf2 = vec![0u8; cap as usize];
+        ro2.read_at(0, &mut buf2).unwrap();
+        assert_eq!(buf2, raw2);
     }
 }
