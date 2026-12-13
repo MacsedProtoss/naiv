@@ -433,7 +433,8 @@ PYCOPY
 
   # Core System/Library subset for headless naios/core
   for sub in LaunchDaemons LaunchAgents Sandbox Security DirectoryServices OpenDirectory \
-             CoreServices/SystemVersion.plist; do
+             LifecyclePolicy RunningBoard \
+             CoreServices/SystemVersion.plist CoreServices/SystemVersionCompat.plist; do
     if [[ -e "$WORK_MNT/src_sys/System/Library/$sub" ]]; then
       copy_tree_safe "$WORK_MNT/src_sys/System/Library/$sub" "$stage/sys/System/Library/$sub" \
         '*.lproj' 'Resources/*.car' 'Resources/*.icns' \
@@ -493,7 +494,7 @@ PYCOPY
       'ReportPanic.app' 'CoreLocationAgent.app' 'AirPlayUIAgent.app' \
       'Photo Library Migration Utility.app' 'Install in Progress.app'
 
-    # Pruned Frameworks (drop heavy ML/Vision/Audio/Maps/Photos/Ruby/CreateML resources)
+    # Pruned Frameworks (drop heavy ML/Vision/Audio/Maps/Photos/Ruby/CreateML/Store/Virtualization resources)
     copy_tree_safe "$WORK_MNT/src_sys/System/Library/Frameworks" "$stage/sys/System/Library/Frameworks" \
       'Vision.framework' 'Ruby.framework' 'CreateML.framework' 'CreateMLComponents.framework' \
       'MetalPerformanceShaders.framework' 'MetalPerformancePrimitives.framework' \
@@ -501,9 +502,11 @@ PYCOPY
       'FinanceKit.framework' 'MusicUnderstanding.framework' 'RealityKit.framework' \
       'MapKit.framework' 'Photos.framework' 'PhotosUI.framework' 'Speech.framework' \
       'StoreKit.framework' 'GameController.framework' 'WidgetKit.framework' \
-      'Intents.framework' 'HomeKit.framework' 'HealthKit.framework' 'PassKit.framework'
+      'Intents.framework' 'HomeKit.framework' 'HealthKit.framework' 'PassKit.framework' \
+      'ManagedAppDistribution.framework' 'Virtualization.framework' \
+      'CompositorServices.framework' 'CoreLocation.framework'
 
-    # Pruned PrivateFrameworks (drop ~3 GiB of ML/Vision/AR/Speech/TTS/Emoji/Siri/Media/Photos/Maps bloat)
+    # Pruned PrivateFrameworks (drop ~4.5 GiB of ML/Vision/AR/Speech/TTS/Emoji/Siri/Media/Photos/Maps/3D bloat)
     copy_tree_safe "$WORK_MNT/src_sys/System/Library/PrivateFrameworks" "$stage/sys/System/Library/PrivateFrameworks" \
       'MediaAnalysis*' 'CoreRE*' 'VisualLookUp*' 'CoreEmoji*' 'EmbeddingCore*' 'CoreFP*' \
       'CVNLP*' 'CoreSceneUnderstanding*' 'TextToSpeech*' 'VisionCore*' 'CoreHandwriting*' \
@@ -525,7 +528,36 @@ PYCOPY
       'MediaExperience*' 'Celestial*' 'CMCapture*' 'Bluetooth*' 'CoreBluetooth*' \
       'IOBluetooth*' 'WiFi*' 'CoreWiFi*' 'CoreLocation*' 'Location*' 'AirPlay*' \
       'Rapport*' 'Sharing*' 'Continuity*' 'Sidecar*' 'UniversalControl*' 'Pencil*' \
-      'Matter*'
+      'Matter*' \
+      'FRC.framework' 'GESS.framework' 'AMPDevices.framework' 'AMPLibrary.framework' \
+      'Vista.framework' 'AvatarKitContent.framework' 'CoreUSDEdit.framework' \
+      'AppleDepth.framework' 'SystemMigration.framework' 'Slideshows.framework' \
+      'CoreLSKD.framework' 'CoreKE.framework' 'GeoKit.framework' 'ToneLibrary.framework' \
+      'ScreenReader.framework' 'AppleISPEmulator.framework' 'MXI.framework' \
+      'TuriCore.framework' 'ANSTKit.framework' 'AccessibilitySharedSupport.framework' \
+      'RemoteCompositorServices.framework' 'GameStoreKit.framework' \
+      'HeadphoneSettingsUI.framework' 'IDS.framework' 'AppStoreDaemon.framework'
+
+    # Strip non-English .lproj localization bundles across System/Library (~140+ MiB, tens of thousands of files)
+    echo "[naios-mkrootfs] pruning non-English .lproj bundles in GUI staging..."
+    find "$stage/sys/System/Library" -type d -name '*.lproj' \
+      ! -name 'en.lproj' ! -name 'English.lproj' ! -name 'Base.lproj' \
+      -prune -exec rm -rf {} + 2>/dev/null || true
+
+    # Neutralize Dock first-run app-injection template so stripped default apps never appear as '?' icons
+    local dock_fixup="$stage/sys/System/Library/CoreServices/Dock.app/Contents/Resources/com.apple.dockfixup.plist"
+    if [[ -f "$dock_fixup" ]]; then
+      python3 - "$dock_fixup" <<'PYEOF'
+import plistlib, sys
+p = sys.argv[1]
+with open(p, "rb") as f:
+    doc = plistlib.load(f)
+doc["add-app"] = []
+doc["add-doc"] = []
+with open(p, "wb") as f:
+    plistlib.dump(doc, f, fmt=plistlib.FMT_BINARY)
+PYEOF
+    fi
 
     # Pruned Fonts (keep core UI/system/monospace + login clock fonts: ~80 MiB instead of 565 MiB)
     mkdir -p "$stage/sys/System/Library/Fonts"
@@ -777,6 +809,7 @@ if [ ! -f /private/var/db/.naios-chown-done ]; then
   /usr/sbin/chown -Rh 0:0 \
     /System/Library/xpc /System/Library/LaunchDaemons /System/Library/LaunchAgents \
     /System/Library/Sandbox /System/Library/OpenDirectory /System/Library/DirectoryServices \
+    /System/Library/CoreServices /System/Library/LifecyclePolicy /System/Library/RunningBoard \
     /Library /private/etc /private/var /usr/libexec /usr/bin /usr/sbin /usr/share/icu 2>/dev/null || true
   /usr/sbin/chown -R 501:20 /Users/admin 2>/dev/null || true
   /bin/chmod 1777 /private/tmp /private/var/tmp 2>/dev/null || true
@@ -787,10 +820,69 @@ if [ ! -f /private/var/db/.naios-chown-done ]; then
   /usr/bin/touch /private/var/db/.naios-chown-done
   /bin/sync
 fi
-/bin/rm -f /private/var/run/com.apple.loginwindow.didRunThisBoot 2>/dev/null || true
+# Clean stale per-boot markers/sockets from previous runs (launchd hits EROFS before mount -uw /).
+/bin/rm -rf /private/var/run/* /private/tmp/* 2>/dev/null || true
+/bin/mkdir -p /private/tmp/naios-gui-exec.d
+/bin/chmod 777 /private/tmp/naios-gui-exec.d 2>/dev/null || true
+/usr/sbin/chown 501:20 /private/tmp/naios-gui-exec.d 2>/dev/null || true
 (/bin/sh /usr/bin/nai-init.sh </dev/null >/dev/console 2>&1 &)
 exit 0
 NAI_RC_GUI_EOF
+      # Remove stripped/unneeded LaunchDaemons & LaunchAgents whose presence causes synchronous
+      # XPC deadlocks on warm reboots (logd stalls authorizationhost -> loginwindow; BiomeAgent/
+      # biomed stalls pboard -> NSPasteboard -> +[NSApplication initialize] and delays gui/501
+      # on-demand exit by 60s).
+      rm -f \
+        "$stage/sys/System/Library/LaunchDaemons/com.apple.logd.plist" \
+        "$stage/sys/System/Library/LaunchDaemons/com.apple.analyticsd.plist" \
+        "$stage/sys/System/Library/LaunchDaemons/com.apple.biomed.plist" \
+        "$stage/sys/System/Library/LaunchDaemons/com.apple.biometrickitd.plist" \
+        "$stage/sys/System/Library/LaunchAgents/com.apple.BiomeAgent.plist" \
+        "$stage/sys/System/Library/LaunchAgents/com.apple.biomesyncd.plist" 2>/dev/null || true
+      # Install a lightweight Aqua-session launcher daemon inside /System/Library/LaunchAgents
+      # (trusted system path -> bypasses BTM). Processes spawned from /etc/rc.server (including
+      # nai-agent) do not inherit a gui/501 Mach bootstrap, so dropping a *.sh script into
+      # /tmp/naios-gui-exec.d/ lets nai-agent launch any macOS GUI app natively in Aqua.
+      cat > "$stage/sys/usr/bin/nai-gui-execd" <<'NAI_GUI_EXECD_EOF'
+#!/bin/sh
+EXEC_DIR="/tmp/naios-gui-exec.d"
+/bin/mkdir -p "$EXEC_DIR"
+/bin/chmod 777 "$EXEC_DIR" 2>/dev/null || true
+while true; do
+  for f in "$EXEC_DIR"/*.sh; do
+    [ -f "$f" ] || continue
+    mv "$f" "${f}.running" 2>/dev/null || continue
+    (/bin/sh "${f}.running" >"${f}.log" 2>&1; /bin/rm -f "${f}.running") &
+  done
+  /bin/sleep 0.25
+done
+NAI_GUI_EXECD_EOF
+      chmod 755 "$stage/sys/usr/bin/nai-gui-execd"
+      mkdir -p "$stage/sys/System/Library/LaunchAgents"
+      cat > "$stage/sys/System/Library/LaunchAgents/com.naios.gui-exec.plist" <<'NAI_GUI_EXEC_PLIST_EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.naios.gui-exec</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>AbandonProcessGroup</key>
+  <true/>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>/usr/bin/nai-gui-execd</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+NAI_GUI_EXEC_PLIST_EOF
+      chmod 644 "$stage/sys/System/Library/LaunchAgents/com.naios.gui-exec.plist"
     else
       cat > "$stage/data/private/etc/rc.server" <<'NAI_RC_EOF'
 #!/bin/sh
@@ -1095,6 +1187,8 @@ dump_plist(os.path.join(home, "Library/Preferences/com.apple.screensaver.plist")
 
 # Clean minimalist Dock plist (only Terminal.app pinned; avoids '?' icons for stripped apps)
 dump_plist(os.path.join(home, "Library/Preferences/com.apple.dock.plist"), {
+    "version": 1,
+    "loc": "en_US:US",
     "persistent-apps": [
         {
             "tile-data": {
@@ -1111,7 +1205,7 @@ dump_plist(os.path.join(home, "Library/Preferences/com.apple.dock.plist"), {
     "persistent-others": [],
     "recent-apps": [],
     "show-recents": False,
-    "mod-count": 1,
+    "mod-count": 99,
 }, mode=0o644)
 
 # System directories required by WindowServer, runningboardd, and diagnostic logs
