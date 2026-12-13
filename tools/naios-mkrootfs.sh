@@ -554,6 +554,16 @@ PYCOPY
       'RemoteCompositorServices.framework' 'GameStoreKit.framework' \
       'HeadphoneSettingsUI.framework' 'IDS.framework' 'AppStoreDaemon.framework'
 
+    # Restore tiny PrivateFrameworks required by Finder / FileProvider on macOS 26.5+:
+    # - ContactsPersistence.framework: prevents Finder SIGABRT in +[CNPersistentStoreDescription bundleForName:]
+    # - FileProvider.framework (symlink -> Frameworks/FileProvider.framework): prevents fileproviderd/containermanagerd spin
+    for keep_pfw in ContactsPersistence.framework FileProvider.framework; do
+      if [[ -e "$WORK_MNT/src_sys/System/Library/PrivateFrameworks/$keep_pfw" || -L "$WORK_MNT/src_sys/System/Library/PrivateFrameworks/$keep_pfw" ]]; then
+        cp -a "$WORK_MNT/src_sys/System/Library/PrivateFrameworks/$keep_pfw" \
+              "$stage/sys/System/Library/PrivateFrameworks/$keep_pfw"
+      fi
+    done
+
     # Strip non-English .lproj localization bundles across System/Library (~140+ MiB, tens of thousands of files)
     echo "[naios-mkrootfs] pruning non-English .lproj bundles in GUI staging..."
     find "$stage/sys/System/Library" -type d -name '*.lproj' \
@@ -705,6 +715,7 @@ allow_exact = {
     "/System/Library/LaunchDaemons/com.apple.powerd.plist",
     "/System/Library/LaunchDaemons/com.apple.fseventsd.plist",
     "/System/Library/LaunchDaemons/com.apple.KernelEventAgent.plist",
+    "/System/Library/LaunchDaemons/com.apple.DesktopServicesHelper.plist",
     # Minimal Aqua LaunchAgents
     "/System/Library/LaunchAgents/com.apple.cfprefsd.xpc.agent.plist",
     "/System/Library/LaunchAgents/com.apple.distnoted.xpc.agent.plist",
@@ -734,6 +745,8 @@ allow_exact = {
     "/System/Library/LaunchAgents/com.apple.TextInputSwitcher.plist",
     "/System/Library/LaunchAgents/com.apple.universalaccessd.plist",
     "/System/Library/LaunchAgents/com.apple.wallpaper.plist",
+    "/System/Library/LaunchAgents/com.apple.FileProvider.plist",
+    "/System/Library/LaunchAgents/com.apple.fileproviderd.plist",
 }
 
 ld = doc.get("LaunchDaemons", {})
@@ -1053,7 +1066,12 @@ NAI_RC_EOF
              "$stage/data/Library/Caches" \
              "$stage/data/Library/Application Support" \
              "$stage/data/Library/ColorSync" \
-             "$stage/data/Users/Shared"
+             "$stage/data/Users/Shared" \
+             "$stage/data/Users/admin/Library/Containers" \
+             "$stage/data/Users/admin/Library/Group Containers" \
+             "$stage/data/Users/admin/Desktop" \
+             "$stage/data/Users/admin/Documents" \
+             "$stage/data/Users/admin/Downloads"
     chmod 1777 "$stage/data/Users/Shared" "$stage/data/private/tmp" "$stage/data/private/var/tmp"
     python3 - "$stage/data" "$stage/sys" <<'PYEOF'
 import hashlib, os, plistlib, shutil, uuid, sys

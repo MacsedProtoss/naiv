@@ -123,12 +123,10 @@ impl VmMachine {
 
 fn build_ambrosia_boot_args_cpio(boot_args: &str) -> Vec<u8> {
     let unsealed_ssv = boot_args.split_whitespace().any(|t| t == "naios.unsealed_ssv=1");
-    let cleaned_args: String = boot_args
-        .split_whitespace()
-        .filter(|t| *t != "naios.unsealed_ssv=1")
-        .collect::<Vec<_>>()
-        .join(" ");
-    let escaped = cleaned_args
+    // Preserve `naios.unsealed_ssv=1` in kernel boot-args so custom naiOS XNU handles
+    // csr_check/csrctl/rootvp natively from source without brittle byte patches;
+    // stock XNU ignores unknown boot-args and continues to use the stock Ambrosia patches below.
+    let escaped = boot_args
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
@@ -238,48 +236,6 @@ fn build_ambrosia_boot_args_cpio(boot_args: &str) -> Vec<u8> {
                  <data>fyMD1f8DAtH4XwSp9lcFqfRPBqn9ewep/cMBkfMDAar2AwCqAAKAUg==</data>\n\
                  <key>Replace</key>\n\
                  <data>AACAUsADX9b4XwSp9lcFqfRPBqn9ewep/cMBkfMDAar2AwCqAAKAUg==</data>\n\
-                 <key>Count</key>\n\
-                 <integer>1</integer>\n\
-               </dict>\n\
-               <dict>\n\
-                 <key>Comment</key>\n\
-                 <string>26.5 (25F71) custom xnu-12377.121.6 _csr_check</string>\n\
-                 <key>Enabled</key>\n\
-                 <true/>\n\
-                 <key>Identifier</key>\n\
-                 <string>com.apple.kernel</string>\n\
-                 <key>Find</key>\n\
-                 <data>XyQD1ci4/tAIOU+5CTEAEioBHTI=</data>\n\
-                 <key>Replace</key>\n\
-                 <data>XyQD1QAAgFLAA1/WCTEAEioBHTI=</data>\n\
-                 <key>Count</key>\n\
-                 <integer>1</integer>\n\
-               </dict>\n\
-               <dict>\n\
-                 <key>Comment</key>\n\
-                 <string>26.5 (25F71) custom xnu-12377.121.6 _csrctl(CSR_SYSCALL_CHECK)</string>\n\
-                 <key>Enabled</key>\n\
-                 <true/>\n\
-                 <key>Identifier</key>\n\
-                 <string>com.apple.kernel</string>\n\
-                 <key>Find</key>\n\
-                 <data>ybj+0Ck5T7kqMQASSwEdMiwCgFI/AQxqSQGLGh8BKWrgB58aEgAAFA==</data>\n\
-                 <key>Replace</key>\n\
-                 <data>ybj+0Ck5T7kqMQASSwEdMiwCgFI/AQxqSQGLGh8BKWoAAIBSEgAAFA==</data>\n\
-                 <key>Count</key>\n\
-                 <integer>1</integer>\n\
-               </dict>\n\
-               <dict>\n\
-                 <key>Comment</key>\n\
-                 <string>26.5 (25F71) custom xnu-12377.121.6 bsd_init rootvp auth check</string>\n\
-                 <key>Enabled</key>\n\
-                 <true/>\n\
-                 <key>Identifier</key>\n\
-                 <string>com.apple.kernel</string>\n\
-                 <key>Find</key>\n\
-                 <data>4AMUqh8gA9UoQAA1GQEANw==</data>\n\
-                 <key>Replace</key>\n\
-                 <data>4AMUqh8gA9UfIAPVGQEANw==</data>\n\
                  <key>Count</key>\n\
                  <integer>1</integer>\n\
                </dict>\n\
