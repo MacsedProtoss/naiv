@@ -513,7 +513,7 @@ PYCOPY
     # Pruned Frameworks (drop heavy ML/Vision/Audio/Maps/Photos/Ruby/CreateML/Store/Virtualization resources)
     copy_tree_safe "$WORK_MNT/src_sys/System/Library/Frameworks" "$stage/sys/System/Library/Frameworks" \
       'Vision.framework' 'Ruby.framework' 'CreateML.framework' 'CreateMLComponents.framework' \
-      'MetalPerformanceShaders.framework' 'MetalPerformancePrimitives.framework' \
+      'MetalPerformancePrimitives.framework' \
       'PHASE.framework' 'SoundAnalysis.framework' 'OpenCL.framework' 'CoreTelephony.framework' \
       'FinanceKit.framework' 'MusicUnderstanding.framework' 'RealityKit.framework' \
       'MapKit.framework' 'Photos.framework' 'PhotosUI.framework' 'Speech.framework' \
