@@ -133,14 +133,19 @@ fn build_ambrosia_boot_args_cpio(boot_args: &str) -> Vec<u8> {
         .replace('<', "&lt;")
         .replace('>', "&gt;");
     let kernel_patch_xml = if unsealed_ssv {
-        // Opt-in Ambrosia Kernel.Patch for unsealed naios/core APFS rootfs on stock Darwin 27.2:
+        // Opt-in Ambrosia Kernel.Patch for unsealed naios APFS rootfs on stock Darwin:
+        // Coexisting rules for macOS 27.2 (26B123) and macOS 26.5 (25F71, xnu-12377.121.6).
+        // Each rule's Find pattern is unique to its kernelcache (0 cross-matches):
         // 1. _csr_check -> `mov w0, #0; ret` (allows CSR_ALLOW_UNAUTHENTICATED_ROOT)
         // 2. bsd_init rootvp auth check -> NOP branch to panic("rootvp not authenticated after mounting")
+        // 3. apfs _is_root_hash_authentication_required -> `mov w0, #0; ret`
         "  <key>Kernel</key>\n\
            <dict>\n\
              <key>Patch</key>\n\
              <array>\n\
                <dict>\n\
+                 <key>Comment</key>\n\
+                 <string>27.2 (26B123) _csr_check</string>\n\
                  <key>Enabled</key>\n\
                  <true/>\n\
                  <key>Identifier</key>\n\
@@ -153,6 +158,8 @@ fn build_ambrosia_boot_args_cpio(boot_args: &str) -> Vec<u8> {
                  <integer>1</integer>\n\
                </dict>\n\
                <dict>\n\
+                 <key>Comment</key>\n\
+                 <string>27.2 (26B123) bsd_init rootvp auth check</string>\n\
                  <key>Enabled</key>\n\
                  <true/>\n\
                  <key>Identifier</key>\n\
@@ -165,6 +172,8 @@ fn build_ambrosia_boot_args_cpio(boot_args: &str) -> Vec<u8> {
                  <integer>1</integer>\n\
                </dict>\n\
                <dict>\n\
+                 <key>Comment</key>\n\
+                 <string>27.2 (26B123) apfs _is_root_hash_authentication_required</string>\n\
                  <key>Enabled</key>\n\
                  <true/>\n\
                  <key>Identifier</key>\n\
@@ -173,6 +182,62 @@ fn build_ambrosia_boot_args_cpio(boot_args: &str) -> Vec<u8> {
                  <data>XyQD1X8jA9X/AwLR+F8EqfZXBan0Twap/XsHqf3DAZHzAwGq9gMAqgACgFJv+QKU</data>\n\
                  <key>Replace</key>\n\
                  <data>XyQD1QAAgFLAA1/W+F8EqfZXBan0Twap/XsHqf3DAZHzAwGq9gMAqgACgFJv+QKU</data>\n\
+                 <key>Count</key>\n\
+                 <integer>1</integer>\n\
+               </dict>\n\
+               <dict>\n\
+                 <key>Comment</key>\n\
+                 <string>26.5 (25F71) _csr_check</string>\n\
+                 <key>Enabled</key>\n\
+                 <true/>\n\
+                 <key>Identifier</key>\n\
+                 <string>com.apple.kernel</string>\n\
+                 <key>Find</key>\n\
+                 <data>aLj+kAhxQLkJMQASKgEdMg==</data>\n\
+                 <key>Replace</key>\n\
+                 <data>AACAUsADX9YJMQASKgEdMg==</data>\n\
+                 <key>Count</key>\n\
+                 <integer>1</integer>\n\
+               </dict>\n\
+               <dict>\n\
+                 <key>Comment</key>\n\
+                 <string>26.5 (25F71) sys_csrctl(CSR_SYSCALL_CHECK)</string>\n\
+                 <key>Enabled</key>\n\
+                 <true/>\n\
+                 <key>Identifier</key>\n\
+                 <string>com.apple.kernel</string>\n\
+                 <key>Find</key>\n\
+                 <data>abj+kClxQLkqMQASSwEdMiwCgFI/AQxqSQGLGh8BKWrgB58aEgAAFA==</data>\n\
+                 <key>Replace</key>\n\
+                 <data>abj+kClxQLkqMQASSwEdMiwCgFI/AQxqSQGLGh8BKWoAAIBSEgAAFA==</data>\n\
+                 <key>Count</key>\n\
+                 <integer>1</integer>\n\
+               </dict>\n\
+               <dict>\n\
+                 <key>Comment</key>\n\
+                 <string>26.5 (25F71) bsd_init rootvp auth check</string>\n\
+                 <key>Enabled</key>\n\
+                 <true/>\n\
+                 <key>Identifier</key>\n\
+                 <string>com.apple.kernel</string>\n\
+                 <key>Find</key>\n\
+                 <data>4AMUqh8gA9WoQAA1GQEANw==</data>\n\
+                 <key>Replace</key>\n\
+                 <data>4AMUqh8gA9UfIAPVGQEANw==</data>\n\
+                 <key>Count</key>\n\
+                 <integer>1</integer>\n\
+               </dict>\n\
+               <dict>\n\
+                 <key>Comment</key>\n\
+                 <string>26.5 (25F71) apfs _is_root_hash_authentication_required</string>\n\
+                 <key>Enabled</key>\n\
+                 <true/>\n\
+                 <key>Identifier</key>\n\
+                 <string>com.apple.filesystems.apfs</string>\n\
+                 <key>Find</key>\n\
+                 <data>fyMD1f8DAtH4XwSp9lcFqfRPBqn9ewep/cMBkfMDAar2AwCqAAKAUi5GIpQ=</data>\n\
+                 <key>Replace</key>\n\
+                 <data>AACAUsADX9b4XwSp9lcFqfRPBqn9ewep/cMBkfMDAar2AwCqAAKAUi5GIpQ=</data>\n\
                  <key>Count</key>\n\
                  <integer>1</integer>\n\
                </dict>\n\

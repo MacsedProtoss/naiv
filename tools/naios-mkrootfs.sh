@@ -28,6 +28,7 @@ NAI_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 SOURCE_IMG="${HOME}/.nai/cache/macos-golden-gate-base/disk-prepared.img"
 OUT_DIR="/tmp/naios-build"
+OS_TAG="27"
 MODE="ssv-intact"
 COMPRESSION="zstd"
 VIRTUAL_SIZE_GIB=64
@@ -41,8 +42,9 @@ BASE_RAW=""
 usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
-  --source <path>         Source raw macOS 27 disk image (default: $SOURCE_IMG)
+  --source <path>         Source raw macOS disk image (default: $SOURCE_IMG)
   --out-dir <dir>         Output directory (default: $OUT_DIR)
+  --os-tag <tag>          OS version tag for output artifact names (default: $OS_TAG, e.g. 26.5 or 27)
   --mode <mode>           ssv-intact | core-unsealed | gui-unsealed | preboot-base | layered (default: $MODE)
   --compression <algo>    zstd | lz4 | none (default: $COMPRESSION)
   --virtual-size-gib <N>  Virtual disk size in GiB for unsealed/layered modes (default: $VIRTUAL_SIZE_GIB)
@@ -61,6 +63,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --source) SOURCE_IMG="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --os-tag) OS_TAG="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
     --compression) COMPRESSION="$2"; shift 2 ;;
     --virtual-size-gib) VIRTUAL_SIZE_GIB="$2"; shift 2 ;;
@@ -126,9 +129,22 @@ find_volume_by_role() {
   '
 }
 
+mount_apfs_ro() {
+  local dev="$1"
+  local mp="$2"
+  local _try
+  for _try in 1 2 3 4 5 6; do
+    if mount -t apfs -o rdonly,nobrowse "$dev" "$mp" 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  mount -t apfs -o rdonly,nobrowse "$dev" "$mp"
+}
+
 build_ssv_intact() {
   local work_img="$OUT_DIR/work-ssv-intact.raw"
-  local out_obd="$OUT_DIR/naios-27-ssv-intact.${COMPRESSION}.obd"
+  local out_obd="$OUT_DIR/naios-${OS_TAG}-ssv-intact.${COMPRESSION}.obd"
   rm -f "$work_img"
 
   echo "[naios-mkrootfs] APFS COW-cloning $SOURCE_IMG -> $work_img"
@@ -160,14 +176,14 @@ build_ssv_intact() {
   mkdir -p "$WORK_MNT/preboot" "$WORK_MNT/data"
   mount -t apfs -o nobrowse "/dev/$preboot_vol" "$WORK_MNT/preboot"
 
-  if [[ "$EXTRACT_DYLD_CACHE" -eq 1 && ! -f "$OUT_DIR/dyld-cache-27.${COMPRESSION}.obd" ]]; then
+  if [[ "$EXTRACT_DYLD_CACHE" -eq 1 && ! -f "$OUT_DIR/dyld-cache-${OS_TAG}.${COMPRESSION}.obd" ]]; then
     local os_dmg
     os_dmg="$(find "$WORK_MNT/preboot" -maxdepth 4 -name 'os.dmg' -print -quit 2>/dev/null || true)"
     if [[ -n "$os_dmg" ]]; then
       echo "[naios-mkrootfs] exporting A1.3 dyld-cache from $os_dmg"
       "$NAI_VMM" \
         --import-raw "$os_dmg" \
-        --import-out "$OUT_DIR/dyld-cache-27.${COMPRESSION}.obd" \
+        --import-out "$OUT_DIR/dyld-cache-${OS_TAG}.${COMPRESSION}.obd" \
         --import-compression "$COMPRESSION"
     fi
   fi
@@ -259,7 +275,7 @@ build_core_unsealed() {
     WITH_OS_CRYPTEX=1
   fi
   local work_img="$OUT_DIR/work-${flavor}-unsealed.raw"
-  local out_obd="$OUT_DIR/naios-27-${flavor}.${COMPRESSION}.obd"
+  local out_obd="$OUT_DIR/naios-${OS_TAG}-${flavor}.${COMPRESSION}.obd"
   rm -f "$work_img"
 
   echo "[naios-mkrootfs] attaching source image read-only: $SOURCE_IMG"
@@ -272,19 +288,19 @@ build_core_unsealed() {
   src_data="$(find_volume_by_role "$src_cont" "Data")"
 
   mkdir -p "$WORK_MNT/src_sys" "$WORK_MNT/src_preboot" "$WORK_MNT/src_data"
-  mount -t apfs -o rdonly,nobrowse "/dev/$src_sys" "$WORK_MNT/src_sys"
-  mount -t apfs -o rdonly,nobrowse "/dev/$src_preboot" "$WORK_MNT/src_preboot"
-  mount -t apfs -o rdonly,nobrowse "/dev/$src_data" "$WORK_MNT/src_data"
+  mount_apfs_ro "/dev/$src_sys" "$WORK_MNT/src_sys"
+  mount_apfs_ro "/dev/$src_preboot" "$WORK_MNT/src_preboot"
+  mount_apfs_ro "/dev/$src_data" "$WORK_MNT/src_data"
 
   # Export standalone A1.3 dyld-cache if not already exported
-  if [[ "$EXTRACT_DYLD_CACHE" -eq 1 && ! -f "$OUT_DIR/dyld-cache-27.${COMPRESSION}.obd" ]]; then
+  if [[ "$EXTRACT_DYLD_CACHE" -eq 1 && ! -f "$OUT_DIR/dyld-cache-${OS_TAG}.${COMPRESSION}.obd" ]]; then
     local os_dmg
     os_dmg="$(find "$WORK_MNT/src_preboot" -maxdepth 4 -name 'os.dmg' -print -quit 2>/dev/null || true)"
     if [[ -n "$os_dmg" ]]; then
       echo "[naios-mkrootfs] exporting A1.3 dyld-cache from $os_dmg"
       "$NAI_VMM" \
         --import-raw "$os_dmg" \
-        --import-out "$OUT_DIR/dyld-cache-27.${COMPRESSION}.obd" \
+        --import-out "$OUT_DIR/dyld-cache-${OS_TAG}.${COMPRESSION}.obd" \
         --import-compression "$COMPRESSION"
     fi
   fi
@@ -599,7 +615,8 @@ PYEOF
     fi
     for bin in AppleVirtualPlatformHIDBridge kernelmanagerd kernelmanager_helper; do
       if [[ -f "$WORK_MNT/src_sys/usr/libexec/$bin" ]]; then
-        cp -p "$WORK_MNT/src_sys/usr/libexec/$bin" "$stage/sys/usr/libexec/$bin"
+        cp "$WORK_MNT/src_sys/usr/libexec/$bin" "$stage/sys/usr/libexec/$bin"
+        chmod 755 "$stage/sys/usr/libexec/$bin"
       fi
     done
 
@@ -1001,7 +1018,7 @@ NAI_RC_EOF
                  "$stage/preboot/Cryptexes/Incoming/App" \
                  "$stage/preboot/com.apple.security.cryptexd"
         mkdir -p "$stage/preboot/$uuid_name/cryptex1/current"
-        for f in os.dmg os.dmg.root_hash os.dmg.trustcache BuildManifest.plist RestoreVersion.plist SystemVersion.plist; do
+        for f in os.dmg os.dmg.root_hash os.dmg.trustcache app.dmg app.dmg.root_hash app.dmg.trustcache BuildManifest.plist RestoreVersion.plist SystemVersion.plist; do
           [[ -e "$uuid_dir/cryptex1/current/$f" ]] && cp -c "$uuid_dir/cryptex1/current/$f" "$stage/preboot/$uuid_name/cryptex1/current/$f" 2>/dev/null || \
             cp "$uuid_dir/cryptex1/current/$f" "$stage/preboot/$uuid_name/cryptex1/current/$f" 2>/dev/null || true
         done
@@ -1512,6 +1529,10 @@ PYEOF
     src_uuid_name="$(basename "$src_uuid_dir")"
     mkdir -p "$WORK_MNT/dst_preboot/$dst_vg_uuid"
     rsync -a --no-owner --no-group "$src_uuid_dir/" "$WORK_MNT/dst_preboot/$dst_vg_uuid/"
+    if [[ -f "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.dmg" && ! -e "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.clone.dmg" ]]; then
+      cp -c "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.dmg" \
+            "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.clone.dmg"
+    fi
     if [[ -d "$stage/preboot/Cryptexes" ]]; then
       rsync -a --no-owner --no-group "$stage/preboot/Cryptexes" "$WORK_MNT/dst_preboot/"
     fi
@@ -1583,7 +1604,7 @@ build_preboot_base() {
   # Layer 0 shared base: GPT + Apple_APFS_ISC + empty APFS container (Data + naiOS-System + Preboot + VM)
   # populated ONLY with Preboot (kernelcache + boot objects + 2.7 GiB os.dmg dyld_shared_cache).
   local work_img="$OUT_DIR/work-preboot-base.raw"
-  local out_obd="$OUT_DIR/naios-27-preboot.${COMPRESSION}.obd"
+  local out_obd="$OUT_DIR/naios-${OS_TAG}-preboot.${COMPRESSION}.obd"
   rm -f "$work_img"
 
   echo "[naios-mkrootfs] [Layer 0] attaching source image read-only: $SOURCE_IMG"
@@ -1592,7 +1613,7 @@ build_preboot_base() {
   src_cont="$(diskutil list "$SRC_DEV" | awk '/Apple_APFS Container/{print $4; exit}')"
   src_preboot="$(find_volume_by_role "$src_cont" "Preboot")"
   mkdir -p "$WORK_MNT/src_preboot"
-  mount -t apfs -o rdonly,nobrowse "/dev/$src_preboot" "$WORK_MNT/src_preboot"
+  mount_apfs_ro "/dev/$src_preboot" "$WORK_MNT/src_preboot"
 
   local stage="$WORK_MNT/stage_preboot"
   mkdir -p "$stage/preboot"
@@ -1616,7 +1637,7 @@ build_preboot_base() {
            "$stage/preboot/$uuid_name/cryptex1/current"
   rsync -a --no-owner --no-group "$uuid_dir/boot" "$stage/preboot/$uuid_name/" 2>/dev/null || true
   [[ -d "$uuid_dir/System" ]] && rsync -a --no-owner --no-group "$uuid_dir/System" "$stage/preboot/$uuid_name/" 2>/dev/null || true
-  for f in os.dmg os.dmg.root_hash os.dmg.trustcache BuildManifest.plist RestoreVersion.plist SystemVersion.plist; do
+  for f in os.dmg os.dmg.root_hash os.dmg.trustcache app.dmg app.dmg.root_hash app.dmg.trustcache BuildManifest.plist RestoreVersion.plist SystemVersion.plist; do
     [[ -e "$uuid_dir/cryptex1/current/$f" ]] && cp -c "$uuid_dir/cryptex1/current/$f" "$stage/preboot/$uuid_name/cryptex1/current/$f" 2>/dev/null || \
       cp "$uuid_dir/cryptex1/current/$f" "$stage/preboot/$uuid_name/cryptex1/current/$f" 2>/dev/null || true
   done
@@ -1714,6 +1735,10 @@ PYEOF
   echo "[naios-mkrootfs] [Layer 0] writing Preboot + os.dmg into fresh APFS container..."
   mkdir -p "$WORK_MNT/dst_preboot/$dst_vg_uuid"
   rsync -a --no-owner --no-group "$stage/preboot/$uuid_name/" "$WORK_MNT/dst_preboot/$dst_vg_uuid/"
+  if [[ -f "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.dmg" && ! -e "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.clone.dmg" ]]; then
+    cp -c "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.dmg" \
+          "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.clone.dmg"
+  fi
   rsync -a --no-owner --no-group "$stage/preboot/Cryptexes" "$WORK_MNT/dst_preboot/"
   rsync -a --no-owner --no-group "$stage/preboot/com.apple.security.cryptexd" "$WORK_MNT/dst_preboot/"
   if [[ -d "$WORK_MNT/dst_isc/$uuid_name/LocalPolicy" && "$uuid_name" != "$dst_vg_uuid" ]]; then
@@ -1775,13 +1800,14 @@ build_layered() {
   local gui_raw="$OUT_DIR/work-gui-unsealed.raw"
 
   echo "================================================================"
-  echo "[naios-mkrootfs] Building 3-layer OverlayBD stack in $OUT_DIR"
-  echo "  Layer 0: naios-27-preboot.${COMPRESSION}.obd (shared Preboot + os.dmg)"
-  echo "  Layer 1: naios-27-core.${COMPRESSION}.obd    (headless core delta)"
-  echo "  Layer 2: naios-27-gui.${COMPRESSION}.obd     (GUI desktop delta)"
+  echo "[naios-mkrootfs] Building 3-layer OverlayBD stack (os-tag=${OS_TAG}) in $OUT_DIR"
+  echo "  Layer 0: naios-${OS_TAG}-preboot.${COMPRESSION}.obd (shared Preboot + os.dmg)"
+  echo "  Layer 1: naios-${OS_TAG}-core.${COMPRESSION}.obd    (headless core delta)"
+  echo "  Layer 2: naios-${OS_TAG}-gui.${COMPRESSION}.obd     (GUI desktop delta)"
   echo "================================================================"
 
   "$self" --mode preboot-base \
+    --os-tag "$OS_TAG" \
     --source "$SOURCE_IMG" \
     --out-dir "$OUT_DIR" \
     --compression "$COMPRESSION" \
@@ -1791,6 +1817,7 @@ build_layered() {
     --keep-raw
 
   "$self" --mode core-unsealed \
+    --os-tag "$OS_TAG" \
     --source "$SOURCE_IMG" \
     --out-dir "$OUT_DIR" \
     --compression "$COMPRESSION" \
@@ -1801,6 +1828,7 @@ build_layered() {
     --keep-raw
 
   "$self" --mode gui-unsealed \
+    --os-tag "$OS_TAG" \
     --source "$SOURCE_IMG" \
     --out-dir "$OUT_DIR" \
     --compression "$COMPRESSION" \
@@ -1817,9 +1845,9 @@ build_layered() {
   echo "================================================================"
   echo "[naios-mkrootfs] 3-layer OverlayBD stack COMPLETE:"
   ls -lh \
-    "$OUT_DIR/naios-27-preboot.${COMPRESSION}.obd" \
-    "$OUT_DIR/naios-27-core.${COMPRESSION}.obd" \
-    "$OUT_DIR/naios-27-gui.${COMPRESSION}.obd"
+    "$OUT_DIR/naios-${OS_TAG}-preboot.${COMPRESSION}.obd" \
+    "$OUT_DIR/naios-${OS_TAG}-core.${COMPRESSION}.obd" \
+    "$OUT_DIR/naios-${OS_TAG}-gui.${COMPRESSION}.obd"
   echo "================================================================"
 }
 
