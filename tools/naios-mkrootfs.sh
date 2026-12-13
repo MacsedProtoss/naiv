@@ -575,6 +575,34 @@ PYEOF
         "$stage/sys/System/Applications/Utilities/Terminal.app"
     fi
 
+    # Interactive HID + DriverKit stack for virtio-input mouse/tablet + avp-hid keyboard/trackpad:
+    # - AppleUserHIDDrivers.dext + /System/DriverKit + kernelmanagerd/kernelmanager_helper bind IOHIDInterface
+    # - AppleVirtualPlatformHIDBridge binds AppleVirtualPlatformHIDInterface (keyboard + virtual trackpad)
+    # - HIDPlugins + IOHIDLib.plugin/IOHIDNXEventRouter.plugin let hidd route pointer/keyboard events to WindowServer
+    echo "[naios-mkrootfs] copying HIDPlugins, DriverKit, AppleUserHIDDrivers.dext, and AVP HID bridge..."
+    copy_tree_safe "$WORK_MNT/src_sys/System/Library/HIDPlugins" "$stage/sys/System/Library/HIDPlugins"
+    mkdir -p "$stage/sys/System/Library/Extensions/IOHIDFamily.kext/Contents/PlugIns" \
+             "$stage/sys/System/Library/DriverExtensions" \
+             "$stage/sys/usr/libexec"
+    for p in IOHIDLib.plugin IOHIDNXEventRouter.plugin; do
+      if [[ -d "$WORK_MNT/src_sys/System/Library/Extensions/IOHIDFamily.kext/Contents/PlugIns/$p" ]]; then
+        copy_tree_safe "$WORK_MNT/src_sys/System/Library/Extensions/IOHIDFamily.kext/Contents/PlugIns/$p" \
+          "$stage/sys/System/Library/Extensions/IOHIDFamily.kext/Contents/PlugIns/$p"
+      fi
+    done
+    if [[ -d "$WORK_MNT/src_sys/System/Library/DriverExtensions/com.apple.AppleUserHIDDrivers.dext" ]]; then
+      copy_tree_safe "$WORK_MNT/src_sys/System/Library/DriverExtensions/com.apple.AppleUserHIDDrivers.dext" \
+        "$stage/sys/System/Library/DriverExtensions/com.apple.AppleUserHIDDrivers.dext"
+    fi
+    if [[ -d "$WORK_MNT/src_sys/System/DriverKit" ]]; then
+      copy_tree_safe "$WORK_MNT/src_sys/System/DriverKit" "$stage/sys/System/DriverKit"
+    fi
+    for bin in AppleVirtualPlatformHIDBridge kernelmanagerd kernelmanager_helper; do
+      if [[ -f "$WORK_MNT/src_sys/usr/libexec/$bin" ]]; then
+        cp -p "$WORK_MNT/src_sys/usr/libexec/$bin" "$stage/sys/usr/libexec/$bin"
+      fi
+    done
+
     # Copy Apple-signed /System/Library/xpc/ intact (launchd.plist + launchd.plist.sig) so launchd
     # passes signature verification, and disable non-whitelisted services via Data-volume
     # /private/var/db/com.apple.xpc.launchd/disabled.plist + disabled.501.plist.
@@ -643,6 +671,9 @@ allow_exact = {
     "/System/Library/LaunchDaemons/com.apple.wallpaper.export.plist",
     "/System/Library/LaunchDaemons/com.apple.corebrightnessd.plist",
     "/System/Library/LaunchDaemons/com.apple.hidd.plist",
+    "/System/Library/LaunchDaemons/com.apple.kernelmanagerd.plist",
+    "/System/Library/LaunchDaemons/com.apple.kernelmanager_helper.plist",
+    "/System/Library/LaunchDaemons/com.apple.Virtualization.AppleVirtualPlatformHIDBridge.plist",
     "/System/Library/LaunchDaemons/com.apple.coreservicesd.plist",
     "/System/Library/LaunchDaemons/com.apple.coreservices.launchservicesd.plist",
     "/System/Library/LaunchDaemons/com.apple.coreservices.appleevents.plist",
