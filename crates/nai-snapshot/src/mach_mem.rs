@@ -155,12 +155,15 @@ impl CanonicalMemory {
         #[cfg(target_os = "macos")]
         {
             let mut addr: mach_ffi::MachVmAddress = 0;
+            // Tag with VM_MEMORY_MALLOC (1 << 24) so madvise(MADV_FREE_REUSABLE) immediately
+            // drops physical footprint on macOS without breaking hv_vm_map stage-2 mappings.
+            let alloc_flags = mach_ffi::VM_FLAGS_ANYWHERE | (1 << 24);
             let kr = unsafe {
                 mach_ffi::mach_vm_allocate(
                     mach_ffi::mach_task_self(),
                     &mut addr,
                     size,
-                    mach_ffi::VM_FLAGS_ANYWHERE,
+                    alloc_flags,
                 )
             };
             if kr != mach_ffi::KERN_SUCCESS {
@@ -278,6 +281,59 @@ impl CanonicalMemory {
 
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Reclaim a 16 KiB-aligned guest physical memory range back to host macOS.
+    ///
+    /// Uses `MADV_FREE_REUSABLE` first (which immediately drops dirty `phys_footprint`
+    /// on anonymous `CanonicalMemory` regions) and falls back to `MADV_FREE` for
+    /// COW-remapped snapshot layers (safe with `MAP_PRIVATE` + `mach_vm_remap(copy=TRUE)`
+    /// without mutating read-only backing files or breaking `hv_vm_map`).
+    pub fn discard_guest_range(&self, gpa: u64, len: u64) -> Option<u64> {
+        if len == 0 || (gpa & (PAGE_SIZE - 1)) != 0 || (len & (PAGE_SIZE - 1)) != 0 {
+            return None;
+        }
+        let offset = gpa.checked_sub(self.guest_base)?;
+        if offset.checked_add(len)? > self.size {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let hva = (self.hva_base + offset) as *mut libc::c_void;
+            let rc = unsafe { libc::madvise(hva, len as usize, libc::MADV_FREE_REUSABLE) };
+            if rc == 0 {
+                return Some(len);
+            }
+            let rc2 = unsafe { libc::madvise(hva, len as usize, libc::MADV_FREE) };
+            if rc2 == 0 {
+                return Some(len);
+            }
+            None
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = offset;
+            None
+        }
+    }
+
+    /// Safely read a little-endian `(u64, u64)` descriptor pair from guest RAM.
+    pub fn read_u64_pair(&self, gpa: u64) -> Option<(u64, u64)> {
+        let offset = gpa.checked_sub(self.guest_base)?;
+        if offset.checked_add(16)? > self.size {
+            return None;
+        }
+        let mut buf = [0u8; 16];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (self.hva_base + offset) as *const u8,
+                buf.as_mut_ptr(),
+                16,
+            );
+        }
+        let a = u64::from_le_bytes(buf[0..8].try_into().ok()?);
+        let b = u64::from_le_bytes(buf[8..16].try_into().ok()?);
+        Some((a, b))
     }
 
     /// Export full RAM contents as a contiguous base file (`ram.base`).

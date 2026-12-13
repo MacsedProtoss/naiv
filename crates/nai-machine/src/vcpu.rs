@@ -251,6 +251,18 @@ impl VmMachine {
                         if ec == 0x16 && (syn & 0xffff) == 0x4e41 {
                             return Ok(false);
                         }
+                        // naiOS zero-driver hypercall (`hvc #0x4e42` = "NB"):
+                        //   X0=0 (PING)       -> X0 = 0x4e42_0001
+                        //   X0=1 (FREE_RANGE) -> X1=gpa, X2=len -> X0=bytes_reclaimed
+                        //   X0=2 (FREE_BATCH) -> X1=desc_gpa, X2=count (<=512) -> X0=bytes_reclaimed
+                        if ec == 0x16 && (syn & 0xffff) == 0x4e42 {
+                            let op = vcpu.get_x(0)?;
+                            let x1 = vcpu.get_x(1)?;
+                            let x2 = vcpu.get_x(2)?;
+                            let ret = self.handle_naios_hvc(op, x1, x2);
+                            vcpu.set_x(0, ret)?;
+                            return Ok(true);
+                        }
                         // HVC64 / SMC64 -> PSCI / SMCCC
                         let x0 = vcpu.get_x(0)?;
                         let x1 = vcpu.get_x(1)?;
@@ -481,6 +493,40 @@ impl VmMachine {
 
         vcpu.advance_pc(4)?;
         Ok(())
+    }
+
+    /// Handle `hvc #0x4e42` ("NB") zero-driver naiOS hypercalls.
+    fn handle_naios_hvc(&self, op: u64, x1: u64, x2: u64) -> u64 {
+        const NAIOS_HVC_PING: u64 = 0;
+        const NAIOS_HVC_FREE_RANGE: u64 = 1;
+        const NAIOS_HVC_FREE_BATCH: u64 = 2;
+        const NAIOS_HVC_VERSION: u64 = 0x4e42_0001;
+        const MAX_BATCH: u64 = 512;
+
+        match op {
+            NAIOS_HVC_PING => NAIOS_HVC_VERSION,
+            NAIOS_HVC_FREE_RANGE => self.memory.ram.discard_guest_range(x1, x2).unwrap_or(0),
+            NAIOS_HVC_FREE_BATCH => {
+                let count = x2.min(MAX_BATCH);
+                if count == 0 || (x1 & 7) != 0 {
+                    return 0;
+                }
+                let mut total: u64 = 0;
+                for i in 0..count {
+                    let Some(entry_gpa) = x1.checked_add(i * 16) else {
+                        break;
+                    };
+                    let Some((gpa, len)) = self.memory.ram.read_u64_pair(entry_gpa) else {
+                        break;
+                    };
+                    if let Some(reclaimed) = self.memory.ram.discard_guest_range(gpa, len) {
+                        total = total.saturating_add(reclaimed);
+                    }
+                }
+                total
+            }
+            _ => u64::MAX,
+        }
     }
 }
 
