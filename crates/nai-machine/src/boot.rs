@@ -235,9 +235,51 @@ fn build_ambrosia_boot_args_cpio(boot_args: &str) -> Vec<u8> {
                  <key>Identifier</key>\n\
                  <string>com.apple.filesystems.apfs</string>\n\
                  <key>Find</key>\n\
-                 <data>fyMD1f8DAtH4XwSp9lcFqfRPBqn9ewep/cMBkfMDAar2AwCqAAKAUi5GIpQ=</data>\n\
+                 <data>fyMD1f8DAtH4XwSp9lcFqfRPBqn9ewep/cMBkfMDAar2AwCqAAKAUg==</data>\n\
                  <key>Replace</key>\n\
-                 <data>AACAUsADX9b4XwSp9lcFqfRPBqn9ewep/cMBkfMDAar2AwCqAAKAUi5GIpQ=</data>\n\
+                 <data>AACAUsADX9b4XwSp9lcFqfRPBqn9ewep/cMBkfMDAar2AwCqAAKAUg==</data>\n\
+                 <key>Count</key>\n\
+                 <integer>1</integer>\n\
+               </dict>\n\
+               <dict>\n\
+                 <key>Comment</key>\n\
+                 <string>26.5 (25F71) custom xnu-12377.121.6 _csr_check</string>\n\
+                 <key>Enabled</key>\n\
+                 <true/>\n\
+                 <key>Identifier</key>\n\
+                 <string>com.apple.kernel</string>\n\
+                 <key>Find</key>\n\
+                 <data>XyQD1ci4/tAIOU+5CTEAEioBHTI=</data>\n\
+                 <key>Replace</key>\n\
+                 <data>XyQD1QAAgFLAA1/WCTEAEioBHTI=</data>\n\
+                 <key>Count</key>\n\
+                 <integer>1</integer>\n\
+               </dict>\n\
+               <dict>\n\
+                 <key>Comment</key>\n\
+                 <string>26.5 (25F71) custom xnu-12377.121.6 _csrctl(CSR_SYSCALL_CHECK)</string>\n\
+                 <key>Enabled</key>\n\
+                 <true/>\n\
+                 <key>Identifier</key>\n\
+                 <string>com.apple.kernel</string>\n\
+                 <key>Find</key>\n\
+                 <data>ybj+0Ck5T7kqMQASSwEdMiwCgFI/AQxqSQGLGh8BKWrgB58aEgAAFA==</data>\n\
+                 <key>Replace</key>\n\
+                 <data>ybj+0Ck5T7kqMQASSwEdMiwCgFI/AQxqSQGLGh8BKWoAAIBSEgAAFA==</data>\n\
+                 <key>Count</key>\n\
+                 <integer>1</integer>\n\
+               </dict>\n\
+               <dict>\n\
+                 <key>Comment</key>\n\
+                 <string>26.5 (25F71) custom xnu-12377.121.6 bsd_init rootvp auth check</string>\n\
+                 <key>Enabled</key>\n\
+                 <true/>\n\
+                 <key>Identifier</key>\n\
+                 <string>com.apple.kernel</string>\n\
+                 <key>Find</key>\n\
+                 <data>4AMUqh8gA9UoQAA1GQEANw==</data>\n\
+                 <key>Replace</key>\n\
+                 <data>4AMUqh8gA9UfIAPVGQEANw==</data>\n\
                  <key>Count</key>\n\
                  <integer>1</integer>\n\
                </dict>\n\
