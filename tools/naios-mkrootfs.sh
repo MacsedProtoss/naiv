@@ -10,6 +10,9 @@
 #                   Data + minimal Preboot) with System stripped to naios/core whitelist,
 #                   universal binaries thinned via `lipo -thin arm64e`, and `os.dmg`
 #                   (`dyld_shared_cache`) separated into an A1.3 RO OverlayBD zfile volume.
+#   gui-unsealed  : Unsealed 3-volume APFS container with pruned macOS 27 GUI userland
+#                   (WindowServer + Metal ParavirtGPU + AppKit/SkyLight/CoreUI + minimal
+#                   launchd.plist whitelist + auto-login admin + Terminal.app + nai-agent).
 #
 # Uses ONLY upstream OverlayBD native `zfile` compression (`nai-vmm --import-raw`).
 set -euo pipefail
@@ -33,7 +36,7 @@ usage() {
 Usage: $(basename "$0") [options]
   --source <path>         Source raw macOS 27 disk image (default: $SOURCE_IMG)
   --out-dir <dir>         Output directory (default: $OUT_DIR)
-  --mode <mode>           ssv-intact | core-unsealed (default: $MODE)
+  --mode <mode>           ssv-intact | core-unsealed | gui-unsealed (default: $MODE)
   --compression <algo>    zstd | lz4 | none (default: $COMPRESSION)
   --virtual-size-gib <N>  Virtual disk size in GiB for core-unsealed (default: $VIRTUAL_SIZE_GIB)
   --nai-vmm <path>        Path to nai-vmm binary (default: $NAI_VMM)
@@ -234,12 +237,19 @@ build_ssv_intact() {
 }
 
 build_core_unsealed() {
-  # Builds a fresh 8 GiB sparse APFS image containing:
-  #   - Stripped System volume (naios/core whitelist + lipo -thin arm64e)
-  #   - Clean Data volume (minimal /private/etc, /private/var, Firmlink targets)
-  #   - Minimal Preboot (< 35 MiB: kernelcache + boot objects only; os.dmg lives in A1.3 RO volume)
-  local work_img="$OUT_DIR/work-core-unsealed.raw"
-  local out_obd="$OUT_DIR/naios-27-core.${COMPRESSION}.obd"
+  # Builds a fresh sparse APFS image containing:
+  #   - Stripped System volume (naios/core or naios/gui whitelist + lipo -thin arm64e)
+  #   - Clean Data volume (minimal /private/etc, /private/var, Firmlink targets; auto-login for gui)
+  #   - Minimal Preboot (< 35 MiB: kernelcache + boot objects; + os.dmg when --with-os-cryptex)
+  local is_gui=0
+  local flavor="core"
+  if [[ "$MODE" == "gui-unsealed" ]]; then
+    is_gui=1
+    flavor="gui"
+    WITH_OS_CRYPTEX=1
+  fi
+  local work_img="$OUT_DIR/work-${flavor}-unsealed.raw"
+  local out_obd="$OUT_DIR/naios-27-${flavor}.${COMPRESSION}.obd"
   rm -f "$work_img"
 
   echo "[naios-mkrootfs] attaching source image read-only: $SOURCE_IMG"
@@ -319,6 +329,8 @@ def copy_one(s, d):
             pass
     elif stat.S_ISREG(st.st_mode):
         try:
+            if os.path.lexists(d):
+                os.unlink(d)
             shutil.copyfile(s, d)
             os.chmod(d, st.st_mode & 0o777)
         except OSError:
@@ -370,13 +382,19 @@ PYCOPY
   done
 
   # /usr (excluding standalone 154M, libexec which uses a tight headless allowlist below,
-  # and hardware firmware / NLP models / docs in share)
+  # and hardware firmware / NLP models / docs in share).
+  # In gui-unsealed mode, keep share/icu/icudt*.dat and share/locale because opendirectoryd
+  # (PlistFile.bundle SQLite ICU collation) and AppKit require icudt78l.dat.
+  local usr_extra_excludes=()
+  if [[ "$is_gui" -eq 0 ]]; then
+    usr_extra_excludes=(share/i18n share/locale 'share/icu/icudt*.dat')
+  fi
   copy_tree_safe "$WORK_MNT/src_sys/usr" "$stage/sys/usr" \
     standalone libexec \
     share/doc share/man share/emacs share/vim \
     share/tokenizer share/firmware share/morphun \
     share/langid share/cups share/germantok \
-    share/i18n share/locale 'share/icu/icudt*.dat' \
+    ${usr_extra_excludes[@]+"${usr_extra_excludes[@]}"} \
     'lib/python*' 'lib/ruby*' 'lib/perl*' lib/usd \
     'bin/parl*' bin/vim bin/assetutil \
     bin/layerutil bin/kmutil
@@ -418,6 +436,244 @@ PYCOPY
         "$stage/sys/System/Library/Filesystems/$fs"
     fi
   done
+
+  if [[ "$is_gui" -eq 1 ]]; then
+    echo "[naios-mkrootfs] staging pruned macOS 27 GUI userland (WindowServer + ParavirtGPU + AppKit)..."
+    local gui_libexec=(
+      hidd lsd runningboardd displaypolicyd colorsync.displayservices pboard
+      securityd_system trustdFileHelper coreauthd containermanagerd_system
+      containermanagerd usermanagerd diskarbitrationd pkd swcd
+      ApplicationFirewall AirPlayXPCHelper
+      nehelper colorsyncd corebrightnessd logd_helper storagekitd
+    )
+    for item in "${gui_libexec[@]}"; do
+      if [[ -e "$WORK_MNT/src_sys/usr/libexec/$item" || -L "$WORK_MNT/src_sys/usr/libexec/$item" ]]; then
+        copy_tree_safe "$WORK_MNT/src_sys/usr/libexec/$item" "$stage/sys/usr/libexec/$item"
+      fi
+    done
+
+    # Language ID tables required by configd / NetworkExtension (27 MiB)
+    if [[ -d "$WORK_MNT/src_sys/usr/share/langid" ]]; then
+      copy_tree_safe "$WORK_MNT/src_sys/usr/share/langid" "$stage/sys/usr/share/langid"
+    fi
+
+    # VM Metal / OpenGL userspace bundles ONLY (1+2 MiB vs 337 MiB of bare-metal AGX bundles)
+    mkdir -p "$stage/sys/System/Library/Extensions"
+    for ext in AppleParavirtGPUMetalIOGPUFamily.bundle AppleMetalOpenGLRenderer.bundle; do
+      if [[ -e "$WORK_MNT/src_sys/System/Library/Extensions/$ext" ]]; then
+        copy_tree_safe "$WORK_MNT/src_sys/System/Library/Extensions/$ext" \
+          "$stage/sys/System/Library/Extensions/$ext"
+      fi
+    done
+
+    # Core GUI support trees (ColorSync, Keyboard Layouts, Input Methods, CoreImage, SystemConfiguration, UserEventPlugins)
+    for sub in ColorSync "Keyboard Layouts" "Input Methods" CoreImage SystemConfiguration \
+               UserEventPlugins "User Template" ImageIO; do
+      if [[ -e "$WORK_MNT/src_sys/System/Library/$sub" ]]; then
+        copy_tree_safe "$WORK_MNT/src_sys/System/Library/$sub" "$stage/sys/System/Library/$sub"
+      fi
+    done
+
+    # Pruned CoreServices (keep loginwindow, SystemAppearance, Dock, WindowManager, SystemUIServer, Finder, coreservicesd, etc.)
+    copy_tree_safe "$WORK_MNT/src_sys/System/Library/CoreServices" "$stage/sys/System/Library/CoreServices" \
+      'RawCamera.bundle' 'RawCameraSupport.bundle' 'BluetoothUIService.app' \
+      'Setup Assistant.app' 'RemoteManagement' 'ManagedClient.app' \
+      'Certificate Assistant.app' 'Software Update.app' 'Siri.app' 'Spotlight.app' \
+      'Feedback Assistant.app' 'Diagnostics Reporter.app' 'Problem Reporter.app' \
+      'ReportPanic.app' 'CoreLocationAgent.app' 'AirPlayUIAgent.app' \
+      'Photo Library Migration Utility.app' 'Install in Progress.app'
+
+    # Pruned Frameworks (drop heavy ML/Vision/Audio/Maps/Photos/Ruby/CreateML resources)
+    copy_tree_safe "$WORK_MNT/src_sys/System/Library/Frameworks" "$stage/sys/System/Library/Frameworks" \
+      'Vision.framework' 'Ruby.framework' 'CreateML.framework' 'CreateMLComponents.framework' \
+      'MetalPerformanceShaders.framework' 'MetalPerformancePrimitives.framework' \
+      'PHASE.framework' 'SoundAnalysis.framework' 'OpenCL.framework' 'CoreTelephony.framework' \
+      'FinanceKit.framework' 'MusicUnderstanding.framework' 'RealityKit.framework' \
+      'MapKit.framework' 'Photos.framework' 'PhotosUI.framework' 'Speech.framework' \
+      'StoreKit.framework' 'GameController.framework' 'WidgetKit.framework' \
+      'Intents.framework' 'HomeKit.framework' 'HealthKit.framework' 'PassKit.framework'
+
+    # Pruned PrivateFrameworks (drop ~3 GiB of ML/Vision/AR/Speech/TTS/Emoji/Siri/Media/Photos/Maps bloat)
+    copy_tree_safe "$WORK_MNT/src_sys/System/Library/PrivateFrameworks" "$stage/sys/System/Library/PrivateFrameworks" \
+      'MediaAnalysis*' 'CoreRE*' 'VisualLookUp*' 'CoreEmoji*' 'EmbeddingCore*' 'CoreFP*' \
+      'CVNLP*' 'CoreSceneUnderstanding*' 'TextToSpeech*' 'VisionCore*' 'CoreHandwriting*' \
+      'TextRecognition*' 'VoiceServices*' 'Siri*' 'Assistant*' 'Intelligence*' 'Generative*' \
+      'Photos*' 'Photo*' 'Biome*' 'Spotlight*' 'Trial*' 'Tips*' 'Weather*' 'Stocks*' 'News*' \
+      'HomeKit*' 'Music*' 'Podcasts*' 'TV*' 'Maps*' 'GeoServices*' 'PassKit*' 'Finance*' \
+      'Health*' 'Fitness*' 'GameCenter*' 'ScreenTime*' 'FamilyCircle*' 'CloudPhoto*' \
+      'CoreSpeech*' 'Speech*' 'Translation*' 'NaturalLanguage*' 'Proactive*' 'Personalization*' \
+      'Suggestions*' 'CoreSuggestions*' 'Relevance*' 'CoreKnowledge*' 'Knowledge*' 'Search*' \
+      'Parsec*' 'Mail*' 'Messages*' 'IMCore*' 'IMShared*' 'ChatKit*' 'FaceTime*' 'Telephony*' \
+      'CallHistory*' 'Contacts*' 'Calendar*' 'Reminder*' 'Notes*' 'Books*' 'Safari*' \
+      'AppleMediaServices*' 'StoreServices*' 'CommerceKit*' 'SoftwareUpdate*' \
+      'MobileSoftwareUpdate*' 'SetupAssistant*' 'BridgeOS*' 'Biometric*' 'AppleID*' \
+      'CloudKit*' 'iCloud*' 'FindMy*' 'FMF*' 'AOS*' 'AppleAccount*' 'CoreDuet*' 'Duet*' \
+      'Powerlog*' 'PerfPower*' 'Signpost*' 'Diagnostic*' 'CrashReporter*' 'Analytics*' \
+      'DifferentialPrivacy*' 'CoreML*' 'Espresso*' 'ANE*' 'Monarch*' 'Morphun*' 'CoreNLP*' \
+      'Linguistic*' 'Lexicon*' 'ProofReader*' 'DataDetectors*' 'Aerial*' \
+      'ScreenSaver*' 'QuickLook*' 'FileProvider*' 'CloudDocs*' 'MediaRemote*' \
+      'MediaExperience*' 'Celestial*' 'CMCapture*' 'Bluetooth*' 'CoreBluetooth*' \
+      'IOBluetooth*' 'WiFi*' 'CoreWiFi*' 'CoreLocation*' 'Location*' 'AirPlay*' \
+      'Rapport*' 'Sharing*' 'Continuity*' 'Sidecar*' 'UniversalControl*' 'Pencil*' \
+      'Matter*'
+
+    # Pruned Fonts (keep core UI/system/monospace + login clock fonts: ~80 MiB instead of 565 MiB)
+    mkdir -p "$stage/sys/System/Library/Fonts"
+    for fpat in 'SF*' 'Helvetica*' 'Menlo*' 'Monaco*' 'Times*' 'Courier*' 'Geneva*' \
+                'LucidaGrande*' 'LastResort*' 'Symbol*' 'ZapfDingbats*' 'AppleSymbols*' \
+                'NewYork*' 'Keyboard*' 'MarkerFelt*' 'ADTNumeric*'; do
+      for f in "$WORK_MNT/src_sys/System/Library/Fonts"/$fpat; do
+        [[ -e "$f" ]] && cp -a "$f" "$stage/sys/System/Library/Fonts/" 2>/dev/null || true
+      done
+    done
+
+    # Native Terminal.app for quick interactive GUI verification (~3 MiB)
+    if [[ -d "$WORK_MNT/src_sys/System/Applications/Utilities/Terminal.app" ]]; then
+      copy_tree_safe "$WORK_MNT/src_sys/System/Applications/Utilities/Terminal.app" \
+        "$stage/sys/System/Applications/Utilities/Terminal.app"
+    fi
+
+    # Copy Apple-signed /System/Library/xpc/ intact (launchd.plist + launchd.plist.sig) so launchd
+    # passes signature verification, and disable non-whitelisted services via Data-volume
+    # /private/var/db/com.apple.xpc.launchd/disabled.plist + disabled.501.plist.
+    echo "[naios-mkrootfs] copying signed /System/Library/xpc/ and generating launchd disabled.plist whitelist..."
+    mkdir -p "$stage/sys/System/Library/xpc" \
+             "$stage/data/private/var/db/com.apple.xpc.launchd" \
+             "$stage/data/private/var/log/com.apple.xpc.launchd"
+    copy_tree_safe "$WORK_MNT/src_sys/System/Library/xpc" "$stage/sys/System/Library/xpc"
+    python3 - "$WORK_MNT/src_sys/System/Library/xpc/launchd.plist" \
+      "$stage/data/private/var/db/com.apple.xpc.launchd/disabled.plist" \
+      "$stage/data/private/var/db/com.apple.xpc.launchd/disabled.501.plist" <<'PYEOF'
+import plistlib, sys
+
+src_path, sys_dis_path, u501_dis_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(src_path, "rb") as f:
+    doc = plistlib.load(f)
+
+allow_exact = {
+    # Core Darwin / XPC / Directory / Security daemons
+    "/System/Library/LaunchDaemons/com.apple.opendirectoryd.plist",
+    "/System/Library/LaunchDaemons/com.apple.notifyd.plist",
+    "/System/Library/LaunchDaemons/com.apple.cfprefsd.xpc.daemon.plist",
+    "/System/Library/LaunchDaemons/com.apple.distnoted.xpc.daemon.plist",
+    "/System/Library/LaunchDaemons/com.apple.logd.plist",
+    "/System/Library/LaunchDaemons/com.apple.logd_helper.plist",
+    "/System/Library/LaunchDaemons/com.apple.syslogd.plist",
+    "/System/Library/LaunchDaemons/com.apple.diskarbitrationd.plist",
+    "/System/Library/LaunchDaemons/com.apple.securityd.plist",
+    "/System/Library/LaunchDaemons/com.apple.securityd.system.plist",
+    "/System/Library/LaunchDaemons/com.apple.trustd.plist",
+    "/System/Library/LaunchDaemons/com.apple.trustdFileHelper.plist",
+    "/System/Library/LaunchDaemons/com.apple.tccd.system.plist",
+    "/System/Library/LaunchDaemons/com.apple.security.syspolicy.plist",
+    "/System/Library/LaunchDaemons/com.apple.syspolicyd.plist",
+    "/System/Library/LaunchDaemons/com.apple.amfid.plist",
+    "/System/Library/LaunchDaemons/com.apple.sandboxd.plist",
+    "/System/Library/LaunchDaemons/com.apple.taskgated.plist",
+    "/System/Library/LaunchDaemons/com.apple.taskgated-helper.plist",
+    "/System/Library/LaunchDaemons/com.apple.containermanagerd.plist",
+    "/System/Library/LaunchDaemons/com.apple.containermanagerd.system.plist",
+    "/System/Library/LaunchDaemons/com.apple.mobile.usermanagerd.plist",
+    "/System/Library/LaunchDaemons/com.apple.usermanagerd.plist",
+    "/System/Library/LaunchDaemons/com.apple.UserEventAgent-System.plist",
+    "/System/Library/LaunchDaemons/com.apple.runningboardd.plist",
+    "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist",
+    "/System/Library/LaunchDaemons/com.apple.mDNSResponderHelper.plist",
+    "/System/Library/LaunchDaemons/com.apple.configd.plist",
+    "/System/Library/LaunchDaemons/com.apple.bsd.dirhelper.plist",
+    "/System/Library/LaunchDaemons/com.apple.xpc.roleaccountd.plist",
+    "/System/Library/LaunchDaemons/com.apple.rootless.init.plist",
+    "/System/Library/LaunchDaemons/com.apple.tzinit.plist",
+    "/System/Library/LaunchDaemons/com.apple.init_data_protection.plist",
+    "/System/Library/LaunchDaemons/com.apple.init_featureflags.plist",
+    "/System/Library/LaunchDaemons/com.apple.apfsd.plist",
+    "/System/Library/LaunchDaemons/com.apple.lsd.plist",
+    "/System/Library/LaunchDaemons/com.apple.nehelper.plist",
+    "/System/Library/LaunchDaemons/com.apple.storagekitd.plist",
+    # WindowServer / HID / CoreServices / LoginWindow
+    "/System/Library/LaunchDaemons/com.apple.WindowServer.plist",
+    "/System/Library/LaunchDaemons/com.apple.loginwindow.plist",
+    "/System/Library/LaunchDaemons/com.apple.logind.plist",
+    "/System/Library/LaunchDaemons/com.apple.authd.plist",
+    "/System/Library/LaunchDaemons/com.apple.security.agent.login.plist",
+    "/System/Library/LaunchDaemons/com.apple.security.authhost.plist",
+    "/System/Library/LaunchDaemons/com.apple.security.authtrampoline.plist",
+    "/System/Library/LaunchDaemons/com.apple.wallpaper.export.plist",
+    "/System/Library/LaunchDaemons/com.apple.corebrightnessd.plist",
+    "/System/Library/LaunchDaemons/com.apple.hidd.plist",
+    "/System/Library/LaunchDaemons/com.apple.coreservicesd.plist",
+    "/System/Library/LaunchDaemons/com.apple.coreservices.launchservicesd.plist",
+    "/System/Library/LaunchDaemons/com.apple.coreservices.appleevents.plist",
+    "/System/Library/LaunchDaemons/com.apple.coreservices.sharedfilelistd.plist",
+    "/System/Library/LaunchDaemons/com.apple.colorsync.displayservices.plist",
+    "/System/Library/LaunchDaemons/com.apple.colorsyncd.plist",
+    "/System/Library/LaunchDaemons/com.apple.displaypolicyd.plist",
+    "/System/Library/LaunchDaemons/com.apple.iconservices.iconservicesd.plist",
+    "/System/Library/LaunchDaemons/com.apple.iconservices.iconservicesagent.plist",
+    "/System/Library/LaunchDaemons/com.apple.CoreAuthentication.daemon.plist",
+    "/System/Library/LaunchDaemons/com.apple.secinitd.plist",
+    "/System/Library/LaunchDaemons/com.apple.powerd.plist",
+    "/System/Library/LaunchDaemons/com.apple.fseventsd.plist",
+    "/System/Library/LaunchDaemons/com.apple.KernelEventAgent.plist",
+    # Minimal Aqua LaunchAgents
+    "/System/Library/LaunchAgents/com.apple.cfprefsd.xpc.agent.plist",
+    "/System/Library/LaunchAgents/com.apple.distnoted.xpc.agent.plist",
+    "/System/Library/LaunchAgents/com.apple.lsd.plist",
+    "/System/Library/LaunchAgents/com.apple.tccd.plist",
+    "/System/Library/LaunchAgents/com.apple.pboard.plist",
+    "/System/Library/LaunchAgents/com.apple.fontd.plist",
+    "/System/Library/LaunchAgents/com.apple.Dock.plist",
+    "/System/Library/LaunchAgents/com.apple.WindowManager.plist",
+    "/System/Library/LaunchAgents/com.apple.SystemUIServer.plist",
+    "/System/Library/LaunchAgents/com.apple.Finder.plist",
+    "/System/Library/LaunchAgents/com.apple.talagent.plist",
+    "/System/Library/LaunchAgents/com.apple.UserEventAgent-Aqua.plist",
+    "/System/Library/LaunchAgents/com.apple.UserEventAgent-LoginWindow.plist",
+    "/System/Library/LaunchAgents/com.apple.coreservices.uiagent.plist",
+    "/System/Library/LaunchAgents/com.apple.coreservices.sharedfilelistd.plist",
+    "/System/Library/LaunchAgents/com.apple.iconservices.iconservicesagent.plist",
+    "/System/Library/LaunchAgents/com.apple.colorsync.useragent.plist",
+    "/System/Library/LaunchAgents/com.apple.containermanagerd.plist",
+    "/System/Library/LaunchAgents/com.apple.pluginkit.pkd.plist",
+    "/System/Library/LaunchAgents/com.apple.CoreAuthentication.agent.plist",
+    "/System/Library/LaunchAgents/com.apple.secinitd.plist",
+    "/System/Library/LaunchAgents/com.apple.secd.plist",
+    "/System/Library/LaunchAgents/com.apple.trustd.agent.plist",
+    "/System/Library/LaunchAgents/com.apple.ViewBridgeAuxiliary.plist",
+    "/System/Library/LaunchAgents/com.apple.TextInputMenuAgent.plist",
+    "/System/Library/LaunchAgents/com.apple.TextInputSwitcher.plist",
+    "/System/Library/LaunchAgents/com.apple.universalaccessd.plist",
+    "/System/Library/LaunchAgents/com.apple.wallpaper.plist",
+}
+
+ld = doc.get("LaunchDaemons", {})
+sys_disabled = {}
+u501_disabled = {}
+kept_sys = 0
+kept_agent = 0
+for path, entry in ld.items():
+    label = entry.get("Label")
+    if not label:
+        continue
+    is_daemon = "/LaunchDaemons/" in path
+    if path in allow_exact:
+        if is_daemon:
+            kept_sys += 1
+        else:
+            kept_agent += 1
+    else:
+        if is_daemon:
+            sys_disabled[label] = True
+        else:
+            u501_disabled[label] = True
+
+with open(sys_dis_path, "wb") as f:
+    plistlib.dump(sys_disabled, f, fmt=plistlib.FMT_XML)
+with open(u501_dis_path, "wb") as f:
+    plistlib.dump(u501_disabled, f, fmt=plistlib.FMT_XML)
+print(f"[naios-mkrootfs] launchd whitelist: kept {kept_sys} daemons + {kept_agent} agents; disabled {len(sys_disabled)} daemons + {len(u501_disabled)} agents")
+PYEOF
+  fi
 
   # Install nai-agent + nai-netinit + /etc/rc.server bootstrap hook so the VM is immediately
   # reachable via `dial.sock` (`DIAL tcp 9900`) for `exec` / mounts in ~2s with ONLY 2 resident
@@ -497,12 +753,42 @@ NAI_INIT_EOF
     # launchd's built-in `rc.server` early-boot task runs `/etc/rc.server` directly without
     # needing /System/Library/xpc/launchd.plist or root-owned LaunchDaemons plists.
     mkdir -p "$stage/data/private/etc"
-    cat > "$stage/data/private/etc/rc.server" <<'NAI_RC_EOF'
+    if [[ "$is_gui" -eq 1 ]]; then
+      cat > "$stage/data/private/etc/rc.server" <<'NAI_RC_GUI_EOF'
+#!/bin/sh
+echo "[naios] /etc/rc.server (gui) invoked (pid=$$)" >/dev/console 2>&1
+# Remount unsealed System volume read-write so real /Library, /Users, /private directories
+# are writable without APFS firmlinks (satisfying Seatbelt sandbox path rules natively).
+/sbin/mount -uw / 2>/dev/null || true
+# First-boot ownership fixup: unprivileged host hdiutil writes APFS files as 99:99 (_unknown),
+# which causes launchd to reject launchd.plist and LaunchDaemons until owned by 0:0.
+if [ ! -f /private/var/db/.naios-chown-done ]; then
+  echo "[naios] running one-time first-boot ownership fixup..." >/dev/console 2>&1
+  /usr/sbin/chown -Rh 0:0 \
+    /System/Library/xpc /System/Library/LaunchDaemons /System/Library/LaunchAgents \
+    /System/Library/Sandbox /System/Library/OpenDirectory /System/Library/DirectoryServices \
+    /Library /private/etc /private/var /usr/libexec /usr/bin /usr/sbin /usr/share/icu 2>/dev/null || true
+  /usr/sbin/chown -R 501:20 /Users/admin 2>/dev/null || true
+  /bin/chmod 1777 /private/tmp /private/var/tmp 2>/dev/null || true
+  /bin/chmod 555 /private/var/empty 2>/dev/null || true
+  /bin/chmod 750 /private/var/root 2>/dev/null || true
+  /bin/chmod 600 /private/etc/kcpassword /private/etc/master.passwd 2>/dev/null || true
+  /bin/chmod 700 /private/var/db/dslocal/nodes/Default 2>/dev/null || true
+  /usr/bin/touch /private/var/db/.naios-chown-done
+  /bin/sync
+fi
+/bin/rm -f /private/var/run/com.apple.loginwindow.didRunThisBoot 2>/dev/null || true
+(/bin/sh /usr/bin/nai-init.sh </dev/null >/dev/console 2>&1 &)
+exit 0
+NAI_RC_GUI_EOF
+    else
+      cat > "$stage/data/private/etc/rc.server" <<'NAI_RC_EOF'
 #!/bin/sh
 echo "[naios] /etc/rc.server invoked (pid=$$)" >/dev/console 2>&1
 (/bin/sh /usr/bin/nai-init.sh </dev/null >/dev/console 2>&1 &)
 exit 0
 NAI_RC_EOF
+    fi
     chmod 755 "$stage/data/private/etc/rc.server"
   fi
 
@@ -527,12 +813,14 @@ NAI_RC_EOF
            "$stage/sys/System/Volumes/Data" "$stage/sys/System/Volumes/Preboot" \
            "$stage/sys/System/Volumes/VM" "$stage/sys/System/Volumes/Hardware" \
            "$stage/sys/System/Volumes/xarts" "$stage/sys/System/Volumes/iSCPreboot"
-  ln -sfn "/System/Volumes/Data/private/var" "$stage/sys/private/var"
-  ln -sfn "/System/Volumes/Data/private/etc" "$stage/sys/private/etc"
-  ln -sfn "/System/Volumes/Data/private/tmp" "$stage/sys/private/tmp"
-  ln -sfn "/System/Volumes/Data/Applications" "$stage/sys/Applications"
-  ln -sfn "/System/Volumes/Data/Library" "$stage/sys/Library"
-  ln -sfn "/System/Volumes/Data/Users" "$stage/sys/Users"
+  if [[ "$is_gui" -eq 0 ]]; then
+    ln -sfn "/System/Volumes/Data/private/var" "$stage/sys/private/var"
+    ln -sfn "/System/Volumes/Data/private/etc" "$stage/sys/private/etc"
+    ln -sfn "/System/Volumes/Data/private/tmp" "$stage/sys/private/tmp"
+    ln -sfn "/System/Volumes/Data/Applications" "$stage/sys/Applications"
+    ln -sfn "/System/Volumes/Data/Library" "$stage/sys/Library"
+    ln -sfn "/System/Volumes/Data/Users" "$stage/sys/Users"
+  fi
   ln -sfn "/System/Volumes/Data/Volumes" "$stage/sys/Volumes"
   ln -sfn "/System/Volumes/Data/opt" "$stage/sys/opt"
   ln -sfn "/System/Volumes/Data/usr/local" "$stage/sys/usr/local"
@@ -600,6 +888,275 @@ NAI_RC_EOF
   rsync -a --no-owner --no-group "$WORK_MNT/src_data/private/etc/" "$stage/data/private/etc/" 2>/dev/null || true
   rsync -a --no-owner --no-group "$WORK_MNT/src_data/private/var/db/dslocal/" "$stage/data/private/var/db/dslocal/" 2>/dev/null || true
   rsync -a --no-owner --no-group "$WORK_MNT/src_data/Users/admin/.ssh/" "$stage/data/Users/admin/.ssh/" 2>/dev/null || true
+
+  if [[ "$is_gui" -eq 1 ]]; then
+    echo "[naios-mkrootfs] provisioning GUI auto-login (admin), dslocal, SetupAssistant bypass, and display prefs..."
+    chmod -R u+rwX "$stage/data/private/var/db/dslocal" 2>/dev/null || true
+    mkdir -p "$stage/data/private/var/db/dslocal/nodes/Default/users" \
+             "$stage/data/private/var/db/dslocal/nodes/Default/groups" \
+             "$stage/data/private/var/db/ConfigurationProfiles" \
+             "$stage/data/private/var/folders" \
+             "$stage/data/Library/Caches" \
+             "$stage/data/Library/Application Support" \
+             "$stage/data/Library/ColorSync" \
+             "$stage/data/Users/Shared"
+    chmod 1777 "$stage/data/Users/Shared" "$stage/data/private/tmp" "$stage/data/private/var/tmp"
+    python3 - "$stage/data" "$stage/sys" <<'PYEOF'
+import hashlib, os, plistlib, shutil, uuid, sys
+
+data_root, sys_root = sys.argv[1], sys.argv[2]
+ds_root = os.path.join(data_root, "private/var/db/dslocal/nodes/Default")
+users_dir = os.path.join(ds_root, "users")
+groups_dir = os.path.join(ds_root, "groups")
+os.makedirs(users_dir, exist_ok=True)
+os.makedirs(groups_dir, exist_ok=True)
+
+def dump_plist(path, obj, mode=0o600):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        plistlib.dump(obj, f, fmt=plistlib.FMT_BINARY)
+    os.chmod(path, mode)
+
+# 1. Populate system users/groups from /etc/passwd and /etc/group into dslocal
+passwd_path = os.path.join(data_root, "private/etc/passwd")
+if os.path.exists(passwd_path):
+    with open(passwd_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(":")
+            if len(parts) < 7:
+                continue
+            uname, _, uid_s, gid_s, gecos, home, shell = parts[:7]
+            upath = os.path.join(users_dir, f"{uname}.plist")
+            if not os.path.exists(upath):
+                uguid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"naios.sysuser.{uname}")).upper()
+                dump_plist(upath, {
+                    "name": [uname],
+                    "uid": [uid_s],
+                    "gid": [gid_s],
+                    "realname": [gecos or uname],
+                    "home": [home or "/var/empty"],
+                    "shell": [shell or "/usr/bin/false"],
+                    "passwd": ["*"],
+                    "generateduid": [uguid],
+                })
+
+group_path = os.path.join(data_root, "private/etc/group")
+if os.path.exists(group_path):
+    with open(group_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(":")
+            if len(parts) < 4:
+                continue
+            gname, _, gid_s, members_s = parts[:4]
+            gpath = os.path.join(groups_dir, f"{gname}.plist")
+            if not os.path.exists(gpath):
+                gguid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"naios.sysgroup.{gname}")).upper()
+                rec = {
+                    "name": [gname],
+                    "gid": [gid_s],
+                    "passwd": ["*"],
+                    "generateduid": [gguid],
+                }
+                members = [m for m in members_s.split(",") if m]
+                if members:
+                    rec["users"] = members
+                dump_plist(gpath, rec)
+
+# 2. Provision local admin user (uid 501, password "admin") + auto-login
+name, pw, uid = "admin", "admin", 501
+salt, iters = os.urandom(32), 45000
+shadow = plistlib.dumps({
+    "SALTED-SHA512-PBKDF2": {
+        "entropy": hashlib.pbkdf2_hmac("sha512", pw.encode(), salt, iters, 128),
+        "iterations": iters,
+        "salt": salt,
+    }
+}, fmt=plistlib.FMT_BINARY)
+admin_guid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"naios.user.{name}")).upper()
+dump_plist(os.path.join(users_dir, f"{name}.plist"), {
+    "name": [name],
+    "uid": [str(uid)],
+    "gid": ["20"],
+    "home": [f"/Users/{name}"],
+    "shell": ["/bin/zsh"],
+    "realname": ["naiOS Admin"],
+    "generateduid": [admin_guid],
+    "passwd": ["********"],
+    "authentication_authority": [";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"],
+    "ShadowHashData": [shadow],
+})
+
+for gname, gid, gguid in [
+    ("admin", 80, "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000050"),
+    ("staff", 20, "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000014"),
+]:
+    gp = os.path.join(groups_dir, f"{gname}.plist")
+    g = plistlib.load(open(gp, "rb")) if os.path.exists(gp) else {
+        "name": [gname], "gid": [str(gid)], "generateduid": [gguid]
+    }
+    g["users"] = sorted(set(g.get("users", [])) | {name})
+    g["groupmembers"] = sorted(set(g.get("groupmembers", [])) | {admin_guid})
+    dump_plist(gp, g)
+
+# /private/etc/kcpassword (loginwindow XOR key)
+key = bytes([0x7D, 0x89, 0x52, 0x23, 0xD2, 0xBC, 0xDD, 0xEA, 0xA3, 0xB9, 0x1F])
+buf = pw.encode() + b"\0"
+buf += b"\0" * (-len(buf) % 12)
+kcp = os.path.join(data_root, "private/etc/kcpassword")
+with open(kcp, "wb") as f:
+    f.write(bytes(c ^ key[i % len(key)] for i, c in enumerate(buf)))
+os.chmod(kcp, 0o600)
+
+# /Library/Preferences/com.apple.loginwindow.plist
+dump_plist(os.path.join(data_root, "Library/Preferences/com.apple.loginwindow.plist"), {
+    "autoLoginUser": name,
+    "autoLoginUserUID": uid,
+    "GuestEnabled": False,
+    "lastUser": "loggedIn",
+    "lastUserName": name,
+}, mode=0o644)
+
+# Skip Keyboard Setup Assistant & disable screensaver
+dump_plist(os.path.join(data_root, "Library/Preferences/com.apple.keyboardtype.plist"), {
+    "keyboardtype": {"0-0-0": 40},
+}, mode=0o644)
+
+# Mark Setup Assistant done system-wide & per-user
+open(os.path.join(data_root, "private/var/db/.AppleSetupDone"), "w").close()
+home = os.path.join(data_root, "Users", name)
+for sub in ("Desktop", "Documents", "Downloads", "Library/Preferences", "Library/Caches", "Library/Application Support"):
+    os.makedirs(os.path.join(home, sub), exist_ok=True)
+open(os.path.join(home, ".skipbuddy"), "w").close()
+
+sv_path = os.path.join(sys_root, "System/Library/CoreServices/SystemVersion.plist")
+ver, build = "27.0", "26B123"
+if os.path.exists(sv_path):
+    sv = plistlib.load(open(sv_path, "rb"))
+    ver = sv.get("ProductVersion", ver)
+    build = sv.get("ProductBuildVersion", build)
+
+seen = {k: True for k in [
+    "DidSeeCloudSetup", "DidSeePrivacy", "DidSeeSiriSetup", "DidSeeTouchIDSetup",
+    "DidSeeScreenTime", "DidSeeAppearanceSetup", "DidSeeAccessibility",
+    "DidSeeActivationLock", "DidSeeTermsOfAddress", "DidSeeIntelligence",
+    "DidSeeApplePaySetup", "DidSeeAvatarSetup", "DidSeeiCloudLoginForStorageServices",
+    "DidSeeSyncSetup", "DidSeeSyncSetup2", "DidSeeTrueTonePrivacy",
+    "DidSeeWalletSetup", "SkipFirstLoginOptimization",
+]}
+for k in [
+    "LastSeenCloudProductVersion", "LastSeenDiagnosticsProductVersion",
+    "LastSeenSiriProductVersion", "LastSeenGlassTintUpsellProductVersion",
+    "LastSeenIntelligenceProductVersion", "LastSeenSyncProductVersion",
+    "LastSeeniCloudStorageServicesProductVersion",
+    "LastSeenAgeRangeSelectionProductVersion",
+    "LastPreLoginTasksPerformedVersion", "PreviousSystemVersion",
+    "InitialSetupProductVersion", "LastLaunchedMiniBuddyForStorageServicesVersion",
+]:
+    seen[k] = ver
+for k in [
+    "LastSeenBuddyBuildVersion", "LastPreLoginTasksPerformedBuild",
+    "PreviousBuildVersion", "InitialSetupBuildVersion",
+]:
+    seen[k] = build
+seen.update({
+    "MiniBuddyLaunchReason": 0,
+    "MiniBuddyShouldLaunchToResumeSetup": False,
+    "LastPrivacyBundleVersion": "2",
+    "selectedFDEEscrowType": "DeclinedFDE",
+    "InitialAccountOnMac": False,
+})
+dump_plist(os.path.join(home, "Library/Preferences/com.apple.SetupAssistant.plist"), seen, mode=0o644)
+dump_plist(os.path.join(home, "Library/Preferences/com.apple.loginwindow.plist"), {
+    "MiniBuddyLaunch": False,
+}, mode=0o600)
+dump_plist(os.path.join(home, "Library/Preferences/com.apple.screensaver.plist"), {
+    "idleTime": 0,
+}, mode=0o644)
+
+# Clean minimalist Dock plist (only Terminal.app pinned; avoids '?' icons for stripped apps)
+dump_plist(os.path.join(home, "Library/Preferences/com.apple.dock.plist"), {
+    "persistent-apps": [
+        {
+            "tile-data": {
+                "file-data": {
+                    "_CFURLString": "file:///System/Applications/Utilities/Terminal.app/",
+                    "_CFURLStringType": 15,
+                },
+                "file-label": "Terminal",
+                "file-type": 41,
+            },
+            "tile-type": "file-tile",
+        }
+    ],
+    "persistent-others": [],
+    "recent-apps": [],
+    "show-recents": False,
+    "mod-count": 1,
+}, mode=0o644)
+
+# System directories required by WindowServer, runningboardd, and diagnostic logs
+os.makedirs(os.path.join(data_root, "private/var/empty"), exist_ok=True)
+os.chmod(os.path.join(data_root, "private/var/empty"), 0o555)
+for sub in ("Library/Caches", "Library/Preferences", "Library/Logs"):
+    os.makedirs(os.path.join(data_root, "private/var/root", sub), exist_ok=True)
+os.chmod(os.path.join(data_root, "private/var/root"), 0o750)
+os.makedirs(os.path.join(data_root, "private/var/db/diagnostics"), exist_ok=True)
+os.makedirs(os.path.join(data_root, "Library/Logs/DiagnosticReports"), exist_ok=True)
+
+# Ensure admin + _windowserver exist in /private/etc/passwd and generate /private/etc/master.passwd (0600)
+pw_file = os.path.join(data_root, "private/etc/passwd")
+pw_lines = []
+if os.path.exists(pw_file):
+    with open(pw_file, "r", encoding="utf-8", errors="ignore") as f:
+        pw_lines = [l.rstrip("\n") for l in f]
+existing_users = {l.split(":")[0] for l in pw_lines if l and not l.startswith("#") and ":" in l}
+if "_windowserver" not in existing_users:
+    pw_lines.append("_windowserver:*:88:88:WindowServer:/var/empty:/usr/bin/false")
+if name not in existing_users:
+    pw_lines.append(f"{name}:*:{uid}:20:naiOS Admin:/Users/{name}:/bin/zsh")
+with open(pw_file, "w", encoding="utf-8") as f:
+    f.write("\n".join(pw_lines) + "\n")
+os.chmod(pw_file, 0o644)
+
+mpw_lines = []
+for l in pw_lines:
+    if not l or l.startswith("#"):
+        mpw_lines.append(l)
+        continue
+    parts = l.split(":")
+    if len(parts) == 7:
+        u, p, ui, gi, gecos, hm, sh = parts
+        mpw_lines.append(f"{u}:{p}:{ui}:{gi}::0:0:{gecos}:{hm}:{sh}")
+mpw_file = os.path.join(data_root, "private/etc/master.passwd")
+with open(mpw_file, "w", encoding="utf-8") as f:
+    f.write("\n".join(mpw_lines) + "\n")
+os.chmod(mpw_file, 0o600)
+
+# Relax jetsam highwater for GUI processes
+sysctl_path = os.path.join(data_root, "private/etc/sysctl.conf")
+with open(sysctl_path, "a", encoding="utf-8") as f:
+    f.write("\nkern.memorystatus_highwater_enabled=0\n")
+
+print(f"[naios-mkrootfs] provisioned GUI auto-login user '{name}' (uid={uid}, macOS {ver} {build})")
+PYEOF
+
+    # Place /Library, /Users, /Applications, /private/{etc,var,tmp} directly as real directories
+    # on the unsealed System volume (mounted RW by /etc/rc.server) so Seatbelt sandbox profiles
+    # match literal paths like /Library/Preferences/... without needing APFS firmlinks.
+    echo "[naios-mkrootfs] materializing real /Library, /Users, /Applications, /private on unsealed System..."
+    for d in Library Users Applications private/etc private/var private/tmp; do
+      mkdir -p "$stage/sys/$d"
+      if [[ -d "$stage/data/$d" ]]; then
+        rsync -a --no-owner --no-group "$stage/data/$d/" "$stage/sys/$d/"
+      fi
+    done
+  fi
 
   # Now create a clean sparse raw disk image (default 64 GiB virtual capacity) with the exact
   # Apple Silicon vmapple GPT layout required by Ambrosia:
@@ -708,12 +1265,12 @@ PYEOF
   diskutil mount -nobrowse -mountPoint "$WORK_MNT/dst_data" "/dev/$dst_data" >/dev/null
   diskutil mount -nobrowse -mountPoint "$WORK_MNT/dst_preboot" "/dev/$dst_preboot" >/dev/null
   diskutil mount -nobrowse -mountPoint "$WORK_MNT/dst_isc" "/dev/${dst_isc_cont}s1" >/dev/null
+  # Prevent host Spotlight (mds) from indexing mounted staging volumes and blocking clean unmount
+  touch "$WORK_MNT/dst_sys/.metadata_never_index" "$WORK_MNT/dst_data/.metadata_never_index" "$WORK_MNT/dst_preboot/.metadata_never_index" 2>/dev/null || true
 
   echo "[naios-mkrootfs] writing staged volumes cleanly into fresh APFS container..."
-  rsync -a --no-owner --no-group "$stage/sys/" "$WORK_MNT/dst_sys/"
-  rsync -a --no-owner --no-group "$stage/data/" "$WORK_MNT/dst_data/"
-
-  # Map Preboot & iSCPreboot LocalPolicy to the new APFS Volume Group UUID
+  # Write Preboot & iSCPreboot FIRST on the fresh container so os.dmg (2.7 GiB) is allocated
+  # contiguously and Preboot's FSTREE stays a single compact B-tree (Ambrosia APFS reader).
   local src_uuid_dir
   src_uuid_dir="$(find "$stage/preboot" -mindepth 1 -maxdepth 1 -type d -name '*-*-*-*-*' -print -quit 2>/dev/null || true)"
   if [[ -n "$src_uuid_dir" && -n "$dst_vg_uuid" ]]; then
@@ -735,16 +1292,43 @@ PYEOF
     rsync -a --no-owner --no-group "$stage/preboot/" "$WORK_MNT/dst_preboot/"
   fi
 
+  rsync -a --no-owner --no-group "$stage/sys/" "$WORK_MNT/dst_sys/"
+  rsync -a --no-owner --no-group "$stage/data/" "$WORK_MNT/dst_data/"
+
   echo "[naios-mkrootfs] core-unsealed APFS usage:"
   du -sh "$WORK_MNT/dst_sys" "$WORK_MNT/dst_data" "$WORK_MNT/dst_preboot" "$WORK_MNT/dst_isc"
-  # Flush all dirty APFS buffers cleanly before unmounting (never force-unmount first!)
+  # Flush all dirty APFS buffers cleanly before unmounting; retry clean unmount (never force-detach)
   sync
-  diskutil unmount "/dev/${dst_isc_cont}s1" >/dev/null 2>&1 || diskutil unmount force "/dev/${dst_isc_cont}s1" >/dev/null 2>&1 || true
-  diskutil unmount "/dev/$dst_sys" >/dev/null 2>&1 || diskutil unmount force "/dev/$dst_sys" >/dev/null 2>&1 || true
-  diskutil unmount "/dev/$dst_data" >/dev/null 2>&1 || diskutil unmount force "/dev/$dst_data" >/dev/null 2>&1 || true
-  diskutil unmount "/dev/$dst_preboot" >/dev/null 2>&1 || diskutil unmount force "/dev/$dst_preboot" >/dev/null 2>&1 || true
+  for dev in "/dev/${dst_isc_cont}s1" "/dev/$dst_sys" "/dev/$dst_data" "/dev/$dst_preboot"; do
+    local unmounted=0
+    for _try in 1 2 3 4 5 6 7 8; do
+      if diskutil unmount "$dev" >/dev/null 2>&1; then
+        unmounted=1
+        break
+      fi
+      sleep 1
+    done
+    if [[ "$unmounted" -eq 0 ]]; then
+      echo "[naios-mkrootfs] WARNING: clean unmount timed out for $dev; forcing unmount" >&2
+      diskutil unmount force "$dev" >/dev/null 2>&1 || true
+    fi
+  done
   sync
-  hdiutil detach "$ATTACHED_DEV" >/dev/null 2>&1 || { sleep 1; hdiutil detach "$ATTACHED_DEV" >/dev/null 2>&1; } || hdiutil detach -force "$ATTACHED_DEV" >/dev/null 2>&1 || true
+  echo "[naios-mkrootfs] verifying APFS container integrity (fsck_apfs -n /dev/$dst_cont)..."
+  fsck_apfs -n "/dev/$dst_cont" >/dev/null || { echo "ERROR: fsck_apfs failed on /dev/$dst_cont" >&2; exit 1; }
+  sync
+  local detached=0
+  for _try in 1 2 3 4 5; do
+    if hdiutil detach "$ATTACHED_DEV" >/dev/null 2>&1; then
+      detached=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$detached" -eq 0 ]]; then
+    echo "ERROR: clean hdiutil detach failed for $ATTACHED_DEV" >&2
+    exit 1
+  fi
   ATTACHED_DEV=""
 
   echo "[naios-mkrootfs] importing core-unsealed image -> $out_obd (compression=$COMPRESSION)"
@@ -763,6 +1347,6 @@ PYEOF
 
 case "$MODE" in
   ssv-intact) build_ssv_intact ;;
-  core-unsealed) build_core_unsealed ;;
-  *) echo "ERROR: unknown mode '$MODE' (expected ssv-intact or core-unsealed)" >&2; exit 1 ;;
+  core-unsealed|gui-unsealed) build_core_unsealed ;;
+  *) echo "ERROR: unknown mode '$MODE' (expected ssv-intact, core-unsealed, or gui-unsealed)" >&2; exit 1 ;;
 esac
