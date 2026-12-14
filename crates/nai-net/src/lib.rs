@@ -9,7 +9,10 @@ pub use nat::{dial_guest_tcp, VmUserspaceNat};
 pub use proxy::{
     parse_proxy_route, parse_subdomain_host, DynamicProxyServer, ProxyRoute, VmDialRegistry,
 };
-pub use tunnel::{default_dial_sock_path, run_local_tunnel};
+pub use tunnel::{
+    default_dial_sock_path, dial_guest_via_agent, run_local_tunnel, spawn_port_forwards,
+    ActivePortForward,
+};
 
 #[cfg(test)]
 mod tests {

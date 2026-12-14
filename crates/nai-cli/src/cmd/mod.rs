@@ -4,7 +4,17 @@ pub mod net;
 pub mod vm;
 
 use anyhow::{bail, Context, Result};
-use nai_protocol::{parse_mount_flag, parse_volume_flag, MountSpec};
+use nai_protocol::{parse_mount_flag, parse_volume_flag, MountSpec, PortMapping};
+
+pub fn parse_cli_ports(ports: &[String]) -> Result<Vec<PortMapping>> {
+    let mut out = Vec::with_capacity(ports.len());
+    for p in ports {
+        let mapping = PortMapping::parse_docker_spec(p)
+            .map_err(|e| anyhow::anyhow!("invalid -p '{p}': {e}"))?;
+        out.push(mapping);
+    }
+    Ok(out)
+}
 
 pub fn parse_cli_mounts(volumes: &[String], mounts: &[String]) -> Result<Vec<MountSpec>> {
     let mut out = Vec::with_capacity(volumes.len() + mounts.len());
@@ -59,5 +69,25 @@ mod tests {
         assert_eq!(parse_byte_size("20G").unwrap(), 20 * 1024 * 1024 * 1024);
         assert_eq!(parse_byte_size("1TB").unwrap(), 1024u64 * 1024 * 1024 * 1024);
         assert!(parse_byte_size("abc").is_err());
+    }
+
+    #[test]
+    fn parse_cli_ports_parses_docker_specs() {
+        let ports = parse_cli_ports(&[
+            "9222".to_string(),
+            "19222:9222".to_string(),
+            "0.0.0.0:18080:8080".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(ports.len(), 3);
+        assert_eq!(ports[0].host_ip, "127.0.0.1");
+        assert_eq!(ports[0].host_port, 0);
+        assert_eq!(ports[0].guest_port, 9222);
+        assert_eq!(ports[1].host_port, 19222);
+        assert_eq!(ports[1].guest_port, 9222);
+        assert_eq!(ports[2].host_ip, "0.0.0.0");
+        assert_eq!(ports[2].host_port, 18080);
+        assert_eq!(ports[2].guest_port, 8080);
+        assert!(parse_cli_ports(&["not-a-port".to_string()]).is_err());
     }
 }

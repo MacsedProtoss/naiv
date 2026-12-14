@@ -1,4 +1,4 @@
-use crate::cmd::parse_cli_mounts;
+use crate::cmd::{parse_cli_mounts, parse_cli_ports};
 use crate::{resolve_ctrl_sock, send_rpc};
 use anyhow::{bail, Result};
 use clap::Subcommand;
@@ -42,6 +42,9 @@ pub enum VmCmd {
         /// Pre-allocate N extra unbound `virtio-fs` PCIe slots for COW-fork dynamic rebinding.
         #[arg(long = "mount-slots", default_value_t = 0)]
         mount_slots: u8,
+        /// Docker-style port forward: `-p [host_ip:]host_port:guest_port` or `-p port`.
+        #[arg(short = 'p', long = "publish")]
+        ports: Vec<String>,
     },
     Start { vm_id: String },
     Stop { vm_id: String },
@@ -112,6 +115,9 @@ pub enum VmCmd {
         /// Override or attach structured mounts on fork (`--mount type=bind|disk,...`).
         #[arg(long = "mount")]
         mounts: Vec<String>,
+        /// Docker-style port forward on fork: `-p [host_ip:]host_port:guest_port` or `-p port`.
+        #[arg(short = 'p', long = "publish")]
+        ports: Vec<String>,
     },
 }
 
@@ -223,6 +229,7 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
             volumes,
             mounts,
             mount_slots,
+            ports,
         } => {
             let profile = match profile.as_str() {
                 "macos-gui" | "gui" => MachineProfile::MacosGui,
@@ -254,6 +261,7 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
                 _ => DiskBackendKind::OverlayBd,
             };
             let parsed_mounts = parse_cli_mounts(&volumes, &mounts)?;
+            let parsed_ports = parse_cli_ports(&ports)?;
             validate_mount_specs(profile, false, &parsed_mounts, mount_slots)
                 .map_err(|e| anyhow::anyhow!(e))?;
             let run_dir = data_dir.join("run").join(&id);
@@ -282,6 +290,7 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
                 display_height: Some(display_height),
                 mounts: parsed_mounts,
                 reserved_fs_slots: mount_slots,
+                ports: parsed_ports,
             };
             let resp = send_rpc(sock, "create_vm", json!({ "config": cfg })).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -453,8 +462,10 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
             ram_mb,
             volumes,
             mounts,
+            ports,
         } => {
             let parsed_mounts = parse_cli_mounts(&volumes, &mounts)?;
+            let parsed_ports = parse_cli_ports(&ports)?;
             let resp = send_rpc(
                 sock,
                 "fork_vm",
@@ -464,6 +475,7 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
                     "cpus": cpus,
                     "memory_mib": ram_mb,
                     "mounts": parsed_mounts,
+                    "ports": parsed_ports,
                 }),
             )
             .await?;

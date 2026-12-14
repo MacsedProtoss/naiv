@@ -6,8 +6,8 @@ use crate::{load_json_map, now_unix_ms, now_unix_ns, req_str, save_json_map, sen
 use anyhow::{bail, Context, Result};
 use nai_net::{default_dial_sock_path, VmDialRegistry};
 use nai_protocol::{
-    BootMode, DiskBackendKind, ImageRecord, MountSlotKind, MountSpec, NetworkMode, ResumeContext,
-    RpcRequest, RpcResponse, VmConfig, VmRecord, VmState,
+    BootMode, DiskBackendKind, ImageRecord, MountSlotKind, MountSpec, NetworkMode, PortMapping,
+    ResumeContext, RpcRequest, RpcResponse, VmConfig, VmRecord, VmState,
 };
 use nai_snapshot::SnapshotStore;
 use nai_storage::import_raw_to_layer;
@@ -255,6 +255,12 @@ impl ManagerState {
                     .transpose()
                     .context("parse fork `mounts`")?
                     .unwrap_or_default();
+                let requested_ports: Vec<PortMapping> = params
+                    .get("ports")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()
+                    .context("parse fork `ports`")?
+                    .unwrap_or_default();
 
                 let (effective_mounts, unmount_paths) =
                     reconcile_fork_mounts(&manifest.mount_slots, &requested_mounts)?;
@@ -306,6 +312,7 @@ impl ManagerState {
                         .map(|v| v as u32),
                     mounts: effective_mounts.clone(),
                     reserved_fs_slots,
+                    ports: requested_ports,
                 };
                 let rec = VmRecord {
                     vm_id: new_vm_id.clone(),

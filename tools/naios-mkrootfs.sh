@@ -834,6 +834,15 @@ PYEOF
     echo "[naios-mkrootfs] installing nai-agent + nai-netinit + /etc/rc.server bootstrap..."
     cp "$agent_bin" "$stage/sys/usr/bin/nai-agent"
     chmod 755 "$stage/sys/usr/bin/nai-agent"
+    # If nai-agent was built under `nix develop`, it may reference a /nix/store libiconv.2.dylib
+    # that does not exist inside Guest macOS. Rewrite it to the system dylib and re-sign ad-hoc.
+    local nix_iconv
+    nix_iconv="$(otool -L "$stage/sys/usr/bin/nai-agent" 2>/dev/null | awk '/\/nix\/store\/.*libiconv\.2\.dylib/{print $1; exit}')"
+    if [[ -n "$nix_iconv" ]]; then
+      echo "[naios-mkrootfs] relinking nai-agent libiconv: $nix_iconv -> /usr/lib/libiconv.2.dylib"
+      install_name_tool -change "$nix_iconv" /usr/lib/libiconv.2.dylib "$stage/sys/usr/bin/nai-agent"
+      codesign --force --sign - "$stage/sys/usr/bin/nai-agent" 2>/dev/null || true
+    fi
 
     # Build tiny arm64 helper that calls IONetworkStack::setProperties(RegisterInterfaceAll)
     # so AppleVirtIONetwork gets BSD name `en0` in <1ms without running configd.

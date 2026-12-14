@@ -70,6 +70,7 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         display_height: Some(800),
         mounts: vec![],
         reserved_fs_slots: 0,
+        ports: vec![],
     };
 
     let t0 = std::time::Instant::now();

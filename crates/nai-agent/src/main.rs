@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Command;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Parser, Debug)]
 #[command(name = "nai-agent", about = "Lightweight guest agent for nai macOS VMs")]
@@ -21,6 +21,10 @@ struct Args {
     /// TCP listen address inside the guest (reached via `nai-manager` DIAL / dynamic proxy).
     #[arg(long, default_value = "0.0.0.0:9900")]
     listen: SocketAddr,
+}
+
+fn default_tunnel_host() -> String {
+    "127.0.0.1".to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -40,6 +44,13 @@ enum AgentReq {
     Exec {
         cmd: String,
         args: Vec<String>,
+    },
+    /// Upgrade this TCP connection into a raw bidirectional stream to `host:port` inside the guest
+    /// (defaults to `127.0.0.1:<port>` so loopback-only services like Electron CDP are reachable).
+    Tunnel {
+        #[serde(default = "default_tunnel_host")]
+        host: String,
+        port: u16,
     },
 }
 
@@ -70,6 +81,47 @@ async fn main() -> Result<()> {
                 return;
             }
             let req_line = line.trim().to_string();
+            // Handle `tunnel` asynchronously so we can upgrade the stream without blocking a worker thread.
+            if let Ok(AgentReq::Tunnel { host, port }) = serde_json::from_str::<AgentReq>(&req_line)
+            {
+                let buffered = reader.buffer().to_vec();
+                let mut client = reader.into_inner();
+                match TcpStream::connect((host.as_str(), port)).await {
+                    Ok(mut upstream) => {
+                        let _ = upstream.set_nodelay(true);
+                        let _ = client.set_nodelay(true);
+                        let ok = AgentResp {
+                            ok: true,
+                            output: None,
+                            error: None,
+                            mounts: None,
+                        };
+                        if let Ok(mut out) = serde_json::to_vec(&ok) {
+                            out.push(b'\n');
+                            if client.write_all(&out).await.is_err() {
+                                return;
+                            }
+                        }
+                        if !buffered.is_empty() && upstream.write_all(&buffered).await.is_err() {
+                            return;
+                        }
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                    Err(e) => {
+                        let err = AgentResp {
+                            ok: false,
+                            output: None,
+                            error: Some(format!("tunnel connect {host}:{port} failed: {e}")),
+                            mounts: None,
+                        };
+                        if let Ok(mut out) = serde_json::to_vec(&err) {
+                            out.push(b'\n');
+                            let _ = client.write_all(&out).await;
+                        }
+                    }
+                }
+                return;
+            }
             let resp = tokio::task::spawn_blocking(move || handle_req(&req_line))
                 .await
                 .unwrap_or_else(|e| AgentResp {
@@ -102,6 +154,12 @@ fn handle_req(line: &str) -> AgentResp {
         }) => apply_mounts_request(&mounts, &unmount_paths),
         Ok(AgentReq::ListMounts) => run_exec("/sbin/mount", &[]),
         Ok(AgentReq::Exec { cmd, args }) => run_exec(&cmd, &args),
+        Ok(AgentReq::Tunnel { .. }) => AgentResp {
+            ok: false,
+            output: None,
+            error: Some("tunnel handled asynchronously".into()),
+            mounts: None,
+        },
         Err(e) => AgentResp {
             ok: false,
             output: None,

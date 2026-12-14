@@ -706,6 +706,7 @@ dependencies = [
  "nai-devices",
  "nai-protocol",
  "parking_lot",
+ "serde_json",
  "smoltcp",
  "tempfile",
  "tokio",

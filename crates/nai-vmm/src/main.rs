@@ -280,6 +280,17 @@ async fn async_main(args: Args) -> Result<()> {
     };
     let nat = VmUserspaceNat::new(&dial_sock);
     let _nat_task = nat.spawn()?;
+    let port_forwards = nai_net::spawn_port_forwards(dial_sock.clone(), &config.ports).await?;
+    for pf in &port_forwards {
+        tracing::info!(
+            vm_id = %config.vm_id,
+            host = %pf.local_addr,
+            guest = %format!("{}:{}", pf.mapping.guest_host, pf.mapping.guest_port),
+            via_agent = pf.mapping.via_agent,
+            "port forward listening"
+        );
+    }
+    let _port_forwards = port_forwards;
 
     // 4. Open serial log
     let serial_path = config

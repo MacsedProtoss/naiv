@@ -137,6 +137,71 @@ impl Default for NetworkMode {
     }
 }
 
+fn default_port_host_ip() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_guest_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Docker `-p` style host-to-guest TCP port mapping (`[host_ip:][host_port]:guest_port`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortMapping {
+    /// Host bind IP (`"127.0.0.1"` by default; `"0.0.0.0"` exposes to LAN).
+    #[serde(default = "default_port_host_ip")]
+    pub host_ip: String,
+    /// Host TCP port (`0` asks the OS to pick an ephemeral port — useful for concurrent forks).
+    #[serde(default)]
+    pub host_port: u16,
+    /// Target TCP port inside the guest.
+    pub guest_port: u16,
+    /// Target address inside the guest when tunneling through `nai-agent` (default `"127.0.0.1"`).
+    #[serde(default = "default_guest_host")]
+    pub guest_host: String,
+    /// Route through guest `nai-agent` (`op: "tunnel"`, reaches both `127.0.0.1` and `0.0.0.0` listeners).
+    /// Set to `false` to dial guest `en0` directly via `smoltcp`.
+    #[serde(default = "default_true")]
+    pub via_agent: bool,
+}
+
+impl PortMapping {
+    /// Parse Docker `-p` syntax: `"19222:9222"`, `"0.0.0.0:19222:9222"`, `":9222"`, `"0.0.0.0::9222"`.
+    pub fn parse_docker_spec(spec: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = spec.split(':').collect();
+        let (host_ip, host_port_str, guest_port_str) = match parts.as_slice() {
+            [g] => ("127.0.0.1", "", *g),
+            [h, g] => ("127.0.0.1", *h, *g),
+            [ip, h, g] => (if ip.is_empty() { "127.0.0.1" } else { *ip }, *h, *g),
+            _ => return Err(format!("invalid port mapping '{spec}' (expected [host_ip:][host_port]:guest_port)")),
+        };
+        let host_port = if host_port_str.is_empty() {
+            0
+        } else {
+            host_port_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid host_port '{host_port_str}' in '{spec}'"))?
+        };
+        let guest_port = guest_port_str
+            .parse::<u16>()
+            .map_err(|_| format!("invalid guest_port '{guest_port_str}' in '{spec}'"))?;
+        if guest_port == 0 {
+            return Err(format!("guest_port must be > 0 in '{spec}'"));
+        }
+        Ok(Self {
+            host_ip: host_ip.to_string(),
+            host_port,
+            guest_port,
+            guest_host: default_guest_host(),
+            via_agent: true,
+        })
+    }
+}
+
 /// Dual-path snapshot commit semantics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -200,6 +265,9 @@ pub struct VmConfig {
     /// Number of pre-allocated unmounted `virtio-fs` slots (`nai-slot-0..N-1`) for dynamic COW fork rebinding.
     #[serde(default)]
     pub reserved_fs_slots: u8,
+    /// Docker `-p` style host-to-guest TCP port forwards (runtime-only, not stored in snapshots).
+    #[serde(default)]
+    pub ports: Vec<PortMapping>,
 }
 
 /// Snapshot disk layer artifact metadata.
