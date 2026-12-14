@@ -511,7 +511,7 @@ impl VmMachine {
                 if count == 0 || (x1 & 7) != 0 {
                     return 0;
                 }
-                let mut total: u64 = 0;
+                let mut batch = Vec::with_capacity(count as usize);
                 for i in 0..count {
                     let Some(entry_gpa) = x1.checked_add(i * 16) else {
                         break;
@@ -519,11 +519,9 @@ impl VmMachine {
                     let Some((gpa, len)) = self.memory.ram.read_u64_pair(entry_gpa) else {
                         break;
                     };
-                    if let Some(reclaimed) = self.memory.discard_guest_range(&self.vm, gpa, len) {
-                        total = total.saturating_add(reclaimed);
-                    }
+                    batch.push((gpa, len));
                 }
-                total
+                self.memory.discard_guest_batch(&self.vm, &mut batch)
             }
             _ => u64::MAX,
         }

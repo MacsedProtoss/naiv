@@ -5,7 +5,7 @@ use nai_devices::{GuestMemory, IrqSink};
 use nai_hvf::ffi::{hv_vcpu_t, HV_MEMORY_EXEC, HV_MEMORY_READ, HV_MEMORY_WRITE};
 use nai_hvf::{GuestPhysReader, HvfVcpu, HvfVm, PacKeys, VcpuState};
 use nai_protocol::{CONFIG_BLOCK_BASE, CONFIG_BLOCK_SIZE, FIRMWARE_BASE, FIRMWARE_SIZE};
-use nai_snapshot::{CanonicalMemory, DiscardFastOutcome};
+use nai_snapshot::{CanonicalMemory, DiscardFastOutcome, PAGE_SIZE};
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -24,6 +24,42 @@ impl IrqSink for HvfIrqSink {
     fn send_msi(&self, address: u64, intid: u32) {
         let _ = self.vm.send_msi(address, intid);
     }
+}
+
+/// Minimum contiguous file-backed COW range length eligible for `VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE`.
+///
+/// Smaller scattered frees (e.g. isolated 16 KiB pages) fall back to `MADV_FREE`, preventing
+/// `free_page_report` from shattering the single `MAP_PRIVATE` snapshot VMA into tens of
+/// thousands of tiny `vm_map_entry` / `vm_object` records that inflate host wired memory.
+pub const MIN_COW_OVERWRITE_BYTES: u64 = 128 * 1024;
+
+/// Sort and coalesce adjacent or overlapping 16 KiB-aligned guest physical `(gpa, len)` ranges.
+///
+/// Drops empty, unaligned, or overflowing entries in place.
+pub fn coalesce_guest_ranges(ranges: &mut Vec<(u64, u64)>) {
+    let page_mask = PAGE_SIZE - 1;
+    ranges.retain(|&(gpa, len)| {
+        len > 0 && (gpa & page_mask) == 0 && (len & page_mask) == 0 && gpa.checked_add(len).is_some()
+    });
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(gpa, len)| (gpa, len));
+    let mut write_idx = 0usize;
+    for read_idx in 1..ranges.len() {
+        let (cur_gpa, cur_len) = ranges[write_idx];
+        let cur_end = cur_gpa + cur_len;
+        let (next_gpa, next_len) = ranges[read_idx];
+        let next_end = next_gpa + next_len;
+        if next_gpa <= cur_end {
+            let merged_end = cur_end.max(next_end);
+            ranges[write_idx].1 = merged_end - cur_gpa;
+        } else {
+            write_idx += 1;
+            ranges[write_idx] = (next_gpa, next_len);
+        }
+    }
+    ranges.truncate(write_idx + 1);
 }
 
 /// Composite guest memory supporting RAM (`0x1_0000_0000+`), Firmware (`0x0010_0000`), and Config Block (`0x0040_0000`).
@@ -60,6 +96,9 @@ impl MachineMemory {
             DiscardFastOutcome::Reclaimed(n) => Some(n),
             DiscardFastOutcome::Ignored => None,
             DiscardFastOutcome::NeedsAnonOverwrite { gpa, len, hva } => {
+                if len < MIN_COW_OVERWRITE_BYTES {
+                    return self.ram.discard_guest_range_madv_free(gpa, len);
+                }
                 let _guard = self.stage2_remap_lock.lock();
                 let rwx = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
                 if vm.unmap_memory(gpa, len as usize).is_ok() {
@@ -83,6 +122,19 @@ impl MachineMemory {
                 self.ram.discard_guest_range_madv_free(gpa, len)
             }
         }
+    }
+
+    /// Coalesce a batch of guest `(gpa, len)` ranges before reclaiming them so contiguous
+    /// frees hit `FIXED | OVERWRITE` as a single larger VMA split and fewer Stage-2 remaps.
+    pub fn discard_guest_batch(&self, vm: &HvfVm, ranges: &mut Vec<(u64, u64)>) -> u64 {
+        coalesce_guest_ranges(ranges);
+        let mut total = 0u64;
+        for &(gpa, len) in ranges.iter() {
+            if let Some(reclaimed) = self.discard_guest_range(vm, gpa, len) {
+                total = total.saturating_add(reclaimed);
+            }
+        }
+        total
     }
 
     pub fn map_into_vm(&self, vm: &HvfVm) -> Result<()> {
@@ -278,5 +330,37 @@ impl LiveControl {
             self.pause_cv.wait(&mut g);
         }
         g.paused_count = g.paused_count.saturating_sub(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_merges_adjacent_overlapping_and_filters_invalid() {
+        let p = PAGE_SIZE;
+        let base = 0x1_0000_0000u64;
+        let mut ranges = vec![
+            (base + 3 * p, p),
+            (base + 1 * p, p),
+            (base + 2 * p, p),
+            (base + 1 * p, 2 * p), // overlapping duplicate
+            (base + 10 * p, p),
+            (base + 11 * p, 7 * p), // merges to 8 * p == 128 KiB
+            (base + 4096, p),       // unaligned gpa -> dropped
+            (base + 20 * p, 0),     // zero len -> dropped
+            (u64::MAX - p + 1, p),  // overflow -> dropped
+        ];
+        coalesce_guest_ranges(&mut ranges);
+        assert_eq!(
+            ranges,
+            vec![
+                (base + 1 * p, 3 * p),
+                (base + 10 * p, 8 * p),
+            ]
+        );
+        assert!(ranges[0].1 < MIN_COW_OVERWRITE_BYTES);
+        assert!(ranges[1].1 >= MIN_COW_OVERWRITE_BYTES);
     }
 }
