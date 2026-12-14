@@ -48,6 +48,22 @@ pub struct SnapshotInode {
     pub refcount: u64,
 }
 
+/// Snapshot of one open FUSE file handle (`FUSE_OPEN` / `FUSE_CREATE`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SnapshotFileHandle {
+    pub fh: u64,
+    pub ino: u64,
+    pub rel_path: PathBuf,
+    pub host_flags: i32,
+}
+
+/// Snapshot of one open FUSE directory handle (`FUSE_OPENDIR`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SnapshotDirHandle {
+    pub fh: u64,
+    pub inode: u64,
+}
+
 /// Serializable `virtio-fs` device state stored in `DeviceStates.virtio_fs`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VirtioFsSnapshot {
@@ -62,6 +78,12 @@ pub struct VirtioFsSnapshot {
     pub next_inode: u64,
     #[serde(default)]
     pub inodes: Vec<SnapshotInode>,
+    #[serde(default)]
+    pub next_fh: u64,
+    #[serde(default)]
+    pub file_handles: Vec<SnapshotFileHandle>,
+    #[serde(default)]
+    pub dir_handles: Vec<SnapshotDirHandle>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -83,6 +105,9 @@ struct InodeData {
 
 struct FileHandle {
     fd: Arc<OwnedFd>,
+    ino: u64,
+    rel_path: PathBuf,
+    host_flags: i32,
 }
 
 #[derive(Clone)]
@@ -267,6 +292,26 @@ impl PassthroughFs {
             })
             .collect();
         inodes.sort_by_key(|i| i.ino);
+        let mut file_handles: Vec<SnapshotFileHandle> = g
+            .file_handles
+            .iter()
+            .map(|(&fh, h)| SnapshotFileHandle {
+                fh,
+                ino: h.ino,
+                rel_path: h.rel_path.clone(),
+                host_flags: h.host_flags,
+            })
+            .collect();
+        file_handles.sort_by_key(|h| h.fh);
+        let mut dir_handles: Vec<SnapshotDirHandle> = g
+            .dir_handles
+            .iter()
+            .map(|(&fh, d)| SnapshotDirHandle {
+                fh,
+                inode: d.inode,
+            })
+            .collect();
+        dir_handles.sort_by_key(|d| d.fh);
         VirtioFsSnapshot {
             tag: self.tag.clone(),
             host_path: g.host_path.clone(),
@@ -278,12 +323,16 @@ impl PassthroughFs {
             negotiated_flags: g.negotiated_flags,
             next_inode: self.next_inode.load(Ordering::Relaxed),
             inodes,
+            next_fh: self.next_fh.load(Ordering::Relaxed),
+            file_handles,
+            dir_handles,
         }
     }
 
     /// Restore snapshot state. If `self.host_path()` matches `snap.host_path`, preserve the inode
-    /// table and FUSE session flags so an already-mounted guest continues working seamlessly;
-    /// otherwise keep the freshly bound directory (fork rebind).
+    /// table, open file/dir handles, and FUSE session flags so an already-mounted guest continues
+    /// working seamlessly (including demand-paged mmap binaries on VirtIO-FS); otherwise keep the
+    /// freshly bound directory (fork rebind).
     pub fn restore_snapshot(&self, snap: &VirtioFsSnapshot) {
         let current_path = self.host_path();
         if current_path.is_none() || current_path != snap.host_path {
@@ -299,6 +348,17 @@ impl PassthroughFs {
         g.negotiated_flags = snap.negotiated_flags;
         self.next_inode
             .store(snap.next_inode.max(FUSE_ROOT_ID + 1), Ordering::Relaxed);
+        let max_restored_fh = snap
+            .file_handles
+            .iter()
+            .map(|h| h.fh)
+            .chain(snap.dir_handles.iter().map(|d| d.fh))
+            .max()
+            .unwrap_or(0);
+        self.next_fh.store(
+            snap.next_fh.max(max_restored_fh.saturating_add(1)).max(1),
+            Ordering::Relaxed,
+        );
 
         for item in &snap.inodes {
             if let Ok((fd, st)) = open_rel_path_anchored(root_fd.as_raw_fd(), &item.rel_path) {
@@ -316,6 +376,36 @@ impl PassthroughFs {
                         is_dir,
                         is_symlink,
                         rel_path: item.rel_path.clone(),
+                    },
+                );
+            }
+        }
+
+        for fh_snap in &snap.file_handles {
+            let safe_flags = fh_snap.host_flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC);
+            if let Ok(fd) =
+                posix::open_rel_path_with_flags(root_fd.as_raw_fd(), &fh_snap.rel_path, safe_flags)
+            {
+                g.file_handles.insert(
+                    fh_snap.fh,
+                    FileHandle {
+                        fd: Arc::new(fd),
+                        ino: fh_snap.ino,
+                        rel_path: fh_snap.rel_path.clone(),
+                        host_flags: safe_flags,
+                    },
+                );
+            }
+        }
+
+        for dh_snap in &snap.dir_handles {
+            if let Some(dir_fd) = g.inodes.get(&dh_snap.inode).map(|i| i.fd.clone()) {
+                let entries = posix::read_all_dir_entries(dir_fd.as_raw_fd()).unwrap_or_default();
+                g.dir_handles.insert(
+                    dh_snap.fh,
+                    DirHandle {
+                        inode: dh_snap.inode,
+                        entries,
                     },
                 );
             }

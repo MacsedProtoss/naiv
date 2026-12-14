@@ -25,10 +25,15 @@ impl PassthroughFs {
         let host_flags = fuse_open_flags_to_host(arg.flags) & !(libc::O_CREAT | libc::O_EXCL);
         let fd = open_rel_path_with_flags(root_fd.as_raw_fd(), &rel_path, host_flags)?;
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        self.state
-            .write()
-            .file_handles
-            .insert(fh, FileHandle { fd: Arc::new(fd) });
+        self.state.write().file_handles.insert(
+            fh,
+            FileHandle {
+                fd: Arc::new(fd),
+                ino: nodeid,
+                rel_path,
+                host_flags: host_flags & !libc::O_TRUNC,
+            },
+        );
 
         let out = FuseOpenOut {
             fh,
@@ -69,11 +74,23 @@ impl PassthroughFs {
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         let entry = self.lookup_or_insert_child(parent, &name)?;
 
+        let rel_path = self
+            .state
+            .read()
+            .inodes
+            .get(&entry.nodeid)
+            .map(|i| i.rel_path.clone())
+            .unwrap_or_default();
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        self.state
-            .write()
-            .file_handles
-            .insert(fh, FileHandle { fd: Arc::new(fd) });
+        self.state.write().file_handles.insert(
+            fh,
+            FileHandle {
+                fd: Arc::new(fd),
+                ino: entry.nodeid,
+                rel_path,
+                host_flags: host_flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC),
+            },
+        );
 
         let open_out = FuseOpenOut {
             fh,
