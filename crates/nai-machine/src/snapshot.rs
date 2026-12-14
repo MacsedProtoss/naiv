@@ -40,7 +40,7 @@ impl VmMachine {
             None
         };
 
-        // 1. Export RAM (full base if root snapshot, incremental !EXTERNAL delta if forked!)
+        // 1. Export RAM (sparse base `ram.base`+`ram.ranges` if root snapshot, incremental `!EXTERNAL` delta if forked!)
         let is_delta = parent_id.is_some() && self.has_parent_snapshot;
         let ram_res = if is_delta {
             self.memory
@@ -48,7 +48,10 @@ impl VmMachine {
                 .export_dirty_delta(&dir.join("ram.delta"), &dir.join("ram.ranges"))
                 .map(|_| ())
         } else {
-            self.memory.ram.export_full_base(&dir.join("ram.base"))
+            self.memory
+                .ram
+                .export_sparse_base(&dir.join("ram.base"), &dir.join("ram.ranges"))
+                .map(|_| ())
         };
         if let Some(ref gpu) = self.gpu {
             gpu.unpause();
@@ -176,11 +179,7 @@ impl VmMachine {
             memory_bytes: self.memory.ram.size(),
             page_size: PAGE_SIZE,
             ram_file: if is_delta { "ram.delta" } else { "ram.base" }.to_string(),
-            ranges_file: if is_delta {
-                Some("ram.ranges".to_string())
-            } else {
-                None
-            },
+            ranges_file: Some("ram.ranges".to_string()),
             aux_file,
             vmstate_file: "vmstate.bin".to_string(),
             disk_artifact,

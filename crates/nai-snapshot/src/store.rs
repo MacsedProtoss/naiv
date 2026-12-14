@@ -211,7 +211,7 @@ impl SnapshotStore {
             if base.exists() {
                 specs.push(MemoryLayerSpec {
                     data_path: base,
-                    ranges_path: None,
+                    ranges_path: ranges.exists().then_some(ranges),
                 });
             } else if delta.exists() && ranges.exists() {
                 specs.push(MemoryLayerSpec {

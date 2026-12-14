@@ -8,7 +8,7 @@ pub mod ranges;
 pub mod store;
 
 pub use lease::{GcExclusiveLock, SnapshotLeaseSet, LEASE_FILENAME};
-pub use mach_mem::{CanonicalMemory, MemoryLayerSpec};
+pub use mach_mem::{CanonicalMemory, DiscardFastOutcome, MemoryLayerSpec};
 pub use ranges::{RamRange, RamRangeTable, PAGE_SIZE, RANGES_MAGIC};
 pub use store::{SnapshotPublishState, SnapshotStore, VmStateBlob};
 
@@ -194,5 +194,81 @@ mod tests {
         assert!(rep2.reclaimed.contains(&"snap-child".to_string()));
         let rep3 = store.run_gc(&HashSet::new()).unwrap();
         assert!(rep3.reclaimed.contains(&"snap-base".to_string()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sparse_base_and_anon_overwrite_reclaim() {
+        let dir = tempfile::tempdir().unwrap();
+        let guest_base = 0x1_0000_0000u64;
+        let ram_size = 4 * 1024 * 1024u64; // 4 MiB (256 pages)
+
+        // 1. Allocate parent RAM, touch page 2 and page 5, then reclaim page 5 via MADV_FREE_REUSABLE.
+        let parent = CanonicalMemory::allocate(guest_base, ram_size).unwrap();
+        parent
+            .write_bytes(guest_base + 2 * PAGE_SIZE, b"KEEP-ME-PAGE-2")
+            .unwrap();
+        parent
+            .write_bytes(guest_base + 5 * PAGE_SIZE, b"DROP-ME-PAGE-5")
+            .unwrap();
+        assert_eq!(
+            parent.discard_guest_range_fast(guest_base + 5 * PAGE_SIZE, PAGE_SIZE),
+            DiscardFastOutcome::Reclaimed(PAGE_SIZE)
+        );
+
+        // 2. Export sparse base: must contain page 2 only, omitting unfaulted pages AND clean REUSABLE page 5.
+        let base_path = dir.path().join("ram.base");
+        let ranges_path = dir.path().join("ram.ranges");
+        let tbl = parent.export_sparse_base(&base_path, &ranges_path).unwrap();
+        assert_eq!(tbl.ranges.len(), 1);
+        assert_eq!(tbl.ranges[0].guest_offset, 2 * PAGE_SIZE);
+        assert_eq!(tbl.ranges[0].len, PAGE_SIZE);
+        assert_eq!(std::fs::metadata(&base_path).unwrap().len(), PAGE_SIZE);
+
+        // 3. Compose forked RAM from sparse base.
+        let fork = CanonicalMemory::compose_from_layers(
+            guest_base,
+            ram_size,
+            &[MemoryLayerSpec {
+                data_path: base_path,
+                ranges_path: Some(ranges_path),
+            }],
+        )
+        .unwrap();
+
+        let mut buf = [0u8; 14];
+        fork.read_bytes(guest_base + 2 * PAGE_SIZE, &mut buf).unwrap();
+        assert_eq!(&buf, b"KEEP-ME-PAGE-2");
+        fork.read_bytes(guest_base + 5 * PAGE_SIZE, &mut buf).unwrap();
+        assert_eq!(&buf, &[0u8; 14]);
+
+        // 4. Touching an omitted gap page (page 10) stays native VM_MEMORY_MALLOC -> MADV_FREE_REUSABLE works!
+        fork.write_bytes(guest_base + 10 * PAGE_SIZE, b"ANON-GAP-PAGE!")
+            .unwrap();
+        assert_eq!(
+            fork.discard_guest_range_fast(guest_base + 10 * PAGE_SIZE, PAGE_SIZE),
+            DiscardFastOutcome::Reclaimed(PAGE_SIZE)
+        );
+
+        // 5. Touching a file-backed COW page (page 2) returns NeedsAnonOverwrite;
+        //    after overwrite_guest_range_with_anon, it reads zero AND future frees take the fast path!
+        fork.write_bytes(guest_base + 2 * PAGE_SIZE, b"DIRTY-COW-PG-2")
+            .unwrap();
+        assert!(matches!(
+            fork.discard_guest_range_fast(guest_base + 2 * PAGE_SIZE, PAGE_SIZE),
+            DiscardFastOutcome::NeedsAnonOverwrite { gpa, len, .. }
+                if gpa == guest_base + 2 * PAGE_SIZE && len == PAGE_SIZE
+        ));
+        fork.overwrite_guest_range_with_anon(guest_base + 2 * PAGE_SIZE, PAGE_SIZE)
+            .unwrap();
+        fork.read_bytes(guest_base + 2 * PAGE_SIZE, &mut buf).unwrap();
+        assert_eq!(&buf, &[0u8; 14]);
+
+        fork.write_bytes(guest_base + 2 * PAGE_SIZE, b"NOW-ANON-PG-2!")
+            .unwrap();
+        assert_eq!(
+            fork.discard_guest_range_fast(guest_base + 2 * PAGE_SIZE, PAGE_SIZE),
+            DiscardFastOutcome::Reclaimed(PAGE_SIZE)
+        );
     }
 }

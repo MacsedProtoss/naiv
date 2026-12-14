@@ -5,7 +5,7 @@ use nai_devices::{GuestMemory, IrqSink};
 use nai_hvf::ffi::{hv_vcpu_t, HV_MEMORY_EXEC, HV_MEMORY_READ, HV_MEMORY_WRITE};
 use nai_hvf::{GuestPhysReader, HvfVcpu, HvfVm, PacKeys, VcpuState};
 use nai_protocol::{CONFIG_BLOCK_BASE, CONFIG_BLOCK_SIZE, FIRMWARE_BASE, FIRMWARE_SIZE};
-use nai_snapshot::CanonicalMemory;
+use nai_snapshot::{CanonicalMemory, DiscardFastOutcome};
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -31,6 +31,7 @@ pub struct MachineMemory {
     pub ram: CanonicalMemory,
     pub firmware: CanonicalMemory,
     pub config_block: CanonicalMemory,
+    stage2_remap_lock: Mutex<()>,
 }
 
 impl MachineMemory {
@@ -41,7 +42,47 @@ impl MachineMemory {
             ram,
             firmware,
             config_block,
+            stage2_remap_lock: Mutex::new(()),
         })
+    }
+
+    /// Reclaim a 16 KiB-aligned guest RAM range back to host macOS.
+    ///
+    /// - Fast path (anonymous `VM_MEMORY_MALLOC` pages): `MADV_FREE_REUSABLE` immediately
+    ///   drops `phys_footprint` without touching HVF Stage-2 mappings.
+    /// - File-backed COW path (forked snapshot layers where `MADV_FREE_REUSABLE` fails):
+    ///   unmaps the Stage-2 sub-range, overwrites the HVA with fresh unfaulted anonymous
+    ///   `VM_MEMORY_MALLOC` zero pages (`VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE`), and remaps
+    ///   Stage-2 — matching Firecracker's `MAP_FIXED | MAP_ANONYMOUS` reclaim strategy while
+    ///   keeping Apple Silicon HVF Stage-2 PTEs 100% coherent.
+    pub fn discard_guest_range(&self, vm: &HvfVm, gpa: u64, len: u64) -> Option<u64> {
+        match self.ram.discard_guest_range_fast(gpa, len) {
+            DiscardFastOutcome::Reclaimed(n) => Some(n),
+            DiscardFastOutcome::Ignored => None,
+            DiscardFastOutcome::NeedsAnonOverwrite { gpa, len, hva } => {
+                let _guard = self.stage2_remap_lock.lock();
+                let rwx = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
+                if vm.unmap_memory(gpa, len as usize).is_ok() {
+                    let ow_res = self.ram.overwrite_guest_range_with_anon(gpa, len);
+                    let map_res = unsafe {
+                        vm.map_memory(hva as *mut std::ffi::c_void, gpa, len as usize, rwx)
+                    };
+                    if let Err(err) = map_res {
+                        tracing::error!(
+                            gpa,
+                            len,
+                            %err,
+                            "failed to remap HVF Stage-2 range after anonymous overwrite"
+                        );
+                        return None;
+                    }
+                    if ow_res.is_ok() {
+                        return Some(len);
+                    }
+                }
+                self.ram.discard_guest_range_madv_free(gpa, len)
+            }
+        }
     }
 
     pub fn map_into_vm(&self, vm: &HvfVm) -> Result<()> {

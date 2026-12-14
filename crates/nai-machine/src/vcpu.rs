@@ -505,7 +505,7 @@ impl VmMachine {
 
         match op {
             NAIOS_HVC_PING => NAIOS_HVC_VERSION,
-            NAIOS_HVC_FREE_RANGE => self.memory.ram.discard_guest_range(x1, x2).unwrap_or(0),
+            NAIOS_HVC_FREE_RANGE => self.memory.discard_guest_range(&self.vm, x1, x2).unwrap_or(0),
             NAIOS_HVC_FREE_BATCH => {
                 let count = x2.min(MAX_BATCH);
                 if count == 0 || (x1 & 7) != 0 {
@@ -519,7 +519,7 @@ impl VmMachine {
                     let Some((gpa, len)) = self.memory.ram.read_u64_pair(entry_gpa) else {
                         break;
                     };
-                    if let Some(reclaimed) = self.memory.ram.discard_guest_range(gpa, len) {
+                    if let Some(reclaimed) = self.memory.discard_guest_range(&self.vm, gpa, len) {
                         total = total.saturating_add(reclaimed);
                     }
                 }
