@@ -7,6 +7,8 @@ use nai_devices::GuestMemory;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -260,8 +262,17 @@ impl CanonicalMemory {
     }
 
     /// Compose canonical guest RAM from an ordered stack of snapshot layers (oldest -> newest).
-    /// Each layer is mapped ONCE with `MAP_PRIVATE` and each range is overlaid into the single
-    /// contiguous canonical HVA via `mach_vm_remap(VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, copy = TRUE)`.
+    ///
+    /// Fast path (APFS native sparse `ram.base`): when `specs[0]` is a single full-RAM range
+    /// covering `[0, ram_size)`, map `specs[0].data_path` directly with ONE `mmap(MAP_PRIVATE)`
+    /// call (1 VMA instead of 100k+ fragmented `mach_vm_remap` VMAs, avoiding ~450 MiB/VM of
+    /// host kernel wired VMA metadata and multi-second restore latency).
+    ///
+    /// Delta layers (`specs[1..]`) and legacy packed-sparse bases overlay via `mach_vm_remap`.
+    ///
+    /// TODO: Support OverlayBD-backed memory snapshots (e.g. via macOS FSKit v3
+    /// `FSVolumeDataCacheHandler` or Hypervisor Stage-2 lazy pager) for distributed
+    /// remote demand-paging.
     pub fn compose_from_layers(
         guest_base: u64,
         ram_size: u64,
@@ -273,6 +284,95 @@ impl CanonicalMemory {
             specs.len(),
             nai_protocol::MAX_SNAPSHOT_LAYERS
         );
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(first) = specs.first() {
+                let first_table = RamRangeTable::read_from_file(&first.ranges_path)?;
+                ensure!(
+                    first_table.ram_size == ram_size,
+                    "range table ram_size {} != expected {}",
+                    first_table.ram_size,
+                    ram_size
+                );
+                let is_full_single_mmap = first_table.ranges.len() == 1
+                    && first_table.ranges[0].guest_offset == 0
+                    && first_table.ranges[0].file_offset == 0
+                    && first_table.ranges[0].len == ram_size;
+
+                if is_full_single_mmap {
+                    let file = File::open(&first.data_path).with_context(|| {
+                        format!("open full sparse base {}", first.data_path.display())
+                    })?;
+                    let file_len = file.metadata()?.len();
+                    ensure!(
+                        file_len >= ram_size,
+                        "full sparse base {} length {} < ram_size {}",
+                        first.data_path.display(),
+                        file_len,
+                        ram_size
+                    );
+                    let ptr = unsafe {
+                        libc::mmap(
+                            ptr::null_mut(),
+                            ram_size as usize,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_PRIVATE,
+                            file.as_raw_fd(),
+                            0,
+                        )
+                    };
+                    if ptr == libc::MAP_FAILED {
+                        bail!(
+                            "mmap(MAP_PRIVATE, len=0x{ram_size:x}) failed for {}: {}",
+                            first.data_path.display(),
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                    let num_words = ((ram_size / PAGE_SIZE) as usize).div_ceil(64);
+                    let mem = Self {
+                        guest_base,
+                        hva_base: ptr as u64,
+                        size: ram_size,
+                        _layers: Vec::new(),
+                        cow_bitmap: (0..num_words).map(|_| AtomicU64::new(u64::MAX)).collect(),
+                    };
+                    if specs.len() > 1 {
+                        let task = unsafe { mach_ffi::mach_task_self() };
+                        let mut mem = mem;
+                        for spec in &specs[1..] {
+                            let table = RamRangeTable::read_from_file(&spec.ranges_path)?;
+                            ensure!(
+                                table.ram_size == ram_size,
+                                "range table ram_size {} != expected {}",
+                                table.ram_size,
+                                ram_size
+                            );
+                            if table.ranges.is_empty() {
+                                continue;
+                            }
+                            let layer = MmapLayer::open(&spec.data_path)?;
+                            for r in &table.ranges {
+                                ensure!(
+                                    r.file_offset + r.len <= layer.len as u64,
+                                    "range exceeds ram layer file length"
+                                );
+                                Self::remap_range(
+                                    task,
+                                    mem.hva_base + r.guest_offset,
+                                    layer.base_addr() + r.file_offset,
+                                    r.len,
+                                )?;
+                                mem.set_cow_bits(r.guest_offset, r.len);
+                            }
+                            mem._layers.push(layer);
+                        }
+                        return Ok(mem);
+                    }
+                    return Ok(mem);
+                }
+            }
+        }
+
         let mut mem = Self::allocate(guest_base, ram_size)?;
         if !specs.is_empty() {
             let num_words = ((ram_size / PAGE_SIZE) as usize).div_ceil(64);
@@ -393,6 +493,45 @@ impl CanonicalMemory {
         {
             let hva = self.hva_base + offset;
             if self.has_any_cow_bit(offset, len) {
+                // Only split the single MAP_PRIVATE VMA via `overwrite_guest_range_with_anon`
+                // if at least one page in [hva, hva + len) is actually a private COW-broken
+                // page consuming phys_footprint. Untouched APFS sparse holes and clean shared
+                // `ram.base` pages (`EXTERNAL`) consume 0 private footprint — skipping them
+                // prevents `free_page_report` from shattering the 1-VMA base into 400k+ VMAs.
+                let num_pages = (len / PAGE_SIZE) as usize;
+                let mut stack_buf = [0i32; 64];
+                let mut heap_buf = Vec::new();
+                let disps: &mut [i32] = if num_pages <= stack_buf.len() {
+                    &mut stack_buf[..num_pages]
+                } else {
+                    heap_buf.resize(num_pages, 0);
+                    &mut heap_buf
+                };
+                let mut count = num_pages as mach_ffi::MachVmSize;
+                let kr = unsafe {
+                    mach_ffi::mach_vm_page_range_query(
+                        mach_ffi::mach_task_self(),
+                        hva,
+                        len,
+                        disps.as_mut_ptr() as u64,
+                        &mut count,
+                    )
+                };
+                if kr == mach_ffi::KERN_SUCCESS {
+                    let has_private_cow = disps[..count as usize].iter().any(|&d| {
+                        let is_external = (d & mach_ffi::VM_PAGE_QUERY_PAGE_EXTERNAL) != 0;
+                        let is_active = (d
+                            & (mach_ffi::VM_PAGE_QUERY_PAGE_PRESENT
+                                | mach_ffi::VM_PAGE_QUERY_PAGE_DIRTY
+                                | mach_ffi::VM_PAGE_QUERY_PAGE_PAGED_OUT
+                                | mach_ffi::VM_PAGE_QUERY_PAGE_COPIED))
+                            != 0;
+                        is_active && !is_external
+                    });
+                    if !has_private_cow {
+                        return DiscardFastOutcome::Ignored;
+                    }
+                }
                 return DiscardFastOutcome::NeedsAnonOverwrite { gpa, len, hva };
             }
             let rc = unsafe {
@@ -646,18 +785,42 @@ impl CanonicalMemory {
                 .truncate(true)
                 .write(true)
                 .open(data_path)?;
-            for r in &ranges {
-                let src = unsafe {
-                    std::slice::from_raw_parts(
-                        (self.hva_base + r.guest_offset) as *const u8,
-                        r.len as usize,
-                    )
-                };
-                out_file.write_all(src)?;
-            }
+
+            let emitted_ranges = if include_external {
+                // APFS native sparse file: logical length = self.size, only active ranges
+                // are written at their exact `guest_offset`. Unwritten holes consume zero
+                // disk blocks on APFS and read back as zero pages, allowing `compose_from_layers`
+                // to map the entire base with ONE `mmap(MAP_PRIVATE)` (1 VMA!).
+                out_file.set_len(self.size)?;
+                for r in &ranges {
+                    let src = unsafe {
+                        std::slice::from_raw_parts(
+                            (self.hva_base + r.guest_offset) as *const u8,
+                            r.len as usize,
+                        )
+                    };
+                    out_file.write_all_at(src, r.guest_offset)?;
+                }
+                vec![RamRange {
+                    guest_offset: 0,
+                    file_offset: 0,
+                    len: self.size,
+                }]
+            } else {
+                for r in &ranges {
+                    let src = unsafe {
+                        std::slice::from_raw_parts(
+                            (self.hva_base + r.guest_offset) as *const u8,
+                            r.len as usize,
+                        )
+                    };
+                    out_file.write_all(src)?;
+                }
+                ranges
+            };
             out_file.sync_all()?;
 
-            let table = RamRangeTable::new(self.size, ranges)?;
+            let table = RamRangeTable::new(self.size, emitted_ranges)?;
             table.write_to_file(ranges_path)?;
             Ok(table)
         }

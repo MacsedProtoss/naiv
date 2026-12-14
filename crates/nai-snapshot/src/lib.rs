@@ -204,7 +204,8 @@ mod tests {
     fn sparse_base_and_anon_overwrite_reclaim() {
         let dir = tempfile::tempdir().unwrap();
         let guest_base = 0x1_0000_0000u64;
-        let ram_size = 4 * 1024 * 1024u64; // 4 MiB (256 pages)
+        // APFS materializes sparse holes starting at 32 MiB logical length.
+        let ram_size = 32 * 1024 * 1024u64;
 
         // 1. Allocate parent RAM, touch page 2 and page 5, then reclaim page 5 via MADV_FREE_REUSABLE.
         let parent = CanonicalMemory::allocate(guest_base, ram_size).unwrap();
@@ -219,16 +220,26 @@ mod tests {
             DiscardFastOutcome::Reclaimed(PAGE_SIZE)
         );
 
-        // 2. Export sparse base: must contain page 2 only, omitting unfaulted pages AND clean REUSABLE page 5.
+        // 2. Export APFS native sparse base: logical length == ram_size with a single
+        //    [0, ram_size) range (so restore uses ONE mmap(MAP_PRIVATE) = 1 VMA), while
+        //    omitting unfaulted pages AND clean REUSABLE page 5 as zero-cost sparse holes.
         let base_path = dir.path().join("ram.base");
         let ranges_path = dir.path().join("ram.ranges");
         let tbl = parent.export_sparse_base(&base_path, &ranges_path).unwrap();
         assert_eq!(tbl.ranges.len(), 1);
-        assert_eq!(tbl.ranges[0].guest_offset, 2 * PAGE_SIZE);
-        assert_eq!(tbl.ranges[0].len, PAGE_SIZE);
-        assert_eq!(std::fs::metadata(&base_path).unwrap().len(), PAGE_SIZE);
+        assert_eq!(tbl.ranges[0].guest_offset, 0);
+        assert_eq!(tbl.ranges[0].file_offset, 0);
+        assert_eq!(tbl.ranges[0].len, ram_size);
+        let meta = std::fs::metadata(&base_path).unwrap();
+        assert_eq!(meta.len(), ram_size);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // On APFS, only page 2 is physically allocated (far less than full ram_size).
+            assert!(meta.blocks() * 512 < ram_size);
+        }
 
-        // 3. Compose forked RAM from sparse base.
+        // 3. Compose forked RAM from APFS sparse base (single mmap fast path).
         let fork = CanonicalMemory::compose_from_layers(
             guest_base,
             ram_size,
@@ -245,8 +256,19 @@ mod tests {
         fork.read_bytes(guest_base + 5 * PAGE_SIZE, &mut buf).unwrap();
         assert_eq!(&buf, &[0u8; 14]);
 
-        // 4. Touching an omitted gap page (page 10) stays native VM_MEMORY_MALLOC -> MADV_FREE_REUSABLE works!
+        // 4. Touching an omitted hole page (page 10) inside the single file-backed VMA
+        //    returns NeedsAnonOverwrite; after overwrite_guest_range_with_anon, it becomes
+        //    native VM_MEMORY_MALLOC and subsequent frees take the fast MADV_FREE_REUSABLE path.
         fork.write_bytes(guest_base + 10 * PAGE_SIZE, b"ANON-GAP-PAGE!")
+            .unwrap();
+        assert!(matches!(
+            fork.discard_guest_range_fast(guest_base + 10 * PAGE_SIZE, PAGE_SIZE),
+            DiscardFastOutcome::NeedsAnonOverwrite { gpa, len, .. }
+                if gpa == guest_base + 10 * PAGE_SIZE && len == PAGE_SIZE
+        ));
+        fork.overwrite_guest_range_with_anon(guest_base + 10 * PAGE_SIZE, PAGE_SIZE)
+            .unwrap();
+        fork.write_bytes(guest_base + 10 * PAGE_SIZE, b"REUSED-ANON-10")
             .unwrap();
         assert_eq!(
             fork.discard_guest_range_fast(guest_base + 10 * PAGE_SIZE, PAGE_SIZE),
