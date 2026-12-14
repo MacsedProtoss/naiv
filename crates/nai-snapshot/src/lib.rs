@@ -60,15 +60,18 @@ mod tests {
             .write_bytes(guest_base + 10 * PAGE_SIZE, &[0x22; 16384])
             .unwrap();
         let base_path = dir.path().join("ram.base");
-        base_mem.export_full_base(&base_path).unwrap();
+        let base_ranges_path = dir.path().join("ram.base.ranges");
+        base_mem
+            .export_sparse_base(&base_path, &base_ranges_path)
+            .unwrap();
 
-        // 2. Compose VM A from base_path via MAP_PRIVATE + mach_vm_remap(copy=TRUE)
+        // 2. Compose VM A from sparse base via MAP_PRIVATE + mach_vm_remap(copy=TRUE)
         let vm_a = CanonicalMemory::compose_from_layers(
             guest_base,
             ram_size,
             &[MemoryLayerSpec {
                 data_path: base_path.clone(),
-                ranges_path: None,
+                ranges_path: base_ranges_path.clone(),
             }],
         )
         .unwrap();
@@ -99,18 +102,18 @@ mod tests {
             delta_tbl.total_delta_bytes()
         );
 
-        // 4. Compose VM B from [base_path, (delta_path, ranges_path)]
+        // 4. Compose VM B from [(base_path, base_ranges_path), (delta_path, ranges_path)]
         let vm_b = CanonicalMemory::compose_from_layers(
             guest_base,
             ram_size,
             &[
                 MemoryLayerSpec {
                     data_path: base_path,
-                    ranges_path: None,
+                    ranges_path: base_ranges_path,
                 },
                 MemoryLayerSpec {
                     data_path: delta_path,
-                    ranges_path: Some(ranges_path),
+                    ranges_path,
                 },
             ],
         )
@@ -231,7 +234,7 @@ mod tests {
             ram_size,
             &[MemoryLayerSpec {
                 data_path: base_path,
-                ranges_path: Some(ranges_path),
+                ranges_path,
             }],
         )
         .unwrap();

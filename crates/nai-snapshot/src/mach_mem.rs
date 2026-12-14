@@ -130,9 +130,8 @@ impl Drop for MmapLayer {
 #[derive(Clone, Debug)]
 pub struct MemoryLayerSpec {
     pub data_path: std::path::PathBuf,
-    /// `None` means full contiguous base image starting at guest offset 0.
-    /// `Some(path)` means sparse `VMACRNG1` range table overlaying `data_path`.
-    pub ranges_path: Option<std::path::PathBuf>,
+    /// Sparse `VMACRNG1` range table overlaying `data_path` (`ram.ranges`).
+    pub ranges_path: std::path::PathBuf,
 }
 
 /// Contiguous canonical HVA guest RAM region mapped as a single `hv_vm_map` slot.
@@ -283,44 +282,31 @@ impl CanonicalMemory {
         {
             let task = unsafe { mach_ffi::mach_task_self() };
             for spec in specs {
-                if let Some(ranges_path) = &spec.ranges_path {
-                    let table = RamRangeTable::read_from_file(ranges_path)?;
-                    ensure!(
-                        table.ram_size == ram_size,
-                        "range table ram_size {} != expected {}",
-                        table.ram_size,
-                        ram_size
-                    );
-                    if table.ranges.is_empty() {
-                        continue;
-                    }
-                    let layer = MmapLayer::open(&spec.data_path)?;
-                    for r in &table.ranges {
-                        ensure!(
-                            r.file_offset + r.len <= layer.len as u64,
-                            "range exceeds delta file length"
-                        );
-                        Self::remap_range(
-                            task,
-                            mem.hva_base + r.guest_offset,
-                            layer.base_addr() + r.file_offset,
-                            r.len,
-                        )?;
-                        mem.set_cow_bits(r.guest_offset, r.len);
-                    }
-                    mem._layers.push(layer);
-                } else {
-                    let layer = MmapLayer::open(&spec.data_path)?;
-                    ensure!(
-                        layer.len as u64 == ram_size,
-                        "base ram file len {} != ram_size {}",
-                        layer.len,
-                        ram_size
-                    );
-                    Self::remap_range(task, mem.hva_base, layer.base_addr(), ram_size)?;
-                    mem.set_cow_bits(0, ram_size);
-                    mem._layers.push(layer);
+                let table = RamRangeTable::read_from_file(&spec.ranges_path)?;
+                ensure!(
+                    table.ram_size == ram_size,
+                    "range table ram_size {} != expected {}",
+                    table.ram_size,
+                    ram_size
+                );
+                if table.ranges.is_empty() {
+                    continue;
                 }
+                let layer = MmapLayer::open(&spec.data_path)?;
+                for r in &table.ranges {
+                    ensure!(
+                        r.file_offset + r.len <= layer.len as u64,
+                        "range exceeds ram layer file length"
+                    );
+                    Self::remap_range(
+                        task,
+                        mem.hva_base + r.guest_offset,
+                        layer.base_addr() + r.file_offset,
+                        r.len,
+                    )?;
+                    mem.set_cow_bits(r.guest_offset, r.len);
+                }
+                mem._layers.push(layer);
             }
         }
         Ok(mem)
@@ -526,19 +512,6 @@ impl CanonicalMemory {
         let a = u64::from_le_bytes(buf[0..8].try_into().ok()?);
         let b = u64::from_le_bytes(buf[8..16].try_into().ok()?);
         Some((a, b))
-    }
-
-    /// Export full RAM contents as a contiguous base file (`ram.base`).
-    pub fn export_full_base(&self, path: &Path) -> Result<()> {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(path)?;
-        let slice = unsafe { std::slice::from_raw_parts(self.hva_ptr(), self.size as usize) };
-        f.write_all(slice)?;
-        f.sync_all()?;
-        Ok(())
     }
 
     /// Export a sparse base RAM snapshot (`ram.base` + `ram.ranges`), skipping unfaulted

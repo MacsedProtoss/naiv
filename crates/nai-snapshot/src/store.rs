@@ -208,17 +208,23 @@ impl SnapshotStore {
             let base = dir.join("ram.base");
             let delta = dir.join("ram.delta");
             let ranges = dir.join("ram.ranges");
-            if base.exists() {
-                specs.push(MemoryLayerSpec {
-                    data_path: base,
-                    ranges_path: ranges.exists().then_some(ranges),
-                });
-            } else if delta.exists() && ranges.exists() {
-                specs.push(MemoryLayerSpec {
-                    data_path: delta,
-                    ranges_path: Some(ranges),
-                });
-            }
+            let data_path = if base.exists() {
+                base
+            } else if delta.exists() {
+                delta
+            } else {
+                continue;
+            };
+            ensure!(
+                ranges.exists(),
+                "snapshot {} missing ram.ranges for {}",
+                m.snapshot_id,
+                data_path.display()
+            );
+            specs.push(MemoryLayerSpec {
+                data_path,
+                ranges_path: ranges,
+            });
         }
         CanonicalMemory::compose_from_layers(guest_base, ram_size, &specs)
     }
