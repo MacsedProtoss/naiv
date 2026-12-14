@@ -1228,15 +1228,60 @@ with open(kcp, "wb") as f:
 os.chmod(kcp, 0o600)
 
 # /Library/Preferences/com.apple.loginwindow.plist
-dump_plist(os.path.join(data_root, "Library/Preferences/com.apple.loginwindow.plist"), {
+loginwindow_sys_prefs = {
     "autoLoginUser": name,
     "autoLoginUserUID": uid,
     "GuestEnabled": False,
     "lastUser": "loggedIn",
     "lastUserName": name,
+    "DisableScreenLock": True,
+    "DisableScreenLockImmediate": True,
+    "TALLogoutSavesState": False,
+    "LoginwindowLaunchesRelaunchApps": False,
+}
+dump_plist(os.path.join(data_root, "Library/Preferences/com.apple.loginwindow.plist"), loginwindow_sys_prefs, mode=0o644)
+
+# Disable screensaver, idle screen lock, and display/system sleep system-wide
+# (including Managed Preferences so ByHost HardwareUUID never falls back to 10-min defaults)
+screensaver_prefs = {
+    "idleTime": 0,
+    "loginWindowIdleTime": 0,
+    "askForPassword": 0,
+    "askForPasswordDelay": 0,
+}
+dump_plist(os.path.join(data_root, "Library/Preferences/com.apple.screensaver.plist"), screensaver_prefs, mode=0o644)
+for mp_dir in (
+    os.path.join(data_root, "Library/Managed Preferences"),
+    os.path.join(data_root, "Library/Managed Preferences", name),
+):
+    os.makedirs(mp_dir, exist_ok=True)
+    dump_plist(os.path.join(mp_dir, "com.apple.screensaver.plist"), screensaver_prefs, mode=0o644)
+    dump_plist(os.path.join(mp_dir, "com.apple.loginwindow.plist"), {
+        "DisableScreenLock": True,
+        "DisableScreenLockImmediate": True,
+        "TALLogoutSavesState": False,
+        "LoginwindowLaunchesRelaunchApps": False,
+    }, mode=0o644)
+
+pm_dir = os.path.join(data_root, "Library/Preferences/SystemConfiguration")
+os.makedirs(pm_dir, exist_ok=True)
+dump_plist(os.path.join(pm_dir, "com.apple.PowerManagement.plist"), {
+    "ActivePowerProfiles": {"AC Power": -1},
+    "Custom Profile": {
+        "AC Power": {
+            "Disk Sleep Timer": 0,
+            "Display Sleep Timer": 0,
+            "System Sleep Timer": 0,
+            "Hibernatemode": 0,
+            "Standby Enabled": 0,
+            "Sleep On Power Button": 0,
+            "PowerNap": 0,
+            "TTYSKEEPALIVE": 1,
+        }
+    },
 }, mode=0o644)
 
-# Skip Keyboard Setup Assistant & disable screensaver
+# Skip Keyboard Setup Assistant
 dump_plist(os.path.join(data_root, "Library/Preferences/com.apple.keyboardtype.plist"), {
     "keyboardtype": {"0-0-0": 40},
 }, mode=0o644)
@@ -1288,9 +1333,14 @@ seen.update({
 dump_plist(os.path.join(home, "Library/Preferences/com.apple.SetupAssistant.plist"), seen, mode=0o644)
 dump_plist(os.path.join(home, "Library/Preferences/com.apple.loginwindow.plist"), {
     "MiniBuddyLaunch": False,
+    "DisableScreenLock": True,
+    "TALLogoutSavesState": False,
+    "LoginwindowLaunchesRelaunchApps": False,
 }, mode=0o600)
 dump_plist(os.path.join(home, "Library/Preferences/com.apple.screensaver.plist"), {
     "idleTime": 0,
+    "askForPassword": 0,
+    "askForPasswordDelay": 0,
 }, mode=0o644)
 
 # Clean minimalist Dock plist (only Terminal.app pinned; avoids '?' icons for stripped apps)
