@@ -134,11 +134,15 @@ mount_apfs_ro() {
   local mp="$2"
   local _try
   for _try in 1 2 3 4 5 6; do
+    # macOS diskarbitrationd / DiskUtility may temporarily auto-mount APFS Preboot/System
+    # volumes right after hdiutil attach, causing mount_apfs errno 75 (EALREADY/EBUSY).
+    diskutil unmount force "$dev" >/dev/null 2>&1 || true
     if mount -t apfs -o rdonly,nobrowse "$dev" "$mp" 2>/dev/null; then
       return 0
     fi
     sleep 1
   done
+  diskutil unmount force "$dev" >/dev/null 2>&1 || true
   mount -t apfs -o rdonly,nobrowse "$dev" "$mp"
 }
 
@@ -278,6 +282,16 @@ build_core_unsealed() {
   local out_obd="$OUT_DIR/naios-${OS_TAG}-${flavor}.${COMPRESSION}.obd"
   rm -f "$work_img"
 
+  local is_root=0
+  local rsync_owner_flags=(--no-owner --no-group)
+  if [[ "$(id -u)" -eq 0 ]]; then
+    is_root=1
+    rsync_owner_flags=()
+    echo "[naios-mkrootfs] running as root: preserving native APFS uid/gid, setuid/setgid modes, and 04511/0440 system files (sudo, sudoers, security_authtrampoline)"
+  else
+    echo "[naios-mkrootfs] WARNING: running without sudo — APFS ownership will be 99:99 until first-boot fixup and root-only files (sudo, sudoers, security_authtrampoline) will be skipped. Re-run with sudo for full native fidelity." >&2
+  fi
+
   echo "[naios-mkrootfs] attaching source image read-only: $SOURCE_IMG"
   SRC_DEV="$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -readonly -nobrowse -noverify -nomount "$SOURCE_IMG" | head -n 1 | awk '{print $1}')"
   local src_cont
@@ -325,6 +339,8 @@ build_core_unsealed() {
   # Helper: copy directory trees without aborting on setuid/setgid fchmodat or unreadable 04111 files
   # (macOS openrsync aborts the entire transfer on `fchmodat: Operation not permitted` for setgid binaries
   # like /usr/bin/write, silently truncating the rest of /usr including /usr/lib/dyld!).
+  # When running as root (sudo), preserves full uid/gid ownership and 0o7777 mode bits (including
+  # setuid/setgid/sticky and directory permissions) and copies root-only 04511/04711/0440 files.
   copy_tree_safe() {
     local src="$1" dst="$2"
     shift 2
@@ -333,12 +349,26 @@ import fnmatch, os, shutil, stat, sys
 
 src, dst = sys.argv[1], sys.argv[2]
 excludes = sys.argv[3:]
+is_root = (os.geteuid() == 0)
 
 def is_excluded(rel, name):
     for pat in excludes:
         if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(name, pat) or rel == pat or rel.startswith(pat + '/'):
             return True
     return False
+
+def apply_meta(d, st, is_link=False):
+    if is_root:
+        try:
+            os.lchown(d, st.st_uid, st.st_gid)
+        except OSError:
+            pass
+    if not is_link:
+        mode = (st.st_mode & 0o7777) if is_root else (st.st_mode & 0o777)
+        try:
+            os.chmod(d, mode)
+        except OSError:
+            pass
 
 def copy_one(s, d):
     try:
@@ -351,6 +381,7 @@ def copy_one(s, d):
             if os.path.lexists(d):
                 os.unlink(d)
             os.symlink(target, d)
+            apply_meta(d, st, is_link=True)
         except OSError:
             pass
     elif stat.S_ISREG(st.st_mode):
@@ -358,7 +389,7 @@ def copy_one(s, d):
             if os.path.lexists(d):
                 os.unlink(d)
             shutil.copyfile(s, d)
-            os.chmod(d, st.st_mode & 0o777)
+            apply_meta(d, st, is_link=False)
         except OSError:
             try:
                 if os.path.lexists(d):
@@ -371,6 +402,11 @@ if os.path.islink(src) or os.path.isfile(src):
     copy_one(src, dst)
 else:
     os.makedirs(dst, exist_ok=True)
+    dir_meta = []
+    try:
+        dir_meta.append((dst, os.lstat(src)))
+    except OSError:
+        pass
     for root, dirs, files in os.walk(src, followlinks=False):
         rel_root = os.path.relpath(root, src)
         if rel_root == '.':
@@ -387,6 +423,7 @@ else:
             else:
                 try:
                     os.makedirs(d_dir, exist_ok=True)
+                    dir_meta.append((d_dir, os.lstat(s_dir)))
                     kept_dirs.append(dn)
                 except OSError:
                     pass
@@ -396,6 +433,10 @@ else:
             if is_excluded(rel, fn):
                 continue
             copy_one(os.path.join(root, fn), os.path.join(dst, rel))
+    # Apply directory ownership & permissions bottom-up so read-only dirs (e.g. 0555)
+    # do not block populating their children.
+    for d_dir, st in reversed(dir_meta):
+        apply_meta(d_dir, st, is_link=False)
 PYCOPY
   }
 
@@ -433,7 +474,7 @@ PYCOPY
     launchd_startx sshd sshd-keygen-wrapper sshd-session sftp-server ssh-keysign
     ssh-pkcs11-helper ssh-sk-helper
     opendirectoryd dspluginhostd configd UserEventAgent logd notifyd
-    amfid syspolicyd taskgated trustd secinitd secd SecurityAgent
+    amfid syspolicyd taskgated trustd secinitd secd SecurityAgent authopen security_authtrampoline
     apfs_boot_util apfsd diskmanagementd storagekitd mount_apfs
     sandboxd sandbox-compilerd
     mDNSResponder mDNSResponderHelper networkserviceproxy
@@ -559,8 +600,8 @@ PYCOPY
     # - FileProvider.framework (symlink -> Frameworks/FileProvider.framework): prevents fileproviderd/containermanagerd spin
     for keep_pfw in ContactsPersistence.framework FileProvider.framework; do
       if [[ -e "$WORK_MNT/src_sys/System/Library/PrivateFrameworks/$keep_pfw" || -L "$WORK_MNT/src_sys/System/Library/PrivateFrameworks/$keep_pfw" ]]; then
-        cp -a "$WORK_MNT/src_sys/System/Library/PrivateFrameworks/$keep_pfw" \
-              "$stage/sys/System/Library/PrivateFrameworks/$keep_pfw"
+        copy_tree_safe "$WORK_MNT/src_sys/System/Library/PrivateFrameworks/$keep_pfw" \
+                       "$stage/sys/System/Library/PrivateFrameworks/$keep_pfw"
       fi
     done
 
@@ -591,7 +632,7 @@ PYEOF
                 'LucidaGrande*' 'LastResort*' 'Symbol*' 'ZapfDingbats*' 'AppleSymbols*' \
                 'NewYork*' 'Keyboard*' 'MarkerFelt*' 'ADTNumeric*'; do
       for f in "$WORK_MNT/src_sys/System/Library/Fonts"/$fpat; do
-        [[ -e "$f" ]] && cp -a "$f" "$stage/sys/System/Library/Fonts/" 2>/dev/null || true
+        [[ -e "$f" ]] && copy_tree_safe "$f" "$stage/sys/System/Library/Fonts/$(basename "$f")" || true
       done
     done
 
@@ -863,21 +904,28 @@ echo "[naios] /etc/rc.server (gui) invoked (pid=$$)" >/dev/console 2>&1
 # Remount unsealed System volume read-write so real /Library, /Users, /private directories
 # are writable without APFS firmlinks (satisfying Seatbelt sandbox path rules natively).
 /sbin/mount -uw / 2>/dev/null || true
-# First-boot ownership fixup: unprivileged host hdiutil writes APFS files as 99:99 (_unknown),
-# which causes launchd to reject launchd.plist and LaunchDaemons until owned by 0:0.
+# First-boot ownership fixup (only runs when built without sudo; sudo builds pre-populate
+# native APFS ownership/setuid bits and pre-create .naios-chown-done).
 if [ ! -f /private/var/db/.naios-chown-done ]; then
-  echo "[naios] running one-time first-boot ownership fixup..." >/dev/console 2>&1
+  echo "[naios] running one-time first-boot ownership & setuid fixup..." >/dev/console 2>&1
   /usr/sbin/chown -Rh 0:0 \
-    /System/Library/xpc /System/Library/LaunchDaemons /System/Library/LaunchAgents \
-    /System/Library/Sandbox /System/Library/OpenDirectory /System/Library/DirectoryServices \
-    /System/Library/CoreServices /System/Library/LifecyclePolicy /System/Library/RunningBoard \
-    /Library /private/etc /private/var /usr/libexec /usr/bin /usr/sbin /usr/share/icu 2>/dev/null || true
+    /bin /sbin /usr /System /Library /private 2>/dev/null || true
   /usr/sbin/chown -R 501:20 /Users/admin 2>/dev/null || true
-  /bin/chmod 1777 /private/tmp /private/var/tmp 2>/dev/null || true
+  /bin/chmod 1777 /private/tmp /private/var/tmp /Users/Shared 2>/dev/null || true
   /bin/chmod 555 /private/var/empty 2>/dev/null || true
   /bin/chmod 750 /private/var/root 2>/dev/null || true
   /bin/chmod 600 /private/etc/kcpassword /private/etc/master.passwd 2>/dev/null || true
+  /bin/chmod 440 /private/etc/sudoers 2>/dev/null || true
   /bin/chmod 700 /private/var/db/dslocal/nodes/Default 2>/dev/null || true
+  # Restore setuid/setgid bits (chown clears suid/sgid on Darwin).
+  /bin/chmod 4555 /usr/bin/login /usr/bin/top /usr/bin/newgrp /usr/bin/quota \
+    /usr/bin/at /usr/bin/atq /usr/bin/atrm /usr/bin/batch \
+    /usr/sbin/traceroute /usr/sbin/traceroute6 /usr/libexec/authopen 2>/dev/null || true
+  /bin/chmod 4755 /bin/ps /usr/bin/su /usr/bin/crontab 2>/dev/null || true
+  /bin/chmod 4511 /usr/bin/sudo 2>/dev/null || true
+  /bin/chmod 4711 /usr/libexec/security_authtrampoline 2>/dev/null || true
+  /usr/sbin/chown 0:4 /usr/bin/write 2>/dev/null || true
+  /bin/chmod 2555 /usr/bin/write 2>/dev/null || true
   /usr/bin/touch /private/var/db/.naios-chown-done
   /bin/sync
 fi
@@ -998,7 +1046,14 @@ NAI_RC_EOF
     local archs
     archs="$(lipo -archs "$bin" 2>/dev/null || true)"
     if [[ "$archs" == *"x86_64"* && "$archs" == *" "* ]]; then
+      local orig_owner orig_mode
+      orig_owner="$(stat -f '%u:%g' "$bin")"
+      orig_mode="$(stat -f '%Mp%Lp' "$bin")"
       if lipo -remove x86_64 "$bin" -output "${bin}.thin" 2>/dev/null; then
+        if [[ "$is_root" -eq 1 ]]; then
+          chown "$orig_owner" "${bin}.thin" 2>/dev/null || true
+        fi
+        chmod "$orig_mode" "${bin}.thin" 2>/dev/null || true
         mv -f "${bin}.thin" "$bin"
         thinned=$((thinned + 1))
       else
@@ -1019,8 +1074,8 @@ NAI_RC_EOF
       local uuid_name
       uuid_name="$(basename "$uuid_dir")"
       mkdir -p "$stage/preboot/$uuid_name"
-      rsync -a --no-owner --no-group "$uuid_dir/boot" "$stage/preboot/$uuid_name/" 2>/dev/null || true
-      [[ -d "$uuid_dir/System" ]] && rsync -a --no-owner --no-group "$uuid_dir/System" "$stage/preboot/$uuid_name/" 2>/dev/null || true
+      rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$uuid_dir/boot" "$stage/preboot/$uuid_name/" 2>/dev/null || true
+      [[ -d "$uuid_dir/System" ]] && rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$uuid_dir/System" "$stage/preboot/$uuid_name/" 2>/dev/null || true
       if [[ "$WITH_OS_CRYPTEX" -eq 1 && -d "$uuid_dir/cryptex1/current" ]]; then
         echo "[naios-mkrootfs] staging os.dmg (dyld_shared_cache) cryptex + Cryptexes mount roots into Preboot..."
         mkdir -p "$stage/preboot/Cryptexes/OS" \
@@ -1052,9 +1107,9 @@ NAI_RC_EOF
            "$stage/data/Library/Preferences" "$stage/data/Users/admin" \
            "$stage/data/Volumes" "$stage/data/Applications" \
            "$stage/data/opt" "$stage/data/usr/local"
-  rsync -a --no-owner --no-group "$WORK_MNT/src_data/private/etc/" "$stage/data/private/etc/" 2>/dev/null || true
-  rsync -a --no-owner --no-group "$WORK_MNT/src_data/private/var/db/dslocal/" "$stage/data/private/var/db/dslocal/" 2>/dev/null || true
-  rsync -a --no-owner --no-group "$WORK_MNT/src_data/Users/admin/.ssh/" "$stage/data/Users/admin/.ssh/" 2>/dev/null || true
+  rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$WORK_MNT/src_data/private/etc/" "$stage/data/private/etc/" 2>/dev/null || true
+  rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$WORK_MNT/src_data/private/var/db/dslocal/" "$stage/data/private/var/db/dslocal/" 2>/dev/null || true
+  rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$WORK_MNT/src_data/Users/admin/.ssh/" "$stage/data/Users/admin/.ssh/" 2>/dev/null || true
 
   if [[ "$is_gui" -eq 1 ]]; then
     echo "[naios-mkrootfs] provisioning GUI auto-login (admin), dslocal, SetupAssistant bypass, and display prefs..."
@@ -1320,6 +1375,20 @@ with open(sysctl_path, "a", encoding="utf-8") as f:
 print(f"[naios-mkrootfs] provisioned GUI auto-login user '{name}' (uid={uid}, macOS {ver} {build})")
 PYEOF
 
+    # When running as root, normalize provisioned Data ownership/modes now so the APFS
+    # image boots with 100% native ownership (zero 99:99 files) and skips first-boot chown.
+    if [[ "$is_root" -eq 1 ]]; then
+      chown -R 501:20 "$stage/data/Users/admin" 2>/dev/null || true
+      chmod 1777 "$stage/data/Users/Shared" "$stage/data/private/tmp" "$stage/data/private/var/tmp" 2>/dev/null || true
+      chmod 700 "$stage/data/private/var/db/dslocal/nodes/Default" 2>/dev/null || true
+      chmod 600 "$stage/data/private/etc/kcpassword" "$stage/data/private/etc/master.passwd" 2>/dev/null || true
+      chmod 440 "$stage/data/private/etc/sudoers" 2>/dev/null || true
+      chmod 555 "$stage/data/private/var/empty" 2>/dev/null || true
+      chmod 750 "$stage/data/private/var/root" 2>/dev/null || true
+      mkdir -p "$stage/data/private/var/db"
+      touch "$stage/data/private/var/db/.naios-chown-done"
+    fi
+
     # Place /Library, /Users, /Applications, /private/{etc,var,tmp} directly as real directories
     # on the unsealed System volume (mounted RW by /etc/rc.server) so Seatbelt sandbox profiles
     # match literal paths like /Library/Preferences/... without needing APFS firmlinks.
@@ -1327,9 +1396,12 @@ PYEOF
     for d in Library Users Applications private/etc private/var private/tmp; do
       mkdir -p "$stage/sys/$d"
       if [[ -d "$stage/data/$d" ]]; then
-        rsync -a --no-owner --no-group "$stage/data/$d/" "$stage/sys/$d/"
+        rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$stage/data/$d/" "$stage/sys/$d/"
       fi
     done
+    if [[ "$is_root" -eq 1 ]]; then
+      chmod 1777 "$stage/sys/Users/Shared" "$stage/sys/private/tmp" "$stage/sys/private/var/tmp" 2>/dev/null || true
+    fi
   fi
 
   if [[ -n "$BASE_RAW" ]]; then
@@ -1359,6 +1431,10 @@ PYEOF
     diskutil unmount "/dev/$dst_data" >/dev/null 2>&1 || true
     diskutil mount -nobrowse -mountPoint "$WORK_MNT/dst_sys" "/dev/$dst_sys" >/dev/null
     diskutil mount -nobrowse -mountPoint "$WORK_MNT/dst_data" "/dev/$dst_data" >/dev/null
+    if [[ "$is_root" -eq 1 ]]; then
+      diskutil enableOwnership "/dev/$dst_sys" >/dev/null
+      diskutil enableOwnership "/dev/$dst_data" >/dev/null
+    fi
     touch "$WORK_MNT/dst_sys/.metadata_never_index" "$WORK_MNT/dst_data/.metadata_never_index" 2>/dev/null || true
 
     # When layering gui-unsealed over core-unsealed, replace the 6 core Data-volume symlinks
@@ -1372,8 +1448,8 @@ PYEOF
     fi
 
     echo "[naios-mkrootfs] applying incremental checksum rsync into naiOS-System + Data (Preboot untouched)..."
-    rsync -a --no-owner --no-group --checksum "$stage/sys/" "$WORK_MNT/dst_sys/"
-    rsync -a --no-owner --no-group --checksum "$stage/data/" "$WORK_MNT/dst_data/"
+    rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} --checksum "$stage/sys/" "$WORK_MNT/dst_sys/"
+    rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} --checksum "$stage/data/" "$WORK_MNT/dst_data/"
 
     echo "[naios-mkrootfs] layered APFS usage ($flavor):"
     du -sh "$WORK_MNT/dst_sys" "$WORK_MNT/dst_data"
@@ -1421,6 +1497,11 @@ PYEOF
 
     if [[ "${KEEP_RAW:-0}" -eq 0 ]]; then
       rm -f "$work_img"
+    elif [[ "$is_root" -eq 1 && -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then
+      chown "$SUDO_UID:$SUDO_GID" "$work_img" 2>/dev/null || true
+    fi
+    if [[ "$is_root" -eq 1 && -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then
+      chown "$SUDO_UID:$SUDO_GID" "$out_obd" 2>/dev/null || true
     fi
     echo "[naios-mkrootfs] DONE:"
     ls -lh "$out_obd"
@@ -1534,6 +1615,11 @@ PYEOF
   diskutil mount -nobrowse -mountPoint "$WORK_MNT/dst_data" "/dev/$dst_data" >/dev/null
   diskutil mount -nobrowse -mountPoint "$WORK_MNT/dst_preboot" "/dev/$dst_preboot" >/dev/null
   diskutil mount -nobrowse -mountPoint "$WORK_MNT/dst_isc" "/dev/${dst_isc_cont}s1" >/dev/null
+  if [[ "$is_root" -eq 1 ]]; then
+    diskutil enableOwnership "/dev/$dst_sys" >/dev/null
+    diskutil enableOwnership "/dev/$dst_data" >/dev/null
+    diskutil enableOwnership "/dev/$dst_preboot" >/dev/null
+  fi
   # Prevent host Spotlight (mds) from indexing mounted staging volumes and blocking clean unmount
   touch "$WORK_MNT/dst_sys/.metadata_never_index" "$WORK_MNT/dst_data/.metadata_never_index" "$WORK_MNT/dst_preboot/.metadata_never_index" 2>/dev/null || true
 
@@ -1546,27 +1632,27 @@ PYEOF
     local src_uuid_name
     src_uuid_name="$(basename "$src_uuid_dir")"
     mkdir -p "$WORK_MNT/dst_preboot/$dst_vg_uuid"
-    rsync -a --no-owner --no-group "$src_uuid_dir/" "$WORK_MNT/dst_preboot/$dst_vg_uuid/"
+    rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$src_uuid_dir/" "$WORK_MNT/dst_preboot/$dst_vg_uuid/"
     if [[ -f "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.dmg" && ! -e "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.clone.dmg" ]]; then
       cp -c "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.dmg" \
             "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.clone.dmg"
     fi
     if [[ -d "$stage/preboot/Cryptexes" ]]; then
-      rsync -a --no-owner --no-group "$stage/preboot/Cryptexes" "$WORK_MNT/dst_preboot/"
+      rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$stage/preboot/Cryptexes" "$WORK_MNT/dst_preboot/"
     fi
     if [[ -d "$stage/preboot/com.apple.security.cryptexd" ]]; then
-      rsync -a --no-owner --no-group "$stage/preboot/com.apple.security.cryptexd" "$WORK_MNT/dst_preboot/"
+      rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$stage/preboot/com.apple.security.cryptexd" "$WORK_MNT/dst_preboot/"
     fi
     if [[ -d "$WORK_MNT/dst_isc/$src_uuid_name/LocalPolicy" && "$src_uuid_name" != "$dst_vg_uuid" ]]; then
       mkdir -p "$WORK_MNT/dst_isc/$dst_vg_uuid"
-      rsync -a --no-owner --no-group "$WORK_MNT/dst_isc/$src_uuid_name/" "$WORK_MNT/dst_isc/$dst_vg_uuid/"
+      rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$WORK_MNT/dst_isc/$src_uuid_name/" "$WORK_MNT/dst_isc/$dst_vg_uuid/"
     fi
   else
-    rsync -a --no-owner --no-group "$stage/preboot/" "$WORK_MNT/dst_preboot/"
+    rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$stage/preboot/" "$WORK_MNT/dst_preboot/"
   fi
 
-  rsync -a --no-owner --no-group "$stage/sys/" "$WORK_MNT/dst_sys/"
-  rsync -a --no-owner --no-group "$stage/data/" "$WORK_MNT/dst_data/"
+  rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$stage/sys/" "$WORK_MNT/dst_sys/"
+  rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$stage/data/" "$WORK_MNT/dst_data/"
 
   echo "[naios-mkrootfs] core-unsealed APFS usage:"
   du -sh "$WORK_MNT/dst_sys" "$WORK_MNT/dst_data" "$WORK_MNT/dst_preboot" "$WORK_MNT/dst_isc"
@@ -1613,6 +1699,11 @@ PYEOF
 
   if [[ "${KEEP_RAW:-0}" -eq 0 ]]; then
     rm -f "$work_img"
+  elif [[ "$is_root" -eq 1 && -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then
+    chown "$SUDO_UID:$SUDO_GID" "$work_img" 2>/dev/null || true
+  fi
+  if [[ "$is_root" -eq 1 && -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then
+    chown "$SUDO_UID:$SUDO_GID" "$out_obd" 2>/dev/null || true
   fi
   echo "[naios-mkrootfs] DONE:"
   ls -lh "$out_obd"
@@ -1653,8 +1744,14 @@ build_preboot_base() {
            "$stage/preboot/Cryptexes/Incoming/App" \
            "$stage/preboot/com.apple.security.cryptexd" \
            "$stage/preboot/$uuid_name/cryptex1/current"
-  rsync -a --no-owner --no-group "$uuid_dir/boot" "$stage/preboot/$uuid_name/" 2>/dev/null || true
-  [[ -d "$uuid_dir/System" ]] && rsync -a --no-owner --no-group "$uuid_dir/System" "$stage/preboot/$uuid_name/" 2>/dev/null || true
+  local is_root=0
+  local rsync_owner_flags=(--no-owner --no-group)
+  if [[ "$(id -u)" -eq 0 ]]; then
+    is_root=1
+    rsync_owner_flags=()
+  fi
+  rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$uuid_dir/boot" "$stage/preboot/$uuid_name/" 2>/dev/null || true
+  [[ -d "$uuid_dir/System" ]] && rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$uuid_dir/System" "$stage/preboot/$uuid_name/" 2>/dev/null || true
   for f in os.dmg os.dmg.root_hash os.dmg.trustcache app.dmg app.dmg.root_hash app.dmg.trustcache BuildManifest.plist RestoreVersion.plist SystemVersion.plist; do
     [[ -e "$uuid_dir/cryptex1/current/$f" ]] && cp -c "$uuid_dir/cryptex1/current/$f" "$stage/preboot/$uuid_name/cryptex1/current/$f" 2>/dev/null || \
       cp "$uuid_dir/cryptex1/current/$f" "$stage/preboot/$uuid_name/cryptex1/current/$f" 2>/dev/null || true
@@ -1748,20 +1845,23 @@ PYEOF
   diskutil unmount "/dev/$dst_preboot" >/dev/null 2>&1 || true
   diskutil mount -nobrowse -mountPoint "$WORK_MNT/dst_preboot" "/dev/$dst_preboot" >/dev/null
   diskutil mount -nobrowse -mountPoint "$WORK_MNT/dst_isc" "/dev/${dst_isc_cont}s1" >/dev/null
+  if [[ "$is_root" -eq 1 ]]; then
+    diskutil enableOwnership "/dev/$dst_preboot" >/dev/null
+  fi
   touch "$WORK_MNT/dst_preboot/.metadata_never_index" 2>/dev/null || true
 
   echo "[naios-mkrootfs] [Layer 0] writing Preboot + os.dmg into fresh APFS container..."
   mkdir -p "$WORK_MNT/dst_preboot/$dst_vg_uuid"
-  rsync -a --no-owner --no-group "$stage/preboot/$uuid_name/" "$WORK_MNT/dst_preboot/$dst_vg_uuid/"
+  rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$stage/preboot/$uuid_name/" "$WORK_MNT/dst_preboot/$dst_vg_uuid/"
   if [[ -f "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.dmg" && ! -e "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.clone.dmg" ]]; then
     cp -c "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.dmg" \
           "$WORK_MNT/dst_preboot/$dst_vg_uuid/cryptex1/current/os.clone.dmg"
   fi
-  rsync -a --no-owner --no-group "$stage/preboot/Cryptexes" "$WORK_MNT/dst_preboot/"
-  rsync -a --no-owner --no-group "$stage/preboot/com.apple.security.cryptexd" "$WORK_MNT/dst_preboot/"
+  rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$stage/preboot/Cryptexes" "$WORK_MNT/dst_preboot/"
+  rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$stage/preboot/com.apple.security.cryptexd" "$WORK_MNT/dst_preboot/"
   if [[ -d "$WORK_MNT/dst_isc/$uuid_name/LocalPolicy" && "$uuid_name" != "$dst_vg_uuid" ]]; then
     mkdir -p "$WORK_MNT/dst_isc/$dst_vg_uuid"
-    rsync -a --no-owner --no-group "$WORK_MNT/dst_isc/$uuid_name/" "$WORK_MNT/dst_isc/$dst_vg_uuid/"
+    rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$WORK_MNT/dst_isc/$uuid_name/" "$WORK_MNT/dst_isc/$dst_vg_uuid/"
   fi
 
   du -sh "$WORK_MNT/dst_preboot" "$WORK_MNT/dst_isc"
@@ -1806,6 +1906,11 @@ PYEOF
 
   if [[ "${KEEP_RAW:-0}" -eq 0 ]]; then
     rm -f "$work_img"
+  elif [[ "$is_root" -eq 1 && -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then
+    chown "$SUDO_UID:$SUDO_GID" "$work_img" 2>/dev/null || true
+  fi
+  if [[ "$is_root" -eq 1 && -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then
+    chown "$SUDO_UID:$SUDO_GID" "$out_obd" 2>/dev/null || true
   fi
   echo "[naios-mkrootfs] [Layer 0] DONE:"
   ls -lh "$out_obd"
