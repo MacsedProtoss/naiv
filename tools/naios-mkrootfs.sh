@@ -38,6 +38,7 @@ KEEP_DEVELOPER=0
 EXTRACT_DYLD_CACHE=1
 WITH_OS_CRYPTEX=0
 BASE_RAW=""
+KERNELCACHE_IMG=""
 
 usage() {
   cat <<EOF
@@ -50,6 +51,7 @@ Usage: $(basename "$0") [options]
   --virtual-size-gib <N>  Virtual disk size in GiB for unsealed/layered modes (default: $VIRTUAL_SIZE_GIB)
   --nai-vmm <path>        Path to nai-vmm binary (default: $NAI_VMM)
   --base-raw <path>       Base raw image to CoW-clone and diff against (produces incremental OverlayBD layer)
+  --kernelcache <path>    Custom IM4P kernelcache to install into Preboot (default: source image's stock kernelcache)
   --keep-homebrew         Keep /opt/homebrew on Data volume
   --keep-developer        Keep /Library/Developer on Data volume
   --no-dyld-cache         Skip exporting standalone A1.3 dyld-cache.obd
@@ -69,6 +71,7 @@ while [[ $# -gt 0 ]]; do
     --virtual-size-gib) VIRTUAL_SIZE_GIB="$2"; shift 2 ;;
     --nai-vmm) NAI_VMM="$2"; shift 2 ;;
     --base-raw) BASE_RAW="$2"; shift 2 ;;
+    --kernelcache) KERNELCACHE_IMG="$2"; shift 2 ;;
     --keep-homebrew) KEEP_HOMEBREW=1; shift ;;
     --keep-developer) KEEP_DEVELOPER=1; shift ;;
     --no-dyld-cache) EXTRACT_DYLD_CACHE=0; shift ;;
@@ -81,6 +84,10 @@ done
 
 if [[ ! -f "$SOURCE_IMG" ]]; then
   echo "ERROR: source image not found: $SOURCE_IMG" >&2
+  exit 1
+fi
+if [[ -n "$KERNELCACHE_IMG" && ! -f "$KERNELCACHE_IMG" ]]; then
+  echo "ERROR: custom kernelcache not found: $KERNELCACHE_IMG" >&2
   exit 1
 fi
 if [[ ! -x "$NAI_VMM" ]]; then
@@ -1752,6 +1759,20 @@ build_preboot_base() {
   fi
   rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$uuid_dir/boot" "$stage/preboot/$uuid_name/" 2>/dev/null || true
   [[ -d "$uuid_dir/System" ]] && rsync -a ${rsync_owner_flags[@]+"${rsync_owner_flags[@]}"} "$uuid_dir/System" "$stage/preboot/$uuid_name/" 2>/dev/null || true
+  if [[ -n "$KERNELCACHE_IMG" ]]; then
+    local kc_count=0
+    while IFS= read -r kc_dst; do
+      cp -f "$KERNELCACHE_IMG" "$kc_dst"
+      chmod 644 "$kc_dst"
+      [[ "$is_root" -eq 1 ]] && chown 0:0 "$kc_dst"
+      echo "[naios-mkrootfs] [Layer 0] installed custom kernelcache -> ${kc_dst#$stage/preboot/}"
+      kc_count=$((kc_count + 1))
+    done < <(find "$stage/preboot/$uuid_name/boot" -type f -name 'kernelcache' 2>/dev/null)
+    if [[ "$kc_count" -eq 0 ]]; then
+      echo "ERROR: --kernelcache specified but no kernelcache found under $stage/preboot/$uuid_name/boot" >&2
+      exit 1
+    fi
+  fi
   for f in os.dmg os.dmg.root_hash os.dmg.trustcache app.dmg app.dmg.root_hash app.dmg.trustcache BuildManifest.plist RestoreVersion.plist SystemVersion.plist; do
     [[ -e "$uuid_dir/cryptex1/current/$f" ]] && cp -c "$uuid_dir/cryptex1/current/$f" "$stage/preboot/$uuid_name/cryptex1/current/$f" 2>/dev/null || \
       cp "$uuid_dir/cryptex1/current/$f" "$stage/preboot/$uuid_name/cryptex1/current/$f" 2>/dev/null || true
@@ -1929,6 +1950,9 @@ build_layered() {
   echo "  Layer 2: naios-${OS_TAG}-gui.${COMPRESSION}.obd     (GUI desktop delta)"
   echo "================================================================"
 
+  local preboot_extra=()
+  [[ -n "$KERNELCACHE_IMG" ]] && preboot_extra=(--kernelcache "$KERNELCACHE_IMG")
+
   "$self" --mode preboot-base \
     --os-tag "$OS_TAG" \
     --source "$SOURCE_IMG" \
@@ -1937,7 +1961,8 @@ build_layered() {
     --virtual-size-gib "$VIRTUAL_SIZE_GIB" \
     --nai-vmm "$NAI_VMM" \
     --no-dyld-cache \
-    --keep-raw
+    --keep-raw \
+    "${preboot_extra[@]}"
 
   "$self" --mode core-unsealed \
     --os-tag "$OS_TAG" \
