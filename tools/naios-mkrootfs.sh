@@ -938,10 +938,6 @@ if [ ! -f /private/var/db/.naios-chown-done ]; then
 fi
 # Clean stale per-boot markers/sockets from previous runs (launchd hits EROFS before mount -uw /).
 /bin/rm -rf /private/var/run/* /private/tmp/* 2>/dev/null || true
-/bin/mkdir -p /private/tmp/naios-gui-exec.d
-/bin/chmod 777 /private/tmp/naios-gui-exec.d 2>/dev/null || true
-/usr/sbin/chown 501:20 /private/tmp/naios-gui-exec.d 2>/dev/null || true
-(/bin/sh /usr/bin/nai-init.sh </dev/null >/dev/console 2>&1 &)
 exit 0
 NAI_RC_GUI_EOF
       # Remove stripped/unneeded LaunchDaemons & LaunchAgents whose presence causes synchronous
@@ -955,50 +951,34 @@ NAI_RC_GUI_EOF
         "$stage/sys/System/Library/LaunchDaemons/com.apple.biometrickitd.plist" \
         "$stage/sys/System/Library/LaunchAgents/com.apple.BiomeAgent.plist" \
         "$stage/sys/System/Library/LaunchAgents/com.apple.biomesyncd.plist" 2>/dev/null || true
-      # Install a lightweight Aqua-session launcher daemon inside /System/Library/LaunchAgents
-      # (trusted system path -> bypasses BTM). Processes spawned from /etc/rc.server (including
-      # nai-agent) do not inherit a gui/501 Mach bootstrap, so dropping a *.sh script into
-      # /tmp/naios-gui-exec.d/ lets nai-agent launch any macOS GUI app natively in Aqua.
-      cat > "$stage/sys/usr/bin/nai-gui-execd" <<'NAI_GUI_EXECD_EOF'
-#!/bin/sh
-EXEC_DIR="/tmp/naios-gui-exec.d"
-/bin/mkdir -p "$EXEC_DIR"
-/bin/chmod 777 "$EXEC_DIR" 2>/dev/null || true
-while true; do
-  for f in "$EXEC_DIR"/*.sh; do
-    [ -f "$f" ] || continue
-    mv "$f" "${f}.running" 2>/dev/null || continue
-    (/bin/sh "${f}.running" >"${f}.log" 2>&1; /bin/rm -f "${f}.running") &
-  done
-  /bin/sleep 0.25
-done
-NAI_GUI_EXECD_EOF
-      chmod 755 "$stage/sys/usr/bin/nai-gui-execd"
-      mkdir -p "$stage/sys/System/Library/LaunchAgents"
-      cat > "$stage/sys/System/Library/LaunchAgents/com.naios.gui-exec.plist" <<'NAI_GUI_EXEC_PLIST_EOF'
+      # Run nai-agent as a proper System LaunchDaemon in GUI mode so it inherits the full
+      # `system` Mach bootstrap (working `dscl`/`id`/`sudo` and direct `launchctl asuser 501`
+      # into Aqua without any polling helper daemon).
+      mkdir -p "$stage/sys/System/Library/LaunchDaemons"
+      cat > "$stage/sys/System/Library/LaunchDaemons/com.naios.agent.plist" <<'NAI_AGENT_PLIST_EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.naios.gui-exec</string>
-  <key>LimitLoadToSessionType</key>
-  <string>Aqua</string>
-  <key>AbandonProcessGroup</key>
-  <true/>
+  <string>com.naios.agent</string>
   <key>ProgramArguments</key>
   <array>
     <string>/bin/sh</string>
-    <string>/usr/bin/nai-gui-execd</string>
+    <string>/usr/bin/nai-init.sh</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>StandardOutPath</key>
+  <string>/dev/console</string>
+  <key>StandardErrorPath</key>
+  <string>/dev/console</string>
 </dict>
 </plist>
-NAI_GUI_EXEC_PLIST_EOF
-      chmod 644 "$stage/sys/System/Library/LaunchAgents/com.naios.gui-exec.plist"
+NAI_AGENT_PLIST_EOF
+      chmod 644 "$stage/sys/System/Library/LaunchDaemons/com.naios.agent.plist"
     else
       cat > "$stage/data/private/etc/rc.server" <<'NAI_RC_EOF'
 #!/bin/sh
