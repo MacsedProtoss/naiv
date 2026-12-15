@@ -13,9 +13,9 @@ use memory::{HvfIrqSink, SecondaryStart};
 use nai_devices::{
     Aes2Device, AesDevice, AppleBlkVariant, AvpHidKeyboardBackend, AvpRtc, AvpSealedRegs,
     BdifDevice, DmaConfigDoorbell, GicV2m, GpioDevice, GpuSnapshotState, IrqSink, MmioBus,
-    NetFrameChannel, PciEcam, PciMmioWindow, Pl011Uart, Pl031Rtc, PvPanic, VirtioBlkBackend,
-    VirtioFsBackend, VirtioInputBackend, VirtioInputHandle, VirtioInputKind, VirtioNetBackend,
-    VirtioPciDevice, VirtioVsockBackend,
+    NetFrameChannel, PciDevice, PciEcam, PciMmioWindow, Pl011Uart, Pl031Rtc, PvPanic,
+    VirtioBlkBackend, VirtioFsBackend, VirtioInputBackend, VirtioInputHandle, VirtioInputKind,
+    VirtioNetBackend, VirtioPciDevice, VirtioVsockBackend, XhciPciDevice, XHCI_BAR0_SIZE,
 };
 use nai_gpu::{GpuDisplayStats, ParavirtGpuSubsystem};
 use nai_hvf::{GicConfig, HvfVm, VcpuState};
@@ -118,6 +118,7 @@ pub struct VmMachine {
     pub virtio_fs: Vec<AttachedVirtioFs>,
     pub mount_slots_meta: Vec<SnapshotMountSlot>,
     pub pci_devices: Vec<Arc<VirtioPciDevice>>,
+    pub xhci: Option<Arc<XhciPciDevice>>,
     pub shutdown_flag: Arc<AtomicBool>,
     pub control: Arc<LiveControl>,
     vcpu_states: Arc<Mutex<Vec<Option<VcpuState>>>>,
@@ -419,21 +420,64 @@ impl VmMachine {
             }
         }
 
+        // 5b. Virtual PCIe xHCI USB 3.0 controller + UVC 1.1 Bulk IN camera (`macos-gui` profile).
+        //     Starts with Port 1 disconnected (0 idle overhead, 0 dirty pages) until a camera
+        //     source is attached via CLI `--camera` or live `camera_attach` RPC.
+        let xhci = if config.profile == MachineProfile::MacosGui {
+            let align = XHCI_BAR0_SIZE - 1;
+            next_bar = (next_bar + align) & !align;
+            let spi = SPI_PCIE_BASE + ((next_dev as u32) & 0x0f);
+            let serial = format!(
+                "NAICAM-{}",
+                config
+                    .vm_id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(12)
+                    .collect::<String>()
+            );
+            let dev = Arc::new(XhciPciDevice::new(
+                next_dev,
+                next_bar,
+                memory.clone(),
+                Arc::clone(&irq),
+                spi,
+                serial,
+            ));
+            tracing::info!(
+                xhci_slot = dev.dev_index,
+                bar0 = format_args!("0x{:x}", next_bar),
+                "registered PCIe xHCI USB 3.0 virtual UVC camera controller (0x1b36:0x000d)"
+            );
+            let _ = (next_bar + XHCI_BAR0_SIZE, next_dev + 1);
+            Some(dev)
+        } else {
+            None
+        };
+
+        let mut all_pci_devices: Vec<Arc<dyn PciDevice>> = pci_devices
+            .iter()
+            .map(|d| d.clone() as Arc<dyn PciDevice>)
+            .collect();
+        if let Some(ref x) = xhci {
+            all_pci_devices.push(x.clone() as Arc<dyn PciDevice>);
+        }
+
         // Verify total MSI-X vectors stay within GICv2m's 64-SPI pool
-        let total_msix: usize = pci_devices.iter().map(|d| d.msix_vectors()).sum();
+        let total_msix: usize = all_pci_devices.iter().map(|d| d.msix_vectors()).sum();
         ensure!(
             total_msix <= MSI_SPI_COUNT as usize,
             "PCIe MSI-X vector budget exceeded: {} vectors requested across {} devices (max {})",
             total_msix,
-            pci_devices.len(),
+            all_pci_devices.len(),
             MSI_SPI_COUNT
         );
 
         // 6. vsock kept internal unless enabled
         let vsock = Arc::new(VirtioVsockBackend::new(3));
 
-        let ecam = Arc::new(PciEcam::new(pci_devices.clone()));
-        let mmio_window = Arc::new(PciMmioWindow::new(PCIE_MMIO_BASE, pci_devices.clone()));
+        let ecam = Arc::new(PciEcam::new(all_pci_devices.clone()));
+        let mmio_window = Arc::new(PciMmioWindow::new(PCIE_MMIO_BASE, all_pci_devices));
         bus.register(PCIE_ECAM_BASE, PCIE_ECAM_SIZE, ecam);
         bus.register(PCIE_MMIO_BASE, PCIE_MMIO_WINDOW_SIZE, mmio_window);
 
@@ -462,6 +506,7 @@ impl VmMachine {
             virtio_fs,
             mount_slots_meta,
             pci_devices,
+            xhci,
             shutdown_flag,
             control,
             vcpu_states: Arc::new(Mutex::new(vec![None; vcpu_count])),
@@ -485,6 +530,11 @@ impl VmMachine {
             n += p.pump();
         }
         n
+    }
+
+    /// Pump ready virtual UVC camera NV12 frames into the guest xHCI Bulk IN ring.
+    pub fn pump_camera(&self) -> usize {
+        self.xhci.as_ref().map(|x| x.pump_frames()).unwrap_or(0)
     }
 
     /// Return the native Apple Virtual Platform HID Trackpad handle when attached (`macos-gui`).

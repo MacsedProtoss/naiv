@@ -45,6 +45,12 @@ pub enum VmCmd {
         /// Docker-style port forward: `-p [host_ip:]host_port:guest_port` or `-p port`.
         #[arg(short = 'p', long = "publish")]
         ports: Vec<String>,
+        /// Virtual USB UVC camera source (`test-pattern[:WxH[@fps]]` or `shm:/path/to/camera.shm`).
+        #[arg(long)]
+        camera: Option<String>,
+        /// Optional per-VM text overlay stamped onto virtual camera NV12 frames.
+        #[arg(long)]
+        camera_label: Option<String>,
     },
     Start { vm_id: String },
     Stop { vm_id: String },
@@ -101,6 +107,14 @@ pub enum VmCmd {
     },
     /// Re-apply configured mounts inside the guest via `nai-agent`.
     MountSync { vm_id: String },
+    /// Attach, detach, label, or inspect the virtual USB UVC camera on a running VM.
+    Camera {
+        vm_id: String,
+        #[arg(long)]
+        ctrl_sock: Option<PathBuf>,
+        #[command(subcommand)]
+        action: CameraCmd,
+    },
     Fork {
         snapshot_id: String,
         #[arg(long)]
@@ -118,7 +132,31 @@ pub enum VmCmd {
         /// Docker-style port forward on fork: `-p [host_ip:]host_port:guest_port` or `-p port`.
         #[arg(short = 'p', long = "publish")]
         ports: Vec<String>,
+        /// Virtual USB UVC camera source (`test-pattern[:WxH[@fps]]` or `shm:/path/to/camera.shm`).
+        #[arg(long)]
+        camera: Option<String>,
+        /// Optional per-VM text overlay stamped onto virtual camera NV12 frames.
+        #[arg(long)]
+        camera_label: Option<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CameraCmd {
+    /// Query live virtual UVC camera status.
+    Status,
+    /// Hot-plug a virtual UVC camera (`test-pattern[:WxH[@fps]]` or `shm:/path/to/camera.shm`).
+    Attach {
+        source: String,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Update or clear the per-VM text overlay on an attached virtual camera.
+    SetLabel {
+        label: Option<String>,
+    },
+    /// Hot-unplug the virtual UVC camera.
+    Detach,
 }
 
 #[derive(Subcommand, Debug)]
@@ -230,6 +268,8 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
             mounts,
             mount_slots,
             ports,
+            camera,
+            camera_label,
         } => {
             let profile = match profile.as_str() {
                 "macos-gui" | "gui" => MachineProfile::MacosGui,
@@ -291,6 +331,8 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
                 mounts: parsed_mounts,
                 reserved_fs_slots: mount_slots,
                 ports: parsed_ports,
+                camera,
+                camera_label,
             };
             let resp = send_rpc(sock, "create_vm", json!({ "config": cfg })).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -455,6 +497,30 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&resp)?);
             Ok(())
         }
+        VmCmd::Camera {
+            vm_id,
+            ctrl_sock,
+            action,
+        } => {
+            let ctrl = resolve_ctrl_sock(data_dir, &vm_id, ctrl_sock.as_deref());
+            let resp = match action {
+                CameraCmd::Status => send_rpc(&ctrl, "camera_status", json!({})).await?,
+                CameraCmd::Attach { source, label } => {
+                    send_rpc(
+                        &ctrl,
+                        "camera_attach",
+                        json!({ "source": source, "label": label }),
+                    )
+                    .await?
+                }
+                CameraCmd::SetLabel { label } => {
+                    send_rpc(&ctrl, "camera_set_label", json!({ "label": label })).await?
+                }
+                CameraCmd::Detach => send_rpc(&ctrl, "camera_detach", json!({})).await?,
+            };
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            Ok(())
+        }
         VmCmd::Fork {
             snapshot_id,
             id,
@@ -463,6 +529,8 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
             volumes,
             mounts,
             ports,
+            camera,
+            camera_label,
         } => {
             let parsed_mounts = parse_cli_mounts(&volumes, &mounts)?;
             let parsed_ports = parse_cli_ports(&ports)?;
@@ -476,6 +544,8 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
                     "memory_mib": ram_mb,
                     "mounts": parsed_mounts,
                     "ports": parsed_ports,
+                    "camera": camera,
+                    "camera_label": camera_label,
                 }),
             )
             .await?;

@@ -268,6 +268,13 @@ pub struct VmConfig {
     /// Docker `-p` style host-to-guest TCP port forwards (runtime-only, not stored in snapshots).
     #[serde(default)]
     pub ports: Vec<PortMapping>,
+    /// Optional virtual USB UVC camera source attached to the xHCI controller at boot/fork:
+    /// `"test-pattern"`, `"test-pattern:1280x720@30"`, or `"shm:/path/to/camera.shm"`.
+    #[serde(default)]
+    pub camera: Option<String>,
+    /// Optional per-VM text label stamped onto the virtual camera's NV12 frames.
+    #[serde(default)]
+    pub camera_label: Option<String>,
 }
 
 /// Snapshot disk layer artifact metadata.

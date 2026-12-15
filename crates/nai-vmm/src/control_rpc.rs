@@ -788,6 +788,60 @@ async fn handle_control_rpc(
             machine.uart.push_rx(text.as_bytes());
             RpcResponse::ok(req.id, serde_json::json!({ "ok": true, "len": text.len() }))
         }
+        "camera_status" => {
+            let Some(ref xhci) = machine.xhci else {
+                return RpcResponse::err(
+                    req.id,
+                    -32000,
+                    "VM has no virtual xHCI USB camera controller (requires macos-gui profile)",
+                );
+            };
+            RpcResponse::ok(req.id, serde_json::to_value(xhci.camera_status()).unwrap())
+        }
+        "camera_attach" => {
+            let Some(ref xhci) = machine.xhci else {
+                return RpcResponse::err(
+                    req.id,
+                    -32000,
+                    "VM has no virtual xHCI USB camera controller (requires macos-gui profile)",
+                );
+            };
+            let Some(source_str) = req.params.get("source").and_then(|v| v.as_str()) else {
+                return RpcResponse::err(req.id, -32602, "missing 'source' parameter");
+            };
+            let label = req.params.get("label").and_then(|v| v.as_str());
+            let spec = match nai_devices::CameraSourceSpec::parse(source_str) {
+                Ok(s) => s,
+                Err(e) => return RpcResponse::err(req.id, -32602, format!("{e:#}")),
+            };
+            match xhci.attach_camera(spec, label) {
+                Ok(status) => RpcResponse::ok(req.id, serde_json::to_value(status).unwrap()),
+                Err(e) => RpcResponse::err(req.id, -32000, format!("camera_attach failed: {e:#}")),
+            }
+        }
+        "camera_set_label" => {
+            let Some(ref xhci) = machine.xhci else {
+                return RpcResponse::err(
+                    req.id,
+                    -32000,
+                    "VM has no virtual xHCI USB camera controller (requires macos-gui profile)",
+                );
+            };
+            let label = req.params.get("label").and_then(|v| v.as_str());
+            xhci.set_label(label);
+            RpcResponse::ok(req.id, serde_json::to_value(xhci.camera_status()).unwrap())
+        }
+        "camera_detach" => {
+            let Some(ref xhci) = machine.xhci else {
+                return RpcResponse::err(
+                    req.id,
+                    -32000,
+                    "VM has no virtual xHCI USB camera controller (requires macos-gui profile)",
+                );
+            };
+            xhci.detach_camera();
+            RpcResponse::ok(req.id, serde_json::to_value(xhci.camera_status()).unwrap())
+        }
         "shutdown" => {
             machine.control.request_shutdown();
             RpcResponse::ok(req.id, serde_json::json!({ "ok": true }))

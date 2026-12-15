@@ -589,7 +589,7 @@ PYCOPY
       'DifferentialPrivacy*' 'CoreML*' 'Espresso*' 'ANE*' 'Monarch*' 'Morphun*' 'CoreNLP*' \
       'Linguistic*' 'Lexicon*' 'ProofReader*' 'DataDetectors*' 'Aerial*' \
       'ScreenSaver*' 'QuickLook*' 'FileProvider*' 'CloudDocs*' 'MediaRemote*' \
-      'MediaExperience*' 'Celestial*' 'CMCapture*' 'Bluetooth*' 'CoreBluetooth*' \
+      'MediaExperience*' 'Celestial*' 'Bluetooth*' 'CoreBluetooth*' \
       'IOBluetooth*' 'WiFi*' 'CoreWiFi*' 'CoreLocation*' 'Location*' 'AirPlay*' \
       'Rapport*' 'Sharing*' 'Continuity*' 'Sidecar*' 'UniversalControl*' 'Pencil*' \
       'Matter*' \
@@ -668,6 +668,10 @@ PYEOF
       copy_tree_safe "$WORK_MNT/src_sys/System/Library/DriverExtensions/com.apple.AppleUserHIDDrivers.dext" \
         "$stage/sys/System/Library/DriverExtensions/com.apple.AppleUserHIDDrivers.dext"
     fi
+    if [[ -d "$WORK_MNT/src_sys/System/Library/DriverExtensions/com.apple.DriverKit-UVCUserService.dext" ]]; then
+      copy_tree_safe "$WORK_MNT/src_sys/System/Library/DriverExtensions/com.apple.DriverKit-UVCUserService.dext" \
+        "$stage/sys/System/Library/DriverExtensions/com.apple.DriverKit-UVCUserService.dext"
+    fi
     if [[ -d "$WORK_MNT/src_sys/System/DriverKit" ]]; then
       copy_tree_safe "$WORK_MNT/src_sys/System/DriverKit" "$stage/sys/System/DriverKit"
     fi
@@ -722,6 +726,9 @@ allow_exact = {
     "/System/Library/LaunchDaemons/com.apple.usermanagerd.plist",
     "/System/Library/LaunchDaemons/com.apple.UserEventAgent-System.plist",
     "/System/Library/LaunchDaemons/com.apple.runningboardd.plist",
+    # CoreMediaIO USB UVC virtual camera services (on-demand when xHCI UVC camera attaches)
+    "/System/Library/LaunchDaemons/com.apple.cmio.registerassistantservice.plist",
+    "/System/Library/LaunchDaemons/com.apple.cmio.uvcassistantextension.plist",
     "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist",
     "/System/Library/LaunchDaemons/com.apple.mDNSResponderHelper.plist",
     "/System/Library/LaunchDaemons/com.apple.configd.plist",

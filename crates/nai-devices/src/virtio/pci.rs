@@ -827,14 +827,50 @@ impl MmioDevice for VirtioPciDevice {
     }
 }
 
+/// Generic PCIe function routed through `PciEcam` and `PciMmioWindow`.
+pub trait PciDevice: MmioDevice {
+    fn dev_index(&self) -> u8;
+    fn config_read(&self, reg: u64, size: u8) -> u64;
+    fn config_write(&self, reg: u64, size: u8, value: u64);
+    fn current_bar0_base(&self) -> u64;
+    fn bar0_size(&self) -> u64;
+    fn msix_vectors(&self) -> usize;
+}
+
+impl PciDevice for VirtioPciDevice {
+    fn dev_index(&self) -> u8 {
+        self.dev_index
+    }
+
+    fn config_read(&self, reg: u64, size: u8) -> u64 {
+        VirtioPciDevice::config_read(self, reg, size)
+    }
+
+    fn config_write(&self, reg: u64, size: u8, value: u64) {
+        VirtioPciDevice::config_write(self, reg, size, value)
+    }
+
+    fn current_bar0_base(&self) -> u64 {
+        VirtioPciDevice::current_bar0_base(self)
+    }
+
+    fn bar0_size(&self) -> u64 {
+        self.bar0_size
+    }
+
+    fn msix_vectors(&self) -> usize {
+        VirtioPciDevice::msix_vectors(self)
+    }
+}
+
 /// PCIe ECAM configuration space (`0x4000_0000`, 256 MiB).
 pub struct PciEcam {
     host_bridge_cfg: [u8; 256],
-    devices: Vec<Arc<VirtioPciDevice>>,
+    devices: Vec<Arc<dyn PciDevice>>,
 }
 
 impl PciEcam {
-    pub fn new(devices: Vec<Arc<VirtioPciDevice>>) -> Self {
+    pub fn new(devices: Vec<Arc<dyn PciDevice>>) -> Self {
         let mut hb = [0u8; 256];
         // Generic PCIe Host Bridge (QEMU/RedHat 1b36:0008, class 0x060000)
         hb[0x00..0x02].copy_from_slice(&0x1b36u16.to_le_bytes());
@@ -876,7 +912,7 @@ impl MmioDevice for PciEcam {
             return self.read_host_bridge(reg, size);
         }
         if bus == 0 && func == 0 {
-            if let Some(d) = self.devices.iter().find(|d| d.dev_index == dev) {
+            if let Some(d) = self.devices.iter().find(|d| d.dev_index() == dev) {
                 return d.config_read(reg, size);
             }
         }
@@ -895,7 +931,7 @@ impl MmioDevice for PciEcam {
         let func = ((offset >> 12) & 0x7) as u8;
         let reg = offset & 0xfff;
         if bus == 0 && func == 0 {
-            if let Some(d) = self.devices.iter().find(|d| d.dev_index == dev) {
+            if let Some(d) = self.devices.iter().find(|d| d.dev_index() == dev) {
                 d.config_write(reg, size, value);
             }
         }
@@ -903,25 +939,26 @@ impl MmioDevice for PciEcam {
 }
 
 /// Dynamic PCIe MMIO window (`0x5000_0000..0x1_0000_0000`).
-/// Automatically dispatches to whichever `VirtioPciDevice`'s current programmed BAR0 matches!
+/// Automatically dispatches to whichever `PciDevice`'s current programmed BAR0 matches!
 pub struct PciMmioWindow {
     window_base: u64,
-    devices: Vec<Arc<VirtioPciDevice>>,
+    devices: Vec<Arc<dyn PciDevice>>,
 }
 
 impl PciMmioWindow {
-    pub fn new(window_base: u64, devices: Vec<Arc<VirtioPciDevice>>) -> Self {
+    pub fn new(window_base: u64, devices: Vec<Arc<dyn PciDevice>>) -> Self {
         Self {
             window_base,
             devices,
         }
     }
 
-    fn resolve(&self, offset: u64) -> Option<(&Arc<VirtioPciDevice>, u64)> {
+    fn resolve(&self, offset: u64) -> Option<(&Arc<dyn PciDevice>, u64)> {
         let gpa = self.window_base + offset;
         for d in &self.devices {
             let base = d.current_bar0_base();
-            if base != 0 && gpa >= base && gpa < base + d.bar0_size {
+            let size = d.bar0_size();
+            if base != 0 && gpa >= base && gpa < base + size {
                 return Some((d, gpa - base));
             }
         }

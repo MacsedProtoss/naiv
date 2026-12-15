@@ -313,6 +313,14 @@ impl ManagerState {
                     mounts: effective_mounts.clone(),
                     reserved_fs_slots,
                     ports: requested_ports,
+                    camera: params
+                        .get("camera")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    camera_label: params
+                        .get("camera_label")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
                 };
                 let rec = VmRecord {
                     vm_id: new_vm_id.clone(),

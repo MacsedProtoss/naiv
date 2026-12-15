@@ -71,6 +71,8 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         mounts: vec![],
         reserved_fs_slots: 0,
         ports: vec![],
+        camera: None,
+        camera_label: None,
     };
 
     let t0 = std::time::Instant::now();

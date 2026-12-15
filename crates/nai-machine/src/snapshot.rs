@@ -141,6 +141,7 @@ impl VmMachine {
                 .iter()
                 .map(|fs| fs.backend.snapshot())
                 .collect(),
+            xhci: self.xhci.as_ref().map(|x| x.save_state()),
         };
         let vmstate = VmStateBlob {
             vcpus,
@@ -212,6 +213,9 @@ impl VmMachine {
             if let Some(fs) = self.virtio_fs.iter().find(|f| f.tag == fs_snap.tag) {
                 fs.backend.restore_snapshot(fs_snap);
             }
+        }
+        if let (Some(ref xhci_dev), Some(ref xhci_snap)) = (&self.xhci, &blob.devices.xhci) {
+            xhci_dev.restore_state(xhci_snap);
         }
     }
 

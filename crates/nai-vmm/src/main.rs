@@ -82,6 +82,27 @@ struct Args {
     /// Optional custom window title for `--viewer-for`.
     #[arg(long)]
     viewer_title: Option<String>,
+
+    /// Run as a shared-memory NV12 camera producer writing to this `NAICAM01` shm file.
+    #[arg(long)]
+    camera_producer: Option<PathBuf>,
+
+    /// Frame width for `--camera-producer` (default 640).
+    #[arg(long, default_value_t = 640)]
+    camera_width: u32,
+
+    /// Frame height for `--camera-producer` (default 480).
+    #[arg(long, default_value_t = 480)]
+    camera_height: u32,
+
+    /// Target FPS for `--camera-producer` (default 30).
+    #[arg(long, default_value_t = 30)]
+    camera_fps: u32,
+
+    /// Read raw NV12 frames from stdin in `--camera-producer` mode (e.g. piped from `ffmpeg`).
+    /// When false, generates an animated SMPTE color-bar test pattern (only while readers > 0).
+    #[arg(long)]
+    camera_stdin: bool,
 }
 
 fn main() -> Result<()> {
@@ -98,6 +119,20 @@ fn main() -> Result<()> {
     if let Some(ctrl_sock) = args.viewer_for {
         return nai_gpu::window::run_viewer_on_ctrl_sock(&ctrl_sock, args.viewer_title.as_deref());
     }
+
+    if let Some(shm_path) = args.camera_producer {
+        return run_camera_producer(
+            &shm_path,
+            args.camera_width,
+            args.camera_height,
+            args.camera_fps,
+            args.camera_stdin,
+        );
+    }
+
+    // Keep inherited ancestor `flock(LOCK_SH)` FDs open in `nai-vmm`, while preventing
+    // spawned helper children (`--viewer-for`, `--recorder-for`) from inheriting them.
+    set_cloexec_on_inherited_fds();
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -338,6 +373,14 @@ async fn async_main(args: Args) -> Result<()> {
         machine.restore_devices_from_blob(blob);
     }
 
+    // Attach initial virtual USB UVC camera if configured (including on COW fork).
+    if let (Some(ref xhci), Some(ref cam_spec_str)) = (&machine.xhci, &config.camera) {
+        let spec = nai_devices::CameraSourceSpec::parse(cam_spec_str)
+            .with_context(|| format!("parse config.camera '{cam_spec_str}'"))?;
+        xhci.attach_camera(spec, config.camera_label.as_deref())
+            .with_context(|| format!("attach initial camera '{cam_spec_str}'"))?;
+    }
+
     let entry_pc = match config.boot_mode {
         BootMode::Ambrosia { .. } => FIRMWARE_BASE,
         BootMode::DirectKernel { .. } => RAM_BASE_GPA,
@@ -355,6 +398,35 @@ async fn async_main(args: Args) -> Result<()> {
                 }
             }
         })?;
+
+    // 6b. Background UVC camera frame pump (zero-overhead when unattached/idle)
+    let _cam_pump = if machine.xhci.is_some() {
+        let cam_machine = Arc::clone(&machine);
+        Some(
+            std::thread::Builder::new()
+                .name("nai-camera-pump".to_string())
+                .spawn(move || {
+                    while !cam_machine.shutdown_flag.load(Ordering::Relaxed) {
+                        let delivered = cam_machine.pump_camera();
+                        if delivered > 0 {
+                            continue;
+                        }
+                        let streaming = cam_machine
+                            .xhci
+                            .as_ref()
+                            .map(|x| x.camera_status().streaming)
+                            .unwrap_or(false);
+                        if streaming {
+                            std::thread::sleep(Duration::from_millis(2));
+                        } else {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                })?,
+        )
+    } else {
+        None
+    };
 
     // 7. Live Control Socket (`status`, `snapshot`, `shutdown`)
     let control_sock = if config.control_sock.as_os_str().is_empty() {
@@ -412,5 +484,65 @@ async fn async_main(args: Args) -> Result<()> {
     run_res?;
 
     tracing::info!(vm_id = %config.vm_id, "nai-vmm exited cleanly");
+    Ok(())
+}
+
+fn run_camera_producer(
+    shm_path: &std::path::Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    from_stdin: bool,
+) -> Result<()> {
+    use std::io::Read;
+    let writer = nai_devices::ShmCameraWriter::create(shm_path, width, height, fps, 3)?;
+    let frame_size = nai_devices::nv12_frame_size(width, height);
+    let interval = Duration::from_secs_f64(1.0 / (fps.max(1) as f64));
+    let start = std::time::Instant::now();
+    tracing::info!(
+        path = %shm_path.display(),
+        width,
+        height,
+        fps,
+        from_stdin,
+        "nai camera producer started"
+    );
+
+    if from_stdin {
+        let stdin = std::io::stdin();
+        let mut handle = stdin.lock();
+        let mut buf = vec![0u8; frame_size];
+        loop {
+            match handle.read_exact(&mut buf) {
+                Ok(()) => {
+                    let pts_ns = start.elapsed().as_nanos() as u64;
+                    writer.write_frame(&buf, pts_ns)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    } else {
+        let mut pattern = nai_devices::TestPatternSource::new(width, height, fps);
+        // Publish frame 1 immediately so newly-attaching readers see a valid initial frame.
+        let (_, frame0) = pattern.next_frame();
+        writer.write_frame(frame0, 0)?;
+
+        let mut next_tick = std::time::Instant::now() + interval;
+        loop {
+            if writer.active_readers() > 0 {
+                let (_, frame) = pattern.next_frame();
+                let pts_ns = start.elapsed().as_nanos() as u64;
+                writer.write_frame(frame, pts_ns)?;
+            }
+            let now = std::time::Instant::now();
+            if next_tick > now {
+                std::thread::sleep(next_tick - now);
+                next_tick += interval;
+            } else {
+                next_tick = now + interval;
+            }
+        }
+    }
     Ok(())
 }

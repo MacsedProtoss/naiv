@@ -157,4 +157,6 @@ pub struct DeviceStates {
     pub gpu: Option<GpuSnapshotState>,
     #[serde(default)]
     pub virtio_fs: Vec<crate::virtio_fs::VirtioFsSnapshot>,
+    #[serde(default)]
+    pub xhci: Option<crate::usb::XhciSnapshot>,
 }
