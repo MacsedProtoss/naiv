@@ -20,6 +20,7 @@ typedef struct NaiDisplayFrameInfo {
     uint32_t height;
     uint64_t epoch;
     uint64_t frame_seq;
+    uint64_t pts_ns;
     uint32_t active_slot;
     uint32_t surface_ids[NAI_PVG_RING_SLOTS];
 } NaiDisplayFrameInfo;
@@ -132,6 +133,11 @@ bool nai_pvg_get_display_info(NaiPvgHandle *h, NaiDisplayFrameInfo *out_info);
  */
 void nai_pvg_viewer_attach(NaiPvgHandle *h);
 void nai_pvg_viewer_detach(NaiPvgHandle *h);
+/*
+ * Configures source-side frame encode pacing (0 = uncapped, e.g. interactive viewer;
+ * >0 = minimum interval between GPU blits with trailing-frame coalescing).
+ */
+void nai_pvg_set_min_frame_interval_ns(NaiPvgHandle *h, uint64_t min_interval_ns);
 
 /*
  * Dynamically updates PGDisplay.modeList so the guest negotiates a new

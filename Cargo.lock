@@ -758,6 +758,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "nai-devices",
  "nai-gpu",
  "nai-hvf",
@@ -766,6 +767,7 @@ dependencies = [
  "nai-protocol",
  "nai-snapshot",
  "nai-storage",
+ "parking_lot",
  "serde_json",
  "tokio",
  "tracing",

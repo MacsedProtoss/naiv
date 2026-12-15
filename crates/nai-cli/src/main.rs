@@ -104,6 +104,36 @@ fn main() -> Result<()> {
         return cmd::vm::run_view(&data_dir, vm_id, ctrl_sock.as_deref(), title.as_deref());
     }
 
+    // Run foreground zero-copy VideoToolbox recorder directly before Tokio starts (clean SIGINT/SIGTERM handling).
+    if let Cmd::Vm {
+        sub:
+            VmCmd::Record {
+                ref vm_id,
+                ref output,
+                ref codec,
+                fps,
+                bitrate,
+                width,
+                height,
+                duration,
+                ref ctrl_sock,
+            },
+    } = cli.cmd
+    {
+        return cmd::vm::run_record(
+            &data_dir,
+            vm_id,
+            output,
+            codec,
+            fps,
+            bitrate,
+            width,
+            height,
+            duration,
+            ctrl_sock.as_deref(),
+        );
+    }
+
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

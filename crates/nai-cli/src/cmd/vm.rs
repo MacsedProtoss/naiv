@@ -82,6 +82,70 @@ pub enum VmCmd {
         #[arg(long)]
         ctrl_sock: Option<PathBuf>,
     },
+    /// Record a running VM's display in the foreground via zero-copy Apple Silicon VideoToolbox (Ctrl-C to stop).
+    Record {
+        vm_id: String,
+        #[arg(long, short = 'o')]
+        output: PathBuf,
+        /// Video codec: `hevc` (default) or `h264`.
+        #[arg(long, default_value = "hevc")]
+        codec: String,
+        /// Maximum encoded FPS (`0` = uncapped VFR, default 30).
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Target average bitrate in bits/sec (`0` = auto).
+        #[arg(long, default_value_t = 0)]
+        bitrate: u32,
+        /// Output video width in pixels (`0` = follow guest display).
+        #[arg(long, default_value_t = 0)]
+        width: u32,
+        /// Output video height in pixels (`0` = follow guest display).
+        #[arg(long, default_value_t = 0)]
+        height: u32,
+        /// Optional maximum recording duration in seconds.
+        #[arg(long)]
+        duration: Option<u64>,
+        #[arg(long)]
+        ctrl_sock: Option<PathBuf>,
+    },
+    /// Start a detached background hardware screen recording for a running VM.
+    RecordStart {
+        vm_id: String,
+        #[arg(long, short = 'o')]
+        output: PathBuf,
+        /// Video codec: `hevc` (default) or `h264`.
+        #[arg(long, default_value = "hevc")]
+        codec: String,
+        /// Maximum encoded FPS (`0` = uncapped VFR, default 30).
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Target average bitrate in bits/sec (`0` = auto).
+        #[arg(long, default_value_t = 0)]
+        bitrate: u32,
+        /// Output video width in pixels (`0` = follow guest display).
+        #[arg(long, default_value_t = 0)]
+        width: u32,
+        /// Output video height in pixels (`0` = follow guest display).
+        #[arg(long, default_value_t = 0)]
+        height: u32,
+        /// Optional maximum recording duration in seconds.
+        #[arg(long)]
+        duration: Option<u64>,
+        #[arg(long)]
+        ctrl_sock: Option<PathBuf>,
+    },
+    /// Gracefully stop a VM's active background recording and flush the MP4 cleanly.
+    RecordStop {
+        vm_id: String,
+        #[arg(long)]
+        ctrl_sock: Option<PathBuf>,
+    },
+    /// Query a VM's active or most recent background recording status.
+    RecordStatus {
+        vm_id: String,
+        #[arg(long)]
+        ctrl_sock: Option<PathBuf>,
+    },
     /// Take a live memory + disk + GPU snapshot of a running VM.
     Snapshot {
         vm_id: String,
@@ -246,6 +310,74 @@ pub fn run_view(
     nai_gpu::window::run_viewer_on_ctrl_sock(&sock_path, Some(title.unwrap_or(&default_title)))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn run_record(
+    data_dir: &Path,
+    vm_id: &str,
+    output: &Path,
+    codec_str: &str,
+    fps: u32,
+    bitrate: u32,
+    width: u32,
+    height: u32,
+    duration_secs: Option<u64>,
+    ctrl_sock: Option<&Path>,
+) -> Result<()> {
+    if (width == 0) != (height == 0) {
+        bail!("specify both --width and --height, or omit both to follow guest resolution");
+    }
+    let abs_output = absolutize_path(output)?;
+    if let Some(parent) = abs_output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let codec = nai_gpu::recorder::VideoCodec::parse(codec_str)?;
+    let cfg = nai_gpu::recorder::RecorderConfig {
+        output_path: abs_output.clone(),
+        width: if width == 0 { None } else { Some(width) },
+        height: if height == 0 { None } else { Some(height) },
+        codec,
+        max_fps: if fps == 0 { None } else { Some(fps) },
+        bitrate_bps: if bitrate == 0 { None } else { Some(bitrate) },
+        keyframe_interval_sec: 2,
+        fragment_interval_sec: 2,
+        realtime: true,
+    };
+    let sock_path = resolve_ctrl_sock(data_dir, vm_id, ctrl_sock);
+    let max_duration = duration_secs
+        .filter(|&s| s > 0)
+        .map(std::time::Duration::from_secs);
+    eprintln!(
+        "Recording VM '{vm_id}' -> {} (codec={}, max_fps={}) — press Ctrl-C to stop...",
+        abs_output.display(),
+        codec.as_str(),
+        if fps == 0 {
+            "uncapped".to_string()
+        } else {
+            fps.to_string()
+        }
+    );
+    let stats =
+        nai_gpu::recorder::run_recorder_on_ctrl_sock(&sock_path, &cfg, None, max_duration, true)?;
+    let file_bytes = std::fs::metadata(&abs_output).map(|m| m.len()).unwrap_or(0);
+    let out = json!({
+        "output": abs_output,
+        "file_bytes": file_bytes,
+        "stats": stats,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn absolutize_path(p: &Path) -> Result<PathBuf> {
+    if p.is_absolute() {
+        Ok(p.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(p))
+    }
+}
+
 pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
     match sub {
         VmCmd::List => {
@@ -368,6 +500,50 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
         } => {
             let ctrl = resolve_ctrl_sock(data_dir, &vm_id, ctrl_sock.as_deref());
             let resp = send_rpc(&ctrl, "screenshot", json!({ "path": output })).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            Ok(())
+        }
+        VmCmd::Record { .. } => unreachable!("handled directly before Tokio starts"),
+        VmCmd::RecordStart {
+            vm_id,
+            output,
+            codec,
+            fps,
+            bitrate,
+            width,
+            height,
+            duration,
+            ctrl_sock,
+        } => {
+            if (width == 0) != (height == 0) {
+                bail!("specify both --width and --height, or omit both to follow guest resolution");
+            }
+            let abs_output = absolutize_path(&output)?;
+            let ctrl = resolve_ctrl_sock(data_dir, &vm_id, ctrl_sock.as_deref());
+            let mut params = json!({
+                "output": abs_output,
+                "codec": codec,
+                "fps": fps,
+                "bitrate_bps": bitrate,
+                "width": width,
+                "height": height,
+            });
+            if let Some(secs) = duration.filter(|&s| s > 0) {
+                params["max_duration_secs"] = json!(secs);
+            }
+            let resp = send_rpc(&ctrl, "record_start", params).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            Ok(())
+        }
+        VmCmd::RecordStop { vm_id, ctrl_sock } => {
+            let ctrl = resolve_ctrl_sock(data_dir, &vm_id, ctrl_sock.as_deref());
+            let resp = send_rpc(&ctrl, "record_stop", json!({})).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            Ok(())
+        }
+        VmCmd::RecordStatus { vm_id, ctrl_sock } => {
+            let ctrl = resolve_ctrl_sock(data_dir, &vm_id, ctrl_sock.as_deref());
+            let resp = send_rpc(&ctrl, "record_status", json!({})).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
             Ok(())
         }

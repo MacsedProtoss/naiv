@@ -17,6 +17,7 @@
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
+#import <time.h>
 
 typedef struct PGGuestPhysicalRange_s {
     uint64_t physicalAddress;
@@ -77,9 +78,14 @@ struct NaiPvgHandle {
     uint32_t        active_slot;
     uint32_t        next_write_slot;
     uint64_t        frame_seq;
+    uint64_t        last_frame_pts_ns;
     atomic_bool     frame_in_flight;
     atomic_bool     frame_pending;
     atomic_int      active_viewers;
+    atomic_uint_fast64_t min_frame_interval_ns;
+    uint64_t        last_encode_start_ns;
+    dispatch_source_t paced_timer;
+    atomic_bool     paced_timer_armed;
 
     /* Separate hardware cursor channel (glyph + show/hide). */
     os_unfair_lock  cursor_lock;
@@ -375,6 +381,7 @@ static void fill_frame_info_locked(NaiPvgHandle *h, NaiDisplayFrameInfo *out) {
     out->height = h->ring_height ? h->ring_height : h->cur_height;
     out->epoch = h->ring_epoch;
     out->frame_seq = h->frame_seq;
+    out->pts_ns = h->last_frame_pts_ns;
     out->active_slot = h->active_slot;
     for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
         out->surface_ids[i] = h->ring_surface_ids[i];
@@ -385,6 +392,26 @@ static void encode_latest_frame_async(NaiPvgHandle *h, bool force) {
     if (!atomic_load_explicit(&h->alive, memory_order_acquire)) return;
     if (!force && atomic_load_explicit(&h->active_viewers, memory_order_acquire) <= 0) {
         return;
+    }
+    if (!force) {
+        uint64_t min_iv = atomic_load_explicit(&h->min_frame_interval_ns, memory_order_acquire);
+        if (min_iv > 0 && h->last_encode_start_ns != 0) {
+            uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            uint64_t next_ns = h->last_encode_start_ns + min_iv;
+            if (now_ns < next_ns) {
+                uint64_t delay_ns = next_ns - now_ns;
+                if (h->paced_timer &&
+                    !atomic_exchange_explicit(&h->paced_timer_armed, true, memory_order_acq_rel)) {
+                    dispatch_source_set_timer(
+                        h->paced_timer,
+                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay_ns),
+                        DISPATCH_TIME_FOREVER,
+                        1000000ULL
+                    );
+                }
+                return;
+            }
+        }
     }
     bool expected = false;
     if (!atomic_compare_exchange_strong(&h->frame_in_flight, &expected, true)) {
@@ -431,6 +458,8 @@ static void encode_latest_frame_async(NaiPvgHandle *h, bool force) {
         return;
     }
 
+    h->last_encode_start_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
     NaiFrameCallback frame_cb = h->cfg.frame_cb;
     void *frame_ctx = h->cfg.frame_ctx;
     [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> done) {
@@ -439,6 +468,11 @@ static void encode_latest_frame_async(NaiPvgHandle *h, bool force) {
         if (atomic_load_explicit(&h->alive, memory_order_acquire)) {
             os_unfair_lock_lock(&h->frame_lock);
             if (h->ring_epoch == encode_epoch) {
+                uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                if (now_ns <= h->last_frame_pts_ns) {
+                    now_ns = h->last_frame_pts_ns + 1;
+                }
+                h->last_frame_pts_ns = now_ns;
                 h->active_slot = slot;
                 h->frame_seq += 1;
                 fill_frame_info_locked(h, &info);
@@ -651,9 +685,23 @@ NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_
         atomic_init(&h->frame_in_flight, false);
         atomic_init(&h->frame_pending, false);
         atomic_init(&h->active_viewers, 0);
+        atomic_init(&h->min_frame_interval_ns, 0);
+        atomic_init(&h->paced_timer_armed, false);
         atomic_init(&h->gfx_irq_count, 0);
         atomic_init(&h->iosfc_irq_count, 0);
         atomic_init(&h->alive, true);
+
+        h->paced_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, h->disp_queue);
+        if (h->paced_timer) {
+            dispatch_source_set_event_handler(h->paced_timer, ^{
+                atomic_store_explicit(&h->paced_timer_armed, false, memory_order_release);
+                if (atomic_load_explicit(&h->alive, memory_order_acquire)) {
+                    encode_latest_frame_async(h, false);
+                }
+            });
+            dispatch_source_set_timer(h->paced_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+            dispatch_resume(h->paced_timer);
+        }
 
         NSData *pgData = (cfg->restore_pg_state && cfg->restore_pg_state_len > 0)
             ? [NSData dataWithBytes:cfg->restore_pg_state length:cfg->restore_pg_state_len]
@@ -669,6 +717,11 @@ NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_
 
         if (!ok) {
             atomic_store(&h->alive, false);
+            if (h->paced_timer) {
+                dispatch_source_cancel(h->paced_timer);
+                dispatch_sync(h->disp_queue, ^{});
+                h->paced_timer = nil;
+            }
             h->mtl_device = nil;
             h->cmd_queue = nil;
             h->disp_queue = nil;
@@ -700,7 +753,11 @@ void nai_pvg_destroy(NaiPvgHandle *h) {
         if (pgdev) {
             [pgdev stop];
         }
+        if (h->paced_timer) {
+            dispatch_source_cancel(h->paced_timer);
+        }
         dispatch_sync(h->disp_queue, ^{});
+        h->paced_timer = nil;
 
         os_unfair_lock_lock(&h->frame_lock);
         release_ring_locked(h);
@@ -822,8 +879,13 @@ bool nai_pvg_suspend_and_save(
         h->mem_map = nil;
         os_unfair_lock_unlock(&h->lock);
 
-        /* Drain any queued frame-encode work so no stale PGDisplay ref survives suspend. */
-        dispatch_sync(h->disp_queue, ^{});
+        /* Drain any queued frame-encode work and disarm pacing timer so no stale PGDisplay ref survives suspend. */
+        dispatch_sync(h->disp_queue, ^{
+            if (h->paced_timer &&
+                atomic_exchange_explicit(&h->paced_timer_armed, false, memory_order_acq_rel)) {
+                dispatch_source_set_timer(h->paced_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+            }
+        });
 
         [pgdev willSuspend];
         NSData *pgState = [pgdev finishSuspend];
@@ -856,6 +918,11 @@ bool nai_pvg_suspend_and_save(
                 free(pg_copy);
                 free(io_copy);
                 return false;
+            }
+            if (atomic_load_explicit(&h->active_viewers, memory_order_acquire) > 0) {
+                dispatch_async(h->disp_queue, ^{
+                    encode_latest_frame_async(h, true);
+                });
             }
         }
 
@@ -917,6 +984,11 @@ void nai_pvg_viewer_detach(NaiPvgHandle *h) {
             break;
         }
     }
+}
+
+void nai_pvg_set_min_frame_interval_ns(NaiPvgHandle *h, uint64_t min_interval_ns) {
+    if (!h) return;
+    atomic_store_explicit(&h->min_frame_interval_ns, min_interval_ns, memory_order_release);
 }
 
 bool nai_pvg_set_display_mode(

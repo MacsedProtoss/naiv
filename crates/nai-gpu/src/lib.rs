@@ -16,14 +16,17 @@
 //! (`window::MetalWindow`) import those `IOSurfaceID`s once per epoch via `IOSurfaceLookup`
 //! and render straight to `CAMetalLayer` with zero CPU pixel copies.
 
+pub mod recorder;
 pub mod window;
 
 use anyhow::{bail, Result};
 use nai_devices::{GpuSnapshotState, IrqSink, MmioDevice};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -46,6 +49,8 @@ pub struct DisplayFrameInfo {
     pub height: u32,
     pub epoch: u64,
     pub frame_seq: u64,
+    #[serde(default)]
+    pub pts_ns: u64,
     pub active_slot: u32,
     pub surface_ids: [u32; PVG_RING_SLOTS],
 }
@@ -215,6 +220,7 @@ unsafe extern "C" {
     fn nai_pvg_get_stats(h: *mut NaiPvgHandle, out_stats: *mut GpuDisplayStats);
     fn nai_pvg_viewer_attach(h: *mut NaiPvgHandle);
     fn nai_pvg_viewer_detach(h: *mut NaiPvgHandle);
+    fn nai_pvg_set_min_frame_interval_ns(h: *mut NaiPvgHandle, min_interval_ns: u64);
     fn nai_pvg_set_display_mode(
         h: *mut NaiPvgHandle,
         width: u32,
@@ -286,18 +292,20 @@ extern "C" fn on_cursor_update(ctx: *mut c_void, info: *const RawCursorInfo) {
     let _ = ctx.tx.send(state);
 }
 
-/// RAII guard for an attached live display viewer.
+/// RAII guard for an attached live display viewer or recorder.
 ///
 /// While at least one guard is held, `PGDisplay` encodes frames into the
-/// zero-copy `IOSurface` ring on guest present. When zero viewers are attached,
-/// per-frame Metal encoding is skipped automatically until the next viewer attaches.
+/// zero-copy `IOSurface` ring on guest present (paced to the fastest attached
+/// subscriber's requested rate). When zero viewers are attached, per-frame
+/// Metal encoding is skipped automatically until the next subscriber attaches.
 pub struct DisplayViewerGuard {
     gpu: Arc<ParavirtGpuSubsystem>,
+    viewer_id: u64,
 }
 
 impl Drop for DisplayViewerGuard {
     fn drop(&mut self) {
-        unsafe { nai_pvg_viewer_detach(self.gpu.handle) };
+        self.gpu.detach_viewer_id(self.viewer_id);
     }
 }
 
@@ -310,6 +318,8 @@ pub struct ParavirtGpuSubsystem {
     cursor_ctx: *mut CursorBridgeCtx,
     frame_rx: watch::Receiver<DisplayFrameInfo>,
     cursor_rx: watch::Receiver<CursorState>,
+    viewer_pacing: Mutex<Vec<(u64, u64)>>,
+    next_viewer_id: AtomicU64,
     display_width: u32,
     display_height: u32,
 }
@@ -424,6 +434,8 @@ impl ParavirtGpuSubsystem {
             cursor_ctx,
             frame_rx,
             cursor_rx,
+            viewer_pacing: Mutex::new(Vec::new()),
+            next_viewer_id: AtomicU64::new(1),
             display_width: width,
             display_height: height,
         }))
@@ -470,12 +482,46 @@ impl ParavirtGpuSubsystem {
         self.cursor_rx.clone()
     }
 
-    /// Register an attached live viewer and trigger an immediate frame encode.
+    /// Register an attached live viewer (uncapped refresh rate) and trigger an immediate frame encode.
     pub fn attach_viewer(self: &Arc<Self>) -> DisplayViewerGuard {
+        self.attach_viewer_paced(None)
+    }
+
+    /// Register an attached live subscriber with an optional maximum frame rate (`None` or `Some(0)` = uncapped).
+    ///
+    /// Source-side GPU frame encoding runs at the fastest active subscriber's rate:
+    /// if an interactive viewer (`None`) is attached alongside a 30fps recorder, the
+    /// source stays uncapped; when only paced recorders are attached, `PGDisplay`
+    /// paces Metal blits with trailing-frame coalescing to save GPU & memory bandwidth.
+    pub fn attach_viewer_paced(self: &Arc<Self>, max_fps: Option<u32>) -> DisplayViewerGuard {
+        let viewer_id = self.next_viewer_id.fetch_add(1, Ordering::Relaxed);
+        let interval_ns = match max_fps {
+            Some(fps) if fps > 0 => 1_000_000_000u64 / u64::from(fps),
+            _ => 0,
+        };
+        {
+            let mut pacing = self.viewer_pacing.lock();
+            pacing.push((viewer_id, interval_ns));
+            let effective = pacing.iter().map(|&(_, iv)| iv).min().unwrap_or(0);
+            unsafe { nai_pvg_set_min_frame_interval_ns(self.handle, effective) };
+        }
         unsafe { nai_pvg_viewer_attach(self.handle) };
         DisplayViewerGuard {
             gpu: Arc::clone(self),
+            viewer_id,
         }
+    }
+
+    fn detach_viewer_id(&self, viewer_id: u64) {
+        {
+            let mut pacing = self.viewer_pacing.lock();
+            if let Some(pos) = pacing.iter().position(|&(id, _)| id == viewer_id) {
+                pacing.swap_remove(pos);
+            }
+            let effective = pacing.iter().map(|&(_, iv)| iv).min().unwrap_or(0);
+            unsafe { nai_pvg_set_min_frame_interval_ns(self.handle, effective) };
+        }
+        unsafe { nai_pvg_viewer_detach(self.handle) };
     }
 
     /// Propose a new primary guest display resolution via `PGDisplay.modeList`.

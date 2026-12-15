@@ -1,8 +1,10 @@
+use crate::recorder_supervisor::{RecorderSupervisor, StartRecordingParams};
 use anyhow::Result;
 use nai_devices::{
     ascii_char_to_evdev, key_name_to_evdev, macos_vk_to_evdev, pixels_to_abs, GesturePhase,
     MouseButton, ScrollMomentum, SwipeDirection, SwipeKind,
 };
+use nai_gpu::recorder::VideoCodec;
 use nai_machine::VmMachine;
 use nai_protocol::{DiskMountMode, RpcRequest, RpcResponse, SnapshotCommitMode};
 use nai_snapshot::SnapshotStore;
@@ -18,6 +20,7 @@ pub(crate) async fn serve_control_sock(
     machine: Arc<VmMachine>,
     store: Arc<SnapshotStore>,
     run_dir: PathBuf,
+    recorder: Arc<RecorderSupervisor>,
 ) {
     while !machine.shutdown_flag.load(Ordering::Relaxed) {
         let Ok((stream, _)) = listener.accept().await else {
@@ -26,6 +29,7 @@ pub(crate) async fn serve_control_sock(
         let machine = Arc::clone(&machine);
         let store = Arc::clone(&store);
         let run_dir = run_dir.clone();
+        let recorder = Arc::clone(&recorder);
         tokio::spawn(async move {
             let (rd, mut wr) = stream.into_split();
             let mut lines = BufReader::new(rd).lines();
@@ -56,7 +60,18 @@ pub(crate) async fn serve_control_sock(
                             .await;
                         continue;
                     };
-                    let _viewer_guard = gpu.attach_viewer();
+                    let max_fps = req
+                        .params
+                        .get("max_fps")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&n| n > 0);
+                    let send_cursor = req
+                        .params
+                        .get("cursor")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let _viewer_guard = gpu.attach_viewer_paced(max_fps);
                     let mut frame_rx = gpu.subscribe_frames();
                     let mut cursor_rx = gpu.subscribe_cursor();
                     let mut last_sent_glyph_hash: u64 = 0;
@@ -67,7 +82,7 @@ pub(crate) async fn serve_control_sock(
                             break;
                         }
                     }
-                    {
+                    if send_cursor {
                         let initial_cursor = cursor_rx.borrow_and_update().clone();
                         if initial_cursor.seq > 0 || initial_cursor.has_glyph {
                             if initial_cursor.has_glyph {
@@ -91,7 +106,7 @@ pub(crate) async fn serve_control_sock(
                                     break;
                                 }
                             }
-                            changed = cursor_rx.changed() => {
+                            changed = cursor_rx.changed(), if send_cursor => {
                                 if changed.is_err() {
                                     break;
                                 }
@@ -116,7 +131,7 @@ pub(crate) async fn serve_control_sock(
                     }
                     break;
                 }
-                let resp = handle_control_rpc(req, &machine, &store, &run_dir).await;
+                let resp = handle_control_rpc(req, &machine, &store, &run_dir, &recorder).await;
                 let _ = wr
                     .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes())
                     .await;
@@ -181,6 +196,7 @@ async fn handle_control_rpc(
     machine: &Arc<VmMachine>,
     store: &Arc<SnapshotStore>,
     run_dir: &std::path::Path,
+    recorder: &Arc<RecorderSupervisor>,
 ) -> RpcResponse {
     match req.method.as_str() {
         "status" => {
@@ -211,6 +227,7 @@ async fn handle_control_rpc(
                         "trackpad": machine.input_trackpad().is_some(),
                         "pointer": machine.input_ptr.is_some(),
                     },
+                    "camera": machine.xhci.as_ref().map(|x| x.camera_status()),
                 }),
             )
         }
@@ -842,6 +859,100 @@ async fn handle_control_rpc(
             xhci.detach_camera();
             RpcResponse::ok(req.id, serde_json::to_value(xhci.camera_status()).unwrap())
         }
+        "record_start" => {
+            if machine.gpu.is_none() {
+                return RpcResponse::err(
+                    req.id,
+                    -32000,
+                    "VM has no active ParavirtualizedGraphics display (requires macos-gui profile)",
+                );
+            }
+            let Some(output_str) = req
+                .params
+                .get("output")
+                .or_else(|| req.params.get("path"))
+                .and_then(|v| v.as_str())
+            else {
+                return RpcResponse::err(req.id, -32602, "missing 'output' parameter");
+            };
+            let codec_str = req
+                .params
+                .get("codec")
+                .and_then(|v| v.as_str())
+                .unwrap_or("hevc");
+            let codec = match VideoCodec::parse(codec_str) {
+                Ok(c) => c,
+                Err(e) => return RpcResponse::err(req.id, -32602, format!("{e:#}")),
+            };
+            let fps_raw = req
+                .params
+                .get("fps")
+                .or_else(|| req.params.get("max_fps"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(30);
+            let max_fps = if fps_raw == 0 {
+                None
+            } else {
+                Some(u32::try_from(fps_raw).unwrap_or(u32::MAX))
+            };
+            let bitrate_bps = req
+                .params
+                .get("bitrate_bps")
+                .or_else(|| req.params.get("bitrate"))
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let width = req
+                .params
+                .get("width")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let height = req
+                .params
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let max_duration_secs = req
+                .params
+                .get("max_duration_secs")
+                .or_else(|| req.params.get("duration_secs"))
+                .and_then(|v| v.as_u64())
+                .filter(|&d| d > 0);
+            let params = StartRecordingParams {
+                output: PathBuf::from(output_str),
+                codec,
+                max_fps,
+                bitrate_bps,
+                width,
+                height,
+                max_duration_secs,
+            };
+            let sup = Arc::clone(recorder);
+            match tokio::task::spawn_blocking(move || sup.start(params)).await {
+                Ok(Ok(val)) => RpcResponse::ok(req.id, val),
+                Ok(Err(e)) => RpcResponse::err(req.id, -32000, format!("record_start failed: {e:#}")),
+                Err(e) => RpcResponse::err(req.id, -32000, format!("record_start join error: {e}")),
+            }
+        }
+        "record_stop" => {
+            let timeout_secs = req
+                .params
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5)
+                .clamp(1, 60);
+            let sup = Arc::clone(recorder);
+            match tokio::task::spawn_blocking(move || sup.stop(Duration::from_secs(timeout_secs)))
+                .await
+            {
+                Ok(Ok(val)) => RpcResponse::ok(req.id, val),
+                Ok(Err(e)) => RpcResponse::err(req.id, -32000, format!("record_stop failed: {e:#}")),
+                Err(e) => RpcResponse::err(req.id, -32000, format!("record_stop join error: {e}")),
+            }
+        }
+        "record_status" => RpcResponse::ok(req.id, recorder.status()),
         "shutdown" => {
             machine.control.request_shutdown();
             RpcResponse::ok(req.id, serde_json::json!({ "ok": true }))

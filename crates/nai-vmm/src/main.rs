@@ -11,6 +11,7 @@
 
 mod attachments;
 mod control_rpc;
+mod recorder_supervisor;
 mod selftest;
 
 use anyhow::{Context, Result};
@@ -83,6 +84,44 @@ struct Args {
     #[arg(long)]
     viewer_title: Option<String>,
 
+    /// Run strictly as an out-of-process zero-copy VideoToolbox screen recorder attached to an
+    /// existing VM control socket (pair with `--record <output.mp4>`).
+    #[arg(long)]
+    recorder_for: Option<PathBuf>,
+
+    /// Output `.mp4` / `.mov` path for screen recording (works both with `--recorder-for` and
+    /// when launching a GUI VM directly).
+    #[arg(long)]
+    record: Option<PathBuf>,
+
+    /// Maximum recording frame rate for `--record` / `--recorder-for` (`0` = uncapped VFR, default 30).
+    #[arg(long, default_value_t = 30)]
+    record_fps: u32,
+
+    /// Video codec for `--record` / `--recorder-for` (`hevc` or `h264`, default `hevc`).
+    #[arg(long, default_value = "hevc")]
+    record_codec: String,
+
+    /// Target average bitrate in bits/sec for `--record` / `--recorder-for` (`0` = auto).
+    #[arg(long, default_value_t = 0)]
+    record_bitrate: u32,
+
+    /// Output video width in pixels (`0` = follow first guest frame).
+    #[arg(long, default_value_t = 0)]
+    record_width: u32,
+
+    /// Output video height in pixels (`0` = follow first guest frame).
+    #[arg(long, default_value_t = 0)]
+    record_height: u32,
+
+    /// Optional maximum recording duration in seconds for `--record` / `--recorder-for`.
+    #[arg(long)]
+    record_max_duration: Option<u64>,
+
+    /// Internal: write final `RecorderStats` JSON to this path when `--recorder-for` finishes.
+    #[arg(long, hide = true)]
+    record_stats_json: Option<PathBuf>,
+
     /// Run as a shared-memory NV12 camera producer writing to this `NAICAM01` shm file.
     #[arg(long)]
     camera_producer: Option<PathBuf>,
@@ -118,6 +157,21 @@ fn main() -> Result<()> {
     // Run native AppKit/Metal viewer directly on the OS main thread before initializing Tokio.
     if let Some(ctrl_sock) = args.viewer_for {
         return nai_gpu::window::run_viewer_on_ctrl_sock(&ctrl_sock, args.viewer_title.as_deref());
+    }
+
+    // Run standalone zero-copy Apple Silicon VideoToolbox hardware recorder (no Tokio needed).
+    if let Some(ctrl_sock) = args.recorder_for {
+        return run_standalone_recorder(
+            &ctrl_sock,
+            args.record.as_deref(),
+            &args.record_codec,
+            args.record_fps,
+            args.record_bitrate,
+            args.record_width,
+            args.record_height,
+            args.record_max_duration,
+            args.record_stats_json.as_deref(),
+        );
     }
 
     if let Some(shm_path) = args.camera_producer {
@@ -440,9 +494,20 @@ async fn async_main(args: Args) -> Result<()> {
     let ctrl_machine = Arc::clone(&machine);
     let ctrl_store = Arc::clone(&store);
     let ctrl_run_dir = run_dir.clone();
+    let recorder_supervisor = Arc::new(recorder_supervisor::RecorderSupervisor::new(
+        control_sock.clone(),
+        run_dir.clone(),
+    ));
+    let ctrl_recorder = Arc::clone(&recorder_supervisor);
     tokio::spawn(async move {
-        control_rpc::serve_control_sock(ctrl_listener, ctrl_machine, ctrl_store, ctrl_run_dir)
-            .await;
+        control_rpc::serve_control_sock(
+            ctrl_listener,
+            ctrl_machine,
+            ctrl_store,
+            ctrl_run_dir,
+            ctrl_recorder,
+        )
+        .await;
     });
 
     // Optional detached zero-copy Metal window (keeps `nai-vmm` strictly headless-capable).
@@ -462,6 +527,36 @@ async fn async_main(args: Args) -> Result<()> {
         None
     };
 
+    // Optional automatic background hardware screen recording (`--record <out.mp4>`).
+    if let Some(record_out) = args.record.clone() {
+        if machine.gpu.is_some() {
+            let codec = nai_gpu::recorder::VideoCodec::parse(&args.record_codec)?;
+            let max_fps = if args.record_fps == 0 {
+                None
+            } else {
+                Some(args.record_fps)
+            };
+            let params = recorder_supervisor::StartRecordingParams {
+                output: record_out,
+                codec,
+                max_fps,
+                bitrate_bps: args.record_bitrate,
+                width: args.record_width,
+                height: args.record_height,
+                max_duration_secs: args.record_max_duration,
+            };
+            let sup = Arc::clone(&recorder_supervisor);
+            tokio::task::spawn_blocking(move || sup.start(params))
+                .await?
+                .context("start initial VM hardware screen recording")?;
+        } else {
+            tracing::warn!(
+                output = %record_out.display(),
+                "--record ignored: VM has no active ParavirtualizedGraphics display"
+            );
+        }
+    }
+
     tracing::info!(
         vm_id = %config.vm_id,
         cpus = config.cpus,
@@ -475,6 +570,19 @@ async fn async_main(args: Args) -> Result<()> {
     let run_machine = Arc::clone(&machine);
     let run_res =
         tokio::task::spawn_blocking(move || run_machine.run_live(entry_pc, restored_blob)).await?;
+    // Flush any active detached hardware recorder gracefully before tearing down `control_sock`.
+    {
+        let sup = Arc::clone(&recorder_supervisor);
+        match tokio::task::spawn_blocking(move || sup.stop(Duration::from_secs(5))).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "hardware recorder shutdown did not finish cleanly");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "hardware recorder shutdown join error");
+            }
+        }
+    }
     let _ = std::fs::remove_file(&control_sock);
     let _ = std::fs::remove_file(&dial_sock);
     if let Some(ref mut child) = viewer_child {
@@ -484,6 +592,111 @@ async fn async_main(args: Args) -> Result<()> {
     run_res?;
 
     tracing::info!(vm_id = %config.vm_id, "nai-vmm exited cleanly");
+    Ok(())
+}
+
+fn set_cloexec_on_inherited_fds() {
+    let Ok(entries) = std::fs::read_dir("/dev/fd") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<libc::c_int>().ok())
+        else {
+            continue;
+        };
+        if fd < 3 {
+            continue;
+        }
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_standalone_recorder(
+    ctrl_sock: &std::path::Path,
+    output: Option<&std::path::Path>,
+    codec_str: &str,
+    fps: u32,
+    bitrate_bps: u32,
+    width: u32,
+    height: u32,
+    max_duration_secs: Option<u64>,
+    stats_json_path: Option<&std::path::Path>,
+) -> Result<()> {
+    let output_path = output.context("--record <output.mp4> is required with --recorder-for")?;
+    if (width == 0) != (height == 0) {
+        anyhow::bail!(
+            "specify both --record-width and --record-height, or omit both to follow guest resolution"
+        );
+    }
+    let codec = nai_gpu::recorder::VideoCodec::parse(codec_str)?;
+    let cfg = nai_gpu::recorder::RecorderConfig {
+        output_path: output_path.to_path_buf(),
+        codec,
+        width: if width == 0 { None } else { Some(width) },
+        height: if height == 0 { None } else { Some(height) },
+        max_fps: if fps == 0 { None } else { Some(fps) },
+        bitrate_bps: if bitrate_bps == 0 {
+            None
+        } else {
+            Some(bitrate_bps)
+        },
+        keyframe_interval_sec: 2,
+        fragment_interval_sec: 2,
+        realtime: true,
+    };
+    let max_duration = max_duration_secs.filter(|&s| s > 0).map(Duration::from_secs);
+
+    tracing::info!(
+        ctrl_sock = %ctrl_sock.display(),
+        output = %output_path.display(),
+        codec = codec.as_str(),
+        max_fps = ?cfg.max_fps,
+        bitrate_bps,
+        width,
+        height,
+        "nai-vmm hardware screen recorder started"
+    );
+
+    let stats = nai_gpu::recorder::run_recorder_on_ctrl_sock(
+        ctrl_sock,
+        &cfg,
+        None,
+        max_duration,
+        true,
+    )?;
+
+    if let Some(stats_path) = stats_json_path {
+        let tmp = stats_path.with_extension("json.tmp");
+        let body = serde_json::to_string_pretty(&stats)?;
+        std::fs::write(&tmp, body)?;
+        let _ = std::fs::rename(&tmp, stats_path);
+    }
+
+    let file_bytes = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    tracing::info!(
+        output = %output_path.display(),
+        codec = %stats.codec,
+        width = stats.width,
+        height = stats.height,
+        frames_submitted = stats.frames_submitted,
+        frames_encoded = stats.frames_encoded,
+        frames_dropped_backpressure = stats.frames_dropped_backpressure,
+        frames_dropped_encoder = stats.frames_dropped_encoder,
+        frames_dropped_writer = stats.frames_dropped_writer,
+        duration_ms = stats.duration_ms,
+        file_bytes,
+        hardware_accelerated = stats.hardware_accelerated,
+        "nai-vmm hardware screen recorder finished cleanly"
+    );
     Ok(())
 }
 
