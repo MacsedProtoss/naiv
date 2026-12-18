@@ -8,7 +8,7 @@ pub mod ranges;
 pub mod store;
 
 pub use lease::{GcExclusiveLock, SnapshotLeaseSet, LEASE_FILENAME};
-pub use mach_mem::{CanonicalMemory, DiscardFastOutcome, MemoryLayerSpec};
+pub use mach_mem::{CanonicalMemory, DiscardFastOutcome, MemoryLayerSpec, COW_CHUNK_BYTES};
 pub use ranges::{RamRange, RamRangeTable, PAGE_SIZE, RANGES_MAGIC};
 pub use store::{SnapshotPublishState, SnapshotStore, VmStateBlob};
 
@@ -256,18 +256,15 @@ mod tests {
         fork.read_bytes(guest_base + 5 * PAGE_SIZE, &mut buf).unwrap();
         assert_eq!(&buf, &[0u8; 14]);
 
-        // 4. Touching an omitted hole page (page 10) inside the single file-backed VMA
-        //    returns NeedsAnonOverwrite; after overwrite_guest_range_with_anon, it becomes
-        //    native VM_MEMORY_MALLOC and subsequent frees take the fast MADV_FREE_REUSABLE path.
+        // 4. Touching an omitted sparse hole page (page 10) stays pure anonymous
+        //    VM_MEMORY_MALLOC from t = 0 (cow_bitmap == 0), so freeing it IMMEDIATELY
+        //    succeeds on the fast MADV_FREE_REUSABLE path without NeedsAnonOverwrite!
         fork.write_bytes(guest_base + 10 * PAGE_SIZE, b"ANON-GAP-PAGE!")
             .unwrap();
-        assert!(matches!(
+        assert_eq!(
             fork.discard_guest_range_fast(guest_base + 10 * PAGE_SIZE, PAGE_SIZE),
-            DiscardFastOutcome::NeedsAnonOverwrite { gpa, len, .. }
-                if gpa == guest_base + 10 * PAGE_SIZE && len == PAGE_SIZE
-        ));
-        fork.overwrite_guest_range_with_anon(guest_base + 10 * PAGE_SIZE, PAGE_SIZE)
-            .unwrap();
+            DiscardFastOutcome::Reclaimed(PAGE_SIZE)
+        );
         fork.write_bytes(guest_base + 10 * PAGE_SIZE, b"REUSED-ANON-10")
             .unwrap();
         assert_eq!(
@@ -294,6 +291,112 @@ mod tests {
         assert_eq!(
             fork.discard_guest_range_fast(guest_base + 2 * PAGE_SIZE, PAGE_SIZE),
             DiscardFastOutcome::Reclaimed(PAGE_SIZE)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn chunk_tail_completion_and_mixed_cow_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let guest_base = 0x1_0000_0000u64;
+        // APFS enables interior/trailing sparse-file hole tracking once holes exceed ~16 MiB
+        // (with 64 MiB logical length and writes at 0 and 24 MiB, both [64 KiB, 24 MiB) and
+        // [24 MiB + 32 KiB, 64 MiB) stay true zero-block SEEK_HOLEs — only 96 KiB on disk).
+        // Chunk 0 (pages 0..4): all 4 pages written in base (full 64 KiB SEEK_DATA chunk).
+        // Pages 4..1536: interior sparse hole (pure anon from t = 0).
+        // Chunk 384 (pages 1536..1540): pages 1536..1538 written (half-filled chunk), 1538..1540 hole.
+        let ram_size = 64 * 1024 * 1024u64;
+        let second_chunk_pg = 1536u64; // 24 MiB
+        let parent = CanonicalMemory::allocate(guest_base, ram_size).unwrap();
+        for p in 0..4u64 {
+            parent
+                .write_bytes(guest_base + p * PAGE_SIZE, b"CHUNK0-DATA-PG")
+                .unwrap();
+        }
+        for p in second_chunk_pg..(second_chunk_pg + 2) {
+            parent
+                .write_bytes(guest_base + p * PAGE_SIZE, b"CHUNK384-DATA!")
+                .unwrap();
+        }
+        let base_path = dir.path().join("ram.base");
+        let ranges_path = dir.path().join("ram.ranges");
+        parent.export_sparse_base(&base_path, &ranges_path).unwrap();
+
+        let fork = CanonicalMemory::compose_from_layers(
+            guest_base,
+            ram_size,
+            &[MemoryLayerSpec {
+                data_path: base_path,
+                ranges_path,
+            }],
+        )
+        .unwrap();
+
+        // 1. Verify next_cow_segment cleanly splits [0, 1540 pages) into:
+        //    [0..4) COW, [4..1536) interior anon hole, [1536..1538) COW, [1538..1540) anon hole.
+        let mut segs = Vec::new();
+        let mut cur = guest_base;
+        let end = guest_base + (second_chunk_pg + 4) * PAGE_SIZE;
+        while let Some((seg_end, is_cow)) = fork.next_cow_segment(cur, end) {
+            segs.push((
+                (cur - guest_base) / PAGE_SIZE,
+                (seg_end - guest_base) / PAGE_SIZE,
+                is_cow,
+            ));
+            cur = seg_end;
+        }
+        assert_eq!(
+            segs,
+            vec![
+                (0, 4, true),
+                (4, second_chunk_pg, false),
+                (second_chunk_pg, second_chunk_pg + 2, true),
+                (second_chunk_pg + 2, second_chunk_pg + 4, false),
+            ]
+        );
+
+        // 2. Clean chunk 0 is skipped (Ignored) when never dirtied and not partial.
+        assert_eq!(
+            fork.discard_guest_range_fast(guest_base, 2 * PAGE_SIZE),
+            DiscardFastOutcome::Ignored
+        );
+
+        // 3. Dirty pages 0..3 of chunk 0 and overwrite pages 0..3 -> chunk 0 is now PARTIAL,
+        //    with page 3 still CLEAN (EXTERNAL) pinning chunk 0's shadow vm_object!
+        for p in 0..3u64 {
+            fork.write_bytes(guest_base + p * PAGE_SIZE, b"DIRTY-IN-SHAD0")
+                .unwrap();
+        }
+        assert!(matches!(
+            fork.discard_guest_range_fast(guest_base, 3 * PAGE_SIZE),
+            DiscardFastOutcome::NeedsAnonOverwrite { len, .. } if len == 3 * PAGE_SIZE
+        ));
+        fork.overwrite_guest_range_with_anon(guest_base, 3 * PAGE_SIZE)
+            .unwrap();
+
+        // 4. Now free CLEAN page 3 (16 KiB final tail of partial chunk 0):
+        //    cow_segment_completes_chunk must report (true, true), AND discard_guest_range_fast
+        //    MUST force NeedsAnonOverwrite even though page 3 was never written!
+        assert_eq!(
+            fork.cow_segment_completes_chunk(guest_base + 3 * PAGE_SIZE, PAGE_SIZE),
+            (true, true)
+        );
+        assert!(matches!(
+            fork.discard_guest_range_fast(guest_base + 3 * PAGE_SIZE, PAGE_SIZE),
+            DiscardFastOutcome::NeedsAnonOverwrite { gpa, len, .. }
+                if gpa == guest_base + 3 * PAGE_SIZE && len == PAGE_SIZE
+        ));
+        fork.overwrite_guest_range_with_anon(guest_base + 3 * PAGE_SIZE, PAGE_SIZE)
+            .unwrap();
+
+        // 5. After completing chunk 0, all 4 pages are pure anon and partial flag is cleared.
+        assert_eq!(
+            fork.next_cow_segment(guest_base, guest_base + 8 * PAGE_SIZE),
+            Some((guest_base + 8 * PAGE_SIZE, false))
+        );
+        assert_eq!(
+            fork.cow_segment_completes_chunk(guest_base, COW_CHUNK_BYTES),
+            (false, false)
         );
     }
 }

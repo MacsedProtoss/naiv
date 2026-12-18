@@ -136,8 +136,21 @@ pub struct MemoryLayerSpec {
     pub ranges_path: std::path::PathBuf,
 }
 
+/// Alignment/chunk size for file-backed COW snapshot mappings (`MAP_PRIVATE` / `mach_vm_remap`).
+///
+/// On macOS XNU, `VM_FLAGS_OVERWRITE` on a sub-range of a `MAP_PRIVATE` VMA only decrements
+/// the shadow `vm_object`'s `ref_count` (`vm_map_delete_handle_entry` -> `vm_object_deallocate`);
+/// it does NOT free `vm_page_t`s or compressor slots in the overwritten range until the LAST
+/// surviving VMA referencing that shadow object is unmapped (`ref_count == 0`).
+///
+/// Splitting snapshot `SEEK_DATA` extents along 64 KiB grid boundaries (4 x 16 KiB pages = 1
+/// nibble in `cow_bitmap`) isolates every shadow `vm_object` to at most 64 KiB while leaving
+/// APFS `SEEK_HOLE` regions as pure anonymous `VM_MEMORY_MALLOC` pages from `t = 0`.
+pub const COW_CHUNK_BYTES: u64 = 64 * 1024;
+const COW_CHUNK_PAGES: usize = (COW_CHUNK_BYTES / PAGE_SIZE) as usize;
+
 /// Contiguous canonical HVA guest RAM region mapped as a single `hv_vm_map` slot.
-/// Supports zero-copy multi-layer COW stacking via `mach_vm_remap(copy = TRUE)`
+/// Supports zero-copy multi-layer COW stacking via chunked `MAP_PRIVATE` / `mach_vm_remap(copy = TRUE)`
 /// and incremental dirty-page export via `mach_vm_page_range_query`.
 pub struct CanonicalMemory {
     guest_base: u64,
@@ -147,13 +160,21 @@ pub struct CanonicalMemory {
     /// `copy = TRUE`, Mach VM holds independent COW references to the underlying pager objects.
     _layers: Vec<MmapLayer>,
     /// 1-bit-per-16KiB-page bitmap of ranges backed by file-mapped COW snapshot layers
-    /// (`mach_vm_remap(..., copy = TRUE)`). Empty for freshly allocated anonymous RAM.
+    /// (`MAP_PRIVATE` / `mach_vm_remap(..., copy = TRUE)`). Empty for freshly allocated
+    /// anonymous RAM; APFS sparse holes stay `0` (pure anonymous `VM_MEMORY_MALLOC`).
     ///
     /// On macOS XNU (`osfmk/vm/vm_map.c:vm_map_reusable_pages`), `madvise(MADV_FREE_REUSABLE)`
     /// silently returns `0` as a no-op when `vm_object_no_shadowing(object)` is false.
-    /// Tracking COW pages in this 32 KiB bitmap (for 4 GiB RAM) lets `discard_guest_range_fast`
-    /// route file-backed COW ranges to `VM_FLAGS_OVERWRITE` in O(1) with zero extra syscalls.
+    /// Tracking COW pages in this bitmap lets discard paths route pure-anon runs straight to
+    /// `MADV_FREE_REUSABLE` and file-backed COW runs to `VM_FLAGS_OVERWRITE` in O(1).
     cow_bitmap: Vec<AtomicU64>,
+    /// 1-bit-per-`COW_CHUNK_BYTES` (64 KiB) bitmap recording chunks that have been partially
+    /// overwritten via `overwrite_guest_range_with_anon`. When a later guest free clears the
+    /// final remaining `cow_bitmap` bits of a partial chunk, we force an overwrite even if
+    /// those tail pages are clean or `< MIN_COW_OVERWRITE_BYTES`, dropping the chunk's shadow
+    /// `vm_object` `ref_count` to 0 so XNU immediately reclaims all orphaned dirty/compressed
+    /// pages in that chunk and coalesces the VMA back into anonymous memory.
+    chunk_partial: Vec<AtomicU64>,
 }
 
 unsafe impl Send for CanonicalMemory {}
@@ -226,6 +247,164 @@ impl CanonicalMemory {
         false
     }
 
+    fn chunk_cow_nibble(&self, chunk_idx: usize) -> u8 {
+        if self.cow_bitmap.is_empty() {
+            return 0;
+        }
+        let word = chunk_idx / (64 / COW_CHUNK_PAGES);
+        let shift = (chunk_idx % (64 / COW_CHUNK_PAGES)) * COW_CHUNK_PAGES;
+        ((self.cow_bitmap[word].load(Ordering::Relaxed) >> shift) & 0xF) as u8
+    }
+
+    fn is_chunk_partial(&self, chunk_idx: usize) -> bool {
+        if self.chunk_partial.is_empty() {
+            return false;
+        }
+        ((self.chunk_partial[chunk_idx / 64].load(Ordering::Relaxed) >> (chunk_idx % 64)) & 1) != 0
+    }
+
+    fn set_chunk_partial(&self, chunk_idx: usize, partial: bool) {
+        if self.chunk_partial.is_empty() {
+            return;
+        }
+        let word = chunk_idx / 64;
+        let bit = 1u64 << (chunk_idx % 64);
+        if partial {
+            self.chunk_partial[word].fetch_or(bit, Ordering::Relaxed);
+        } else {
+            self.chunk_partial[word].fetch_and(!bit, Ordering::Relaxed);
+        }
+    }
+
+    /// Inspect whether clearing `[offset, offset + len)` empties the last remaining COW bits
+    /// of any `COW_CHUNK_BYTES` chunk.
+    ///
+    /// Returns `(completes_any, completes_partial)`:
+    /// - `completes_any`: at least one chunk transitions to 0 surviving COW pages (dropping
+    ///   its shadow `vm_object` `ref_count` to 0 and coalescing `-1` VMA).
+    /// - `completes_partial`: at least one such completed chunk was previously partially
+    ///   overwritten, so it holds orphaned dirty/compressed shadow pages that MUST be freed
+    ///   by overwriting this final tail even if the tail itself is clean.
+    pub fn cow_segment_completes_chunk(&self, gpa: u64, len: u64) -> (bool, bool) {
+        if self.cow_bitmap.is_empty() || len == 0 {
+            return (false, false);
+        }
+        let Some(offset) = gpa.checked_sub(self.guest_base) else {
+            return (false, false);
+        };
+        let Some(end) = offset.checked_add(len) else {
+            return (false, false);
+        };
+        if end > self.size {
+            return (false, false);
+        }
+        let first_chunk = (offset / COW_CHUNK_BYTES) as usize;
+        let last_chunk = ((end - 1) / COW_CHUNK_BYTES) as usize;
+        let mut completes_any = false;
+        let mut completes_partial = false;
+        for c in first_chunk..=last_chunk {
+            let chunk_start = (c as u64) * COW_CHUNK_BYTES;
+            let clear_start_pg = ((offset.max(chunk_start) - chunk_start) / PAGE_SIZE) as u32;
+            let clear_end_pg =
+                ((end.min(chunk_start + COW_CHUNK_BYTES) - chunk_start) / PAGE_SIZE) as u32;
+            let clear_nibble =
+                (((1u32 << (clear_end_pg - clear_start_pg)) - 1) << clear_start_pg) as u8;
+            let cur_nibble = self.chunk_cow_nibble(c);
+            if cur_nibble != 0 && (cur_nibble & !clear_nibble) == 0 {
+                completes_any = true;
+                if self.is_chunk_partial(c) {
+                    completes_partial = true;
+                    break;
+                }
+            }
+        }
+        (completes_any, completes_partial)
+    }
+
+    /// Return the next maximal contiguous sub-range `[gpa, seg_end)` within `[gpa, range_end)`
+    /// whose pages share the same `cow_bitmap` state (`is_cow`).
+    ///
+    /// Both `gpa` and `range_end` must be 16 KiB-aligned and inside guest RAM.
+    pub fn next_cow_segment(&self, gpa: u64, range_end: u64) -> Option<(u64, bool)> {
+        if gpa >= range_end || (gpa & (PAGE_SIZE - 1)) != 0 || (range_end & (PAGE_SIZE - 1)) != 0 {
+            return None;
+        }
+        let start_off = gpa.checked_sub(self.guest_base)?;
+        let end_off = range_end.checked_sub(self.guest_base)?;
+        if end_off > self.size {
+            return None;
+        }
+        if self.cow_bitmap.is_empty() {
+            return Some((range_end, false));
+        }
+        let start_pg = (start_off / PAGE_SIZE) as usize;
+        let end_pg = (end_off / PAGE_SIZE) as usize;
+        let first_word = self.cow_bitmap[start_pg / 64].load(Ordering::Relaxed);
+        let is_cow = ((first_word >> (start_pg % 64)) & 1) != 0;
+
+        let mut pg = start_pg;
+        while pg < end_pg {
+            let word_idx = pg / 64;
+            let bit = pg % 64;
+            let avail = (end_pg - pg).min(64 - bit);
+            let raw = self.cow_bitmap[word_idx].load(Ordering::Relaxed) >> bit;
+            // Count consecutive bits matching `is_cow` starting from bit 0 of `raw`.
+            let diff_bits = if is_cow { !raw } else { raw };
+            let run = (diff_bits.trailing_zeros() as usize).min(avail);
+            pg += run;
+            if run < avail {
+                break;
+            }
+        }
+        Some((self.guest_base + (pg as u64) * PAGE_SIZE, is_cow))
+    }
+
+    /// Walk APFS `SEEK_DATA` / `SEEK_HOLE` extents of `fd` within `[0, ram_size)`, returning
+    /// sorted, merged 16 KiB-aligned data runs. Falls back to `[(0, ram_size)]` if the
+    /// filesystem does not support `SEEK_DATA`.
+    #[cfg(target_os = "macos")]
+    fn collect_sparse_data_runs(fd: libc::c_int, ram_size: u64) -> Vec<(u64, u64)> {
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut pos = 0u64;
+        while pos < ram_size {
+            let d = unsafe { libc::lseek(fd, pos as libc::off_t, libc::SEEK_DATA) };
+            if d < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::ENXIO {
+                    break;
+                }
+                // Filesystem does not support SEEK_DATA; fall back to chunked full-file mapping.
+                return vec![(0, ram_size)];
+            }
+            let d_u64 = d as u64;
+            if d_u64 >= ram_size {
+                break;
+            }
+            let h = unsafe { libc::lseek(fd, d, libc::SEEK_HOLE) };
+            let end = if h < 0 || (h as u64) > ram_size {
+                ram_size
+            } else {
+                h as u64
+            };
+            // APFS sparse blocks can be 4 KiB; round each data extent out to 16 KiB pages.
+            let aligned_start = d_u64 & !(PAGE_SIZE - 1);
+            let aligned_end = (end.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1)).min(ram_size);
+            if aligned_end > aligned_start {
+                if let Some(last) = runs.last_mut() {
+                    if aligned_start <= last.1 {
+                        last.1 = last.1.max(aligned_end);
+                    } else {
+                        runs.push((aligned_start, aligned_end));
+                    }
+                } else {
+                    runs.push((aligned_start, aligned_end));
+                }
+            }
+            pos = end.max(pos.saturating_add(1));
+        }
+        runs
+    }
+
     /// Allocate fresh zero-filled canonical guest RAM of `size` bytes (16 KiB aligned).
     pub fn allocate(guest_base: u64, size: u64) -> Result<Self> {
         ensure!(size > 0 && size % PAGE_SIZE == 0, "RAM size must be 16 KiB aligned");
@@ -252,6 +431,7 @@ impl CanonicalMemory {
                 size,
                 _layers: Vec::new(),
                 cow_bitmap: Vec::new(),
+                chunk_partial: Vec::new(),
             })
         }
         #[cfg(not(target_os = "macos"))]
@@ -263,12 +443,17 @@ impl CanonicalMemory {
 
     /// Compose canonical guest RAM from an ordered stack of snapshot layers (oldest -> newest).
     ///
-    /// Fast path (APFS native sparse `ram.base`): when `specs[0]` is a single full-RAM range
-    /// covering `[0, ram_size)`, map `specs[0].data_path` directly with ONE `mmap(MAP_PRIVATE)`
-    /// call (1 VMA instead of 100k+ fragmented `mach_vm_remap` VMAs, avoiding ~450 MiB/VM of
-    /// host kernel wired VMA metadata and multi-second restore latency).
+    /// Fast path (APFS native sparse `ram.base`): allocates a contiguous `VM_MEMORY_MALLOC`
+    /// anonymous arena, walks `SEEK_DATA`/`SEEK_HOLE` extents of `specs[0].data_path`, and
+    /// maps ONLY non-hole data extents in independent `COW_CHUNK_BYTES` (64 KiB) grid-aligned
+    /// `mmap(MAP_PRIVATE | MAP_FIXED)` slices. Sparse holes remain pure anonymous
+    /// `VM_MEMORY_MALLOC` pages from `t = 0` (`cow_bitmap == 0`), and every file-backed COW
+    /// shadow `vm_object` is isolated to at most 64 KiB so `VM_FLAGS_OVERWRITE` immediately
+    /// releases shadow `vm_page_t`s and compressor slots instead of leaking them into a
+    /// monolithic 5 GiB shadow object.
     ///
-    /// Delta layers (`specs[1..]`) and legacy packed-sparse bases overlay via `mach_vm_remap`.
+    /// Delta layers (`specs[1..]`) and legacy packed-sparse bases overlay via grid-chunked
+    /// `mach_vm_remap(..., copy = TRUE)`.
     ///
     /// TODO: Support OverlayBD-backed memory snapshots (e.g. via macOS FSKit v3
     /// `FSVolumeDataCacheHandler` or Hypervisor Stage-2 lazy pager) for distributed
@@ -284,8 +469,18 @@ impl CanonicalMemory {
             specs.len(),
             nai_protocol::MAX_SNAPSHOT_LAYERS
         );
+        let mut mem = Self::allocate(guest_base, ram_size)?;
+        if !specs.is_empty() {
+            let num_words = ((ram_size / PAGE_SIZE) as usize).div_ceil(64);
+            let num_chunk_words =
+                ((ram_size as usize).div_ceil(COW_CHUNK_BYTES as usize)).div_ceil(64);
+            mem.cow_bitmap = (0..num_words).map(|_| AtomicU64::new(0)).collect();
+            mem.chunk_partial = (0..num_chunk_words).map(|_| AtomicU64::new(0)).collect();
+        }
         #[cfg(target_os = "macos")]
         {
+            let task = unsafe { mach_ffi::mach_task_self() };
+            let mut start_idx = 0usize;
             if let Some(first) = specs.first() {
                 let first_table = RamRangeTable::read_from_file(&first.ranges_path)?;
                 ensure!(
@@ -300,88 +495,52 @@ impl CanonicalMemory {
                     && first_table.ranges[0].len == ram_size;
 
                 if is_full_single_mmap {
-                    let file = File::open(&first.data_path).with_context(|| {
+                    let t0 = std::time::Instant::now();
+                    let base_layer = MmapLayer::open(&first.data_path).with_context(|| {
                         format!("open full sparse base {}", first.data_path.display())
                     })?;
-                    let file_len = file.metadata()?.len();
                     ensure!(
-                        file_len >= ram_size,
+                        (base_layer.len as u64) >= ram_size,
                         "full sparse base {} length {} < ram_size {}",
                         first.data_path.display(),
-                        file_len,
+                        base_layer.len,
                         ram_size
                     );
-                    let ptr = unsafe {
-                        libc::mmap(
-                            ptr::null_mut(),
-                            ram_size as usize,
-                            libc::PROT_READ | libc::PROT_WRITE,
-                            libc::MAP_PRIVATE,
-                            file.as_raw_fd(),
-                            0,
-                        )
-                    };
-                    if ptr == libc::MAP_FAILED {
-                        bail!(
-                            "mmap(MAP_PRIVATE, len=0x{ram_size:x}) failed for {}: {}",
-                            first.data_path.display(),
-                            std::io::Error::last_os_error()
-                        );
+                    let fd = base_layer._file.as_raw_fd();
+                    let data_runs = Self::collect_sparse_data_runs(fd, ram_size);
+                    let mut cow_chunks = 0usize;
+                    let mut mapped_bytes = 0u64;
+                    for &(run_start, run_end) in &data_runs {
+                        let run_len = run_end - run_start;
+                        let first_chunk = run_start / COW_CHUNK_BYTES;
+                        let last_chunk = (run_end - 1) / COW_CHUNK_BYTES;
+                        Self::remap_range_chunked(
+                            task,
+                            mem.hva_base,
+                            run_start,
+                            base_layer.base_addr() + run_start,
+                            run_len,
+                        )?;
+                        mem.set_cow_bits(run_start, run_len);
+                        cow_chunks += (last_chunk - first_chunk + 1) as usize;
+                        mapped_bytes += run_len;
                     }
-                    let num_words = ((ram_size / PAGE_SIZE) as usize).div_ceil(64);
-                    let mem = Self {
-                        guest_base,
-                        hva_base: ptr as u64,
-                        size: ram_size,
-                        _layers: Vec::new(),
-                        cow_bitmap: (0..num_words).map(|_| AtomicU64::new(u64::MAX)).collect(),
-                    };
-                    if specs.len() > 1 {
-                        let task = unsafe { mach_ffi::mach_task_self() };
-                        let mut mem = mem;
-                        for spec in &specs[1..] {
-                            let table = RamRangeTable::read_from_file(&spec.ranges_path)?;
-                            ensure!(
-                                table.ram_size == ram_size,
-                                "range table ram_size {} != expected {}",
-                                table.ram_size,
-                                ram_size
-                            );
-                            if table.ranges.is_empty() {
-                                continue;
-                            }
-                            let layer = MmapLayer::open(&spec.data_path)?;
-                            for r in &table.ranges {
-                                ensure!(
-                                    r.file_offset + r.len <= layer.len as u64,
-                                    "range exceeds ram layer file length"
-                                );
-                                Self::remap_range(
-                                    task,
-                                    mem.hva_base + r.guest_offset,
-                                    layer.base_addr() + r.file_offset,
-                                    r.len,
-                                )?;
-                                mem.set_cow_bits(r.guest_offset, r.len);
-                            }
-                            mem._layers.push(layer);
-                        }
-                        return Ok(mem);
-                    }
-                    return Ok(mem);
+                    drop(base_layer);
+                    tracing::info!(
+                        ram_mib = ram_size / (1024 * 1024),
+                        data_runs = data_runs.len(),
+                        cow_chunks,
+                        chunk_kib = COW_CHUNK_BYTES / 1024,
+                        data_mib = mapped_bytes / (1024 * 1024),
+                        holes_anon_mib = (ram_size.saturating_sub(mapped_bytes)) / (1024 * 1024),
+                        elapsed_ms = t0.elapsed().as_millis() as u64,
+                        "composed hole-aware chunked COW snapshot base"
+                    );
+                    start_idx = 1;
                 }
             }
-        }
 
-        let mut mem = Self::allocate(guest_base, ram_size)?;
-        if !specs.is_empty() {
-            let num_words = ((ram_size / PAGE_SIZE) as usize).div_ceil(64);
-            mem.cow_bitmap = (0..num_words).map(|_| AtomicU64::new(0)).collect();
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let task = unsafe { mach_ffi::mach_task_self() };
-            for spec in specs {
+            for spec in &specs[start_idx..] {
                 let table = RamRangeTable::read_from_file(&spec.ranges_path)?;
                 ensure!(
                     table.ram_size == ram_size,
@@ -398,9 +557,10 @@ impl CanonicalMemory {
                         r.file_offset + r.len <= layer.len as u64,
                         "range exceeds ram layer file length"
                     );
-                    Self::remap_range(
+                    Self::remap_range_chunked(
                         task,
-                        mem.hva_base + r.guest_offset,
+                        mem.hva_base,
+                        r.guest_offset,
                         layer.base_addr() + r.file_offset,
                         r.len,
                     )?;
@@ -410,6 +570,31 @@ impl CanonicalMemory {
             }
         }
         Ok(mem)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn remap_range_chunked(
+        task: mach_ffi::VmMap,
+        arena_hva: u64,
+        guest_offset: u64,
+        src_hva: u64,
+        len: u64,
+    ) -> Result<()> {
+        let end = guest_offset + len;
+        let mut cur = guest_offset;
+        while cur < end {
+            let grid_next = (cur & !(COW_CHUNK_BYTES - 1)) + COW_CHUNK_BYTES;
+            let nxt = grid_next.min(end);
+            let slice_len = nxt - cur;
+            Self::remap_range(
+                task,
+                arena_hva + cur,
+                src_hva + (cur - guest_offset),
+                slice_len,
+            )?;
+            cur = nxt;
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -493,11 +678,19 @@ impl CanonicalMemory {
         {
             let hva = self.hva_base + offset;
             if self.has_any_cow_bit(offset, len) {
-                // Only split the single MAP_PRIVATE VMA via `overwrite_guest_range_with_anon`
-                // if at least one page in [hva, hva + len) is actually a private COW-broken
-                // page consuming phys_footprint. Untouched APFS sparse holes and clean shared
+                // If overwriting [gpa, gpa + len) completes the last remaining pages of a
+                // previously partially-overwritten 64 KiB COW chunk, force NeedsAnonOverwrite
+                // even when these final tail pages are clean EXTERNAL pages: deleting the last
+                // VMA slice drops that chunk's shadow `vm_object` ref_count to 0, releasing all
+                // orphaned dirty/compressed pages in the chunk and coalescing -1 VMA.
+                let (_, completes_partial) = self.cow_segment_completes_chunk(gpa, len);
+                if completes_partial {
+                    return DiscardFastOutcome::NeedsAnonOverwrite { gpa, len, hva };
+                }
+                // Otherwise only overwrite if at least one page in [hva, hva + len) is
+                // actually a private COW-broken page consuming phys_footprint. Clean shared
                 // `ram.base` pages (`EXTERNAL`) consume 0 private footprint — skipping them
-                // prevents `free_page_report` from shattering the 1-VMA base into 400k+ VMAs.
+                // preserves cross-VM page-cache sharing and avoids unnecessary Stage-2 remaps.
                 let num_pages = (len / PAGE_SIZE) as usize;
                 let mut stack_buf = [0i32; 64];
                 let mut heap_buf = Vec::new();
@@ -534,14 +727,34 @@ impl CanonicalMemory {
                 }
                 return DiscardFastOutcome::NeedsAnonOverwrite { gpa, len, hva };
             }
-            let rc = unsafe {
-                libc::madvise(hva as *mut libc::c_void, len as usize, libc::MADV_FREE_REUSABLE)
-            };
-            if rc == 0 {
-                DiscardFastOutcome::Reclaimed(len)
-            } else {
-                DiscardFastOutcome::NeedsAnonOverwrite { gpa, len, hva }
+            // Work around an Apple Silicon XNU bug in `vm_object_deactivate_pages()`
+            // (`osfmk/vm/vm_object.c`): whenever `size > PAGE_SIZE`, XNU takes the
+            // `__ARM_RANGE_TLBI__` bulk path `pmap_clear_refmod_range_options()` ->
+            // `phys_attribute_clear_twig_internal()`, which walks ONLY the host
+            // Stage-1 pmap and unconditionally returns `true` (clearing
+            // `DEACTIVATE_CLEAR_REFMOD`). Guest pages faulted exclusively via HVF
+            // Stage-2 have no Stage-1 PTE, so any `len >= 32 KiB` `madvise` call
+            // silently leaves `PP_ATTR_MODIFIED = 1`, Stage-2 PTEs RW, and
+            // `phys_footprint` undebited (`0x080d` instead of `0x0801`).
+            // Calling `madvise` per `PAGE_SIZE` (16 KiB) takes the per-page PV-list
+            // path `pmap_clear_refmod_options()` -> `arm_force_fast_fault()`, which
+            // walks BOTH Stage-1 and HVF Stage-2 mappings cleanly without splitting VMAs.
+            let mut cursor = hva;
+            let end_hva = hva + len;
+            while cursor < end_hva {
+                let rc = unsafe {
+                    libc::madvise(
+                        cursor as *mut libc::c_void,
+                        PAGE_SIZE as usize,
+                        libc::MADV_FREE_REUSABLE,
+                    )
+                };
+                if rc != 0 {
+                    return DiscardFastOutcome::NeedsAnonOverwrite { gpa, len, hva };
+                }
+                cursor += PAGE_SIZE;
             }
+            DiscardFastOutcome::Reclaimed(len)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -591,6 +804,14 @@ impl CanonicalMemory {
                 );
             }
             self.clear_cow_bits(offset, len);
+            if !self.chunk_partial.is_empty() {
+                let first_chunk = (offset / COW_CHUNK_BYTES) as usize;
+                let last_chunk = ((offset + len - 1) / COW_CHUNK_BYTES) as usize;
+                for c in first_chunk..=last_chunk {
+                    let remaining = self.chunk_cow_nibble(c);
+                    self.set_chunk_partial(c, remaining != 0);
+                }
+            }
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
@@ -611,9 +832,20 @@ impl CanonicalMemory {
         }
         #[cfg(target_os = "macos")]
         {
-            let hva = (self.hva_base + offset) as *mut libc::c_void;
-            let rc = unsafe { libc::madvise(hva, len as usize, libc::MADV_FREE) };
-            (rc == 0).then_some(len)
+            // Per-page `madvise` avoids the same Apple Silicon XNU `size > PAGE_SIZE`
+            // Stage-1-only `phys_attribute_clear_twig_internal()` bug for HVF Stage-2 pages.
+            let mut cursor = self.hva_base + offset;
+            let end_hva = cursor + len;
+            while cursor < end_hva {
+                let rc = unsafe {
+                    libc::madvise(cursor as *mut libc::c_void, PAGE_SIZE as usize, libc::MADV_FREE)
+                };
+                if rc != 0 {
+                    return None;
+                }
+                cursor += PAGE_SIZE;
+            }
+            Some(len)
         }
         #[cfg(not(target_os = "macos"))]
         {
