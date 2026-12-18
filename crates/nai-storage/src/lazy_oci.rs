@@ -1,0 +1,566 @@
+//! Lazy OCI OverlayBD layer loader backed by upstream AgentENV `RegistryFsV2` and `CachedFs`.
+
+use ::overlaybd::{
+    backend::{
+        cache::{CachedFile, CachedFs, CachedFsSource, FileCacheBackend, FileCacheBackendOptions},
+        registryfs_v2::{RegistryFsV2, RegistryFsV2Options},
+    },
+    config::CredentialConfig,
+    virtual_file::VirtualFile,
+    zfile::{is_zfile, zfile_open_ro_vfile},
+};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use async_trait::async_trait;
+use base64::Engine as _;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, WWW_AUTHENTICATE};
+use reqwest::{Client, StatusCode, Url};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+const OCI_MANIFEST_ACCEPT: &str =
+    "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
+const NAI_LAYER_MEDIA_TYPE: &str = "application/vnd.nai.overlaybd.layer.v1+zstd";
+const NAI_AUX_DISK_MEDIA_TYPE: &str = "application/vnd.nai.aux-disk.v1+raw";
+
+/// Configuration for opening a remote `oci://` (or `oci+http://`) OverlayBD layer lazily.
+#[derive(Clone, Debug)]
+pub struct LazyOciConfig {
+    /// `oci://<registry>/<repo>[:tag|@digest]` or `oci+http://<registry>/<repo>[:tag|@digest]`.
+    pub reference: String,
+    /// Root directory for upstream `FileCacheBackend` (`CachedFs`), isolated by blob digest.
+    pub cache_dir: PathBuf,
+}
+
+impl LazyOciConfig {
+    pub fn new(reference: impl Into<String>, cache_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            reference: reference.into(),
+            cache_dir: cache_dir.into(),
+        }
+    }
+}
+
+pub fn is_oci_uri(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("oci://") || t.starts_with("oci+http://")
+}
+
+struct ResolvedBlob {
+    blob_url: String,
+    digest: String,
+    blob_size: u64,
+}
+
+/// Parse `WWW-Authenticate: Bearer key="val",...` while respecting commas inside quotes.
+fn parse_bearer_challenge(header: &str) -> Option<(String, Vec<(String, String)>)> {
+    let trimmed = header.trim();
+    let rest = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))?;
+
+    let mut tokens = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                tokens.push(&rest[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    tokens.push(&rest[start..]);
+
+    let mut realm = None;
+    let mut params = Vec::new();
+    for part in tokens {
+        let Some((k, raw_v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = raw_v
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw_v.trim())
+            .replace("\\\"", "\"");
+        match key {
+            "realm" => realm = Some(val),
+            "service" | "scope" if !val.is_empty() => params.push((key.to_string(), val)),
+            _ => {}
+        }
+    }
+    realm.map(|r| (r, params))
+}
+
+fn docker_config_path() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("DOCKER_CONFIG") {
+        let p = PathBuf::from(dir.trim()).join("config.json");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    let p = PathBuf::from(home).join(".docker/config.json");
+    p.is_file().then_some(p)
+}
+
+fn load_docker_basic_auth(registry: &str) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(docker_config_path()?).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+    for (k, entry) in val.get("auths")?.as_object()? {
+        let host = k
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or(k);
+        if host != registry {
+            continue;
+        }
+        if let (Some(u), Some(p)) = (
+            entry.get("username").and_then(|v| v.as_str()),
+            entry.get("password").and_then(|v| v.as_str()),
+        ) {
+            if !u.is_empty() && !p.is_empty() {
+                return Some((u.to_string(), p.to_string()));
+            }
+        }
+        if let Some(b64) = entry.get("auth").and_then(|v| v.as_str()) {
+            let raw = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+            let s = String::from_utf8(raw).ok()?;
+            if let Some((u, p)) = s.split_once(':') {
+                return Some((u.to_string(), p.to_string()));
+            }
+        }
+    }
+    None
+}
+
+async fn exchange_bearer_token(
+    client: &Client,
+    www_auth: &str,
+    basic_auth: Option<&(String, String)>,
+) -> Result<String> {
+    let (realm, params) = parse_bearer_challenge(www_auth)
+        .ok_or_else(|| anyhow!("invalid WWW-Authenticate Bearer header: {www_auth}"))?;
+    let url = Url::parse(&realm).with_context(|| format!("invalid Bearer realm URL: {realm}"))?;
+    let mut req = client.get(url).query(&params);
+    if let Some((u, p)) = basic_auth {
+        req = req.basic_auth(u, Some(p));
+    }
+    let resp = req.send().await.context("Bearer token request failed")?;
+    if !resp.status().is_success() {
+        bail!("Bearer token endpoint returned {}", resp.status());
+    }
+    let body: serde_json::Value = resp.json().await.context("parse Bearer token JSON")?;
+    body.get("token")
+        .or_else(|| body.get("access_token"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("Bearer token JSON missing `token`"))
+}
+
+async fn resolve_oci_blob(reference_uri: &str) -> Result<ResolvedBlob> {
+    let raw = reference_uri.trim();
+    let (force_http, stripped) = if let Some(r) = raw.strip_prefix("oci+http://") {
+        (true, r)
+    } else if let Some(r) = raw.strip_prefix("oci://") {
+        (false, r)
+    } else {
+        bail!("unsupported OCI URI `{raw}` (expected oci:// or oci+http://)");
+    };
+
+    let (registry, repo_and_ref) = stripped
+        .split_once('/')
+        .ok_or_else(|| anyhow!("invalid OCI reference `{raw}`: missing repository"))?;
+    let (repo, reference) = if let Some((r, d)) = repo_and_ref.split_once('@') {
+        (r, d)
+    } else if let Some((r, t)) = repo_and_ref.rsplit_once(':') {
+        (r, t)
+    } else {
+        (repo_and_ref, "latest")
+    };
+
+    let host_only = registry.split(':').next().unwrap_or(registry);
+    let scheme = if force_http || matches!(host_only, "127.0.0.1" | "localhost" | "::1") {
+        "http"
+    } else {
+        "https"
+    };
+    let auth = load_docker_basic_auth(registry);
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("build manifest HTTP client")?;
+    let manifest_url = Url::parse(&format!(
+        "{scheme}://{registry}/v2/{repo}/manifests/{reference}"
+    ))
+    .with_context(|| format!("invalid manifest URL for `{raw}`"))?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT, HeaderValue::from_static(OCI_MANIFEST_ACCEPT));
+    let mut resp = client
+        .get(manifest_url.clone())
+        .headers(headers.clone())
+        .send()
+        .await?;
+
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        if let Some(www) = resp
+            .headers()
+            .get(WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok())
+        {
+            let token = exchange_bearer_token(&client, www, auth.as_ref()).await?;
+            headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {token}"))?,
+            );
+            resp = client
+                .get(manifest_url.clone())
+                .headers(headers)
+                .send()
+                .await?;
+        }
+    }
+    if !resp.status().is_success() {
+        bail!("GET {manifest_url} returned {}", resp.status());
+    }
+
+    let manifest: serde_json::Value = resp.json().await.context("parse OCI manifest")?;
+    let all_layers = manifest
+        .get("layers")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| anyhow!("OCI manifest has no layers"))?;
+
+    // Exclude auxiliary raw disks (`aux.img`) and require a single OverlayBD layer.
+    let non_aux: Vec<&serde_json::Value> = all_layers
+        .iter()
+        .filter(|l| l.get("mediaType").and_then(|v| v.as_str()) != Some(NAI_AUX_DISK_MEDIA_TYPE))
+        .collect();
+    let typed_obd: Vec<&serde_json::Value> = non_aux
+        .iter()
+        .copied()
+        .filter(|l| l.get("mediaType").and_then(|v| v.as_str()) == Some(NAI_LAYER_MEDIA_TYPE))
+        .collect();
+    let candidates = if !typed_obd.is_empty() {
+        typed_obd
+    } else {
+        non_aux
+    };
+    ensure!(
+        !candidates.is_empty(),
+        "OCI manifest `{raw}` contains no OverlayBD layers"
+    );
+    ensure!(
+        candidates.len() == 1,
+        "multi-layer OCI manifests ({} layers in `{raw}`) are not yet supported by open_oci",
+        candidates.len()
+    );
+
+    let layer = candidates[0];
+    let digest = layer
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("OCI layer missing digest"))?
+        .to_string();
+    let blob_size = layer
+        .get("size")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow!("OCI layer missing size"))?;
+    let blob_url = manifest_url
+        .join(&format!("/v2/{repo}/blobs/{digest}"))?
+        .to_string();
+
+    Ok(ResolvedBlob {
+        blob_url,
+        digest,
+        blob_size,
+    })
+}
+
+struct ReadOnlyRemoteFile(Arc<dyn VirtualFile>);
+
+#[async_trait]
+impl VirtualFile for ReadOnlyRemoteFile {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<bytes::Bytes> {
+        self.0.read_at(offset, len).await
+    }
+
+    async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+        bail!("remote OCI blob is read-only")
+    }
+
+    async fn size(&self) -> Result<u64> {
+        self.0.size().await
+    }
+
+    async fn sync(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct RegistryBlobSource {
+    registry_fs: RegistryFsV2,
+    blob_url: String,
+    blob_size: u64,
+}
+
+#[async_trait]
+impl CachedFsSource for RegistryBlobSource {
+    async fn open(&self, _pathname: &str, _flags: u32, _mode: u32) -> Result<Arc<dyn VirtualFile>> {
+        let inner = self
+            .registry_fs
+            .open_with_size_hint(&self.blob_url, Some(self.blob_size));
+        Ok(Arc::new(ReadOnlyRemoteFile(inner)))
+    }
+}
+
+pub(crate) async fn open_lazy_oci_layer(
+    cfg: LazyOciConfig,
+) -> Result<(Arc<dyn VirtualFile>, Arc<CachedFile>)> {
+    let resolved = resolve_oci_blob(&cfg.reference).await?;
+    let credential = match docker_config_path() {
+        Some(path) => CredentialConfig {
+            mode: "file".to_string(),
+            path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        None => CredentialConfig::default(),
+    };
+    let registry_fs = RegistryFsV2::with_options(RegistryFsV2Options {
+        credential,
+        ..Default::default()
+    })?;
+    let source = Arc::new(RegistryBlobSource {
+        registry_fs,
+        blob_url: resolved.blob_url,
+        blob_size: resolved.blob_size,
+    });
+    let cache_pool = FileCacheBackend::with_options(FileCacheBackendOptions {
+        cache_dir: cfg.cache_dir,
+        ..Default::default()
+    })
+    .await?;
+    let cached_fs = CachedFs::new(Some(source), cache_pool);
+    // Keying CachedFs by the resolved `sha256:...` digest isolates mutable tags automatically.
+    let cached_file = cached_fs.open(&resolved.digest, 0).await?;
+    let vf: Arc<dyn VirtualFile> = Arc::clone(&cached_file) as Arc<dyn VirtualFile>;
+    let layer_vf = if is_zfile(vf.clone()).await? == 1 {
+        zfile_open_ro_vfile(vf, false).await?
+    } else {
+        vf
+    };
+    cached_file.sync().await?;
+    Ok((layer_vf, cached_file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BlockBackend, OverlayBdBackend};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::thread;
+
+    #[test]
+    fn lazy_oci_registryfs_cachedfs_digest_isolation_and_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vsize = 2 * 1024 * 1024u64;
+
+        let make_obd = |name: &str, fill: u8| -> Vec<u8> {
+            let p = tmp.path().join(name);
+            let u = tmp.path().join(format!("u-{name}"));
+            let d = OverlayBdBackend::create_and_open(&u, &[], vsize, 512, "zstd", None).unwrap();
+            d.write_at(0, &vec![fill; 32 * 1024]).unwrap();
+            d.flush().unwrap();
+            d.export_snapshot_layer(&p).unwrap();
+            std::fs::read(&p).unwrap()
+        };
+        let blob1 = make_obd("b1.obd", 0x5A);
+        let blob2 = make_obd("b2.obd", 0xA5);
+
+        let active_digest = Arc::new(Mutex::new("sha256:1111111111111111".to_string()));
+        let active_blob = Arc::new(Mutex::new(blob1.clone()));
+        let extra_layers = Arc::new(Mutex::new(String::new()));
+        let redirects = Arc::new(AtomicUsize::new(0));
+        let range_reqs = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ad_c, ab_c, ex_c, rd_c, rq_c) = (
+            Arc::clone(&active_digest),
+            Arc::clone(&active_blob),
+            Arc::clone(&extra_layers),
+            Arc::clone(&redirects),
+            Arc::clone(&range_reqs),
+        );
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (ad, ab, ex, rd, rq) = (
+                    Arc::clone(&ad_c),
+                    Arc::clone(&ab_c),
+                    Arc::clone(&ex_c),
+                    Arc::clone(&rd_c),
+                    Arc::clone(&rq_c),
+                );
+                thread::spawn(move || {
+                    let mut s = stream;
+                    let mut b = [0u8; 2048];
+                    let Ok(n) = s.read(&mut b) else { return };
+                    let req = String::from_utf8_lossy(&b[..n]);
+                    let mut first = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = first.next().unwrap_or("");
+                    let path = first.next().unwrap_or("");
+                    let authed = req
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer tok1");
+
+                    if path.starts_with("/tok") {
+                        let body = r#"{"token":"tok1","expires_in":300}"#;
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                    } else if path.starts_with("/v2/org/img/manifests/") {
+                        if !authed {
+                            // Includes comma inside quoted scope to test parse_bearer_challenge!
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://127.0.0.1:{port}/tok\",service=\"reg\",scope=\"repository:org/img:pull,push\"\r\nContent-Length: 0\r\n\r\n"
+                            );
+                            return;
+                        }
+                        let dig = ad.lock().unwrap().clone();
+                        let sz = ab.lock().unwrap().len();
+                        let extra = ex.lock().unwrap().clone();
+                        let body = format!(
+                            r#"{{"layers":[{{"mediaType":"{}","digest":"{}","size":{}}}{}]}}"#,
+                            NAI_LAYER_MEDIA_TYPE, dig, sz, extra
+                        );
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                    } else if path.starts_with("/v2/org/img/blobs/") {
+                        if !authed {
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://127.0.0.1:{port}/tok\",service=\"reg\",scope=\"repository:org/img:pull\"\r\nContent-Length: 0\r\n\r\n"
+                            );
+                            return;
+                        }
+                        rd.fetch_add(1, Ordering::Relaxed);
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/blob\r\nContent-Length: 0\r\n\r\n"
+                        );
+                    } else if path == "/blob" {
+                        let blob = ab.lock().unwrap().clone();
+                        if method == "HEAD" {
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n\r\n",
+                                blob.len()
+                            );
+                            return;
+                        }
+                        rq.fetch_add(1, Ordering::Relaxed);
+                        let rng = req
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                            .unwrap();
+                        let (_, se) = rng.split_once("bytes=").unwrap();
+                        let (st, en) = se.trim().split_once('-').unwrap();
+                        let st: usize = st.parse().unwrap();
+                        let en: usize = en.parse::<usize>().unwrap().min(blob.len() - 1);
+                        let slice = &blob[st..=en];
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\n\r\n",
+                            st,
+                            st + slice.len() - 1,
+                            blob.len(),
+                            slice.len()
+                        );
+                        let _ = s.write_all(slice);
+                    }
+                });
+            }
+        });
+
+        let cache_dir = tmp.path().join("cache");
+        let cfg = LazyOciConfig::new(
+            format!("oci+http://127.0.0.1:{port}/org/img:latest"),
+            &cache_dir,
+        );
+
+        // 1. Cold open + auxiliary disk ignored + delta export + restack guard.
+        *extra_layers.lock().unwrap() = format!(
+            r#",{{"mediaType":"{}","digest":"sha256:aux","size":4096}}"#,
+            NAI_AUX_DISK_MEDIA_TYPE
+        );
+        let upper1 = tmp.path().join("upper1");
+        {
+            let disk =
+                OverlayBdBackend::open_oci(cfg.clone(), Some(&upper1), false, 512, None).unwrap();
+            let mut out = vec![0u8; 32 * 1024];
+            disk.read_at(0, &mut out).unwrap();
+            assert!(out.iter().all(|&x| x == 0x5A));
+
+            disk.write_at(4096, &[0xCC; 4096]).unwrap();
+            disk.flush().unwrap();
+            let delta = tmp.path().join("delta.obd");
+            disk.export_snapshot_layer(&delta).unwrap();
+            assert!(delta.metadata().unwrap().len() > 0);
+            assert!(disk.restack_upper(&tmp.path().join("restack.obd")).is_err());
+        }
+        let after_cold = range_reqs.load(Ordering::Relaxed);
+        assert!(after_cold >= 1);
+
+        // 2. Warm reopen of same digest -> 0 new Range requests.
+        {
+            let disk = OverlayBdBackend::open_oci(cfg.clone(), None, true, 512, None).unwrap();
+            let mut out = vec![0u8; 32 * 1024];
+            disk.read_at(0, &mut out).unwrap();
+            assert!(out.iter().all(|&x| x == 0x5A));
+            assert_eq!(range_reqs.load(Ordering::Relaxed), after_cold);
+        }
+
+        // 3. Retag `:latest` to a DIFFERENT digest -> isolated cache entry serves new data!
+        *active_digest.lock().unwrap() = "sha256:2222222222222222".to_string();
+        *active_blob.lock().unwrap() = blob2;
+        {
+            let disk = OverlayBdBackend::open_oci(cfg.clone(), None, true, 512, None).unwrap();
+            let mut out = vec![0u8; 32 * 1024];
+            disk.read_at(0, &mut out).unwrap();
+            assert!(out.iter().all(|&x| x == 0xA5));
+        }
+
+        // 4. Multi-layer OverlayBD manifest is explicitly rejected instead of silently dropping deltas.
+        *extra_layers.lock().unwrap() = format!(
+            r#",{{"mediaType":"{}","digest":"sha256:delta2","size":1024}}"#,
+            NAI_LAYER_MEDIA_TYPE
+        );
+        assert!(OverlayBdBackend::open_oci(cfg, None, true, 512, None).is_err());
+    }
+}

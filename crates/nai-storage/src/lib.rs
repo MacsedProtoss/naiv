@@ -5,10 +5,12 @@
 //! 2. `RawApfsBackend` (fallback): APFS `clonefile(2)` instant COW + 1 MiB dirty-block bitmap.
 
 mod data_disk;
+pub mod lazy_oci;
 mod overlaybd;
 mod raw_apfs;
 
 pub use data_disk::*;
+pub use lazy_oci::*;
 pub use overlaybd::*;
 pub use raw_apfs::*;
 

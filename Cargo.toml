@@ -56,4 +56,4 @@ nai-snapshot = { path = "crates/nai-snapshot" }
 nai-machine = { path = "crates/nai-machine" }
 
 # Upstream OverlayBD storage engine from kvcache-ai/AgentENV
-overlaybd = { git = "https://github.com/kvcache-ai/AgentENV.git", rev = "94118b72", default-features = false }
+overlaybd = { git = "https://github.com/kvcache-ai/AgentENV.git", rev = "94118b72" }
