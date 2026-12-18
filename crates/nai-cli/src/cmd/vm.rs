@@ -419,11 +419,7 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
                 }
             } else {
                 BootMode::Ambrosia {
-                    firmware_path: firmware.unwrap_or_else(|| {
-                        std::env::var_os("HOME")
-                            .map(|h| PathBuf::from(h).join(".nai/firmware/ambrosia.bin"))
-                            .unwrap_or_else(|| PathBuf::from("ambrosia.bin"))
-                    }),
+                    firmware_path: firmware.unwrap_or_else(nai_protocol::default_firmware_path),
                     boot_args: None,
                     ecid: None,
                 }

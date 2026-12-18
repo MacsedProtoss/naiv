@@ -20,6 +20,33 @@ pub const GUEST_GATEWAY_IP: &str = "10.0.2.2";
 pub const GUEST_DNS_IP: &str = "10.0.2.3";
 pub const GUEST_FIXED_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
+/// Resolve the default `ambrosia.bin` firmware path, preferring bundled copies shipped
+/// alongside the binary (e.g. Homebrew `share/nai/ambrosia.bin`, sibling `firmware/ambrosia.bin`,
+/// or repo checkout) before falling back to `~/.nai/firmware/ambrosia.bin`.
+pub fn default_firmware_path() -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("firmware/ambrosia.bin"));
+            candidates.push(dir.join("ambrosia.bin"));
+            candidates.push(dir.join("../share/nai/ambrosia.bin"));
+            candidates.push(dir.join("../firmware/ambrosia.bin"));
+            // Cargo target/{debug,release}/nai -> repo root firmware/ambrosia.bin
+            candidates.push(dir.join("../../firmware/ambrosia.bin"));
+        }
+    }
+    candidates.push(PathBuf::from("firmware/ambrosia.bin"));
+    let home_fallback = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".nai/firmware/ambrosia.bin"))
+        .unwrap_or_else(|| PathBuf::from("ambrosia.bin"));
+    for c in candidates {
+        if c.is_file() {
+            return std::fs::canonicalize(&c).unwrap_or(c);
+        }
+    }
+    home_fallback
+}
+
 // vmapple / Ambrosia 0.1.3 physical address map
 pub const FIRMWARE_BASE: u64 = 0x0010_0000;
 pub const FIRMWARE_SIZE: u64 = 0x0010_0000;

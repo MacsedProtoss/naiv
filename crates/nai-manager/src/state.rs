@@ -280,9 +280,7 @@ impl ManagerState {
                     name: new_vm_id.clone(),
                     profile: manifest.profile,
                     boot_mode: BootMode::Ambrosia {
-                        firmware_path: std::env::var_os("HOME")
-                            .map(|h| PathBuf::from(h).join(".nai/firmware/ambrosia.bin"))
-                            .unwrap_or_else(|| PathBuf::from("ambrosia.bin")),
+                        firmware_path: nai_protocol::default_firmware_path(),
                         boot_args: None,
                         ecid: None,
                     },
