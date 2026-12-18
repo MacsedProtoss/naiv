@@ -102,10 +102,13 @@ struct NaiPvgHandle {
     uint8_t        *cursor_rgba;
     size_t          cursor_rgba_len;
 
+    uint32_t             display_serial;
     atomic_uint_fast64_t gfx_irq_count;
     atomic_uint_fast64_t iosfc_irq_count;
     atomic_bool          alive;
 };
+
+static atomic_uint_fast32_t g_next_display_serial = 0x4e414901U;
 
 typedef void *(*NaiPGCreateDeviceFn)(PGDeviceDescriptor *);
 
@@ -673,7 +676,20 @@ static bool build_devices_locked(
         /* Absolute pointer viewers track the host NSCursor directly at zero latency. */
     };
 
-    id<PGDisplay> disp = [pgdev newDisplayWithDescriptor:dd port:0 serialNum:0x4e414901];
+    uint32_t serial = h->display_serial ? h->display_serial : 0x4e414901U;
+    id<PGDisplay> disp = [pgdev newDisplayWithDescriptor:dd port:0 serialNum:serial];
+    if (!disp && restoring) {
+        /* Wait briefly for the suspended PGDisplay's internal queue to finish dealloc -> releaseSerialNum:. */
+        for (int attempt = 0; attempt < 50 && !disp; attempt++) {
+            usleep(1000);
+            disp = [pgdev newDisplayWithDescriptor:dd port:0 serialNum:serial];
+        }
+        if (!disp) {
+            serial = atomic_fetch_add_explicit(&g_next_display_serial, 1U, memory_order_relaxed);
+            h->display_serial = serial;
+            disp = [pgdev newDisplayWithDescriptor:dd port:0 serialNum:serial];
+        }
+    }
     if (!disp) {
         [pgdev stop];
         write_err(err_buf, err_buf_len, @"newDisplayWithDescriptor returned nil");
@@ -728,6 +744,7 @@ NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_
         h->mtl_device = mtl;
         h->cmd_queue = cq;
         h->disp_queue = dispatch_queue_create("nai.pvg.display", DISPATCH_QUEUE_SERIAL);
+        h->display_serial = atomic_fetch_add_explicit(&g_next_display_serial, 1U, memory_order_relaxed);
         h->cur_width = cfg->display_width ? cfg->display_width : 1280;
         h->cur_height = cfg->display_height ? cfg->display_height : 800;
         atomic_init(&h->frame_in_flight, false);
@@ -935,12 +952,16 @@ bool nai_pvg_suspend_and_save(
             }
         });
 
-        [pgdev willSuspend];
-        NSData *pgState = [pgdev finishSuspend];
-        NSData *iosfcState = [iosfc saveState];
-        disp  = nil;
-        pgdev = nil;
-        iosfc = nil;
+        NSData *pgState = nil;
+        NSData *iosfcState = nil;
+        @autoreleasepool {
+            [pgdev willSuspend];
+            pgState = [pgdev finishSuspend];
+            iosfcState = [iosfc saveState];
+            disp  = nil;
+            pgdev = nil;
+            iosfc = nil;
+        }
 
         if (!pgState || !iosfcState) {
             write_err(err_buf, err_buf_len, @"finishSuspend or saveState returned nil");
