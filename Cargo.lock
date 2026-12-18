@@ -614,6 +614,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "nai-gpu",
  "nai-net",
  "nai-protocol",
@@ -810,6 +811,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "overlaybd"
 version = "0.1.0"
+source = "git+https://github.com/kvcache-ai/AgentENV.git?rev=94118b72#94118b72bf3602f563f56ddf7e09af554d9c6568"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1194,6 +1196,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "storage-util"
 version = "0.1.0"
+source = "git+https://github.com/kvcache-ai/AgentENV.git?rev=94118b72#94118b72bf3602f563f56ddf7e09af554d9c6568"
 dependencies = [
  "anyhow",
  "async-trait",
