@@ -6,9 +6,12 @@ use nai_protocol::DiskBackendKind;
 use ::overlaybd::{
     backend::local::LocalFile,
     config::UpperMode,
+    format::NO_PHYSICAL_OFFSET,
     helper::prepare_runtime_upper,
+    index::{Segment, SegmentMapping},
     index_file::{
-        open_file_rw, open_files_ro, stack_files, CommitArgs, LSMTFile, LSMTReadOnlyFile,
+        compact_to, open_file_rw, open_files_ro, stack_files, CommitArgs, LSMTFile,
+        LSMTReadOnlyFile,
     },
     virtual_file::VirtualFile,
     zfile::{is_zfile, zfile_open_ro_vfile, CompressArgs, CompressOptions, ZFileCompactWriter},
@@ -93,17 +96,25 @@ impl ObdCompression {
         // (zero extra read amplification) while improving zstd compression ratio ~15-25%
         // over 4 KiB blocks.
         const ZFILE_BLOCK_SIZE: u32 = 16 * 1024;
-        let algo = match self {
-            Self::None => return Ok(CommitArgs::new(out)),
-            Self::Lz4 => CompressOptions::LZ4,
-            Self::Zstd => CompressOptions::ZSTD,
-        };
-        let mut args = CompressArgs::new(CompressOptions::new(algo, ZFILE_BLOCK_SIZE, 0));
-        args.workers = std::thread::available_parallelism()
-            .map(|n| n.get().min(4))
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().min(12))
             .unwrap_or(1);
-        let writer = ZFileCompactWriter::new(out, &args).await?;
-        Ok(CommitArgs::from_writer(Arc::new(writer)))
+        let mut commit_args = match self {
+            Self::None => CommitArgs::new(out),
+            Self::Lz4 | Self::Zstd => {
+                let algo = match self {
+                    Self::Lz4 => CompressOptions::LZ4,
+                    Self::Zstd => CompressOptions::ZSTD,
+                    Self::None => unreachable!(),
+                };
+                let mut args = CompressArgs::new(CompressOptions::new(algo, ZFILE_BLOCK_SIZE, 0));
+                args.workers = workers;
+                let writer = ZFileCompactWriter::new(out, &args).await?;
+                CommitArgs::from_writer(Arc::new(writer))
+            }
+        };
+        commit_args.concurrency = workers.clamp(2, 16);
+        Ok(commit_args)
     }
 }
 
@@ -594,6 +605,115 @@ fn next_data_offset(_file: &File, offset: u64, file_len: u64) -> u64 {
     offset.min(file_len)
 }
 
+fn is_all_zero(slice: &[u8]) -> bool {
+    let (prefix, middle, suffix) = unsafe { slice.align_to::<u128>() };
+    prefix.iter().all(|&b| b == 0)
+        && middle.iter().all(|&w| w == 0)
+        && suffix.iter().all(|&b| b == 0)
+}
+
+fn push_segment_mappings(
+    mappings: &mut Vec<SegmentMapping>,
+    byte_offset: u64,
+    byte_len: u64,
+    zeroed: bool,
+) {
+    debug_assert!(byte_offset % 512 == 0 && byte_len % 512 == 0);
+    if byte_len == 0 {
+        return;
+    }
+    let mut sector = byte_offset / 512;
+    let mut remaining = byte_len / 512;
+    if let Some(last) = mappings.last_mut() {
+        if last.zeroed == zeroed && last.end() == sector {
+            let can_add = (Segment::MAX_LENGTH as u64 - last.length() as u64).min(remaining);
+            if can_add > 0 && (zeroed || last.mend() == sector) {
+                last.segment.length += can_add as u32;
+                sector += can_add;
+                remaining -= can_add;
+            }
+        }
+    }
+    while remaining > 0 {
+        let step = remaining.min(Segment::MAX_LENGTH as u64);
+        let moffset = if zeroed { NO_PHYSICAL_OFFSET } else { sector };
+        mappings.push(SegmentMapping::new(sector, step as u32, moffset, zeroed, 0));
+        sector += step;
+        remaining -= step;
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C, packed(4))]
+struct MacLog2Phys {
+    l2p_flags: u32,
+    l2p_contigbytes: libc::off_t,
+    l2p_devoffset: libc::off_t,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(std::mem::size_of::<MacLog2Phys>() == 20);
+
+#[cfg(target_os = "macos")]
+fn log2phys_ext(file: &File, offset: u64, max_len: u64) -> Option<(i64, u64)> {
+    use std::os::fd::AsRawFd;
+    if max_len == 0 {
+        return None;
+    }
+    let mut l2p = MacLog2Phys {
+        l2p_flags: 0,
+        l2p_contigbytes: max_len.min(i64::MAX as u64) as libc::off_t,
+        l2p_devoffset: offset.min(i64::MAX as u64) as libc::off_t,
+    };
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_LOG2PHYS_EXT, &mut l2p) };
+    if rc == 0 && l2p.l2p_contigbytes > 0 {
+        Some((l2p.l2p_devoffset as i64, l2p.l2p_contigbytes as u64))
+    } else {
+        None
+    }
+}
+
+fn compact_raw_mappings_to_layer(
+    raw_path: Option<&Path>,
+    mappings: &[SegmentMapping],
+    virtual_size: u64,
+    dest_layer: &Path,
+    compression: &str,
+) -> Result<()> {
+    let codec = ObdCompression::parse(compression)?;
+    if let Some(parent) = dest_layer.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dest_layer)
+        .with_context(|| format!("create OverlayBD layer {}", dest_layer.display()))?;
+
+    let rt_owner = OverlayBdBackend::make_rt(None)?;
+    let res: Result<()> = rt_owner.block_on(async {
+        let src_layers: Vec<Arc<dyn VirtualFile>> = match raw_path {
+            Some(path) => vec![Arc::new(LocalFile::open_ro(path)?)],
+            None => Vec::new(),
+        };
+        let out: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(dest_layer, false)?);
+        let commit_args = codec.make_commit_args(out.clone()).await?;
+        compact_to(&src_layers, mappings, virtual_size, commit_args).await?;
+        out.sync().await?;
+        durable_path(dest_layer)?;
+        if let Some(parent) = dest_layer.parent() {
+            sync_dir(parent)?;
+        }
+        Ok(())
+    });
+    if res.is_err() {
+        let _ = std::fs::remove_file(dest_layer);
+    }
+    res
+}
+
 /// Import a raw disk image file into a sealed read-only OverlayBD base layer file.
 pub fn import_raw_to_layer(raw_path: &Path, dest_layer: &Path, compression: &str) -> Result<u64> {
     let raw = File::open(raw_path)
@@ -602,18 +722,8 @@ pub fn import_raw_to_layer(raw_path: &Path, dest_layer: &Path, compression: &str
     if raw_size == 0 || raw_size % 512 != 0 {
         bail!("raw disk size {raw_size} must be a non-zero multiple of 512 bytes");
     }
-    if let Some(parent) = dest_layer.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let work_dir = dest_layer
-        .parent()
-        .context("dest_layer must have parent dir")?
-        .join(format!(".import-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work_dir);
 
-    let backend =
-        OverlayBdBackend::create_and_open(&work_dir, &[], raw_size, 512, compression, None)?;
-
+    let mut mappings = Vec::new();
     let mut buf = vec![0u8; OBD_MAX_IO];
     const SUB_CHUNK: usize = 64 * 1024;
     let mut offset = 0u64;
@@ -622,23 +732,34 @@ pub fn import_raw_to_layer(raw_path: &Path, dest_layer: &Path, compression: &str
         if data_off >= raw_size {
             break;
         }
-        // Align down to 512-byte sector boundary
         offset = (data_off / 512) * 512;
         let to_read = ((raw_size - offset) as usize).min(buf.len());
         raw.read_exact_at(&mut buf[..to_read], offset)?;
         let mut sub = 0usize;
+        let mut dirty_start: Option<usize> = None;
         while sub < to_read {
             let sub_end = (sub + SUB_CHUNK).min(to_read);
-            if buf[sub..sub_end].iter().any(|&b| b != 0) {
-                backend.write_at(offset + sub as u64, &buf[sub..sub_end])?;
+            if !is_all_zero(&buf[sub..sub_end]) {
+                if dirty_start.is_none() {
+                    dirty_start = Some(sub);
+                }
+            } else if let Some(ds) = dirty_start.take() {
+                push_segment_mappings(&mut mappings, offset + ds as u64, (sub - ds) as u64, false);
             }
             sub = sub_end;
         }
+        if let Some(ds) = dirty_start {
+            push_segment_mappings(
+                &mut mappings,
+                offset + ds as u64,
+                (to_read - ds) as u64,
+                false,
+            );
+        }
         offset += to_read as u64;
     }
-    backend.flush()?;
-    backend.export_snapshot_layer(dest_layer)?;
-    let _ = std::fs::remove_dir_all(&work_dir);
+
+    compact_raw_mappings_to_layer(Some(raw_path), &mappings, raw_size, dest_layer, compression)?;
     Ok(raw_size)
 }
 
@@ -647,7 +768,7 @@ pub fn import_raw_to_layer(raw_path: &Path, dest_layer: &Path, compression: &str
 ///
 /// Unchanged blocks (such as an untouched 2.7 GiB `Preboot/os.dmg` cryptex) are omitted
 /// completely so they resolve from lower OverlayBD layers; blocks that became all-zero
-/// in `raw_path` are recorded via `discard_range()` zero-shadow mappings.
+/// in `raw_path` are recorded via zero-shadow mappings.
 pub fn import_raw_diff_to_layer(
     raw_path: &Path,
     base_raw_path: &Path,
@@ -658,8 +779,10 @@ pub fn import_raw_diff_to_layer(
         .with_context(|| format!("open target raw image {}", raw_path.display()))?;
     let base = File::open(base_raw_path)
         .with_context(|| format!("open base raw image {}", base_raw_path.display()))?;
-    let raw_size = raw.metadata()?.len();
-    let base_size = base.metadata()?.len();
+    let raw_meta = raw.metadata()?;
+    let base_meta = base.metadata()?;
+    let raw_size = raw_meta.len();
+    let base_size = base_meta.len();
     if raw_size == 0 || raw_size % 512 != 0 {
         bail!("raw disk size {raw_size} must be a non-zero multiple of 512 bytes");
     }
@@ -669,23 +792,19 @@ pub fn import_raw_diff_to_layer(
         raw_size,
         base_size
     );
-    if let Some(parent) = dest_layer.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let work_dir = dest_layer
-        .parent()
-        .context("dest_layer must have parent dir")?
-        .join(format!(".import-diff-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work_dir);
 
-    let backend =
-        OverlayBdBackend::create_and_open(&work_dir, &[], raw_size, 512, compression, None)?;
+    #[cfg(target_os = "macos")]
+    let same_dev = {
+        use std::os::unix::fs::MetadataExt;
+        raw_meta.dev() == base_meta.dev()
+    };
 
+    let mut mappings = Vec::new();
     let mut raw_buf = vec![0u8; OBD_MAX_IO];
     let mut base_buf = vec![0u8; OBD_MAX_IO];
-    // 16 KiB diff granularity aligns with ARM64 guest pages, APFS 4 KiB blocks,
-    // and OverlayBD zfile 16 KiB compression blocks.
     const DIFF_CHUNK: usize = 16 * 1024;
+    #[cfg(target_os = "macos")]
+    const MAX_EXTENT_QUERY: u64 = 256 * 1024 * 1024;
 
     let mut written_bytes = 0u64;
     let mut zeroed_bytes = 0u64;
@@ -706,7 +825,123 @@ pub fn import_raw_diff_to_layer(
             offset = aligned_next;
         }
 
-        let to_read = ((raw_size - offset) as usize).min(raw_buf.len());
+        let mut max_read = ((raw_size - offset) as usize).min(raw_buf.len());
+
+        #[cfg(target_os = "macos")]
+        if same_dev {
+            let query_len = (raw_size - offset).min(MAX_EXTENT_QUERY);
+            if let (Some((raw_dev, raw_contig)), Some((base_dev, base_contig))) = (
+                log2phys_ext(&raw, offset, query_len),
+                log2phys_ext(&base, offset, query_len),
+            ) {
+                if (raw_dev < 0 && base_dev < 0) || (raw_dev >= 0 && raw_dev == base_dev) {
+                    let skip = (raw_contig.min(base_contig).min(raw_size - offset) / 512) * 512;
+                    if skip > 0 {
+                        skipped_bytes += skip;
+                        offset += skip;
+                        continue;
+                    }
+                } else if base_dev < 0 && raw_dev >= 0 {
+                    let region_len = (base_contig.min(raw_size - offset) / 512) * 512;
+                    if region_len > 0 {
+                        let region_end = offset + region_len;
+                        let mut cur = offset;
+                        while cur < region_end {
+                            let next_r = next_data_offset(&raw, cur, region_end);
+                            if next_r >= region_end {
+                                skipped_bytes += region_end - cur;
+                                break;
+                            }
+                            let aligned_r = (next_r / 512) * 512;
+                            if aligned_r > cur {
+                                skipped_bytes += aligned_r - cur;
+                                cur = aligned_r;
+                            }
+                            let chunk_len = ((region_end - cur) as usize).min(raw_buf.len());
+                            raw.read_exact_at(&mut raw_buf[..chunk_len], cur)?;
+                            let mut sub = 0usize;
+                            let mut dirty_start: Option<usize> = None;
+                            while sub < chunk_len {
+                                let sub_end = (sub + DIFF_CHUNK).min(chunk_len);
+                                if !is_all_zero(&raw_buf[sub..sub_end]) {
+                                    if dirty_start.is_none() {
+                                        dirty_start = Some(sub);
+                                    }
+                                } else {
+                                    if let Some(ds) = dirty_start.take() {
+                                        let len = (sub - ds) as u64;
+                                        push_segment_mappings(
+                                            &mut mappings,
+                                            cur + ds as u64,
+                                            len,
+                                            false,
+                                        );
+                                        written_bytes += len;
+                                    }
+                                    skipped_bytes += (sub_end - sub) as u64;
+                                }
+                                sub = sub_end;
+                            }
+                            if let Some(ds) = dirty_start {
+                                let len = (chunk_len - ds) as u64;
+                                push_segment_mappings(&mut mappings, cur + ds as u64, len, false);
+                                written_bytes += len;
+                            }
+                            cur += chunk_len as u64;
+                        }
+                        offset = region_end;
+                        continue;
+                    }
+                } else if raw_dev < 0 && base_dev >= 0 {
+                    let region_len = (raw_contig.min(raw_size - offset) / 512) * 512;
+                    if region_len > 0 {
+                        let region_end = offset + region_len;
+                        let mut cur = offset;
+                        while cur < region_end {
+                            let next_b = next_data_offset(&base, cur, region_end);
+                            if next_b >= region_end {
+                                skipped_bytes += region_end - cur;
+                                break;
+                            }
+                            let aligned_b = (next_b / 512) * 512;
+                            if aligned_b > cur {
+                                skipped_bytes += aligned_b - cur;
+                                cur = aligned_b;
+                            }
+                            let chunk_len = ((region_end - cur) as usize).min(base_buf.len());
+                            base.read_exact_at(&mut base_buf[..chunk_len], cur)?;
+                            let mut sub = 0usize;
+                            while sub < chunk_len {
+                                let sub_end = (sub + DIFF_CHUNK).min(chunk_len);
+                                if is_all_zero(&base_buf[sub..sub_end]) {
+                                    skipped_bytes += (sub_end - sub) as u64;
+                                } else {
+                                    let len = (sub_end - sub) as u64;
+                                    push_segment_mappings(
+                                        &mut mappings,
+                                        cur + sub as u64,
+                                        len,
+                                        true,
+                                    );
+                                    zeroed_bytes += len;
+                                }
+                                sub = sub_end;
+                            }
+                            cur += chunk_len as u64;
+                        }
+                        offset = region_end;
+                        continue;
+                    }
+                } else {
+                    let window = (raw_contig.min(base_contig).min(raw_size - offset) / 512) * 512;
+                    if window > 0 {
+                        max_read = (window as usize).min(max_read);
+                    }
+                }
+            }
+        }
+
+        let to_read = max_read;
         raw.read_exact_at(&mut raw_buf[..to_read], offset)?;
         base.read_exact_at(&mut base_buf[..to_read], offset)?;
 
@@ -716,7 +951,6 @@ pub fn import_raw_diff_to_layer(
             continue;
         }
 
-        // Coalesce contiguous dirty writes within the 4 MiB window for high throughput.
         let mut sub = 0usize;
         let mut dirty_start: Option<usize> = None;
         while sub < to_read {
@@ -725,32 +959,34 @@ pub fn import_raw_diff_to_layer(
             let b_slice = &base_buf[sub..sub_end];
             if r_slice == b_slice {
                 if let Some(ds) = dirty_start.take() {
-                    backend.write_at(offset + ds as u64, &raw_buf[ds..sub])?;
-                    written_bytes += (sub - ds) as u64;
+                    let len = (sub - ds) as u64;
+                    push_segment_mappings(&mut mappings, offset + ds as u64, len, false);
+                    written_bytes += len;
                 }
                 skipped_bytes += (sub_end - sub) as u64;
-            } else if r_slice.iter().all(|&b| b == 0) {
+            } else if is_all_zero(r_slice) {
                 if let Some(ds) = dirty_start.take() {
-                    backend.write_at(offset + ds as u64, &raw_buf[ds..sub])?;
-                    written_bytes += (sub - ds) as u64;
+                    let len = (sub - ds) as u64;
+                    push_segment_mappings(&mut mappings, offset + ds as u64, len, false);
+                    written_bytes += len;
                 }
-                backend.write_zeroes(offset + sub as u64, sub_end - sub)?;
-                zeroed_bytes += (sub_end - sub) as u64;
+                let len = (sub_end - sub) as u64;
+                push_segment_mappings(&mut mappings, offset + sub as u64, len, true);
+                zeroed_bytes += len;
             } else if dirty_start.is_none() {
                 dirty_start = Some(sub);
             }
             sub = sub_end;
         }
         if let Some(ds) = dirty_start {
-            backend.write_at(offset + ds as u64, &raw_buf[ds..to_read])?;
-            written_bytes += (to_read - ds) as u64;
+            let len = (to_read - ds) as u64;
+            push_segment_mappings(&mut mappings, offset + ds as u64, len, false);
+            written_bytes += len;
         }
         offset += to_read as u64;
     }
 
-    backend.flush()?;
-    backend.export_snapshot_layer(dest_layer)?;
-    let _ = std::fs::remove_dir_all(&work_dir);
+    compact_raw_mappings_to_layer(Some(raw_path), &mappings, raw_size, dest_layer, compression)?;
 
     Ok(DiffImportStats {
         virtual_size: raw_size,
@@ -766,20 +1002,7 @@ pub fn create_empty_obd_disk(dest_layer: &Path, capacity_bytes: u64) -> Result<(
         capacity_bytes > 0 && capacity_bytes % 512 == 0,
         "OverlayBD disk size {capacity_bytes} must be a non-zero multiple of 512 bytes"
     );
-    if let Some(parent) = dest_layer.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let work_dir = dest_layer
-        .parent()
-        .context("dest_layer must have parent dir")?
-        .join(format!(".obd-create-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work_dir);
-    let backend =
-        OverlayBdBackend::create_and_open(&work_dir, &[], capacity_bytes, 512, "none", None)?;
-    backend.flush()?;
-    backend.export_snapshot_layer(dest_layer)?;
-    let _ = std::fs::remove_dir_all(&work_dir);
-    Ok(())
+    compact_raw_mappings_to_layer(None, &[], capacity_bytes, dest_layer, "none")
 }
 
 #[cfg(test)]
@@ -1062,5 +1285,65 @@ mod tests {
         let mut buf2 = vec![0u8; cap as usize];
         ro2.read_at(0, &mut buf2).unwrap();
         assert_eq!(buf2, raw2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn overlaybd_import_raw_diff_apfs_cow_clone_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap: u64 = 32 * 1024 * 1024;
+        let base_path = dir.path().join("base.raw");
+        let child_path = dir.path().join("child.raw");
+
+        {
+            let f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&base_path)
+                .unwrap();
+            f.set_len(cap).unwrap();
+            let mut block_a = vec![0u8; 4 * 1024 * 1024];
+            for (i, b) in block_a.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8 | 1;
+            }
+            f.write_all_at(&block_a, 2 * 1024 * 1024).unwrap();
+            let block_b = vec![0x5Au8; 2 * 1024 * 1024];
+            f.write_all_at(&block_b, 10 * 1024 * 1024).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let status = std::process::Command::new("cp")
+            .args(["-c", base_path.to_str().unwrap(), child_path.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "cp -c APFS CoW clone failed");
+
+        {
+            let f = OpenOptions::new().read(true).write(true).open(&child_path).unwrap();
+            // Modify a single 4 KiB block inside a shared 2 MiB region
+            f.write_all_at(&vec![0x77u8; 4096], 10 * 1024 * 1024 + 64 * 1024).unwrap();
+            // Zero 64 KiB inside a shared region
+            f.write_all_at(&vec![0u8; 64 * 1024], 10 * 1024 * 1024 + 256 * 1024).unwrap();
+            // Write 256 KiB into a previously sparse hole
+            f.write_all_at(&vec![0xC3u8; 256 * 1024], 20 * 1024 * 1024).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let l0 = dir.path().join("l0.zstd.obd");
+        let l1 = dir.path().join("l1.zstd.obd");
+        assert_eq!(import_raw_to_layer(&base_path, &l0, "zstd").unwrap(), cap);
+        let stats = import_raw_diff_to_layer(&child_path, &base_path, &l1, "zstd").unwrap();
+        assert_eq!(stats.written_bytes, 16 * 1024 + 256 * 1024);
+        assert_eq!(stats.zeroed_bytes, 64 * 1024);
+        assert_eq!(stats.written_bytes + stats.zeroed_bytes + stats.skipped_bytes, cap);
+
+        let ro = OverlayBdBackend::open_read_only(&[l0, l1], 512, None).unwrap();
+        let mut expected = vec![0u8; cap as usize];
+        File::open(&child_path).unwrap().read_exact_at(&mut expected, 0).unwrap();
+        let mut actual = vec![0u8; cap as usize];
+        ro.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual, expected);
     }
 }

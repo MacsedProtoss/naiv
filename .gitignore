@@ -9,3 +9,5 @@
 *.asif
 /var
 /tmp
+__pycache__/
+*.pyc
