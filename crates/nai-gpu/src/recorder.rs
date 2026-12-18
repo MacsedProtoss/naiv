@@ -447,6 +447,7 @@ pub fn run_recorder_on_ctrl_sock(
 
     let mut params = serde_json::Map::new();
     params.insert("cursor".to_string(), serde_json::Value::Bool(false));
+    params.insert("recorder".to_string(), serde_json::Value::Bool(true));
     if let Some(fps) = cfg.max_fps.filter(|&f| f > 0) {
         params.insert("max_fps".to_string(), serde_json::Value::from(fps));
     }
@@ -643,6 +644,7 @@ impl TestSurfaceRing {
             pts_ns,
             active_slot: slot,
             surface_ids: self.ids,
+            scale_factor: 1,
         }
     }
 }

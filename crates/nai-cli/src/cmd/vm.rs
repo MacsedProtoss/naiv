@@ -18,10 +18,15 @@ pub enum VmCmd {
         image: String,
         #[arg(long, default_value = "macos-headless")]
         profile: String,
+        /// Virtual display width in logical points (default 1280).
         #[arg(long, default_value_t = 1280)]
         display_width: u32,
+        /// Virtual display height in logical points (default 800).
         #[arg(long, default_value_t = 800)]
         display_height: u32,
+        /// Enable 2x Retina HiDPI display scaling (`macos-gui` profile; disabled by default).
+        #[arg(long, default_value_t = false)]
+        hidpi: bool,
         #[arg(long, default_value_t = 4)]
         cpus: u32,
         #[arg(long, default_value_t = 4096)]
@@ -30,6 +35,9 @@ pub enum VmCmd {
         firmware: Option<PathBuf>,
         #[arg(long)]
         kernel: Option<PathBuf>,
+        /// Optional kernel boot-args override (default memory optimizations are merged automatically).
+        #[arg(long)]
+        boot_args: Option<String>,
         #[arg(long, default_value = "overlaybd")]
         disk_backend: String,
         /// Docker-style volume mount: `-v /host/path:/guest/path[:ro|rw|cow|direct]`.
@@ -71,6 +79,25 @@ pub enum VmCmd {
     /// Query zero-copy triple-buffered IOSurface display metadata.
     Display {
         vm_id: String,
+        #[arg(long)]
+        ctrl_sock: Option<PathBuf>,
+    },
+    /// Resize a running VM's virtual display (logical points) and/or toggle 2x HiDPI scaling.
+    /// Rejected while screen recording is active.
+    Resize {
+        vm_id: String,
+        /// Target logical width in points (must be paired with `--height`).
+        #[arg(long)]
+        width: Option<u32>,
+        /// Target logical height in points (must be paired with `--width`).
+        #[arg(long)]
+        height: Option<u32>,
+        /// Optionally toggle 2x Retina HiDPI scaling (`true` or `false`).
+        #[arg(long)]
+        hidpi: Option<bool>,
+        /// Display refresh rate in Hz (default 60).
+        #[arg(long, default_value_t = 60)]
+        refresh_hz: u32,
         #[arg(long)]
         ctrl_sock: Option<PathBuf>,
     },
@@ -391,10 +418,12 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
             profile,
             display_width,
             display_height,
+            hidpi,
             cpus,
             ram_mb,
             firmware,
             kernel,
+            boot_args,
             disk_backend,
             volumes,
             mounts,
@@ -415,12 +444,12 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
                     kernel_path: k,
                     dtb_path: None,
                     initrd_path: None,
-                    boot_args: Some("console=ttyAMA0".into()),
+                    boot_args: boot_args.or_else(|| Some("console=ttyAMA0".into())),
                 }
             } else {
                 BootMode::Ambrosia {
                     firmware_path: firmware.unwrap_or_else(nai_protocol::default_firmware_path),
-                    boot_args: None,
+                    boot_args,
                     ecid: None,
                 }
             };
@@ -456,6 +485,7 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
                 inherited_lease_fds: vec![],
                 display_width: Some(display_width),
                 display_height: Some(display_height),
+                display_hidpi: hidpi,
                 mounts: parsed_mounts,
                 reserved_fs_slots: mount_slots,
                 ports: parsed_ports,
@@ -486,6 +516,31 @@ pub async fn handle(sub: VmCmd, data_dir: &Path, sock: &Path) -> Result<()> {
         VmCmd::Display { vm_id, ctrl_sock } => {
             let ctrl = resolve_ctrl_sock(data_dir, &vm_id, ctrl_sock.as_deref());
             let resp = send_rpc(&ctrl, "display_info", json!({})).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            Ok(())
+        }
+        VmCmd::Resize {
+            vm_id,
+            width,
+            height,
+            hidpi,
+            refresh_hz,
+            ctrl_sock,
+        } => {
+            if (width.is_some() != height.is_some()) || (width.is_none() && hidpi.is_none()) {
+                bail!("specify both --width and --height (logical points), and/or --hidpi <true|false>");
+            }
+            let ctrl = resolve_ctrl_sock(data_dir, &vm_id, ctrl_sock.as_deref());
+            let mut params = serde_json::Map::new();
+            if let (Some(w), Some(h)) = (width, height) {
+                params.insert("width".to_string(), json!(w));
+                params.insert("height".to_string(), json!(h));
+            }
+            if let Some(hd) = hidpi {
+                params.insert("hidpi".to_string(), json!(hd));
+            }
+            params.insert("refresh_hz".to_string(), json!(refresh_hz));
+            let resp = send_rpc(&ctrl, "display_resize", serde_json::Value::Object(params)).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
             Ok(())
         }

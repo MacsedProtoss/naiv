@@ -19,7 +19,8 @@ use serde_json::{json, Value};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -60,7 +61,21 @@ pub(crate) struct RecorderSupervisor {
     control_sock: PathBuf,
     run_dir: PathBuf,
     seq: AtomicU64,
+    external_recorders: AtomicUsize,
     state: Mutex<SupervisorState>,
+}
+
+/// RAII guard tracking an active external recorder subscribed via `display_subscribe`.
+pub(crate) struct ExternalRecorderGuard {
+    supervisor: Arc<RecorderSupervisor>,
+}
+
+impl Drop for ExternalRecorderGuard {
+    fn drop(&mut self) {
+        self.supervisor
+            .external_recorders
+            .fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl RecorderSupervisor {
@@ -69,11 +84,31 @@ impl RecorderSupervisor {
             control_sock,
             run_dir,
             seq: AtomicU64::new(1),
+            external_recorders: AtomicUsize::new(0),
             state: Mutex::new(SupervisorState {
                 active: None,
                 last_recording: None,
             }),
         }
+    }
+
+    /// Track an external foreground recorder (`nai vm record`) while its stream is open.
+    pub(crate) fn acquire_external_guard(self: &Arc<Self>) -> ExternalRecorderGuard {
+        self.external_recorders.fetch_add(1, Ordering::AcqRel);
+        ExternalRecorderGuard {
+            supervisor: Arc::clone(self),
+        }
+    }
+
+    /// Returns `true` if either a supervised background recording or an external
+    /// `display_subscribe` recorder is currently active.
+    pub(crate) fn is_recording(&self) -> bool {
+        if self.external_recorders.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        let mut guard = self.state.lock();
+        reap_if_exited(&mut guard);
+        guard.active.is_some()
     }
 
     /// Start a background out-of-process hardware recording attached to this VM's `control_sock`.
@@ -365,4 +400,28 @@ fn read_log_tail(path: &Path) -> String {
         .rev()
         .collect::<Vec<_>>()
         .join(" | ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_recorder_guard_toggles_is_recording() {
+        let sup = Arc::new(RecorderSupervisor::new(
+            PathBuf::from("/tmp/nai-test.ctrl.sock"),
+            PathBuf::from("/tmp"),
+        ));
+        assert!(!sup.is_recording());
+        {
+            let _g1 = sup.acquire_external_guard();
+            assert!(sup.is_recording());
+            {
+                let _g2 = sup.acquire_external_guard();
+                assert!(sup.is_recording());
+            }
+            assert!(sup.is_recording());
+        }
+        assert!(!sup.is_recording());
+    }
 }

@@ -204,8 +204,37 @@ impl VmMachine {
 
         // Optional Apple ParavirtualizedGraphics GPU + IOSurface mapper (`macos-gui` profile)
         let gpu = if config.profile == MachineProfile::MacosGui {
-            let width = config.display_width.unwrap_or(1280).max(320);
-            let height = config.display_height.unwrap_or(800).max(240);
+            let (width, height, display_hidpi) = match restored_gpu {
+                Some(gs)
+                    if config.display_width.is_none()
+                        && config.display_height.is_none()
+                        && !config.display_hidpi =>
+                {
+                    let w = if gs.display_width > 0 {
+                        gs.display_width
+                    } else if gs.display_hidpi {
+                        2560
+                    } else {
+                        1280
+                    };
+                    let h = if gs.display_height > 0 {
+                        gs.display_height
+                    } else if gs.display_hidpi {
+                        1600
+                    } else {
+                        800
+                    };
+                    (w, h, gs.display_hidpi)
+                }
+                _ => {
+                    let hidpi = config.display_hidpi;
+                    let logical_w = config.display_width.unwrap_or(1280);
+                    let logical_h = config.display_height.unwrap_or(800);
+                    let (pw, ph) =
+                        nai_gpu::logical_to_physical_dims(logical_w, logical_h, hidpi);
+                    (pw, ph, hidpi)
+                }
+            };
             let subsystem = ParavirtGpuSubsystem::new(
                 memory.ram.guest_base(),
                 memory.ram.size(),
@@ -215,6 +244,7 @@ impl VmMachine {
                 SPI_IOSFC,
                 width,
                 height,
+                display_hidpi,
                 restored_gpu,
             )
             .context("initialize ParavirtualizedGraphics subsystem for macos-gui")?;
@@ -230,6 +260,7 @@ impl VmMachine {
             tracing::info!(
                 width,
                 height,
+                hidpi = display_hidpi,
                 restored = restored_gpu.is_some(),
                 process_isolation,
                 "registered ParavirtualizedGraphics (/arm-io/gfx @ 0x{:x}, /arm-io/iosurface-mapper @ 0x{:x})",

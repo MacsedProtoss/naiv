@@ -35,6 +35,7 @@ struct NaiMetalWindowConfig {
     title_utf8: *const c_char,
     initial_width: u32,
     initial_height: u32,
+    initial_scale_factor: u32,
     input_cb: NaiWindowInputCallback,
     input_ctx: *mut c_void,
 }
@@ -248,6 +249,7 @@ impl MetalWindow {
         title: &str,
         initial_width: u32,
         initial_height: u32,
+        initial_scale_factor: u32,
         on_input: F,
     ) -> Result<Self>
     where
@@ -261,6 +263,7 @@ impl MetalWindow {
             title_utf8: ctitle.as_ptr(),
             initial_width,
             initial_height,
+            initial_scale_factor: initial_scale_factor.max(1),
             input_cb: on_window_input,
             input_ctx: input_ctx as *mut c_void,
         };
@@ -362,10 +365,16 @@ pub fn run_viewer_on_ctrl_sock(
     let stop = Arc::new(AtomicBool::new(false));
     let (input_tx, input_rx) = std::sync::mpsc::channel::<WindowInputEvent>();
 
+    let initial_scale = initial.scale_factor.max(1);
+    let scale_tag = if initial_scale >= 2 { " @ 2x" } else { "" };
     let window = MetalWindow::create(
-        &format!("{base_title} ({}x{}) [Ctrl+Opt+Q to close]", initial.width, initial.height),
+        &format!(
+            "{base_title} ({}x{}{scale_tag}) [Ctrl+Opt+Q to close]",
+            initial.width, initial.height
+        ),
         initial.width.max(640),
         initial.height.max(400),
+        initial_scale,
         move |ev| {
             let _ = input_tx.send(ev);
         },
@@ -424,8 +433,9 @@ pub fn run_viewer_on_ctrl_sock(
                                     let dt = fps_window.elapsed();
                                     if dt >= Duration::from_secs(1) {
                                         let fps = (fps_frames as f64) / dt.as_secs_f64();
+                                        let stag = if info.scale_factor >= 2 { " @ 2x" } else { "" };
                                         sub_handle.set_title(&format!(
-                                            "{sub_title} ({}x{} · {:.0} fps · zero-copy IOSurface) [Ctrl+Opt+Q to close]",
+                                            "{sub_title} ({}x{}{stag} · {:.0} fps · zero-copy IOSurface) [Ctrl+Opt+Q to close]",
                                             info.width, info.height, fps
                                         ));
                                         fps_frames = 0;

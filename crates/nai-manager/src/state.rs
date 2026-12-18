@@ -320,6 +320,10 @@ impl ManagerState {
                         .get("display_height")
                         .and_then(|v| v.as_u64())
                         .map(|v| v as u32),
+                    display_hidpi: params
+                        .get("display_hidpi")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                     mounts: effective_mounts.clone(),
                     reserved_fs_slots,
                     ports: requested_ports,

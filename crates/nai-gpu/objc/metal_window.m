@@ -71,9 +71,10 @@ struct NaiMetalWindow {
     uint32_t       mapped_width;
     uint32_t       mapped_height;
 
-    /* Latest guest resolution (shared atomics for pointer mapping & cursor scale). */
+    /* Latest guest resolution & scale (shared atomics for pointer mapping, cursor scale, resize). */
     atomic_uint_fast32_t guest_width;
     atomic_uint_fast32_t guest_height;
+    atomic_uint_fast32_t guest_scale;
 
     /* Dedicated Metal render thread + frame coalescing + occlusion pause. */
     pthread_mutex_t     render_mutex;
@@ -844,17 +845,23 @@ static void refresh_active_cursor_on_main(NaiMetalWindow *w) {
 static void emit_resize_if_needed(NaiMetalWindow *w) {
     if (!w || !w->view || atomic_load_explicit(&w->closed, memory_order_acquire)) return;
     NSSize sz = w->view.bounds.size;
+    uint32_t scale = (uint32_t)atomic_load_explicit(&w->guest_scale, memory_order_relaxed);
+    if (scale < 1) scale = 1;
+    int32_t max_logical_w = (scale >= 2) ? 2560 : 3840;
+    int32_t max_logical_h = (scale >= 2) ? 1600 : 2400;
     int32_t tw = (int32_t)llround(sz.width);
     int32_t th = (int32_t)llround(sz.height);
     if (tw < 640) tw = 640;
-    if (tw > 3840) tw = 3840;
+    if (tw > max_logical_w) tw = max_logical_w;
     if (th < 400) th = 400;
-    if (th > 2400) th = 2400;
+    if (th > max_logical_h) th = max_logical_h;
     tw &= ~1;
     th &= ~1;
+    uint32_t expected_phys_w = (scale >= 2) ? (((uint32_t)tw * scale) & ~15u) : ((uint32_t)tw & ~1u);
+    uint32_t expected_phys_h = ((uint32_t)th * scale) & ~1u;
     uint32_t cur_w = (uint32_t)atomic_load_explicit(&w->guest_width, memory_order_relaxed);
     uint32_t cur_h = (uint32_t)atomic_load_explicit(&w->guest_height, memory_order_relaxed);
-    if ((uint32_t)tw == cur_w && (uint32_t)th == cur_h) return;
+    if (expected_phys_w == cur_w && expected_phys_h == cur_h) return;
     NaiWindowInputEvent ev = {
         .kind = NAI_INPUT_DISPLAY_RESIZE,
         .a = tw,
@@ -1013,15 +1020,17 @@ NaiMetalWindow *nai_metal_window_create(
 
         uint32_t iw = cfg->initial_width ? cfg->initial_width : 1280;
         uint32_t ih = cfg->initial_height ? cfg->initial_height : 800;
+        uint32_t scale = (cfg->initial_scale_factor >= 2) ? 2 : 1;
         atomic_init(&w->guest_width, iw);
         atomic_init(&w->guest_height, ih);
+        atomic_init(&w->guest_scale, scale);
 
-        /* Fit neatly inside the visible main screen while preserving aspect ratio. */
+        /* Fit neatly inside the visible main screen in logical points while preserving aspect ratio. */
         NSScreen *screen = [NSScreen mainScreen];
         CGFloat maxW = screen ? screen.visibleFrame.size.width * 0.9 : 1440.0;
         CGFloat maxH = screen ? screen.visibleFrame.size.height * 0.9 : 900.0;
-        CGFloat winW = (CGFloat)iw;
-        CGFloat winH = (CGFloat)ih;
+        CGFloat winW = (CGFloat)iw / (CGFloat)scale;
+        CGFloat winH = (CGFloat)ih / (CGFloat)scale;
         if (winW > maxW || winH > maxH) {
             CGFloat s = fmin(maxW / winW, maxH / winH);
             winW = floor(winW * s);
@@ -1076,6 +1085,10 @@ void nai_metal_window_update_frame(
     const NaiDisplayFrameInfo *info
 ) {
     if (!w || !info || atomic_load_explicit(&w->closed, memory_order_acquire)) return;
+
+    if (info->scale_factor >= 1) {
+        atomic_store_explicit(&w->guest_scale, info->scale_factor, memory_order_relaxed);
+    }
 
     pthread_mutex_lock(&w->render_mutex);
     w->pending_info = *info;

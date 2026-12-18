@@ -71,6 +71,12 @@ pub(crate) async fn serve_control_sock(
                         .get("cursor")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
+                    let is_recorder = req
+                        .params
+                        .get("recorder")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let _recorder_guard = is_recorder.then(|| recorder.acquire_external_guard());
                     let _viewer_guard = gpu.attach_viewer_paced(max_fps);
                     let mut frame_rx = gpu.subscribe_frames();
                     let mut cursor_rx = gpu.subscribe_cursor();
@@ -252,24 +258,51 @@ async fn handle_control_rpc(
                     "VM has no active ParavirtualizedGraphics display",
                 );
             };
-            let Some(width) = req.params.get("width").and_then(|v| v.as_u64()) else {
-                return RpcResponse::err(req.id, -32602, "missing 'width' parameter");
-            };
-            let Some(height) = req.params.get("height").and_then(|v| v.as_u64()) else {
-                return RpcResponse::err(req.id, -32602, "missing 'height' parameter");
-            };
+            if recorder.is_recording() {
+                return RpcResponse::err(
+                    req.id,
+                    -32000,
+                    "cannot resize display while screen recording is active",
+                );
+            }
+            let req_w = req.params.get("width").and_then(|v| v.as_u64());
+            let req_h = req.params.get("height").and_then(|v| v.as_u64());
+            let hidpi_opt = req.params.get("hidpi").and_then(|v| v.as_bool());
+            if (req_w.is_some() != req_h.is_some()) || (req_w.is_none() && hidpi_opt.is_none()) {
+                return RpcResponse::err(
+                    req.id,
+                    -32602,
+                    "specify both 'width' and 'height' (in logical points), and/or 'hidpi' (bool)",
+                );
+            }
+            let stats = gpu.stats();
+            let cur_scale = stats.scale_factor.max(1);
+            let effective_hidpi = hidpi_opt.unwrap_or(cur_scale >= 2);
+            let logical_w = req_w
+                .map(|v| v as u32)
+                .unwrap_or_else(|| if stats.width > 0 { stats.width / cur_scale } else { 1280 });
+            let logical_h = req_h
+                .map(|v| v as u32)
+                .unwrap_or_else(|| if stats.height > 0 { stats.height / cur_scale } else { 800 });
             let refresh_hz = req
                 .params
                 .get("refresh_hz")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(60) as u32;
-            match gpu.set_display_mode(width as u32, height as u32, refresh_hz) {
+            let (phys_w, phys_h) =
+                nai_gpu::logical_to_physical_dims(logical_w, logical_h, effective_hidpi);
+            let new_scale: u32 = if effective_hidpi { 2 } else { 1 };
+            match gpu.reconfigure_display(phys_w, phys_h, refresh_hz, hidpi_opt) {
                 Ok(()) => RpcResponse::ok(
                     req.id,
                     serde_json::json!({
                         "ok": true,
-                        "width": width,
-                        "height": height,
+                        "width": phys_w,
+                        "height": phys_h,
+                        "logical_width": phys_w / new_scale,
+                        "logical_height": phys_h / new_scale,
+                        "scale_factor": new_scale,
+                        "hidpi": effective_hidpi,
                         "refresh_hz": refresh_hz,
                     }),
                 ),

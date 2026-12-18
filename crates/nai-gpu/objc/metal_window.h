@@ -44,6 +44,7 @@ typedef struct NaiMetalWindowConfig {
     const char            *title_utf8;
     uint32_t               initial_width;
     uint32_t               initial_height;
+    uint32_t               initial_scale_factor;
     NaiWindowInputCallback input_cb;
     void                  *input_ctx;
 } NaiMetalWindowConfig;

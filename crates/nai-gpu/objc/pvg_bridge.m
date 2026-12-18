@@ -74,6 +74,7 @@ struct NaiPvgHandle {
     id<MTLTexture>  ring_textures[NAI_PVG_RING_SLOTS];
     uint32_t        cur_width;
     uint32_t        cur_height;
+    atomic_uint_fast32_t scale_factor;
     uint32_t        ring_width;
     uint32_t        ring_height;
     uint64_t        ring_epoch;
@@ -140,28 +141,71 @@ static void write_err(char *buf, size_t len, NSString *msg) {
     snprintf(buf, len, "%s", utf8 ? utf8 : "unknown error");
 }
 
-static NSArray<PGDisplayMode *> *build_mode_list(uint32_t w, uint32_t h, uint32_t hz) {
-    if (w == 0) w = 1280;
-    if (h == 0) h = 800;
+static void sanitize_display_dims(uint32_t *w, uint32_t *h, bool hidpi) {
+    uint32_t cw = *w;
+    uint32_t ch = *h;
+    if (hidpi) {
+        if (cw == 0) cw = 2560;
+        if (ch == 0) ch = 1600;
+        if (cw < 1280) cw = 1280;
+        if (cw > 5120) cw = 5120;
+        if (ch < 800) ch = 800;
+        if (ch > 3200) ch = 3200;
+        cw &= ~15u;
+        ch &= ~1u;
+    } else {
+        if (cw == 0) cw = 1280;
+        if (ch == 0) ch = 800;
+        if (cw < 640) cw = 640;
+        if (cw > 3840) cw = 3840;
+        if (ch < 400) ch = 400;
+        if (ch > 2400) ch = 2400;
+        cw &= ~1u;
+        ch &= ~1u;
+    }
+    *w = cw;
+    *h = ch;
+}
+
+static NSArray<PGDisplayMode *> *build_mode_list(uint32_t w, uint32_t h, uint32_t hz, bool hidpi) {
+    sanitize_display_dims(&w, &h, hidpi);
     if (hz == 0) hz = 60;
     NSMutableArray<PGDisplayMode *> *modes = [NSMutableArray array];
     [modes addObject:[[PGDisplayMode alloc]
         initWithSizeInPixels:(PGDisplayCoord_t){(uint16_t)w, (uint16_t)h}
              refreshRateInHz:(double)hz]];
-    if (w != 1920 || h != 1080) {
-        [modes addObject:[[PGDisplayMode alloc]
-            initWithSizeInPixels:(PGDisplayCoord_t){1920, 1080}
-                 refreshRateInHz:60.0]];
-    }
-    if (w != 1440 || h != 900) {
-        [modes addObject:[[PGDisplayMode alloc]
-            initWithSizeInPixels:(PGDisplayCoord_t){1440, 900}
-                 refreshRateInHz:60.0]];
-    }
-    if (w != 1280 || h != 800) {
-        [modes addObject:[[PGDisplayMode alloc]
-            initWithSizeInPixels:(PGDisplayCoord_t){1280, 800}
-                 refreshRateInHz:60.0]];
+    if (hidpi) {
+        if (w != 3840 || h != 2160) {
+            [modes addObject:[[PGDisplayMode alloc]
+                initWithSizeInPixels:(PGDisplayCoord_t){3840, 2160}
+                     refreshRateInHz:60.0]];
+        }
+        if (w != 2880 || h != 1800) {
+            [modes addObject:[[PGDisplayMode alloc]
+                initWithSizeInPixels:(PGDisplayCoord_t){2880, 1800}
+                     refreshRateInHz:60.0]];
+        }
+        if (w != 2560 || h != 1600) {
+            [modes addObject:[[PGDisplayMode alloc]
+                initWithSizeInPixels:(PGDisplayCoord_t){2560, 1600}
+                     refreshRateInHz:60.0]];
+        }
+    } else {
+        if (w != 1920 || h != 1080) {
+            [modes addObject:[[PGDisplayMode alloc]
+                initWithSizeInPixels:(PGDisplayCoord_t){1920, 1080}
+                     refreshRateInHz:60.0]];
+        }
+        if (w != 1440 || h != 900) {
+            [modes addObject:[[PGDisplayMode alloc]
+                initWithSizeInPixels:(PGDisplayCoord_t){1440, 900}
+                     refreshRateInHz:60.0]];
+        }
+        if (w != 1280 || h != 800) {
+            [modes addObject:[[PGDisplayMode alloc]
+                initWithSizeInPixels:(PGDisplayCoord_t){1280, 800}
+                     refreshRateInHz:60.0]];
+        }
     }
     return modes;
 }
@@ -400,6 +444,8 @@ static void fill_frame_info_locked(NaiPvgHandle *h, NaiDisplayFrameInfo *out) {
     for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
         out->surface_ids[i] = h->ring_surface_ids[i];
     }
+    uint32_t sf = (uint32_t)atomic_load_explicit(&h->scale_factor, memory_order_acquire);
+    out->scale_factor = sf ? sf : 1u;
 }
 
 static void encode_latest_frame_async(NaiPvgHandle *h, bool force) {
@@ -505,6 +551,107 @@ static void encode_latest_frame_async(NaiPvgHandle *h, bool force) {
         }
     }];
     [cb commit];
+}
+
+static id<PGDisplay> create_pg_display_for_device(
+    NaiPvgHandle *h,
+    id<PGDevice>  pgdev,
+    uint32_t      width,
+    uint32_t      height,
+    uint32_t      refresh_hz,
+    bool          hidpi,
+    bool          restoring,
+    char         *err_buf,
+    size_t        err_buf_len
+) {
+    sanitize_display_dims(&width, &height, hidpi);
+    if (refresh_hz == 0) refresh_hz = 60;
+
+    PGDisplayDescriptor *dd = [[PGDisplayDescriptor alloc] init];
+    dd.name = @"Nai Paravirtualized Display";
+    if (hidpi) {
+        /* Report ~227 PPI Retina density (MacBook Pro standard) so macOS WindowServer enables 2x HiDPI. */
+        const double kRetinaPpi = 227.0;
+        double mm_w = ((double)width / kRetinaPpi) * 25.4;
+        double mm_h = ((double)height / kRetinaPpi) * 25.4;
+        dd.sizeInMillimeters = NSMakeSize(mm_w, mm_h);
+        SEL setScaleSel = @selector(setScaleFactor:);
+        if ([dd respondsToSelector:setScaleSel]) {
+            ((void (*)(id, SEL, uint8_t))objc_msgSend)(dd, setScaleSel, (uint8_t)2);
+        }
+    } else {
+        dd.sizeInMillimeters = NSMakeSize(400.0, 250.0);
+        SEL setScaleSel = @selector(setScaleFactor:);
+        if ([dd respondsToSelector:setScaleSel]) {
+            ((void (*)(id, SEL, uint8_t))objc_msgSend)(dd, setScaleSel, (uint8_t)1);
+        }
+    }
+    dd.queue = h->disp_queue;
+    dd.modeChangeHandler = ^(PGDisplayCoord_t sizeInPixels, __unused OSType pixelFormat) {
+        if (sizeInPixels.x == 0 || sizeInPixels.y == 0) {
+            return;
+        }
+        os_unfair_lock_lock(&h->frame_lock);
+        /*
+         * Only record the new target dimensions here — do NOT release the
+         * existing IOSurface ring until ensure_ring_locked allocates the new
+         * ring and retires the old surfaces with a grace delay.
+         */
+        h->cur_width = sizeInPixels.x;
+        h->cur_height = sizeInPixels.y;
+        os_unfair_lock_unlock(&h->frame_lock);
+    };
+    dd.newFrameEventHandler = ^{
+        encode_latest_frame_async(h, false);
+    };
+    /*
+     * Bind the separate hardware cursor channel so macOS renders cursor glyphs
+     * out-of-band (native host NSCursor at 120Hz) instead of pre-compositing
+     * them into the framebuffer or triggering cursor-layer mode swaps.
+     * Use objc_msgSend for setCursorGlyphHandler: so this compiles cleanly on
+     * SDK 27+ (where PGDisplay.h marks cursorGlyphHandler API_OBSOLETED) while
+     * still binding cleanly at runtime on macOS 15–26.
+     */
+    SEL setGlyphSel = @selector(setCursorGlyphHandler:);
+    if ([dd respondsToSelector:setGlyphSel]) {
+        typedef void (^NaiCursorGlyphBlock)(NSBitmapImageRep * _Nonnull glyph, PGDisplayCoord_t hotSpot);
+        NaiCursorGlyphBlock glyphBlock = ^(NSBitmapImageRep *glyph, PGDisplayCoord_t hotSpot) {
+            handle_cursor_glyph(h, glyph, hotSpot);
+        };
+        ((void (*)(id, SEL, NaiCursorGlyphBlock))objc_msgSend)(dd, setGlyphSel, glyphBlock);
+    }
+    dd.cursorShowHandler = ^(BOOL show) {
+        handle_cursor_show(h, show);
+    };
+    dd.cursorMoveHandler = ^{
+        /* Absolute pointer viewers track the host NSCursor directly at zero latency. */
+    };
+
+    uint32_t serial = h->display_serial ? h->display_serial : 0x4e414901U;
+    id<PGDisplay> disp = [pgdev newDisplayWithDescriptor:dd port:0 serialNum:serial];
+    if (!disp && restoring) {
+        /* Wait briefly for the suspended PGDisplay's internal queue to finish dealloc -> releaseSerialNum:. */
+        for (int attempt = 0; attempt < 50 && !disp; attempt++) {
+            usleep(1000);
+            disp = [pgdev newDisplayWithDescriptor:dd port:0 serialNum:serial];
+        }
+        if (!disp) {
+            uint32_t prev_serial = serial;
+            serial = next_display_serial();
+            h->display_serial = serial;
+            fprintf(stderr, "nai-gpu: PGDisplay serial 0x%08x still reserved after 50 ms; falling back to 0x%08x\n",
+                    prev_serial, serial);
+            disp = [pgdev newDisplayWithDescriptor:dd port:0 serialNum:serial];
+        }
+    }
+    if (!disp) {
+        write_err(err_buf, err_buf_len, @"newDisplayWithDescriptor returned nil");
+        return nil;
+    }
+
+    NSArray<PGDisplayMode *> *modes = build_mode_list(width, height, refresh_hz, hidpi);
+    disp.modeList = modes;
+    return disp;
 }
 
 static bool build_devices_locked(
@@ -650,79 +797,21 @@ static bool build_devices_locked(
         }
     }
 
-    PGDisplayDescriptor *dd = [[PGDisplayDescriptor alloc] init];
-    dd.name = @"Nai Paravirtualized Display";
-    dd.sizeInMillimeters = NSMakeSize(400.0, 250.0);
-    dd.queue = h->disp_queue;
-    dd.modeChangeHandler = ^(PGDisplayCoord_t sizeInPixels, __unused OSType pixelFormat) {
-        if (sizeInPixels.x == 0 || sizeInPixels.y == 0) {
-            return;
-        }
-        os_unfair_lock_lock(&h->frame_lock);
-        /*
-         * Only record the new target dimensions here — do NOT release the
-         * existing IOSurface ring until ensure_ring_locked allocates the new
-         * ring and retires the old surfaces with a grace delay.
-         */
-        h->cur_width = sizeInPixels.x;
-        h->cur_height = sizeInPixels.y;
-        os_unfair_lock_unlock(&h->frame_lock);
-    };
-    dd.newFrameEventHandler = ^{
-        encode_latest_frame_async(h, false);
-    };
-    /*
-     * Bind the separate hardware cursor channel so macOS renders cursor glyphs
-     * out-of-band (native host NSCursor at 120Hz) instead of pre-compositing
-     * them into the framebuffer or triggering cursor-layer mode swaps.
-     * Use objc_msgSend for setCursorGlyphHandler: so this compiles cleanly on
-     * SDK 27+ (where PGDisplay.h marks cursorGlyphHandler API_OBSOLETED) while
-     * still binding cleanly at runtime on macOS 15–26.
-     */
-    SEL setGlyphSel = @selector(setCursorGlyphHandler:);
-    if ([dd respondsToSelector:setGlyphSel]) {
-        typedef void (^NaiCursorGlyphBlock)(NSBitmapImageRep * _Nonnull glyph, PGDisplayCoord_t hotSpot);
-        NaiCursorGlyphBlock glyphBlock = ^(NSBitmapImageRep *glyph, PGDisplayCoord_t hotSpot) {
-            handle_cursor_glyph(h, glyph, hotSpot);
-        };
-        ((void (*)(id, SEL, NaiCursorGlyphBlock))objc_msgSend)(dd, setGlyphSel, glyphBlock);
-    }
-    dd.cursorShowHandler = ^(BOOL show) {
-        handle_cursor_show(h, show);
-    };
-    dd.cursorMoveHandler = ^{
-        /* Absolute pointer viewers track the host NSCursor directly at zero latency. */
-    };
-
-    uint32_t serial = h->display_serial ? h->display_serial : 0x4e414901U;
-    id<PGDisplay> disp = [pgdev newDisplayWithDescriptor:dd port:0 serialNum:serial];
-    if (!disp && restoring) {
-        /* Wait briefly for the suspended PGDisplay's internal queue to finish dealloc -> releaseSerialNum:. */
-        for (int attempt = 0; attempt < 50 && !disp; attempt++) {
-            usleep(1000);
-            disp = [pgdev newDisplayWithDescriptor:dd port:0 serialNum:serial];
-        }
-        if (!disp) {
-            uint32_t prev_serial = serial;
-            serial = next_display_serial();
-            h->display_serial = serial;
-            fprintf(stderr, "nai-gpu: PGDisplay serial 0x%08x still reserved after 50 ms; falling back to 0x%08x\n",
-                    prev_serial, serial);
-            disp = [pgdev newDisplayWithDescriptor:dd port:0 serialNum:serial];
-        }
-    }
-    if (!disp) {
-        [pgdev stop];
-        write_err(err_buf, err_buf_len, @"newDisplayWithDescriptor returned nil");
-        return false;
-    }
-
-    NSArray<PGDisplayMode *> *modes = build_mode_list(
+    id<PGDisplay> disp = create_pg_display_for_device(
+        h,
+        pgdev,
         h->cfg.display_width,
         h->cfg.display_height,
-        h->cfg.display_refresh_hz
+        h->cfg.display_refresh_hz,
+        h->cfg.display_hidpi,
+        restoring,
+        err_buf,
+        err_buf_len
     );
-    disp.modeList = modes;
+    if (!disp) {
+        [pgdev stop];
+        return false;
+    }
 
     if (restoring) {
         [pgdev didResume];
@@ -766,8 +855,14 @@ NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_
         h->cmd_queue = cq;
         h->disp_queue = dispatch_queue_create("nai.pvg.display", DISPATCH_QUEUE_SERIAL);
         h->display_serial = next_display_serial();
-        h->cur_width = cfg->display_width ? cfg->display_width : 1280;
-        h->cur_height = cfg->display_height ? cfg->display_height : 800;
+        uint32_t init_w = cfg->display_width;
+        uint32_t init_h = cfg->display_height;
+        sanitize_display_dims(&init_w, &init_h, cfg->display_hidpi);
+        h->cfg.display_width = init_w;
+        h->cfg.display_height = init_h;
+        h->cur_width = init_w;
+        h->cur_height = init_h;
+        atomic_init(&h->scale_factor, cfg->display_hidpi ? 2u : 1u);
         atomic_init(&h->frame_in_flight, false);
         atomic_init(&h->frame_pending, false);
         atomic_init(&h->active_viewers, 0);
@@ -1081,37 +1176,107 @@ void nai_pvg_set_min_frame_interval_ns(NaiPvgHandle *h, uint64_t min_interval_ns
     atomic_store_explicit(&h->min_frame_interval_ns, min_interval_ns, memory_order_release);
 }
 
+bool nai_pvg_reconfigure_display(
+    NaiPvgHandle *h,
+    uint32_t      width,
+    uint32_t      height,
+    uint32_t      refresh_hz,
+    int32_t       hidpi_mode,
+    char         *err_buf,
+    size_t        err_buf_len
+) {
+    if (!h || !atomic_load_explicit(&h->alive, memory_order_acquire)) {
+        write_err(err_buf, err_buf_len, @"display handle not active");
+        return false;
+    }
+    if (refresh_hz == 0) refresh_hz = 60;
+
+    @autoreleasepool {
+        os_unfair_lock_lock(&h->lock);
+        bool cur_hidpi = h->cfg.display_hidpi;
+        bool new_hidpi = (hidpi_mode < 0) ? cur_hidpi : (hidpi_mode != 0);
+        sanitize_display_dims(&width, &height, new_hidpi);
+
+        id<PGDisplay> disp = h->display;
+        id<PGDevice> pgdev = h->pgdev;
+        if (!pgdev || (!disp && new_hidpi == cur_hidpi)) {
+            os_unfair_lock_unlock(&h->lock);
+            write_err(err_buf, err_buf_len, @"PGDevice/PGDisplay not active");
+            return false;
+        }
+
+        if (new_hidpi == cur_hidpi
+            && width == h->cur_width
+            && height == h->cur_height
+            && refresh_hz == h->cfg.display_refresh_hz) {
+            os_unfair_lock_unlock(&h->lock);
+            return true;
+        }
+
+        /* Resolution or HiDPI scale changed: hot-rebuild PGDisplay with updated
+         * sizeInMillimeters (maintaining ~227 PPI in HiDPI), scaleFactor, and modeList
+         * so macOS WindowServer immediately adopts the new geometry. */
+        id<PGDisplay> old_disp = h->display;
+        h->display = nil;
+        uint32_t prev_serial = h->display_serial;
+        h->display_serial = next_display_serial();
+        os_unfair_lock_unlock(&h->lock);
+
+        if (old_disp) {
+            SEL unplugSel = @selector(unplug);
+            if ([old_disp respondsToSelector:unplugSel]) {
+                ((void (*)(id, SEL))objc_msgSend)(old_disp, unplugSel);
+            }
+            old_disp = nil;
+        }
+
+        os_unfair_lock_lock(&h->lock);
+        id<PGDisplay> new_disp = create_pg_display_for_device(
+            h,
+            pgdev,
+            width,
+            height,
+            refresh_hz,
+            new_hidpi,
+            false,
+            err_buf,
+            err_buf_len
+        );
+        if (!new_disp) {
+            /* Attempt to restore previous serial if creation failed. */
+            h->display_serial = prev_serial;
+            os_unfair_lock_unlock(&h->lock);
+            return false;
+        }
+        h->display = new_disp;
+        h->cfg.display_width = width;
+        h->cfg.display_height = height;
+        h->cfg.display_refresh_hz = refresh_hz;
+        h->cfg.display_hidpi = new_hidpi;
+        atomic_store_explicit(&h->scale_factor, new_hidpi ? 2u : 1u, memory_order_release);
+        os_unfair_lock_unlock(&h->lock);
+
+        os_unfair_lock_lock(&h->frame_lock);
+        h->cur_width = width;
+        h->cur_height = height;
+        os_unfair_lock_unlock(&h->frame_lock);
+
+        if (atomic_load_explicit(&h->active_viewers, memory_order_acquire) > 0) {
+            dispatch_async(h->disp_queue, ^{
+                encode_latest_frame_async(h, true);
+            });
+        }
+        return true;
+    }
+}
+
 bool nai_pvg_set_display_mode(
     NaiPvgHandle *h,
     uint32_t      width,
     uint32_t      height,
     uint32_t      refresh_hz
 ) {
-    if (!h || !atomic_load_explicit(&h->alive, memory_order_acquire)) return false;
-    if (width < 640) width = 640;
-    if (width > 3840) width = 3840;
-    if (height < 400) height = 400;
-    if (height > 2400) height = 2400;
-    width &= ~1u;
-    height &= ~1u;
-    if (refresh_hz == 0) refresh_hz = 60;
-
-    @autoreleasepool {
-        os_unfair_lock_lock(&h->lock);
-        id<PGDisplay> disp = h->display;
-        h->cfg.display_width = width;
-        h->cfg.display_height = height;
-        h->cfg.display_refresh_hz = refresh_hz;
-        os_unfair_lock_unlock(&h->lock);
-        if (!disp) return false;
-
-        NSArray<PGDisplayMode *> *modes = build_mode_list(width, height, refresh_hz);
-        dispatch_async(h->disp_queue, ^{
-            if (!atomic_load_explicit(&h->alive, memory_order_acquire)) return;
-            disp.modeList = modes;
-        });
-        return true;
-    }
+    return nai_pvg_reconfigure_display(h, width, height, refresh_hz, -1, NULL, 0);
 }
 
 bool nai_pvg_capture_png(
@@ -1228,6 +1393,8 @@ void nai_pvg_get_stats(NaiPvgHandle *h, NaiPvgStats *out_stats) {
         os_unfair_lock_lock(&h->frame_lock);
         out_stats->width = h->cur_width;
         out_stats->height = h->cur_height;
+        uint32_t sf = (uint32_t)atomic_load_explicit(&h->scale_factor, memory_order_acquire);
+        out_stats->scale_factor = sf ? sf : 1u;
         out_stats->frame_seq = h->frame_seq;
         out_stats->epoch = h->ring_epoch;
         os_unfair_lock_unlock(&h->frame_lock);

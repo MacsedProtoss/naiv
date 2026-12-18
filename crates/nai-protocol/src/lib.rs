@@ -280,12 +280,15 @@ pub struct VmConfig {
     /// Inherited shared-flock lease file descriptors (passed across `exec` by `nai-manager`).
     #[serde(default)]
     pub inherited_lease_fds: Vec<i32>,
-    /// Virtual display width in pixels when `profile == MachineProfile::MacosGui` (default 1280).
+    /// Virtual display width in logical points when `profile == MachineProfile::MacosGui` (default 1280).
     #[serde(default)]
     pub display_width: Option<u32>,
-    /// Virtual display height in pixels when `profile == MachineProfile::MacosGui` (default 800).
+    /// Virtual display height in logical points when `profile == MachineProfile::MacosGui` (default 800).
     #[serde(default)]
     pub display_height: Option<u32>,
+    /// Enable 2x Retina HiDPI display scaling (`macos-gui` profile; disabled by default).
+    #[serde(default)]
+    pub display_hidpi: bool,
     /// Host directory (`virtio-fs`) and data disk (`virtio-blk`) mounts.
     #[serde(default)]
     pub mounts: Vec<MountSpec>,

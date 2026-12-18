@@ -41,6 +41,27 @@ type NaiIrqCallback = extern "C" fn(ctx: *mut c_void, vector: u32);
 type NaiFrameCallback = extern "C" fn(ctx: *mut c_void, info: *const DisplayFrameInfo);
 type NaiCursorCallback = extern "C" fn(ctx: *mut c_void, info: *const RawCursorInfo);
 
+fn default_scale_factor() -> u32 {
+    1
+}
+
+/// Convert logical display dimensions (points) to aligned physical framebuffer pixels.
+///
+/// - When `hidpi == false` (1x): clamped to `[640..=3840] x [400..=2400]`, even-aligned.
+/// - When `hidpi == true` (2x): scaled by 2, clamped to `[1280..=5120] x [800..=3200]`,
+///   width aligned down to a multiple of 16 and height even-aligned for macOS Retina modes.
+pub fn logical_to_physical_dims(logical_w: u32, logical_h: u32, hidpi: bool) -> (u32, u32) {
+    if hidpi {
+        let w = logical_w.saturating_mul(2).clamp(1280, 5120) & !15;
+        let h = logical_h.saturating_mul(2).clamp(800, 3200) & !1;
+        (w, h)
+    } else {
+        let w = logical_w.clamp(640, 3840) & !1;
+        let h = logical_h.clamp(400, 2400) & !1;
+        (w, h)
+    }
+}
+
 /// Zero-copy triple-buffered `IOSurface` frame ring descriptor published by `nai-vmm`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +74,8 @@ pub struct DisplayFrameInfo {
     pub pts_ns: u64,
     pub active_slot: u32,
     pub surface_ids: [u32; PVG_RING_SLOTS],
+    #[serde(default = "default_scale_factor")]
+    pub scale_factor: u32,
 }
 
 #[repr(C)]
@@ -158,6 +181,7 @@ struct NaiPvgConfig {
     display_width: u32,
     display_height: u32,
     display_refresh_hz: u32,
+    display_hidpi: bool,
     gfx_irq_cb: NaiIrqCallback,
     iosfc_irq_cb: NaiIrqCallback,
     irq_ctx: *mut c_void,
@@ -176,6 +200,8 @@ struct NaiPvgConfig {
 pub struct GpuDisplayStats {
     pub width: u32,
     pub height: u32,
+    #[serde(default = "default_scale_factor")]
+    pub scale_factor: u32,
     pub guest_present_count: u64,
     pub host_present_count: u64,
     pub gfx_irq_count: u64,
@@ -227,6 +253,15 @@ unsafe extern "C" {
         width: u32,
         height: u32,
         refresh_hz: u32,
+    ) -> bool;
+    fn nai_pvg_reconfigure_display(
+        h: *mut NaiPvgHandle,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        hidpi_mode: i32,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
     ) -> bool;
 }
 
@@ -339,18 +374,20 @@ impl ParavirtGpuSubsystem {
         iosfc_spi_intid: u32,
         display_width: u32,
         display_height: u32,
+        display_hidpi: bool,
         restore_state: Option<&GpuSnapshotState>,
     ) -> Result<Arc<Self>> {
         let width = if display_width == 0 {
-            1280
+            if display_hidpi { 2560 } else { 1280 }
         } else {
             display_width
         };
         let height = if display_height == 0 {
-            800
+            if display_hidpi { 1600 } else { 800 }
         } else {
             display_height
         };
+        let scale_factor = if display_hidpi { 2 } else { 1 };
         let irq_ctx = Box::into_raw(Box::new(IrqBridgeCtx {
             sink: irq_sink,
             gfx_spi_intid,
@@ -359,6 +396,7 @@ impl ParavirtGpuSubsystem {
         let (frame_tx, frame_rx) = watch::channel(DisplayFrameInfo {
             width,
             height,
+            scale_factor,
             ..Default::default()
         });
         let frame_ctx = Box::into_raw(Box::new(FrameBridgeCtx { tx: frame_tx }));
@@ -387,6 +425,7 @@ impl ParavirtGpuSubsystem {
             display_width: width,
             display_height: height,
             display_refresh_hz: 60,
+            display_hidpi,
             gfx_irq_cb: on_gfx_irq,
             iosfc_irq_cb: on_iosfc_irq,
             irq_ctx: irq_ctx as *mut c_void,
@@ -533,6 +572,49 @@ impl ParavirtGpuSubsystem {
         Ok(())
     }
 
+    /// Reconfigure guest display physical pixel dimensions and optionally toggle 2x HiDPI scaling.
+    ///
+    /// When `hidpi` is `None` or matches the current scale, only `PGDisplay.modeList` is updated
+    /// (flicker-free). When `hidpi` toggles, `PGDisplay` is hot-rebuilt with updated
+    /// `sizeInMillimeters` and `scaleFactor`.
+    pub fn reconfigure_display(
+        &self,
+        phys_width: u32,
+        phys_height: u32,
+        refresh_hz: u32,
+        hidpi: Option<bool>,
+    ) -> Result<()> {
+        let hidpi_mode = match hidpi {
+            None => -1,
+            Some(false) => 0,
+            Some(true) => 1,
+        };
+        let mut err_buf = [0 as c_char; 512];
+        let ok = unsafe {
+            nai_pvg_reconfigure_display(
+                self.handle,
+                phys_width,
+                phys_height,
+                refresh_hz,
+                hidpi_mode,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if !ok {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }.to_string_lossy();
+            bail!(
+                "failed to reconfigure PGDisplay to {phys_width}x{phys_height}@{refresh_hz}Hz (hidpi={hidpi:?}): {msg}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether 2x Retina HiDPI scaling is currently enabled on the virtual display.
+    pub fn display_hidpi(&self) -> bool {
+        self.stats().scale_factor >= 2
+    }
+
     /// Capture serializable GPU + IOSurface state while all vCPUs are paused.
     ///
     /// When `recreate_for_live_resume` is `true`, fresh `PGDevice` + `PGIOSurfaceHostDevice`
@@ -592,6 +674,7 @@ impl ParavirtGpuSubsystem {
             } else {
                 self.display_height
             },
+            display_hidpi: stats.scale_factor >= 2,
         })
     }
 
@@ -705,6 +788,7 @@ mod tests {
             32 + 0x10,
             1280,
             800,
+            false,
             None,
         )
         .expect("create PGDevice + PGIOSurfaceHostDevice");
@@ -713,6 +797,7 @@ mod tests {
         let dinfo = gpu.display_info().expect("display_info");
         assert_eq!(dinfo.width, 1280);
         assert_eq!(dinfo.height, 800);
+        assert_eq!(dinfo.scale_factor, 1);
         assert!(dinfo.epoch >= 1);
         assert!(dinfo.surface_ids.iter().all(|&id| id != 0));
 
@@ -729,9 +814,11 @@ mod tests {
         let saved = gpu.suspend_and_save(true).expect("live suspend_and_save");
         assert!(!saved.pg_device_state.is_empty());
         assert!(!saved.iosurface_state.is_empty());
+        assert!(!saved.display_hidpi);
         let live_stats = gpu.stats();
-        assert_eq!(live_stats.width, 1280);
-        assert_eq!(live_stats.height, 800);
+        assert_eq!(live_stats.width, 1440);
+        assert_eq!(live_stats.height, 900);
+        assert_eq!(live_stats.scale_factor, 1);
 
         drop(gpu);
 
@@ -745,16 +832,88 @@ mod tests {
             32 + 0x10,
             saved.display_width,
             saved.display_height,
+            saved.display_hidpi,
             Some(&saved),
         )
         .expect("restore PGDevice + PGIOSurfaceHostDevice");
 
         let child_info = gpu_child.display_info().expect("child display_info");
-        assert_eq!(child_info.width, 1280);
-        assert_eq!(child_info.height, 800);
+        assert_eq!(child_info.width, 1440);
+        assert_eq!(child_info.height, 900);
+        assert_eq!(child_info.scale_factor, 1);
         assert!(child_info.surface_ids.iter().all(|&id| id != 0));
 
         drop(gpu_child);
+        unsafe {
+            libc::munmap(ram_hva, ram_len);
+        }
+    }
+
+    #[test]
+    fn pvg_hidpi_and_reconfigure_roundtrip() {
+        let ram_len: usize = 64 * 1024 * 1024;
+        let ram_hva = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                ram_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ram_hva, libc::MAP_FAILED);
+
+        let (phys_w, phys_h) = logical_to_physical_dims(1280, 800, true);
+        assert_eq!((phys_w, phys_h), (2560, 1600));
+
+        let gpu = ParavirtGpuSubsystem::new(
+            nai_protocol::RAM_BASE_GPA,
+            ram_len as u64,
+            ram_hva,
+            Arc::new(NullIrqSink),
+            32 + 0x11,
+            32 + 0x10,
+            phys_w,
+            phys_h,
+            true,
+            None,
+        )
+        .expect("create HiDPI PGDevice");
+
+        let dinfo = gpu.display_info().expect("hidpi display_info");
+        assert_eq!(dinfo.width, 2560);
+        assert_eq!(dinfo.height, 1600);
+        assert_eq!(dinfo.scale_factor, 2);
+        assert!(gpu.display_hidpi());
+
+        // Flicker-free resize within HiDPI mode.
+        let (rw, rh) = logical_to_physical_dims(1440, 900, true);
+        assert_eq!((rw, rh), (2880, 1800));
+        gpu.reconfigure_display(rw, rh, 60, None)
+            .expect("resize while HiDPI");
+        assert!(gpu.display_hidpi());
+
+        // Dynamic toggle from 2x HiDPI down to 1x standard.
+        let (lw, lh) = logical_to_physical_dims(1280, 800, false);
+        gpu.reconfigure_display(lw, lh, 60, Some(false))
+            .expect("toggle HiDPI off");
+        assert!(!gpu.display_hidpi());
+        let stats = gpu.stats();
+        assert_eq!(stats.width, 1280);
+        assert_eq!(stats.height, 800);
+        assert_eq!(stats.scale_factor, 1);
+
+        // Dynamic toggle back to 2x HiDPI and verify snapshot preserves display_hidpi.
+        gpu.reconfigure_display(2560, 1600, 60, Some(true))
+            .expect("toggle HiDPI on");
+        assert!(gpu.display_hidpi());
+        let saved = gpu.suspend_and_save(false).expect("suspend HiDPI");
+        assert!(saved.display_hidpi);
+        assert_eq!(saved.display_width, 2560);
+        assert_eq!(saved.display_height, 1600);
+
+        drop(gpu);
         unsafe {
             libc::munmap(ram_hva, ram_len);
         }

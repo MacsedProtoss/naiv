@@ -68,6 +68,7 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         inherited_lease_fds: vec![],
         display_width: Some(1280),
         display_height: Some(800),
+        display_hidpi: false,
         mounts: vec![],
         reserved_fs_slots: 0,
         ports: vec![],

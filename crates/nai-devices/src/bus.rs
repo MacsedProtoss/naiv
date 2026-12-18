@@ -143,6 +143,8 @@ pub struct GpuSnapshotState {
     pub iosurface_state: Vec<u8>,
     pub display_width: u32,
     pub display_height: u32,
+    #[serde(default)]
+    pub display_hidpi: bool,
 }
 
 /// Aggregate deterministic device state serialized into `vmstate.bin`.
