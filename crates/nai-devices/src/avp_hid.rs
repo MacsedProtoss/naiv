@@ -61,6 +61,22 @@ const IOHID_EVENT_DIGITIZER_ROOT_OPT: u32 = 0x0002_0001;
 const IOHID_DIGITIZER_TRANSDUCER_HAND: u32 = 3;
 
 /// Exact NUL-terminated `IOCFSerialize` XML plist produced by macOS `Virtualization.framework`
+/// (`VzCore::Hardware::AvpHidKeyboard`) for `Virtual Keyboard`.
+/// Declaring `SupportsGlobeKey = true` and `HIDKeyboardSupportedModifiers = 0x019e20ff`
+/// matches Apple's virtual keyboard so macOS natively exposes Globe/Fn support and renders
+/// the Edit menu's `Emoji & Symbols` shortcut with the Globe (`🌐`) glyph.
+const KEYBOARD_IOCF_PROPERTIES: &[u8] = concat!(
+    r#"<dict>"#,
+    r#"<key>Manufacturer</key><string>Apple Inc.</string>"#,
+    r#"<key>HIDKeyboardSupportedModifiers</key><integer size="32">0x19e20ff</integer>"#,
+    r#"<key>Product</key><string>Virtual Keyboard</string>"#,
+    r#"<key>SupportsGlobeKey</key><true/>"#,
+    r#"</dict>"#,
+    "\0"
+)
+.as_bytes();
+
+/// Exact NUL-terminated `IOCFSerialize` XML plist produced by macOS `Virtualization.framework`
 /// for `Virtual Trackpad` (`HIDScrollResolution = 400 << 16`, `HIDSupportsScrollAcceleration = false`,
 /// `DeviceUsagePairs = [(1, 2), (1, 1)]`).
 const TRACKPAD_IOCF_PROPERTIES: &[u8] = concat!(
@@ -303,15 +319,18 @@ impl AvpHidBridgeBackend {
         }
     }
 
-    /// Encode the 14-byte Opcode 1 (Attach) packet for `device_index = 0` (Virtual Keyboard).
-    pub fn encode_attach_keyboard() -> [u8; 14] {
-        let mut msg = [0u8; 14];
-        msg[0] = AVP_HID_DEV_KEYBOARD;
-        msg[1] = AVP_HID_OP_ATTACH;
-        msg[2..4].copy_from_slice(&HID_VENDOR_APPLE.to_le_bytes());
-        msg[4..6].copy_from_slice(&HID_PRODUCT_AVP_KEYBOARD.to_le_bytes());
-        msg[6..10].copy_from_slice(&HID_PAGE_GENERIC_DESKTOP.to_le_bytes());
-        msg[10..14].copy_from_slice(&HID_USAGE_GD_KEYBOARD.to_le_bytes());
+    /// Encode the Opcode 1 (Attach) packet for `device_index = 0` (Virtual Keyboard)
+    /// including the `IOCFSerialize` properties dictionary (`SupportsGlobeKey = true`,
+    /// `HIDKeyboardSupportedModifiers = 0x019e20ff`).
+    pub fn encode_attach_keyboard() -> Vec<u8> {
+        let mut msg = Vec::with_capacity(14 + KEYBOARD_IOCF_PROPERTIES.len());
+        msg.push(AVP_HID_DEV_KEYBOARD);
+        msg.push(AVP_HID_OP_ATTACH);
+        msg.extend_from_slice(&HID_VENDOR_APPLE.to_le_bytes());
+        msg.extend_from_slice(&HID_PRODUCT_AVP_KEYBOARD.to_le_bytes());
+        msg.extend_from_slice(&HID_PAGE_GENERIC_DESKTOP.to_le_bytes());
+        msg.extend_from_slice(&HID_USAGE_GD_KEYBOARD.to_le_bytes());
+        msg.extend_from_slice(KEYBOARD_IOCF_PROPERTIES);
         msg
     }
 
@@ -893,9 +912,11 @@ mod tests {
     fn encode_attach_and_key_event_matches_macos_iohid_wire_format() {
         let attach_kbd = AvpHidBridgeBackend::encode_attach_keyboard();
         assert_eq!(
-            attach_kbd,
-            [0x00, 0x01, 0xac, 0x05, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00]
+            &attach_kbd[..14],
+            &[0x00, 0x01, 0xac, 0x05, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00]
         );
+        assert_eq!(attach_kbd.len(), 14 + KEYBOARD_IOCF_PROPERTIES.len());
+        assert_eq!(*attach_kbd.last().unwrap(), 0u8);
 
         let attach_tp = AvpHidBridgeBackend::encode_attach_trackpad();
         assert_eq!(
@@ -1016,7 +1037,10 @@ mod tests {
         }];
 
         // 1st eventq descriptor attaches keyboard (device_index = 0)
-        assert_eq!(dev.process_chain(0, &chain, &mem), Some(14));
+        assert_eq!(
+            dev.process_chain(0, &chain, &mem),
+            Some((14 + KEYBOARD_IOCF_PROPERTIES.len()) as u32)
+        );
         assert!(!dev.is_attached());
         assert!(!dev.is_trackpad_attached());
         assert_eq!(mem.0.lock()[0], 0); // device_index 0
