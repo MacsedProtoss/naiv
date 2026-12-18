@@ -443,9 +443,10 @@ impl CachedFsSource for RegistryBlobSource {
     }
 }
 
-pub(crate) async fn open_lazy_oci_layers(
+pub(crate) async fn open_lazy_oci_layers_with_pool(
     cfg: LazyOciConfig,
-) -> Result<(Vec<Arc<dyn VirtualFile>>, Vec<Arc<CachedFile>>)> {
+    shared_pool: Option<&::overlaybd::backend::cache::FileCacheBackend>,
+) -> Result<(Vec<Arc<dyn VirtualFile>>, Vec<Arc<CachedFile>>, Vec<String>)> {
     let resolved_blobs = resolve_oci_blobs(&cfg.reference).await?;
     let stripped = cfg
         .reference
@@ -477,24 +478,41 @@ pub(crate) async fn open_lazy_oci_layers(
 
     let mut layer_vfs = Vec::with_capacity(resolved_blobs.len());
     let mut cached_files = Vec::with_capacity(resolved_blobs.len());
+    let mut cache_keys = Vec::with_capacity(resolved_blobs.len());
     for resolved in resolved_blobs {
         let source: Arc<dyn CachedFsSource> = Arc::new(RegistryBlobSource {
             registry_fs: Arc::clone(&registry_fs),
             blob_url: resolved.blob_url,
             blob_size: resolved.blob_size,
         });
-        let layer_cache_dir = cfg.cache_dir.join(resolved.digest.replace(':', "_"));
         // Keying CachedFs by the resolved `sha256:...` digest isolates mutable tags automatically.
-        let (layer_vf, cached_file) = crate::lazy_remote::open_cached_switch_layer(
-            source,
-            layer_cache_dir,
-            &resolved.digest,
-        )
-        .await?;
+        let (layer_vf, cached_file) = match shared_pool {
+            Some(pool) => {
+                crate::lazy_remote::open_cached_switch_layer_in_pool(source, pool, &resolved.digest)
+                    .await?
+            }
+            None => {
+                let layer_cache_dir = cfg.cache_dir.join(resolved.digest.replace(':', "_"));
+                crate::lazy_remote::open_cached_switch_layer(
+                    source,
+                    layer_cache_dir,
+                    &resolved.digest,
+                )
+                .await?
+            }
+        };
         layer_vfs.push(layer_vf);
         cached_files.push(cached_file);
+        cache_keys.push(resolved.digest);
     }
-    Ok((layer_vfs, cached_files))
+    Ok((layer_vfs, cached_files, cache_keys))
+}
+
+pub(crate) async fn open_lazy_oci_layers(
+    cfg: LazyOciConfig,
+) -> Result<(Vec<Arc<dyn VirtualFile>>, Vec<Arc<CachedFile>>)> {
+    let (vfs, cached, _) = open_lazy_oci_layers_with_pool(cfg, None).await?;
+    Ok((vfs, cached))
 }
 
 #[cfg(test)]

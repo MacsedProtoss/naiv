@@ -51,6 +51,11 @@ struct Args {
     #[arg(long)]
     aux_disk: Option<PathBuf>,
 
+    /// Optional Unix socket path of a node-level `nai-storaged` daemon for shared
+    /// read-only OverlayBD layer caching across concurrent VMs (env: `NAI_STORAGED_SOCK`).
+    #[arg(long, env = "NAI_STORAGED_SOCK")]
+    storage_sock: Option<PathBuf>,
+
     /// Run an end-to-end real Apple Silicon HVF boot + live snapshot + dual COW fork self-test.
     #[arg(long)]
     self_test_hvf: bool,
@@ -300,19 +305,75 @@ async fn async_main(args: Args) -> Result<()> {
                     .parent()
                     .unwrap_or(&run_dir)
                     .join("remote-cache");
-                tracing::info!(
-                    remote_layers = ?remote_layers,
-                    cache_dir = %cache_dir.display(),
-                    "opening lazy remote OverlayBD root disk stack (oci/s3/http)"
-                );
-                Arc::new(OverlayBdBackend::open_remote(
-                    &remote_layers,
-                    &cache_dir,
-                    Some(&upper),
-                    false,
-                    512,
-                    None,
-                )?)
+                let default_sock = snapshots_dir
+                    .parent()
+                    .unwrap_or(&run_dir)
+                    .join("storaged.sock");
+                let candidate_sock = args
+                    .storage_sock
+                    .clone()
+                    .or_else(|| default_sock.exists().then_some(default_sock));
+                let require_daemon = std::env::var("NAI_STORAGED_REQUIRED")
+                    .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+                    .unwrap_or(false);
+
+                let daemon_backend = match candidate_sock {
+                    Some(ref sock) => {
+                        tracing::info!(
+                            socket = %sock.display(),
+                            remote_layers = ?remote_layers,
+                            "connecting remote OverlayBD root disk stack to node-level nai-storaged"
+                        );
+                        match OverlayBdBackend::open_remote_via_daemon(
+                            sock,
+                            &remote_layers,
+                            Some(&upper),
+                            false,
+                            512,
+                            None,
+                        ) {
+                            Ok(backend) => Some(Arc::new(backend)),
+                            Err(err) if require_daemon => {
+                                return Err(err.context(format!(
+                                    "NAI_STORAGED_REQUIRED=1 and nai-storaged at `{}` failed",
+                                    sock.display()
+                                )));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    socket = %sock.display(),
+                                    error = %err,
+                                    "nai-storaged unavailable; falling back to in-process remote OverlayBD cache"
+                                );
+                                None
+                            }
+                        }
+                    }
+                    None if require_daemon => {
+                        anyhow::bail!(
+                            "NAI_STORAGED_REQUIRED=1 but no --storage-sock / NAI_STORAGED_SOCK was found"
+                        );
+                    }
+                    None => None,
+                };
+
+                if let Some(backend) = daemon_backend {
+                    backend
+                } else {
+                    tracing::info!(
+                        remote_layers = ?remote_layers,
+                        cache_dir = %cache_dir.display(),
+                        "opening lazy remote OverlayBD root disk stack (oci/s3/http)"
+                    );
+                    Arc::new(OverlayBdBackend::open_remote(
+                        &remote_layers,
+                        &cache_dir,
+                        Some(&upper),
+                        false,
+                        512,
+                        None,
+                    )?)
+                }
             } else {
                 let mut lowers: Vec<PathBuf> = if !config.overlaybd_lower_layers.is_empty() {
                     config.overlaybd_lower_layers.clone()

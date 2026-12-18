@@ -3,6 +3,7 @@ use crate::lazy_remote::{
     is_http_uri, is_s3_uri, open_lazy_http_layers, open_lazy_s3_layers, LazyHttpConfig,
     LazyS3Config,
 };
+use crate::storaged_proto::{StorageDaemonClient, StorageDaemonRoStack};
 use crate::{durable_path, sync_dir, BlockBackend, OBD_MAX_IO};
 use ::overlaybd::backend::cache::CachedFile;
 use ::overlaybd::backend::switch::SwitchFile;
@@ -13,7 +14,7 @@ use ::overlaybd::{
     config::UpperMode,
     format::NO_PHYSICAL_OFFSET,
     helper::prepare_runtime_upper,
-    index::{Segment, SegmentMapping},
+    index::{LogIndex, Segment, SegmentMapping},
     index_file::{
         compact_to, open_file_rw, open_files_ro, stack_files, CommitArgs, LSMTFile,
         LSMTReadOnlyFile,
@@ -51,6 +52,95 @@ impl RtOwner {
 enum ObdImage {
     Rw(Arc<LSMTFile>),
     Ro(Arc<LSMTReadOnlyFile>),
+    /// Read-shared / Write-local split backed by `nai-storaged`:
+    /// - `upper`: per-VM writable `LSMTFile` directly on local APFS (zero write IPC)
+    /// - `lower`: node-shared read-only lower stack over UDS + mmap shm slots
+    SplitDaemon {
+        upper: Arc<LSMTFile>,
+        lower: Arc<StorageDaemonRoStack>,
+    },
+    /// Read-only stack served directly by `nai-storaged` (no writable upper).
+    DaemonRo(Arc<StorageDaemonRoStack>),
+}
+
+async fn read_split_daemon(
+    upper: &Arc<LSMTFile>,
+    lower: &Arc<StorageDaemonRoStack>,
+    offset: u64,
+    dst: &mut [u8],
+) -> Result<usize> {
+    const ALIGN: u64 = 512;
+    if dst.is_empty() {
+        return Ok(0);
+    }
+    let end = offset.saturating_add(dst.len() as u64);
+    let start_blk = offset / ALIGN;
+    let end_blk = end.div_ceil(ALIGN);
+    let blk_count = (end_blk - start_blk) as u32;
+
+    let upper_segs = {
+        let idx = upper.index();
+        let guard = idx.read().await;
+        let mut segs = Vec::new();
+        guard
+            .upper
+            .lookup(Segment::new(start_blk, blk_count), &mut segs);
+        segs
+    };
+
+    // Fast path 1: 100% untouched by this VM -> single zero-copy shm read from nai-storaged.
+    if upper_segs.is_empty() {
+        return lower.read_at_into(offset, dst).await;
+    }
+
+    // Fast path 2: 100% covered by local upper (written or discarded/zeroed) -> ZERO IPC.
+    if upper_segs.len() == 1
+        && upper_segs[0].offset() <= start_blk
+        && upper_segs[0].end() >= end_blk
+    {
+        return upper.read_at_into(offset, dst).await;
+    }
+
+    // General mixed case: read gaps from nai-storaged and present spans from local upper.
+    let mut cursor = offset;
+    let mut total_read = 0usize;
+    for m in upper_segs {
+        let seg_start = (m.offset() * ALIGN).max(offset);
+        let seg_end = (m.end() * ALIGN).min(end);
+        if seg_start > cursor {
+            let gap_len = (seg_start - cursor) as usize;
+            let dst_off = (cursor - offset) as usize;
+            let n = lower
+                .read_at_into(cursor, &mut dst[dst_off..dst_off + gap_len])
+                .await?;
+            total_read += n;
+            if n < gap_len {
+                return Ok(total_read);
+            }
+            cursor = seg_start;
+        }
+        if seg_end > cursor {
+            let span_len = (seg_end - cursor) as usize;
+            let dst_off = (cursor - offset) as usize;
+            let n = upper
+                .read_at_into(cursor, &mut dst[dst_off..dst_off + span_len])
+                .await?;
+            total_read += n;
+            if n < span_len {
+                return Ok(total_read);
+            }
+            cursor = seg_end;
+        }
+    }
+    if cursor < end {
+        let tail_len = (end - cursor) as usize;
+        let dst_off = (cursor - offset) as usize;
+        let n = lower
+            .read_at_into(cursor, &mut dst[dst_off..dst_off + tail_len])
+            .await?;
+        total_read += n;
+    }
+    Ok(total_read)
 }
 
 impl ObdImage {
@@ -58,6 +148,8 @@ impl ObdImage {
         match self {
             Self::Rw(f) => f.read_at_into(offset, dst).await,
             Self::Ro(f) => f.read_at_into(offset, dst).await,
+            Self::SplitDaemon { upper, lower } => read_split_daemon(upper, lower, offset, dst).await,
+            Self::DaemonRo(lower) => lower.read_at_into(offset, dst).await,
         }
     }
 
@@ -65,13 +157,25 @@ impl ObdImage {
         match self {
             Self::Rw(f) => Ok(f.read_at(offset, len).await?.to_vec()),
             Self::Ro(f) => Ok(f.read_at(offset, len).await?.to_vec()),
+            Self::SplitDaemon { upper, lower } => {
+                let mut buf = vec![0u8; len];
+                let n = read_split_daemon(upper, lower, offset, &mut buf).await?;
+                buf.truncate(n);
+                Ok(buf)
+            }
+            Self::DaemonRo(lower) => {
+                let mut buf = vec![0u8; len];
+                let n = lower.read_at_into(offset, &mut buf).await?;
+                buf.truncate(n);
+                Ok(buf)
+            }
         }
     }
 
     fn as_rw(&self) -> Result<&Arc<LSMTFile>> {
         match self {
-            Self::Rw(f) => Ok(f),
-            Self::Ro(_) => bail!("OverlayBD disk is read-only"),
+            Self::Rw(f) | Self::SplitDaemon { upper: f, .. } => Ok(f),
+            Self::Ro(_) | Self::DaemonRo(_) => bail!("OverlayBD disk is read-only"),
         }
     }
 }
@@ -427,6 +531,81 @@ impl OverlayBdBackend {
             export_compression: ObdCompression::Zstd,
             oci_cached_files: cached_files,
             remote_layers: layer_vfs,
+        })
+    }
+
+    /// Open a read-shared / write-local OverlayBD disk stack backed by a node-level `nai-storaged`
+    /// daemon (`storaged_sock`):
+    /// - Read-only lower layers (`layer_specs`, bottom -> top) are shared across all VMs on the
+    ///   node inside `nai-storaged`'s singleton `FileCacheBackend` and read zero-copy over
+    ///   `mmap` shared-memory slots.
+    /// - When `!read_only`, each VM keeps its own writable `upper.data` / `upper.index` directly
+    ///   on local APFS (`upper_dir`) with zero IPC on writes, flushes, discards, or snapshot exports.
+    pub fn open_remote_via_daemon(
+        storaged_sock: &Path,
+        layer_specs: &[String],
+        upper_dir: Option<&Path>,
+        read_only: bool,
+        sector_size: u32,
+        rt: Option<Handle>,
+    ) -> Result<Self> {
+        ensure!(
+            !layer_specs.is_empty(),
+            "open_remote_via_daemon requires at least one layer URI or path"
+        );
+        let rt_owner = Self::make_rt(rt)?;
+        let (image, virtual_size) = rt_owner.block_on(async {
+            let client = StorageDaemonClient::connect(storaged_sock).await?;
+            let ro_stack = Arc::new(client.open_ro_stack(layer_specs).await?);
+            let vsize = ro_stack.virtual_size();
+            tracing::info!(
+                socket = %storaged_sock.display(),
+                stack_id = ro_stack.stack_id(),
+                stack_key = %ro_stack.stack_key(),
+                reused = ro_stack.reused(),
+                virtual_size = vsize,
+                "connected OverlayBdBackend to node-level nai-storaged"
+            );
+            if read_only {
+                return Ok::<_, anyhow::Error>((ObdImage::DaemonRo(ro_stack), vsize));
+            }
+            let udir = upper_dir.context("writable daemon OverlayBD mode requires upper_dir")?;
+            std::fs::create_dir_all(udir)?;
+            let (data_path, index_path) = (udir.join("upper.data"), udir.join("upper.index"));
+            if !data_path.exists() {
+                prepare_runtime_upper(
+                    &data_path,
+                    Some(index_path.as_path()),
+                    vsize,
+                    UpperMode::HybridLogStructured,
+                )?;
+                durable_path(&data_path)?;
+                durable_path(&index_path)?;
+                sync_dir(udir)?;
+            }
+            let data_vf: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(data_path, false)?);
+            let index_vf: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(index_path, false)?);
+            let rw_upper = Arc::new(open_file_rw(data_vf, Some(index_vf)).await?);
+            Ok((
+                ObdImage::SplitDaemon {
+                    upper: rw_upper,
+                    lower: ro_stack,
+                },
+                vsize,
+            ))
+        })?;
+
+        Ok(Self {
+            rt: rt_owner,
+            image: tokio::sync::RwLock::new(image),
+            upper_dir: upper_dir.map(Path::to_path_buf).unwrap_or_default(),
+            lower_layers: Mutex::new(Vec::new()),
+            virtual_size,
+            sector_size,
+            read_only,
+            export_compression: ObdCompression::Zstd,
+            oci_cached_files: Vec::new(),
+            remote_layers: Vec::new(),
         })
     }
 

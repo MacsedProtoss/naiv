@@ -9,12 +9,16 @@ pub mod lazy_oci;
 pub mod lazy_remote;
 mod overlaybd;
 mod raw_apfs;
+pub mod shared_pool;
+pub mod storaged_proto;
 
 pub use data_disk::*;
 pub use lazy_oci::*;
 pub use lazy_remote::*;
 pub use overlaybd::*;
 pub use raw_apfs::*;
+pub use shared_pool::*;
+pub use storaged_proto::*;
 
 use anyhow::{bail, Context, Result};
 use nai_protocol::DiskBackendKind;
