@@ -19,6 +19,7 @@
 #import <stdlib.h>
 #import <string.h>
 #import <time.h>
+#import <unistd.h>
 
 typedef struct PGGuestPhysicalRange_s {
     uint64_t physicalAddress;
@@ -109,6 +110,14 @@ struct NaiPvgHandle {
 };
 
 static atomic_uint_fast32_t g_next_display_serial = 0x4e414901U;
+
+static uint32_t next_display_serial(void) {
+    uint32_t serial = atomic_fetch_add_explicit(&g_next_display_serial, 1U, memory_order_relaxed);
+    if (serial == 0U) {
+        serial = atomic_fetch_add_explicit(&g_next_display_serial, 1U, memory_order_relaxed);
+    }
+    return serial;
+}
 
 typedef void *(*NaiPGCreateDeviceFn)(PGDeviceDescriptor *);
 
@@ -685,8 +694,11 @@ static bool build_devices_locked(
             disp = [pgdev newDisplayWithDescriptor:dd port:0 serialNum:serial];
         }
         if (!disp) {
-            serial = atomic_fetch_add_explicit(&g_next_display_serial, 1U, memory_order_relaxed);
+            uint32_t prev_serial = serial;
+            serial = next_display_serial();
             h->display_serial = serial;
+            fprintf(stderr, "nai-gpu: PGDisplay serial 0x%08x still reserved after 50 ms; falling back to 0x%08x\n",
+                    prev_serial, serial);
             disp = [pgdev newDisplayWithDescriptor:dd port:0 serialNum:serial];
         }
     }
@@ -744,7 +756,7 @@ NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_
         h->mtl_device = mtl;
         h->cmd_queue = cq;
         h->disp_queue = dispatch_queue_create("nai.pvg.display", DISPATCH_QUEUE_SERIAL);
-        h->display_serial = atomic_fetch_add_explicit(&g_next_display_serial, 1U, memory_order_relaxed);
+        h->display_serial = next_display_serial();
         h->cur_width = cfg->display_width ? cfg->display_width : 1280;
         h->cur_height = cfg->display_height ? cfg->display_height : 800;
         atomic_init(&h->frame_in_flight, false);
