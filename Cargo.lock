@@ -1530,6 +1530,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nai-storage-ffi"
+version = "0.1.0"
+dependencies = [
+ "nai-storage",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "nai-vmm"
 version = "0.1.0"
 dependencies = [
