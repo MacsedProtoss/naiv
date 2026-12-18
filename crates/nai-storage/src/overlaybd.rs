@@ -1,4 +1,6 @@
+use crate::lazy_oci::{open_lazy_oci_layer, LazyOciConfig};
 use crate::{durable_path, sync_dir, BlockBackend, OBD_MAX_IO};
+use ::overlaybd::backend::cache::CachedFile;
 use anyhow::{bail, ensure, Context, Result};
 use nai_protocol::DiskBackendKind;
 use ::overlaybd::{
@@ -115,6 +117,7 @@ pub struct OverlayBdBackend {
     sector_size: u32,
     read_only: bool,
     export_compression: ObdCompression,
+    oci_cached_file: Option<Arc<CachedFile>>,
 }
 
 impl OverlayBdBackend {
@@ -204,6 +207,7 @@ impl OverlayBdBackend {
             sector_size,
             read_only: false,
             export_compression,
+            oci_cached_file: None,
         })
     }
 
@@ -226,6 +230,7 @@ impl OverlayBdBackend {
             sector_size,
             read_only: false,
             export_compression: ObdCompression::None,
+            oci_cached_file: None,
         })
     }
 
@@ -260,6 +265,58 @@ impl OverlayBdBackend {
             sector_size,
             read_only: true,
             export_compression: ObdCompression::None,
+            oci_cached_file: None,
+        })
+    }
+
+    /// Open a remote `oci://` OverlayBD layer lazily via upstream `RegistryFsV2` and `CachedFs`.
+    pub fn open_oci(
+        config: LazyOciConfig,
+        upper_dir: Option<&Path>,
+        read_only: bool,
+        sector_size: u32,
+        rt: Option<Handle>,
+    ) -> Result<Self> {
+        let rt_owner = Self::make_rt(rt)?;
+        let (layer_vf, cached_file) = rt_owner.block_on(open_lazy_oci_layer(config))?;
+        let (image, virtual_size) = rt_owner.block_on(async {
+            let ro_stack = open_files_ro(&[layer_vf])
+                .await
+                .context("open OverlayBD read-only stack over OCI layer")?;
+            let vsize = ro_stack.size().await?;
+            if read_only {
+                return Ok::<_, anyhow::Error>((ObdImage::Ro(Arc::new(ro_stack)), vsize));
+            }
+            let udir = upper_dir.context("writable OCI mode requires upper_dir")?;
+            std::fs::create_dir_all(udir)?;
+            let (data_path, index_path) = (udir.join("upper.data"), udir.join("upper.index"));
+            if !data_path.exists() {
+                prepare_runtime_upper(
+                    &data_path,
+                    Some(index_path.as_path()),
+                    vsize,
+                    UpperMode::HybridLogStructured,
+                )?;
+                durable_path(&data_path)?;
+                durable_path(&index_path)?;
+                sync_dir(udir)?;
+            }
+            let data_vf: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(data_path, false)?);
+            let index_vf: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(index_path, false)?);
+            let rw_upper = open_file_rw(data_vf, Some(index_vf)).await?;
+            let stacked = stack_files(&rw_upper, &ro_stack, false).await?;
+            Ok((ObdImage::Rw(Arc::new(stacked)), vsize))
+        })?;
+        Ok(Self {
+            rt: rt_owner,
+            image: tokio::sync::RwLock::new(image),
+            upper_dir: upper_dir.map(Path::to_path_buf).unwrap_or_default(),
+            lower_layers: Mutex::new(Vec::new()),
+            virtual_size,
+            sector_size,
+            read_only,
+            export_compression: ObdCompression::Zstd,
+            oci_cached_file: Some(cached_file),
         })
     }
 
@@ -278,6 +335,7 @@ impl OverlayBdBackend {
     /// Seal current upper to `dest_layer`, reset upper to a fresh empty layer, and restack
     /// on top of `[existing_lowers..., dest_layer]`.
     pub fn restack_upper(&self, dest_layer: &Path) -> Result<()> {
+        ensure!(self.oci_cached_file.is_none(), "restack_upper is not supported for lazy OCI backends");
         self.export_snapshot_layer(dest_layer)?;
         let mut lowers = self.lower_layers.lock();
         lowers.push(dest_layer.to_path_buf());
@@ -441,6 +499,9 @@ impl BlockBackend for OverlayBdBackend {
     }
 
     fn flush(&self) -> Result<()> {
+        if let Some(cf) = &self.oci_cached_file {
+            self.rt.block_on(cf.sync())?;
+        }
         if self.read_only {
             return Ok(());
         }
@@ -477,7 +538,7 @@ impl BlockBackend for OverlayBdBackend {
                 .await?;
             // Upstream `LSMTFile::commit_with_args` commits a single writable upper layer
             // (producing a true incremental delta layer without flattening lower read-only layers).
-            if self.lower_layers.lock().is_empty() {
+            if self.lower_layers.lock().is_empty() && self.oci_cached_file.is_none() {
                 img.commit_with_args(commit_args).await?;
             } else {
                 let data_vf: Arc<dyn VirtualFile> =
