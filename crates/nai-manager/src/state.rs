@@ -102,14 +102,25 @@ impl ManagerState {
                 let rec = ImageRecord {
                     name: image_id.to_string(),
                     backend: DiskBackendKind::OverlayBd,
-                    root_path: layer_path,
+                    root_path: layer_path.clone(),
+                    layers: vec![layer_path],
                     aux_path: None,
                     kernel_path: None,
                     boot_args: None,
+                    oci_reference: None,
+                    oci_digest: None,
                     virtual_size,
                     created_at_unix_ms: now_unix_ms(),
                 };
                 self.images.lock().insert(image_id.to_string(), rec.clone());
+                self.persist_images()?;
+                Ok(serde_json::to_value(rec)?)
+            }
+            "register_image" => {
+                let rec: ImageRecord = serde_json::from_value(
+                    params.get("record").cloned().context("missing record")?,
+                )?;
+                self.images.lock().insert(rec.name.clone(), rec.clone());
                 self.persist_images()?;
                 Ok(serde_json::to_value(rec)?)
             }

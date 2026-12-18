@@ -1,0 +1,1111 @@
+//! Standard OCI Distribution v2 client for pushing and pulling layered OverlayBD images
+//! (compatible with Docker Registry v2, Harbor, and GHCR).
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
+use futures_util::StreamExt;
+use nai_protocol::{DiskBackendKind, ImageRecord};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
+use reqwest::{Client, Method, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+pub const DOCKER_MANIFEST_MEDIA_TYPE: &str = "application/vnd.docker.distribution.manifest.v2+json";
+pub const NAI_CONFIG_MEDIA_TYPE: &str = "application/vnd.nai.image.config.v1+json";
+pub const NAI_LAYER_MEDIA_TYPE: &str = "application/vnd.nai.overlaybd.layer.v1+zstd";
+
+const UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (resilient over office Wi-Fi/VPN)
+
+pub const DEFAULT_PUBLIC_REGISTRY: &str = "ghcr.io";
+pub const DEFAULT_PUBLIC_NAMESPACE: &str = "nai-vm";
+
+/// Persistent OCI registry configuration loaded from `<data_dir>/config.json`
+/// (takes precedence over Docker's `$DOCKER_CONFIG/config.json` and `daemon.json`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct NaiRegistryConfig {
+    #[serde(default)]
+    pub default_registry: Option<String>,
+    #[serde(default)]
+    pub default_namespace: Option<String>,
+    #[serde(default, alias = "registry-mirrors")]
+    pub registry_mirrors: Vec<String>,
+    #[serde(default)]
+    pub auths: BTreeMap<String, AuthEntry>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AuthEntry {
+    #[serde(default)]
+    pub auth: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+impl AuthEntry {
+    fn to_registry_auth(&self) -> Option<RegistryAuth> {
+        if let (Some(u), Some(p)) = (&self.username, &self.password) {
+            if !u.is_empty() && !p.is_empty() {
+                return Some(RegistryAuth {
+                    username: u.clone(),
+                    password: p.clone(),
+                });
+            }
+        }
+        if let Some(b64) = &self.auth {
+            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                if let Ok(s) = String::from_utf8(decoded) {
+                    if let Some((u, p)) = s.split_once(':') {
+                        return Some(RegistryAuth {
+                            username: u.to_string(),
+                            password: p.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Load `<data_dir>/config.json` if present (missing file returns defaults).
+pub fn load_nai_config(data_dir: &Path) -> NaiRegistryConfig {
+    let path = data_dir.join("config.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return NaiRegistryConfig::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn load_docker_daemon_mirrors() -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".docker/daemon.json"));
+    }
+    candidates.push(PathBuf::from("/etc/docker/daemon.json"));
+    for path in candidates {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                if let Some(arr) = val.get("registry-mirrors").and_then(|v| v.as_array()) {
+                    let mirrors: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !mirrors.is_empty() {
+                        return mirrors;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Resolve the effective default registry host and namespace for short image names.
+/// Priority: `NAI_REGISTRY` / `NAI_REGISTRY_NAMESPACE` env > `<data_dir>/config.json` >
+/// Docker `daemon.json` `registry-mirrors` > built-in public default (`ghcr.io` / `nai-vm`).
+pub fn resolve_default_registry(nai_cfg: &NaiRegistryConfig) -> (String, String) {
+    let registry = std::env::var("NAI_REGISTRY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            nai_cfg
+                .default_registry
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| nai_cfg.registry_mirrors.first().cloned())
+        .or_else(|| load_docker_daemon_mirrors().into_iter().next())
+        .unwrap_or_else(|| DEFAULT_PUBLIC_REGISTRY.to_string());
+
+    let namespace = std::env::var("NAI_REGISTRY_NAMESPACE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            nai_cfg
+                .default_namespace
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_PUBLIC_NAMESPACE.to_string());
+
+    (registry, namespace)
+}
+
+fn looks_like_registry_host(segment: &str) -> bool {
+    segment.contains('.') || segment.contains(':') || segment == "localhost"
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageRef {
+    pub scheme: String,
+    pub host: String,
+    pub repo: String,
+    pub reference: String,
+}
+
+impl ImageRef {
+    /// Parse an OCI reference with Docker-style short-name expansion using `nai_cfg` > Docker defaults:
+    /// - `registry.example.com/nai/naios:26.5-gui` (explicit host)
+    /// - `nai/naios:26.5-gui` (expands with `<default_registry>/nai/naios:26.5-gui`)
+    /// - `naios:26.5-gui` (expands with `<default_registry>/<default_namespace>/naios:26.5-gui`)
+    pub fn parse_with_config(raw: &str, nai_cfg: &NaiRegistryConfig) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("empty OCI image reference");
+        }
+        let (explicit_scheme, rest) = if let Some(s) = trimmed.strip_prefix("https://") {
+            (Some("https"), s)
+        } else if let Some(s) = trimmed.strip_prefix("http://") {
+            (Some("http"), s)
+        } else {
+            (None, trimmed)
+        };
+
+        let (scheme, host, path_and_ref) = if explicit_scheme.is_some() {
+            let (h, p) = rest.split_once('/').ok_or_else(|| {
+                anyhow!("OCI reference with scheme must include repository path: '{raw}'")
+            })?;
+            (explicit_scheme.unwrap().to_string(), h.to_string(), p.to_string())
+        } else if let Some((first, tail)) = rest.split_once('/') {
+            if looks_like_registry_host(first) {
+                ("https".to_string(), first.to_string(), tail.to_string())
+            } else {
+                let (default_reg, _) = resolve_default_registry(nai_cfg);
+                let (s, h) = split_scheme_host(&default_reg);
+                (s, h, rest.to_string())
+            }
+        } else {
+            let (default_reg, default_ns) = resolve_default_registry(nai_cfg);
+            let (s, h) = split_scheme_host(&default_reg);
+            (s, h, format!("{default_ns}/{rest}"))
+        };
+
+        if host.is_empty() || path_and_ref.is_empty() {
+            bail!("invalid OCI reference: '{raw}'");
+        }
+        let (repo, reference) = if let Some((r, d)) = path_and_ref.split_once('@') {
+            (r.to_string(), d.to_string())
+        } else if let Some((r, t)) = path_and_ref.rsplit_once(':') {
+            (r.to_string(), t.to_string())
+        } else {
+            (path_and_ref, "latest".to_string())
+        };
+        if repo.is_empty() || reference.is_empty() {
+            bail!("invalid OCI reference repo/tag: '{raw}'");
+        }
+        Ok(Self {
+            scheme,
+            host,
+            repo,
+            reference,
+        })
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        Self::parse_with_config(raw, &NaiRegistryConfig::default())
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("{}://{}", self.scheme, self.host)
+    }
+
+    pub fn display_with_tag(&self, tag: &str) -> String {
+        format!("{}/{}:{}", self.host, self.repo, tag)
+    }
+
+    pub fn default_local_name(&self) -> String {
+        let tail = self.repo.rsplit('/').next().unwrap_or(&self.repo);
+        let suffix = self
+            .reference
+            .strip_prefix("sha256:")
+            .map(|h| &h[..h.len().min(12)])
+            .unwrap_or(&self.reference);
+        let raw = format!("{tail}-{suffix}");
+        raw.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RegistryAuth {
+    pub username: String,
+    pub password: String,
+}
+
+impl RegistryAuth {
+    fn basic_header(&self) -> String {
+        let raw = format!("{}:{}", self.username, self.password);
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
+        )
+    }
+}
+
+fn split_scheme_host(reg: &str) -> (String, String) {
+    let trimmed = reg.trim().trim_end_matches('/');
+    if let Some(h) = trimmed.strip_prefix("http://") {
+        ("http".to_string(), h.to_string())
+    } else if let Some(h) = trimmed.strip_prefix("https://") {
+        ("https".to_string(), h.to_string())
+    } else {
+        ("https".to_string(), trimmed.to_string())
+    }
+}
+
+/// Resolve credentials in priority order (`nai` config strictly ahead of Docker config):
+/// 1. Explicit CLI flags / `NAI_REGISTRY_USER` + `NAI_REGISTRY_PASS`
+/// 2. `<data_dir>/config.json` (`auths` entry for the registry host)
+/// 3. `$DOCKER_CONFIG/config.json` or `~/.docker/config.json` (`auths`)
+pub fn resolve_auth(
+    host: &str,
+    nai_cfg: &NaiRegistryConfig,
+    username: Option<String>,
+    password: Option<String>,
+) -> Option<RegistryAuth> {
+    if let (Some(u), Some(p)) = (username, password) {
+        if !u.is_empty() && !p.is_empty() {
+            return Some(RegistryAuth {
+                username: u,
+                password: p,
+            });
+        }
+    }
+    if let (Ok(u), Ok(p)) = (
+        std::env::var("NAI_REGISTRY_USER"),
+        std::env::var("NAI_REGISTRY_PASS"),
+    ) {
+        if !u.is_empty() && !p.is_empty() {
+            return Some(RegistryAuth {
+                username: u,
+                password: p,
+            });
+        }
+    }
+    if let Some(auth) = lookup_auth_map(&nai_cfg.auths, host) {
+        return Some(auth);
+    }
+    if let Some(auth) = load_docker_config_auth(host) {
+        return Some(auth);
+    }
+    None
+}
+
+fn lookup_auth_map(auths: &BTreeMap<String, AuthEntry>, host: &str) -> Option<RegistryAuth> {
+    for key in [
+        host.to_string(),
+        format!("https://{host}"),
+        format!("https://{host}/v1/"),
+        format!("http://{host}"),
+    ] {
+        if let Some(entry) = auths.get(&key) {
+            if let Some(auth) = entry.to_registry_auth() {
+                return Some(auth);
+            }
+        }
+    }
+    None
+}
+
+fn load_docker_config_auth(host: &str) -> Option<RegistryAuth> {
+    let mut paths = Vec::new();
+    if let Some(dir) = std::env::var_os("DOCKER_CONFIG") {
+        paths.push(PathBuf::from(dir).join("config.json"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        paths.push(PathBuf::from(home).join(".docker/config.json"));
+    }
+    for path in paths {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(auths) = val.get("auths").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for key in [
+            host.to_string(),
+            format!("https://{host}"),
+            format!("https://{host}/v1/"),
+            format!("http://{host}"),
+        ] {
+            if let Some(entry) = auths.get(&key) {
+                if let Some(b64) = entry.get("auth").and_then(|v| v.as_str()) {
+                    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                        if let Ok(s) = String::from_utf8(decoded) {
+                            if let Some((u, p)) = s.split_once(':') {
+                                return Some(RegistryAuth {
+                                    username: u.to_string(),
+                                    password: p.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse `Bearer realm="...",service="...",scope="..."` from a `WWW-Authenticate` header.
+pub fn parse_bearer_challenge(header: &str) -> Option<BTreeMap<String, String>> {
+    let rest = header.trim().strip_prefix("Bearer ")?;
+    let mut params = BTreeMap::new();
+    let mut chars = rest.chars().peekable();
+    while chars.peek().is_some() {
+        while matches!(chars.peek(), Some(' ' | ',')) {
+            chars.next();
+        }
+        let mut key = String::new();
+        while let Some(&c) = chars.peek() {
+            if c == '=' {
+                chars.next();
+                break;
+            }
+            key.push(c);
+            chars.next();
+        }
+        if key.is_empty() {
+            break;
+        }
+        let mut val = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    break;
+                }
+                val.push(c);
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c == ',' {
+                    break;
+                }
+                val.push(c);
+                chars.next();
+            }
+        }
+        params.insert(key.trim().to_ascii_lowercase(), val);
+    }
+    if params.contains_key("realm") {
+        Some(params)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OciDescriptor {
+    #[serde(rename = "mediaType")]
+    pub media_type: String,
+    pub digest: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OciManifest {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: u32,
+    #[serde(rename = "mediaType", default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    pub config: OciDescriptor,
+    pub layers: Vec<OciDescriptor>,
+}
+
+pub struct OciClient {
+    http: Client,
+    image: ImageRef,
+    auth: Option<RegistryAuth>,
+    bearer: Option<String>,
+    scope_actions: String,
+}
+
+impl OciClient {
+    pub fn new(image: ImageRef, auth: Option<RegistryAuth>, scope_actions: &str) -> Result<Self> {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .build()
+            .context("build reqwest client")?;
+        Ok(Self {
+            http,
+            image,
+            auth,
+            bearer: None,
+            scope_actions: scope_actions.to_string(),
+        })
+    }
+
+    fn url(&self, path: &str) -> String {
+        if path.starts_with("http://") || path.starts_with("https://") {
+            path.to_string()
+        } else {
+            format!("{}{}", self.image.base_url(), path)
+        }
+    }
+
+    async fn exchange_bearer_token(&mut self, www_auth: &str) -> Result<()> {
+        let params = parse_bearer_challenge(www_auth)
+            .ok_or_else(|| anyhow!("unsupported WWW-Authenticate challenge: {www_auth}"))?;
+        let realm = params
+            .get("realm")
+            .ok_or_else(|| anyhow!("missing realm in WWW-Authenticate"))?;
+        let mut query = Vec::new();
+        if let Some(svc) = params.get("service") {
+            query.push(("service", svc.clone()));
+        }
+        let scope = params
+            .get("scope")
+            .cloned()
+            .unwrap_or_else(|| format!("repository:{}:{}", self.image.repo, self.scope_actions));
+        query.push(("scope", scope));
+
+        let mut req = self.http.get(realm).query(&query);
+        if let Some(ref auth) = self.auth {
+            req = req.header(AUTHORIZATION, auth.basic_header());
+        }
+        let resp = req.send().await.context("request OCI bearer token")?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("OCI token exchange failed ({st}): {body}");
+        }
+        let val: Value = resp.json().await.context("parse OCI token JSON")?;
+        let tok = val
+            .get("token")
+            .or_else(|| val.get("access_token"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("OCI token response missing 'token' field"))?;
+        self.bearer = Some(tok.to_string());
+        Ok(())
+    }
+
+    async fn send_bytes(
+        &mut self,
+        method: Method,
+        path: &str,
+        extra_headers: HeaderMap,
+        body: Option<Vec<u8>>,
+    ) -> Result<reqwest::Response> {
+        let full_url = self.url(path);
+        for attempt in 0..2 {
+            let mut req = self.http.request(method.clone(), &full_url).headers(extra_headers.clone());
+            if let Some(ref tok) = self.bearer {
+                req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            if let Some(ref b) = body {
+                req = req.body(b.clone());
+            }
+            let resp = req.send().await.with_context(|| format!("{method} {full_url}"))?;
+            if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+                let www = resp
+                    .headers()
+                    .get(WWW_AUTHENTICATE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                if let Some(www) = www {
+                    self.exchange_bearer_token(&www).await?;
+                    continue;
+                }
+            }
+            return Ok(resp);
+        }
+        bail!("OCI request failed after token refresh: {method} {full_url}")
+    }
+
+    async fn blob_exists(&mut self, digest: &str) -> Result<bool> {
+        let path = format!("/v2/{}/blobs/{}", self.image.repo, digest);
+        let resp = self
+            .send_bytes(Method::HEAD, &path, HeaderMap::new(), None)
+            .await?;
+        Ok(resp.status() == StatusCode::OK)
+    }
+
+    async fn upload_small_blob(&mut self, data: &[u8], label: &str) -> Result<(String, u64)> {
+        let digest = sha256_bytes(data);
+        if self.blob_exists(&digest).await? {
+            return Ok((digest, data.len() as u64));
+        }
+        let init_path = format!("/v2/{}/blobs/uploads/", self.image.repo);
+        let resp = self
+            .send_bytes(Method::POST, &init_path, HeaderMap::new(), None)
+            .await?;
+        if !matches!(resp.status(), StatusCode::CREATED | StatusCode::ACCEPTED) {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("init upload failed for {label} ({st}): {body}");
+        }
+        let loc = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| anyhow!("registry did not return Location header for {label}"))?
+            .to_string();
+        let sep = if loc.contains('?') { '&' } else { '?' };
+        let put_url = format!("{loc}{sep}digest={digest}");
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        let resp = self
+            .send_bytes(Method::PUT, &put_url, hdrs, Some(data.to_vec()))
+            .await?;
+        if !matches!(resp.status(), StatusCode::OK | StatusCode::CREATED) {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("PUT blob failed for {label} ({st}): {body}");
+        }
+        Ok((digest, data.len() as u64))
+    }
+
+    async fn upload_file_chunked(&mut self, path: &Path, label: &str) -> Result<(String, u64)> {
+        let t0 = Instant::now();
+        eprintln!("[push] hashing {} ({}) ...", label, path.display());
+        let (digest, total) = sha256_file(path).await?;
+        if self.blob_exists(&digest).await? {
+            eprintln!(
+                "[push] {label}: already exists in registry ({:.1} MiB, {}, skipped)",
+                total as f64 / 1048576.0,
+                &digest[..digest.len().min(19)]
+            );
+            return Ok((digest, total));
+        }
+
+        let init_path = format!("/v2/{}/blobs/uploads/", self.image.repo);
+        let resp = self
+            .send_bytes(Method::POST, &init_path, HeaderMap::new(), None)
+            .await?;
+        if !matches!(resp.status(), StatusCode::CREATED | StatusCode::ACCEPTED) {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("init chunked upload failed for {label} ({st}): {body}");
+        }
+        let mut loc = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| anyhow!("missing Location header for {label}"))?
+            .to_string();
+
+        let mut file = tokio::fs::File::open(path)
+            .await
+            .with_context(|| format!("open {}", path.display()))?;
+        let mut offset: u64 = 0;
+        let mut buf = vec![0u8; UPLOAD_CHUNK_BYTES];
+        while offset < total {
+            let mut filled = 0usize;
+            while filled < buf.len() && (offset + filled as u64) < total {
+                let n = file.read(&mut buf[filled..]).await?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                break;
+            }
+            let chunk = buf[..filled].to_vec();
+            let end = offset + filled as u64 - 1;
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            hdrs.insert(
+                CONTENT_RANGE,
+                HeaderValue::from_str(&format!("{offset}-{end}"))?,
+            );
+            hdrs.insert(CONTENT_LENGTH, HeaderValue::from_str(&filled.to_string())?);
+
+            let mut resp_ok = None;
+            for retry in 0..4 {
+                match self
+                    .send_bytes(Method::PATCH, &loc, hdrs.clone(), Some(chunk.clone()))
+                    .await
+                {
+                    Ok(resp)
+                        if matches!(
+                            resp.status(),
+                            StatusCode::CREATED | StatusCode::ACCEPTED | StatusCode::NO_CONTENT
+                        ) =>
+                    {
+                        resp_ok = Some(resp);
+                        break;
+                    }
+                    Ok(resp) => {
+                        let st = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        if retry == 3 {
+                            bail!(
+                                "PATCH chunk failed for {label} at offset {offset} ({st}): {body}"
+                            );
+                        }
+                        eprintln!(
+                            "[push] {label}: retry {}/3 after HTTP {st} at offset {offset}",
+                            retry + 1
+                        );
+                    }
+                    Err(err) => {
+                        if retry == 3 {
+                            return Err(err).with_context(|| {
+                                format!("PATCH chunk transport error for {label} at offset {offset}")
+                            });
+                        }
+                        eprintln!(
+                            "[push] {label}: retry {}/3 after transport error at offset {offset}: {err}",
+                            retry + 1
+                        );
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2 * (retry as u64 + 1))).await;
+            }
+            let resp = resp_ok.unwrap();
+            if let Some(next_loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
+                loc = next_loc.to_string();
+            }
+            offset += filled as u64;
+            let elapsed = t0.elapsed().as_secs_f64().max(0.01);
+            eprintln!(
+                "[push] {label}: {:.1}/{:.1} MiB ({:.1}%, {:.1} MiB/s)",
+                offset as f64 / 1048576.0,
+                total as f64 / 1048576.0,
+                100.0 * offset as f64 / total.max(1) as f64,
+                (offset as f64 / 1048576.0) / elapsed
+            );
+        }
+
+        let sep = if loc.contains('?') { '&' } else { '?' };
+        let put_url = format!("{loc}{sep}digest={digest}");
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        hdrs.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+        let resp = self
+            .send_bytes(Method::PUT, &put_url, hdrs, Some(Vec::new()))
+            .await?;
+        if !matches!(resp.status(), StatusCode::OK | StatusCode::CREATED) {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("final PUT failed for {label} ({st}): {body}");
+        }
+        eprintln!(
+            "[push] {label}: uploaded ({:.1} MiB in {:.1}s, {})",
+            total as f64 / 1048576.0,
+            t0.elapsed().as_secs_f64(),
+            &digest[..digest.len().min(19)]
+        );
+        Ok((digest, total))
+    }
+
+    async fn put_manifest(&mut self, tag: &str, manifest_bytes: &[u8]) -> Result<String> {
+        let path = format!("/v2/{}/manifests/{}", self.image.repo, tag);
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static(OCI_MANIFEST_MEDIA_TYPE),
+        );
+        let resp = self
+            .send_bytes(Method::PUT, &path, hdrs, Some(manifest_bytes.to_vec()))
+            .await?;
+        if !matches!(resp.status(), StatusCode::OK | StatusCode::CREATED) {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("PUT manifest {tag} failed ({st}): {body}");
+        }
+        let digest = resp
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| sha256_bytes(manifest_bytes));
+        Ok(digest)
+    }
+
+    async fn get_manifest(&mut self) -> Result<(OciManifest, Vec<u8>, String)> {
+        let path = format!("/v2/{}/manifests/{}", self.image.repo, self.image.reference);
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            ACCEPT,
+            HeaderValue::from_str(&format!(
+                "{OCI_MANIFEST_MEDIA_TYPE}, {DOCKER_MANIFEST_MEDIA_TYPE}"
+            ))?,
+        );
+        let resp = self.send_bytes(Method::GET, &path, hdrs, None).await?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("GET manifest {} failed ({st}): {body}", self.image.reference);
+        }
+        let hdr_digest = resp
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let bytes = resp.bytes().await?.to_vec();
+        let digest = hdr_digest.unwrap_or_else(|| sha256_bytes(&bytes));
+        let manifest: OciManifest =
+            serde_json::from_slice(&bytes).context("parse OCI manifest JSON")?;
+        Ok((manifest, bytes, digest))
+    }
+
+    async fn download_blob_to_store(
+        &mut self,
+        blobs_dir: &Path,
+        digest: &str,
+        expected_size: u64,
+        label: &str,
+    ) -> Result<PathBuf> {
+        let hex_hash = digest
+            .strip_prefix("sha256:")
+            .ok_or_else(|| anyhow!("unsupported digest algorithm (expected sha256): {digest}"))?;
+        tokio::fs::create_dir_all(blobs_dir).await?;
+        let final_path = blobs_dir.join(hex_hash);
+        if let Ok(meta) = tokio::fs::metadata(&final_path).await {
+            if meta.is_file() && meta.len() == expected_size {
+                eprintln!(
+                    "[pull] {label}: cached ({:.1} MiB, sha256:{})",
+                    expected_size as f64 / 1048576.0,
+                    &hex_hash[..hex_hash.len().min(12)]
+                );
+                return Ok(final_path);
+            }
+        }
+
+        let t0 = Instant::now();
+        let path = format!("/v2/{}/blobs/{}", self.image.repo, digest);
+        let resp = self
+            .send_bytes(Method::GET, &path, HeaderMap::new(), None)
+            .await?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("GET blob {digest} failed ({st}): {body}");
+        }
+
+        let tmp_path = blobs_dir.join(format!("{hex_hash}.tmp.{}", std::process::id()));
+        let mut out = tokio::fs::File::create(&tmp_path)
+            .await
+            .with_context(|| format!("create {}", tmp_path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let mut last_log = Instant::now();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("read OCI blob stream")?;
+            hasher.update(&chunk);
+            out.write_all(&chunk).await?;
+            downloaded += chunk.len() as u64;
+            if last_log.elapsed() >= Duration::from_secs(3) {
+                let elapsed = t0.elapsed().as_secs_f64().max(0.01);
+                eprintln!(
+                    "[pull] {label}: {:.1}/{:.1} MiB ({:.1}%, {:.1} MiB/s)",
+                    downloaded as f64 / 1048576.0,
+                    expected_size as f64 / 1048576.0,
+                    100.0 * downloaded as f64 / expected_size.max(1) as f64,
+                    (downloaded as f64 / 1048576.0) / elapsed
+                );
+                last_log = Instant::now();
+            }
+        }
+        out.flush().await?;
+        drop(out);
+
+        let actual = format!("sha256:{}", hex::encode(hasher.finalize()));
+        if actual != digest {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            bail!("digest mismatch for {label}: expected {digest}, got {actual}");
+        }
+        tokio::fs::rename(&tmp_path, &final_path).await?;
+        eprintln!(
+            "[pull] {label}: downloaded ({:.1} MiB in {:.1}s, sha256:{})",
+            downloaded as f64 / 1048576.0,
+            t0.elapsed().as_secs_f64(),
+            &hex_hash[..hex_hash.len().min(12)]
+        );
+        Ok(final_path)
+    }
+}
+
+pub struct PushArgs {
+    pub reference: String,
+    pub layers: Vec<PathBuf>,
+    pub extra_tags: Vec<String>,
+    pub profile: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
+    if args.layers.is_empty() {
+        bail!("at least one --layer <path> is required");
+    }
+    let nai_cfg = load_nai_config(data_dir);
+    let img = ImageRef::parse_with_config(&args.reference, &nai_cfg)?;
+    let auth = resolve_auth(&img.host, &nai_cfg, args.username, args.password);
+    let mut client = OciClient::new(img.clone(), auth, "pull,push")?;
+
+    let mut layer_descs = Vec::with_capacity(args.layers.len());
+    let mut layer_names = Vec::with_capacity(args.layers.len());
+    for layer_path in &args.layers {
+        let fname = layer_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow!("invalid layer filename: {}", layer_path.display()))?
+            .to_string();
+        let (digest, size) = client.upload_file_chunked(layer_path, &fname).await?;
+        let mut ann = BTreeMap::new();
+        ann.insert("org.opencontainers.image.title".to_string(), fname.clone());
+        layer_descs.push(OciDescriptor {
+            media_type: NAI_LAYER_MEDIA_TYPE.to_string(),
+            digest,
+            size,
+            annotations: Some(ann),
+        });
+        layer_names.push(fname);
+    }
+
+    let cfg = json!({
+        "schemaVersion": 1,
+        "os": "macos",
+        "architecture": "arm64",
+        "profile": args.profile,
+        "diskBackend": "overlaybd",
+        "compression": "zstd",
+        "layers": layer_names,
+    });
+    let cfg_bytes = serde_json::to_vec_pretty(&cfg)?;
+    let (cfg_digest, cfg_size) = client.upload_small_blob(&cfg_bytes, "config").await?;
+
+    let manifest = OciManifest {
+        schema_version: 2,
+        media_type: Some(OCI_MANIFEST_MEDIA_TYPE.to_string()),
+        config: OciDescriptor {
+            media_type: NAI_CONFIG_MEDIA_TYPE.to_string(),
+            digest: cfg_digest,
+            size: cfg_size,
+            annotations: None,
+        },
+        layers: layer_descs,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest)?;
+
+    let mut tags = vec![img.reference.clone()];
+    for t in args.extra_tags {
+        if !tags.contains(&t) {
+            tags.push(t);
+        }
+    }
+    let mut published = Vec::new();
+    for tag in &tags {
+        let digest = client.put_manifest(tag, &manifest_bytes).await?;
+        let full = img.display_with_tag(tag);
+        eprintln!("[push] published {full} ({digest})");
+        published.push(json!({ "reference": full, "digest": digest }));
+    }
+
+    Ok(json!({
+        "published": published,
+        "layers": manifest.layers,
+    }))
+}
+
+pub struct PullArgs {
+    pub reference: String,
+    pub local_name: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageRecord> {
+    let nai_cfg = load_nai_config(data_dir);
+    let img = ImageRef::parse_with_config(&args.reference, &nai_cfg)?;
+    let auth = resolve_auth(&img.host, &nai_cfg, args.username, args.password);
+    let mut client = OciClient::new(img.clone(), auth, "pull")?;
+
+    let (manifest, manifest_bytes, manifest_digest) = client.get_manifest().await?;
+    if manifest.layers.is_empty() {
+        bail!("OCI manifest has no layers");
+    }
+
+    let blobs_dir = data_dir.join("blobs/sha256");
+    let local_name = args
+        .local_name
+        .unwrap_or_else(|| img.default_local_name());
+    let img_dir = data_dir.join("images").join(&local_name);
+    tokio::fs::create_dir_all(&img_dir).await?;
+    tokio::fs::write(img_dir.join("manifest.json"), &manifest_bytes).await?;
+
+    let mut materialized_layers = Vec::with_capacity(manifest.layers.len());
+    let mut total_size: u64 = 0;
+    for (idx, layer) in manifest.layers.iter().enumerate() {
+        let title = layer
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("org.opencontainers.image.title"))
+            .cloned()
+            .unwrap_or_else(|| format!("layer-{idx}.zstd.obd"));
+        let blob_path = client
+            .download_blob_to_store(&blobs_dir, &layer.digest, layer.size, &title)
+            .await?;
+        let link_path = img_dir.join(&title);
+        if link_path.exists() || link_path.symlink_metadata().is_ok() {
+            let _ = tokio::fs::remove_file(&link_path).await;
+        }
+        #[cfg(unix)]
+        tokio::fs::symlink(&blob_path, &link_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "symlink {} -> {}",
+                    link_path.display(),
+                    blob_path.display()
+                )
+            })?;
+        materialized_layers.push(link_path);
+        total_size = total_size.saturating_add(layer.size);
+    }
+
+    let root_path = materialized_layers
+        .last()
+        .cloned()
+        .unwrap_or_else(|| img_dir.clone());
+    let created_at_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    Ok(ImageRecord {
+        name: local_name,
+        backend: DiskBackendKind::OverlayBd,
+        root_path,
+        layers: materialized_layers,
+        aux_path: None,
+        kernel_path: None,
+        boot_args: None,
+        oci_reference: Some(args.reference),
+        oci_digest: Some(manifest_digest),
+        virtual_size: total_size,
+        created_at_unix_ms,
+    })
+}
+
+fn sha256_bytes(data: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(data)))
+}
+
+async fn sha256_file(path: &Path) -> Result<(String, u64)> {
+    let mut f = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((format!("sha256:{}", hex::encode(hasher.finalize())), total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_image_ref_handles_tags_digests_and_schemes() {
+        let r = ImageRef::parse("registry.example.com/nai/naios:26.5-gui").unwrap();
+        assert_eq!(r.scheme, "https");
+        assert_eq!(r.host, "registry.example.com");
+        assert_eq!(r.repo, "nai/naios");
+        assert_eq!(r.reference, "26.5-gui");
+        assert_eq!(r.default_local_name(), "naios-26.5-gui");
+
+        let r2 = ImageRef::parse("http://127.0.0.1:5000/ns/app@sha256:abcdef0123456789").unwrap();
+        assert_eq!(r2.scheme, "http");
+        assert_eq!(r2.host, "127.0.0.1:5000");
+        assert_eq!(r2.repo, "ns/app");
+        assert_eq!(r2.reference, "sha256:abcdef0123456789");
+        assert_eq!(r2.default_local_name(), "app-abcdef012345");
+    }
+
+    #[test]
+    fn parse_image_ref_expands_short_names_from_nai_config() {
+        let cfg = NaiRegistryConfig {
+            default_registry: Some("registry.example.com".into()),
+            default_namespace: Some("nai".into()),
+            ..Default::default()
+        };
+        let short = ImageRef::parse_with_config("naios:26.5-gui", &cfg).unwrap();
+        assert_eq!(short.host, "registry.example.com");
+        assert_eq!(short.repo, "nai/naios");
+        assert_eq!(short.reference, "26.5-gui");
+
+        let ns_only = ImageRef::parse_with_config("team/naios:26.5-gui", &cfg).unwrap();
+        assert_eq!(ns_only.host, "registry.example.com");
+        assert_eq!(ns_only.repo, "team/naios");
+        assert_eq!(ns_only.reference, "26.5-gui");
+
+        let explicit = ImageRef::parse_with_config("ghcr.io/foo/bar:v1", &cfg).unwrap();
+        assert_eq!(explicit.host, "ghcr.io");
+        assert_eq!(explicit.repo, "foo/bar");
+        assert_eq!(explicit.reference, "v1");
+    }
+
+    #[test]
+    fn nai_config_auth_overrides_docker_fallback() {
+        let mut auths = BTreeMap::new();
+        auths.insert(
+            "registry.example.com".to_string(),
+            AuthEntry {
+                auth: Some(base64::engine::general_purpose::STANDARD.encode("nai-user:nai-pass")),
+                ..Default::default()
+            },
+        );
+        let cfg = NaiRegistryConfig {
+            auths,
+            ..Default::default()
+        };
+        let auth = resolve_auth("registry.example.com", &cfg, None, None).unwrap();
+        assert_eq!(auth.username, "nai-user");
+        assert_eq!(auth.password, "nai-pass");
+    }
+
+    #[test]
+    fn parse_bearer_challenge_parses_headers() {
+        let h = r#"Bearer realm="http://auth.example.com/v1/registry/token/",service="docker""#;
+        let p = parse_bearer_challenge(h).unwrap();
+        assert_eq!(
+            p.get("realm").map(String::as_str),
+            Some("http://auth.example.com/v1/registry/token/")
+        );
+        assert_eq!(p.get("service").map(String::as_str), Some("docker"));
+    }
+}

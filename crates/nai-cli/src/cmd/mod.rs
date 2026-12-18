@@ -1,6 +1,7 @@
 pub mod disk;
 pub mod image;
 pub mod net;
+pub mod oci;
 pub mod vm;
 
 use anyhow::{bail, Context, Result};

@@ -377,12 +377,21 @@ pub struct ImageRecord {
     pub name: String,
     pub backend: DiskBackendKind,
     pub root_path: PathBuf,
+    /// Ordered read-only OverlayBD layers (bottom-to-top, e.g. preboot -> core -> gui).
+    #[serde(default)]
+    pub layers: Vec<PathBuf>,
     #[serde(default)]
     pub aux_path: Option<PathBuf>,
     #[serde(default)]
     pub kernel_path: Option<PathBuf>,
     #[serde(default)]
     pub boot_args: Option<String>,
+    /// Optional OCI reference this image was pulled from (e.g. `registry.example.com/nai/naios:26.5-gui`).
+    #[serde(default)]
+    pub oci_reference: Option<String>,
+    /// Optional OCI manifest digest (`sha256:...`).
+    #[serde(default)]
+    pub oci_digest: Option<String>,
     pub virtual_size: u64,
     pub created_at_unix_ms: u64,
 }

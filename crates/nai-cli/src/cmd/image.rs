@@ -1,3 +1,4 @@
+use crate::cmd::oci::{self, PullArgs, PushArgs};
 use crate::send_rpc;
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
@@ -9,6 +10,43 @@ use std::process::Command;
 pub enum ImageCmd {
     /// List imported base images.
     List,
+    /// Push one or more OverlayBD `.obd` layers to an OCI registry (e.g. `registry.example.com/nai/naios:26.5-gui`).
+    Push {
+        /// OCI image reference (e.g. `registry.example.com/nai/naios:26.5-gui-20261218.1`).
+        reference: String,
+        /// Ordered read-only OverlayBD layers (bottom-to-top, repeatable: `--layer preboot.obd --layer core.obd`).
+        #[arg(short = 'l', long = "layer", required = true)]
+        layers: Vec<PathBuf>,
+        /// Additional tags to point to the same manifest (e.g. `--tag 26.5-gui`).
+        #[arg(short = 't', long = "tag")]
+        extra_tags: Vec<String>,
+        /// Machine profile recorded in the OCI image config.
+        #[arg(long, default_value = "macos-gui")]
+        profile: String,
+        /// Optional registry username (defaults to `$NAI_REGISTRY_USER` or `~/.docker/config.json`).
+        #[arg(long)]
+        username: Option<String>,
+        /// Optional registry password (defaults to `$NAI_REGISTRY_PASS` or `~/.docker/config.json`).
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// Pull a layered OverlayBD image from an OCI registry into `<data_dir>/blobs/sha256` and register it locally.
+    Pull {
+        /// OCI image reference (e.g. `registry.example.com/nai/naios:26.5-gui`).
+        reference: String,
+        /// Local image name under `<data_dir>/images/` (defaults to `<repo>-<tag>`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional registry username.
+        #[arg(long)]
+        username: Option<String>,
+        /// Optional registry password.
+        #[arg(long)]
+        password: Option<String>,
+        /// Skip registering the pulled image with `nai-manager` (download blobs & materialize links only).
+        #[arg(long)]
+        no_register: bool,
+    },
     /// Import an existing raw disk image into an OverlayBD base layer.
     ImportRaw {
         image_id: String,
@@ -35,6 +73,59 @@ pub async fn handle(sub: ImageCmd, data_dir: &Path, sock: &Path) -> Result<()> {
         ImageCmd::List => {
             let resp = send_rpc(sock, "list_images", json!({})).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
+            Ok(())
+        }
+        ImageCmd::Push {
+            reference,
+            layers,
+            extra_tags,
+            profile,
+            username,
+            password,
+        } => {
+            let res = oci::push_oci_image(
+                data_dir,
+                PushArgs {
+                    reference,
+                    layers,
+                    extra_tags,
+                    profile,
+                    username,
+                    password,
+                },
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        ImageCmd::Pull {
+            reference,
+            name,
+            username,
+            password,
+            no_register,
+        } => {
+            let rec = oci::pull_oci_image(
+                data_dir,
+                PullArgs {
+                    reference,
+                    local_name: name,
+                    username,
+                    password,
+                },
+            )
+            .await?;
+            if !no_register {
+                if let Err(err) =
+                    send_rpc(sock, "register_image", json!({ "record": &rec })).await
+                {
+                    eprintln!(
+                        "[pull] warning: failed to register with nai-manager ({err}); image files are ready under {}",
+                        data_dir.join("images").join(&rec.name).display()
+                    );
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&rec)?);
             Ok(())
         }
         ImageCmd::ImportRaw {
