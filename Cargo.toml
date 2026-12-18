@@ -13,6 +13,21 @@ members = [
     "crates/nai-manager",
     "crates/nai-cli",
     "crates/nai-agent",
+    "crates/nai-storage-ffi",
+]
+default-members = [
+    "crates/nai-protocol",
+    "crates/nai-hvf",
+    "crates/nai-storage",
+    "crates/nai-devices",
+    "crates/nai-gpu",
+    "crates/nai-net",
+    "crates/nai-snapshot",
+    "crates/nai-machine",
+    "crates/nai-vmm",
+    "crates/nai-manager",
+    "crates/nai-cli",
+    "crates/nai-agent",
 ]
 
 [workspace.package]
