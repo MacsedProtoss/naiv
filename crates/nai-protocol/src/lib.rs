@@ -383,6 +383,8 @@ pub struct ImageRecord {
     #[serde(default)]
     pub aux_path: Option<PathBuf>,
     #[serde(default)]
+    pub ecid: Option<u64>,
+    #[serde(default)]
     pub kernel_path: Option<PathBuf>,
     #[serde(default)]
     pub boot_args: Option<String>,

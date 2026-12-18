@@ -17,6 +17,12 @@ pub enum ImageCmd {
         /// Ordered read-only OverlayBD layers (bottom-to-top, repeatable: `--layer preboot.obd --layer core.obd`).
         #[arg(short = 'l', long = "layer", required = true)]
         layers: Vec<PathBuf>,
+        /// Optional macOS auxiliary NVRAM disk image (`aux-prepared.img`) bundled as an OCI layer.
+        #[arg(long = "aux")]
+        aux_disk: Option<PathBuf>,
+        /// Optional Apple Silicon ECID matching the aux disk boot objects (e.g. `0x0123456789abcdef`).
+        #[arg(long)]
+        ecid: Option<String>,
         /// Additional tags to point to the same manifest (e.g. `--tag 26.5-gui`).
         #[arg(short = 't', long = "tag")]
         extra_tags: Vec<String>,
@@ -78,16 +84,21 @@ pub async fn handle(sub: ImageCmd, data_dir: &Path, sock: &Path) -> Result<()> {
         ImageCmd::Push {
             reference,
             layers,
+            aux_disk,
+            ecid,
             extra_tags,
             profile,
             username,
             password,
         } => {
+            let parsed_ecid = ecid.as_deref().map(oci::parse_ecid).transpose()?;
             let res = oci::push_oci_image(
                 data_dir,
                 PushArgs {
                     reference,
                     layers,
+                    aux_disk,
+                    ecid: parsed_ecid,
                     extra_tags,
                     profile,
                     username,

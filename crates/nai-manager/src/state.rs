@@ -105,6 +105,7 @@ impl ManagerState {
                     root_path: layer_path.clone(),
                     layers: vec![layer_path],
                     aux_path: None,
+                    ecid: None,
                     kernel_path: None,
                     boot_args: None,
                     oci_reference: None,
@@ -378,12 +379,36 @@ impl ManagerState {
     }
 
     fn start_vm(&self, vm_id: &str, resume_ctx: Option<ResumeContext>) -> Result<VmRecord> {
-        let persisted = self
+        let mut persisted = self
             .vms
             .lock()
             .get(vm_id)
             .cloned()
             .with_context(|| format!("unknown vm_id {vm_id}"))?;
+
+        let resolved_img = persisted.config.image_id.as_ref().and_then(|img_id| {
+            let images = self.images.lock();
+            images.get(img_id).cloned().or_else(|| {
+                images
+                    .values()
+                    .find(|rec| rec.oci_reference.as_deref() == Some(img_id.as_str()))
+                    .cloned()
+            })
+        });
+        if let Some(ref img) = resolved_img {
+            if persisted.config.overlaybd_lower_layers.is_empty() && !img.layers.is_empty() {
+                persisted.config.overlaybd_lower_layers = img.layers.clone();
+            }
+            if let Some(img_ecid) = img.ecid {
+                if let nai_protocol::BootMode::Ambrosia { ref mut ecid, .. } =
+                    persisted.config.boot_mode
+                {
+                    if ecid.is_none() {
+                        *ecid = Some(img_ecid);
+                    }
+                }
+            }
+        }
 
         let run_dir = self.data_dir.join("run").join(vm_id);
         std::fs::create_dir_all(&run_dir)?;
@@ -409,12 +434,10 @@ impl ManagerState {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
 
-        if let Some(ref img_id) = persisted.config.image_id {
-            if let Some(img) = self.images.lock().get(img_id) {
-                cmd.arg("--root-disk").arg(&img.root_path);
-                if let Some(ref aux) = img.aux_path {
-                    cmd.arg("--aux-disk").arg(aux);
-                }
+        if let Some(ref img) = resolved_img {
+            cmd.arg("--root-disk").arg(&img.root_path);
+            if let Some(ref aux) = img.aux_path {
+                cmd.arg("--aux-disk").arg(aux);
             }
         }
 

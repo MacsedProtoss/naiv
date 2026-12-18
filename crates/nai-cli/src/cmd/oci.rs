@@ -19,6 +19,7 @@ pub const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1
 pub const DOCKER_MANIFEST_MEDIA_TYPE: &str = "application/vnd.docker.distribution.manifest.v2+json";
 pub const NAI_CONFIG_MEDIA_TYPE: &str = "application/vnd.nai.image.config.v1+json";
 pub const NAI_LAYER_MEDIA_TYPE: &str = "application/vnd.nai.overlaybd.layer.v1+zstd";
+pub const NAI_AUX_DISK_MEDIA_TYPE: &str = "application/vnd.nai.aux-disk.v1+raw";
 
 const UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (resilient over office Wi-Fi/VPN)
 
@@ -210,6 +211,7 @@ impl ImageRef {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn parse(raw: &str) -> Result<Self> {
         Self::parse_with_config(raw, &NaiRegistryConfig::default())
     }
@@ -772,6 +774,19 @@ impl OciClient {
         Ok((manifest, bytes, digest))
     }
 
+    async fn get_blob_bytes(&mut self, digest: &str) -> Result<Vec<u8>> {
+        let path = format!("/v2/{}/blobs/{}", self.image.repo, digest);
+        let resp = self
+            .send_bytes(Method::GET, &path, HeaderMap::new(), None)
+            .await?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("GET blob {digest} failed ({st}): {body}");
+        }
+        Ok(resp.bytes().await?.to_vec())
+    }
+
     async fn download_blob_to_store(
         &mut self,
         blobs_dir: &Path,
@@ -853,10 +868,22 @@ impl OciClient {
 pub struct PushArgs {
     pub reference: String,
     pub layers: Vec<PathBuf>,
+    pub aux_disk: Option<PathBuf>,
+    pub ecid: Option<u64>,
     pub extra_tags: Vec<String>,
     pub profile: String,
     pub username: Option<String>,
     pub password: Option<String>,
+}
+
+pub fn parse_ecid(raw: &str) -> Result<u64> {
+    let s = raw.trim();
+    if let Some(hex_part) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex_part, 16).with_context(|| format!("invalid hex ecid '{raw}'"))
+    } else {
+        s.parse::<u64>()
+            .with_context(|| format!("invalid decimal ecid '{raw}'"))
+    }
 }
 
 pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
@@ -868,7 +895,7 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
     let auth = resolve_auth(&img.host, &nai_cfg, args.username, args.password);
     let mut client = OciClient::new(img.clone(), auth, "pull,push")?;
 
-    let mut layer_descs = Vec::with_capacity(args.layers.len());
+    let mut layer_descs = Vec::with_capacity(args.layers.len() + usize::from(args.aux_disk.is_some()));
     let mut layer_names = Vec::with_capacity(args.layers.len());
     for layer_path in &args.layers {
         let fname = layer_path
@@ -879,6 +906,7 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
         let (digest, size) = client.upload_file_chunked(layer_path, &fname).await?;
         let mut ann = BTreeMap::new();
         ann.insert("org.opencontainers.image.title".to_string(), fname.clone());
+        ann.insert("io.nai.layer.role".to_string(), "overlaybd".to_string());
         layer_descs.push(OciDescriptor {
             media_type: NAI_LAYER_MEDIA_TYPE.to_string(),
             digest,
@@ -888,7 +916,23 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
         layer_names.push(fname);
     }
 
-    let cfg = json!({
+    if let Some(ref aux_path) = args.aux_disk {
+        let (digest, size) = client.upload_file_chunked(aux_path, "aux.img").await?;
+        let mut ann = BTreeMap::new();
+        ann.insert(
+            "org.opencontainers.image.title".to_string(),
+            "aux.img".to_string(),
+        );
+        ann.insert("io.nai.layer.role".to_string(), "aux-disk".to_string());
+        layer_descs.push(OciDescriptor {
+            media_type: NAI_AUX_DISK_MEDIA_TYPE.to_string(),
+            digest,
+            size,
+            annotations: Some(ann),
+        });
+    }
+
+    let mut cfg = json!({
         "schemaVersion": 1,
         "os": "macos",
         "architecture": "arm64",
@@ -896,7 +940,11 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
         "diskBackend": "overlaybd",
         "compression": "zstd",
         "layers": layer_names,
+        "hasAuxDisk": args.aux_disk.is_some(),
     });
+    if let Some(ecid) = args.ecid {
+        cfg["ecid"] = json!(format!("0x{ecid:016x}"));
+    }
     let cfg_bytes = serde_json::to_vec_pretty(&cfg)?;
     let (cfg_digest, cfg_size) = client.upload_small_blob(&cfg_bytes, "config").await?;
 
@@ -959,15 +1007,41 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
     tokio::fs::create_dir_all(&img_dir).await?;
     tokio::fs::write(img_dir.join("manifest.json"), &manifest_bytes).await?;
 
+    let mut img_ecid: Option<u64> = None;
+    if let Ok(cfg_bytes) = client.get_blob_bytes(&manifest.config.digest).await {
+        let _ = tokio::fs::write(img_dir.join("config.json"), &cfg_bytes).await;
+        if let Ok(cfg_val) = serde_json::from_slice::<Value>(&cfg_bytes) {
+            if let Some(ecid_str) = cfg_val.get("ecid").and_then(|v| v.as_str()) {
+                img_ecid = parse_ecid(ecid_str).ok();
+            } else if let Some(ecid_num) = cfg_val.get("ecid").and_then(|v| v.as_u64()) {
+                img_ecid = Some(ecid_num);
+            }
+        }
+    }
+
     let mut materialized_layers = Vec::with_capacity(manifest.layers.len());
+    let mut aux_path: Option<PathBuf> = None;
     let mut total_size: u64 = 0;
     for (idx, layer) in manifest.layers.iter().enumerate() {
+        let is_aux = layer.media_type == NAI_AUX_DISK_MEDIA_TYPE
+            || layer
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get("io.nai.layer.role"))
+                .map(|r| r == "aux-disk")
+                .unwrap_or(false);
         let title = layer
             .annotations
             .as_ref()
             .and_then(|a| a.get("org.opencontainers.image.title"))
             .cloned()
-            .unwrap_or_else(|| format!("layer-{idx}.zstd.obd"));
+            .unwrap_or_else(|| {
+                if is_aux {
+                    "aux.img".to_string()
+                } else {
+                    format!("layer-{idx}.zstd.obd")
+                }
+            });
         let blob_path = client
             .download_blob_to_store(&blobs_dir, &layer.digest, layer.size, &title)
             .await?;
@@ -985,7 +1059,11 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
                     blob_path.display()
                 )
             })?;
-        materialized_layers.push(link_path);
+        if is_aux {
+            aux_path = Some(link_path);
+        } else {
+            materialized_layers.push(link_path);
+        }
         total_size = total_size.saturating_add(layer.size);
     }
 
@@ -1003,7 +1081,8 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
         backend: DiskBackendKind::OverlayBd,
         root_path,
         layers: materialized_layers,
-        aux_path: None,
+        aux_path,
+        ecid: img_ecid,
         kernel_path: None,
         boot_args: None,
         oci_reference: Some(args.reference),
