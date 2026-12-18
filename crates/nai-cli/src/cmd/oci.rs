@@ -870,6 +870,7 @@ pub struct PushArgs {
     pub layers: Vec<PathBuf>,
     pub aux_disk: Option<PathBuf>,
     pub ecid: Option<u64>,
+    pub boot_args: Option<String>,
     pub extra_tags: Vec<String>,
     pub profile: String,
     pub username: Option<String>,
@@ -945,6 +946,9 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
     if let Some(ecid) = args.ecid {
         cfg["ecid"] = json!(format!("0x{ecid:016x}"));
     }
+    if let Some(ref ba) = args.boot_args {
+        cfg["bootArgs"] = json!(ba);
+    }
     let cfg_bytes = serde_json::to_vec_pretty(&cfg)?;
     let (cfg_digest, cfg_size) = client.upload_small_blob(&cfg_bytes, "config").await?;
 
@@ -1008,6 +1012,7 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
     tokio::fs::write(img_dir.join("manifest.json"), &manifest_bytes).await?;
 
     let mut img_ecid: Option<u64> = None;
+    let mut img_boot_args: Option<String> = None;
     if let Ok(cfg_bytes) = client.get_blob_bytes(&manifest.config.digest).await {
         let _ = tokio::fs::write(img_dir.join("config.json"), &cfg_bytes).await;
         if let Ok(cfg_val) = serde_json::from_slice::<Value>(&cfg_bytes) {
@@ -1015,6 +1020,11 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
                 img_ecid = parse_ecid(ecid_str).ok();
             } else if let Some(ecid_num) = cfg_val.get("ecid").and_then(|v| v.as_u64()) {
                 img_ecid = Some(ecid_num);
+            }
+            if let Some(ba) = cfg_val.get("bootArgs").and_then(|v| v.as_str()) {
+                if !ba.trim().is_empty() {
+                    img_boot_args = Some(ba.to_string());
+                }
             }
         }
     }
@@ -1084,7 +1094,7 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
         aux_path,
         ecid: img_ecid,
         kernel_path: None,
-        boot_args: None,
+        boot_args: img_boot_args,
         oci_reference: Some(args.reference),
         oci_digest: Some(manifest_digest),
         virtual_size: total_size,

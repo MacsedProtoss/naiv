@@ -23,6 +23,9 @@ pub enum ImageCmd {
         /// Optional Apple Silicon ECID matching the aux disk boot objects (e.g. `0x0123456789abcdef`).
         #[arg(long)]
         ecid: Option<String>,
+        /// Optional default kernel boot-args stored in OCI config (e.g. `amfi_get_out_of_my_way=1 naios.unsealed_ssv=1`).
+        #[arg(long)]
+        boot_args: Option<String>,
         /// Additional tags to point to the same manifest (e.g. `--tag 26.5-gui`).
         #[arg(short = 't', long = "tag")]
         extra_tags: Vec<String>,
@@ -86,6 +89,7 @@ pub async fn handle(sub: ImageCmd, data_dir: &Path, sock: &Path) -> Result<()> {
             layers,
             aux_disk,
             ecid,
+            boot_args,
             extra_tags,
             profile,
             username,
@@ -99,6 +103,7 @@ pub async fn handle(sub: ImageCmd, data_dir: &Path, sock: &Path) -> Result<()> {
                     layers,
                     aux_disk,
                     ecid: parsed_ecid,
+                    boot_args,
                     extra_tags,
                     profile,
                     username,

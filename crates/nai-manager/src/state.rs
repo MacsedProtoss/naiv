@@ -399,13 +399,17 @@ impl ManagerState {
             if persisted.config.overlaybd_lower_layers.is_empty() && !img.layers.is_empty() {
                 persisted.config.overlaybd_lower_layers = img.layers.clone();
             }
-            if let Some(img_ecid) = img.ecid {
-                if let nai_protocol::BootMode::Ambrosia { ref mut ecid, .. } =
-                    persisted.config.boot_mode
-                {
-                    if ecid.is_none() {
-                        *ecid = Some(img_ecid);
-                    }
+            if let nai_protocol::BootMode::Ambrosia {
+                ref mut ecid,
+                ref mut boot_args,
+                ..
+            } = persisted.config.boot_mode
+            {
+                if ecid.is_none() {
+                    *ecid = img.ecid;
+                }
+                if boot_args.is_none() {
+                    *boot_args = img.boot_args.clone();
                 }
             }
         }
