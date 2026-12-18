@@ -2,12 +2,11 @@
 
 use ::overlaybd::{
     backend::{
-        cache::{CachedFile, CachedFs, CachedFsSource, FileCacheBackend, FileCacheBackendOptions},
+        cache::{CachedFile, CachedFsSource},
         registryfs_v2::{RegistryFsV2, RegistryFsV2Options},
     },
     config::CredentialConfig,
     virtual_file::VirtualFile,
-    zfile::{is_zfile, zfile_open_ro_vfile},
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use async_trait::async_trait;
@@ -114,36 +113,154 @@ fn docker_config_path() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-fn load_docker_basic_auth(registry: &str) -> Option<(String, String)> {
-    let text = std::fs::read_to_string(docker_config_path()?).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
-    for (k, entry) in val.get("auths")?.as_object()? {
-        let host = k
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .split('/')
-            .next()
-            .unwrap_or(k);
-        if host != registry {
-            continue;
+fn load_nai_or_docker_basic_auth(registry: &str) -> Option<(String, String)> {
+    // 1. Environment override
+    if let (Ok(u), Ok(p)) = (
+        std::env::var("NAI_REGISTRY_USER"),
+        std::env::var("NAI_REGISTRY_PASS"),
+    ) {
+        if !u.is_empty() && !p.is_empty() {
+            return Some((u, p));
         }
-        if let (Some(u), Some(p)) = (
-            entry.get("username").and_then(|v| v.as_str()),
-            entry.get("password").and_then(|v| v.as_str()),
-        ) {
-            if !u.is_empty() && !p.is_empty() {
-                return Some((u.to_string(), p.to_string()));
+    }
+    // 2. ~/.nai/config.json (`registries[registry]`)
+    if let Some(home) = std::env::var_os("HOME") {
+        let nai_cfg = PathBuf::from(home).join(".nai/config.json");
+        if let Ok(text) = std::fs::read_to_string(&nai_cfg) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(regs) = val.get("registries").and_then(|v| v.as_object()) {
+                    for (k, entry) in regs {
+                        let host = k
+                            .trim_start_matches("https://")
+                            .trim_start_matches("http://")
+                            .split('/')
+                            .next()
+                            .unwrap_or(k);
+                        if host != registry {
+                            continue;
+                        }
+                        if let (Some(u), Some(p)) = (
+                            entry.get("username").and_then(|v| v.as_str()),
+                            entry.get("password").and_then(|v| v.as_str()),
+                        ) {
+                            if !u.is_empty() && !p.is_empty() {
+                                return Some((u.to_string(), p.to_string()));
+                            }
+                        }
+                        if let Some(b64) = entry.get("auth").and_then(|v| v.as_str()) {
+                            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                                if let Ok(s) = String::from_utf8(raw) {
+                                    if let Some((u, p)) = s.split_once(':') {
+                                        return Some((u.to_string(), p.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        if let Some(b64) = entry.get("auth").and_then(|v| v.as_str()) {
-            let raw = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-            let s = String::from_utf8(raw).ok()?;
-            if let Some((u, p)) = s.split_once(':') {
-                return Some((u.to_string(), p.to_string()));
+    }
+    // 3. ~/.docker/config.json (inline auths or credsStore helper such as osxkeychain)
+    if let Some(dpath) = docker_config_path() {
+        if let Ok(text) = std::fs::read_to_string(dpath) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(auths) = val.get("auths").and_then(|v| v.as_object()) {
+                    for (k, entry) in auths {
+                        let host = k
+                            .trim_start_matches("https://")
+                            .trim_start_matches("http://")
+                            .split('/')
+                            .next()
+                            .unwrap_or(k);
+                        if host != registry {
+                            continue;
+                        }
+                        if let (Some(u), Some(p)) = (
+                            entry.get("username").and_then(|v| v.as_str()),
+                            entry.get("password").and_then(|v| v.as_str()),
+                        ) {
+                            if !u.is_empty() && !p.is_empty() {
+                                return Some((u.to_string(), p.to_string()));
+                            }
+                        }
+                        if let Some(b64) = entry.get("auth").and_then(|v| v.as_str()) {
+                            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                                if let Ok(s) = String::from_utf8(raw) {
+                                    if let Some((u, p)) = s.split_once(':') {
+                                        return Some((u.to_string(), p.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(store) = val.get("credsStore").and_then(|v| v.as_str()) {
+                    if !store.is_empty() {
+                        let helper = format!("docker-credential-{store}");
+                        if let Ok(mut child) = std::process::Command::new(&helper)
+                            .arg("get")
+                            .stdin(std::process::Stdio::piped())
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()
+                        {
+                            use std::io::Write;
+                            if let Some(mut stdin) = child.stdin.take() {
+                                let _ = stdin.write_all(registry.as_bytes());
+                            }
+                            if let Ok(out) = child.wait_with_output() {
+                                if out.status.success() {
+                                    if let Ok(v) =
+                                        serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                                    {
+                                        if let (Some(u), Some(p)) = (
+                                            v.get("Username").and_then(|x| x.as_str()),
+                                            v.get("Secret").and_then(|x| x.as_str()),
+                                        ) {
+                                            if !u.is_empty() && !p.is_empty() {
+                                                return Some((u.to_string(), p.to_string()));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
     None
+}
+
+fn write_registry_cred_file(
+    cache_dir: &std::path::Path,
+    registry: &str,
+    auth: &(String, String),
+) -> Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(cache_dir)?;
+    let cred_path = cache_dir.join(".registry-cred.json");
+    let b64 = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", auth.0, auth.1));
+    let payload = serde_json::json!({
+        "auths": {
+            registry: {
+                "auth": b64,
+                "username": auth.0,
+                "password": auth.1
+            }
+        }
+    });
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&cred_path)?;
+    use std::io::Write;
+    f.write_all(&serde_json::to_vec(&payload)?)?;
+    Ok(cred_path)
 }
 
 async fn exchange_bearer_token(
@@ -170,7 +287,7 @@ async fn exchange_bearer_token(
         .ok_or_else(|| anyhow!("Bearer token JSON missing `token`"))
 }
 
-async fn resolve_oci_blob(reference_uri: &str) -> Result<ResolvedBlob> {
+async fn resolve_oci_blobs(reference_uri: &str) -> Result<Vec<ResolvedBlob>> {
     let raw = reference_uri.trim();
     let (force_http, stripped) = if let Some(r) = raw.strip_prefix("oci+http://") {
         (true, r)
@@ -197,7 +314,7 @@ async fn resolve_oci_blob(reference_uri: &str) -> Result<ResolvedBlob> {
     } else {
         "https"
     };
-    let auth = load_docker_basic_auth(registry);
+    let auth = load_nai_or_docker_basic_auth(registry);
     let client = Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -263,32 +380,30 @@ async fn resolve_oci_blob(reference_uri: &str) -> Result<ResolvedBlob> {
         !candidates.is_empty(),
         "OCI manifest `{raw}` contains no OverlayBD layers"
     );
-    ensure!(
-        candidates.len() == 1,
-        "multi-layer OCI manifests ({} layers in `{raw}`) are not yet supported by open_oci",
-        candidates.len()
-    );
 
-    let layer = candidates[0];
-    let digest = layer
-        .get("digest")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("OCI layer missing digest"))?
-        .to_string();
-    let blob_size = layer
-        .get("size")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| anyhow!("OCI layer missing size"))?;
-    let blob_url = manifest_url
-        .join(&format!("/v2/{repo}/blobs/{digest}"))?
-        .to_string();
+    let mut blobs = Vec::with_capacity(candidates.len());
+    for layer in candidates {
+        let digest = layer
+            .get("digest")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("OCI layer missing digest"))?
+            .to_string();
+        let blob_size = layer
+            .get("size")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| anyhow!("OCI layer missing size"))?;
+        let blob_url = manifest_url
+            .join(&format!("/v2/{repo}/blobs/{digest}"))?
+            .to_string();
+        blobs.push(ResolvedBlob {
+            blob_url,
+            digest,
+            blob_size,
+        });
+    }
 
-    Ok(ResolvedBlob {
-        blob_url,
-        digest,
-        blob_size,
-    })
+    Ok(blobs)
 }
 
 struct ReadOnlyRemoteFile(Arc<dyn VirtualFile>);
@@ -313,7 +428,7 @@ impl VirtualFile for ReadOnlyRemoteFile {
 }
 
 struct RegistryBlobSource {
-    registry_fs: RegistryFsV2,
+    registry_fs: Arc<RegistryFsV2>,
     blob_url: String,
     blob_size: u64,
 }
@@ -328,43 +443,58 @@ impl CachedFsSource for RegistryBlobSource {
     }
 }
 
-pub(crate) async fn open_lazy_oci_layer(
+pub(crate) async fn open_lazy_oci_layers(
     cfg: LazyOciConfig,
-) -> Result<(Arc<dyn VirtualFile>, Arc<CachedFile>)> {
-    let resolved = resolve_oci_blob(&cfg.reference).await?;
-    let credential = match docker_config_path() {
-        Some(path) => CredentialConfig {
+) -> Result<(Vec<Arc<dyn VirtualFile>>, Vec<Arc<CachedFile>>)> {
+    let resolved_blobs = resolve_oci_blobs(&cfg.reference).await?;
+    let stripped = cfg
+        .reference
+        .trim()
+        .strip_prefix("oci+http://")
+        .or_else(|| cfg.reference.trim().strip_prefix("oci://"))
+        .unwrap_or(cfg.reference.trim());
+    let registry = stripped.split('/').next().unwrap_or("");
+    let credential = if let Some(auth) = load_nai_or_docker_basic_auth(registry) {
+        let cred_path = write_registry_cred_file(&cfg.cache_dir, registry, &auth)?;
+        CredentialConfig {
+            mode: "file".to_string(),
+            path: cred_path.to_string_lossy().into_owned(),
+            ..Default::default()
+        }
+    } else if let Some(path) = docker_config_path() {
+        CredentialConfig {
             mode: "file".to_string(),
             path: path.to_string_lossy().into_owned(),
             ..Default::default()
-        },
-        None => CredentialConfig::default(),
+        }
+    } else {
+        CredentialConfig::default()
     };
-    let registry_fs = RegistryFsV2::with_options(RegistryFsV2Options {
+    let registry_fs = Arc::new(RegistryFsV2::with_options(RegistryFsV2Options {
         credential,
         ..Default::default()
-    })?;
-    let source = Arc::new(RegistryBlobSource {
-        registry_fs,
-        blob_url: resolved.blob_url,
-        blob_size: resolved.blob_size,
-    });
-    let cache_pool = FileCacheBackend::with_options(FileCacheBackendOptions {
-        cache_dir: cfg.cache_dir,
-        ..Default::default()
-    })
-    .await?;
-    let cached_fs = CachedFs::new(Some(source), cache_pool);
-    // Keying CachedFs by the resolved `sha256:...` digest isolates mutable tags automatically.
-    let cached_file = cached_fs.open(&resolved.digest, 0).await?;
-    let vf: Arc<dyn VirtualFile> = Arc::clone(&cached_file) as Arc<dyn VirtualFile>;
-    let layer_vf = if is_zfile(vf.clone()).await? == 1 {
-        zfile_open_ro_vfile(vf, false).await?
-    } else {
-        vf
-    };
-    cached_file.sync().await?;
-    Ok((layer_vf, cached_file))
+    })?);
+
+    let mut layer_vfs = Vec::with_capacity(resolved_blobs.len());
+    let mut cached_files = Vec::with_capacity(resolved_blobs.len());
+    for resolved in resolved_blobs {
+        let source: Arc<dyn CachedFsSource> = Arc::new(RegistryBlobSource {
+            registry_fs: Arc::clone(&registry_fs),
+            blob_url: resolved.blob_url,
+            blob_size: resolved.blob_size,
+        });
+        let layer_cache_dir = cfg.cache_dir.join(resolved.digest.replace(':', "_"));
+        // Keying CachedFs by the resolved `sha256:...` digest isolates mutable tags automatically.
+        let (layer_vf, cached_file) = crate::lazy_remote::open_cached_switch_layer(
+            source,
+            layer_cache_dir,
+            &resolved.digest,
+        )
+        .await?;
+        layer_vfs.push(layer_vf);
+        cached_files.push(cached_file);
+    }
+    Ok((layer_vfs, cached_files))
 }
 
 #[cfg(test)]
@@ -556,7 +686,7 @@ mod tests {
             assert!(out.iter().all(|&x| x == 0xA5));
         }
 
-        // 4. Multi-layer OverlayBD manifest is explicitly rejected instead of silently dropping deltas.
+        // 4. Multi-layer OverlayBD manifest stacks layers bottom-to-top lazily (failing if a layer is invalid).
         *extra_layers.lock().unwrap() = format!(
             r#",{{"mediaType":"{}","digest":"sha256:delta2","size":1024}}"#,
             NAI_LAYER_MEDIA_TYPE

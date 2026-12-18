@@ -1,6 +1,11 @@
-use crate::lazy_oci::{open_lazy_oci_layer, LazyOciConfig};
+use crate::lazy_oci::{is_oci_uri, open_lazy_oci_layers, LazyOciConfig};
+use crate::lazy_remote::{
+    is_http_uri, is_s3_uri, open_lazy_http_layers, open_lazy_s3_layers, LazyHttpConfig,
+    LazyS3Config,
+};
 use crate::{durable_path, sync_dir, BlockBackend, OBD_MAX_IO};
 use ::overlaybd::backend::cache::CachedFile;
+use ::overlaybd::backend::switch::SwitchFile;
 use anyhow::{bail, ensure, Context, Result};
 use nai_protocol::DiskBackendKind;
 use ::overlaybd::{
@@ -128,7 +133,8 @@ pub struct OverlayBdBackend {
     sector_size: u32,
     read_only: bool,
     export_compression: ObdCompression,
-    oci_cached_file: Option<Arc<CachedFile>>,
+    oci_cached_files: Vec<Arc<CachedFile>>,
+    remote_layers: Vec<Arc<dyn VirtualFile>>,
 }
 
 impl OverlayBdBackend {
@@ -218,7 +224,8 @@ impl OverlayBdBackend {
             sector_size,
             read_only: false,
             export_compression,
-            oci_cached_file: None,
+            oci_cached_files: Vec::new(),
+            remote_layers: Vec::new(),
         })
     }
 
@@ -241,7 +248,8 @@ impl OverlayBdBackend {
             sector_size,
             read_only: false,
             export_compression: ObdCompression::None,
-            oci_cached_file: None,
+            oci_cached_files: Vec::new(),
+            remote_layers: Vec::new(),
         })
     }
 
@@ -276,11 +284,12 @@ impl OverlayBdBackend {
             sector_size,
             read_only: true,
             export_compression: ObdCompression::None,
-            oci_cached_file: None,
+            oci_cached_files: Vec::new(),
+            remote_layers: Vec::new(),
         })
     }
 
-    /// Open a remote `oci://` OverlayBD layer lazily via upstream `RegistryFsV2` and `CachedFs`.
+    /// Open a remote `oci://` OverlayBD layer stack lazily via upstream `RegistryFsV2` and `CachedFs`.
     pub fn open_oci(
         config: LazyOciConfig,
         upper_dir: Option<&Path>,
@@ -289,16 +298,105 @@ impl OverlayBdBackend {
         rt: Option<Handle>,
     ) -> Result<Self> {
         let rt_owner = Self::make_rt(rt)?;
-        let (layer_vf, cached_file) = rt_owner.block_on(open_lazy_oci_layer(config))?;
+        let (layer_vfs, cached_files) = rt_owner.block_on(open_lazy_oci_layers(config))?;
+        Self::finish_open_remote_stack(rt_owner, layer_vfs, cached_files, upper_dir, read_only, sector_size)
+    }
+
+    /// Open one or more remote `s3://` / `oss://` OverlayBD layers lazily via upstream
+    /// `OssBackend` and `CachedFs`.
+    pub fn open_s3(
+        urls: &[String],
+        config: LazyS3Config,
+        upper_dir: Option<&Path>,
+        read_only: bool,
+        sector_size: u32,
+        rt: Option<Handle>,
+    ) -> Result<Self> {
+        let rt_owner = Self::make_rt(rt)?;
+        let (layer_vfs, cached_files) = rt_owner.block_on(open_lazy_s3_layers(urls, &config))?;
+        Self::finish_open_remote_stack(rt_owner, layer_vfs, cached_files, upper_dir, read_only, sector_size)
+    }
+
+    /// Open one or more remote `http://` / `https://` OverlayBD layers lazily via HTTP `Range`
+    /// and upstream `CachedFs`.
+    pub fn open_http(
+        urls: &[String],
+        config: LazyHttpConfig,
+        upper_dir: Option<&Path>,
+        read_only: bool,
+        sector_size: u32,
+        rt: Option<Handle>,
+    ) -> Result<Self> {
+        let rt_owner = Self::make_rt(rt)?;
+        let (layer_vfs, cached_files) = rt_owner.block_on(open_lazy_http_layers(urls, &config))?;
+        Self::finish_open_remote_stack(rt_owner, layer_vfs, cached_files, upper_dir, read_only, sector_size)
+    }
+
+    /// Open an ordered stack of lower layers where entries may be `oci://`, `s3://`, `oss://`,
+    /// `http://`, `https://`, or local `.obd` file paths.
+    pub fn open_remote(
+        layer_specs: &[String],
+        cache_dir: &Path,
+        upper_dir: Option<&Path>,
+        read_only: bool,
+        sector_size: u32,
+        rt: Option<Handle>,
+    ) -> Result<Self> {
+        ensure!(
+            !layer_specs.is_empty(),
+            "open_remote requires at least one layer URI or path"
+        );
+        let rt_owner = Self::make_rt(rt)?;
+        let s3_cfg = LazyS3Config::from_env(cache_dir.join("s3"));
+        let http_cfg = LazyHttpConfig::from_env(cache_dir.join("http"));
+
+        let (layer_vfs, cached_files) = rt_owner.block_on(async {
+            let mut vfs: Vec<Arc<dyn VirtualFile>> = Vec::new();
+            let mut cached: Vec<Arc<CachedFile>> = Vec::new();
+            for spec in layer_specs {
+                let s = spec.trim();
+                if is_oci_uri(s) {
+                    let (mut lv, mut cf) =
+                        open_lazy_oci_layers(LazyOciConfig::new(s, cache_dir.join("oci"))).await?;
+                    vfs.append(&mut lv);
+                    cached.append(&mut cf);
+                } else if is_s3_uri(s) {
+                    let (mut lv, mut cf) =
+                        open_lazy_s3_layers(&[s.to_string()], &s3_cfg).await?;
+                    vfs.append(&mut lv);
+                    cached.append(&mut cf);
+                } else if is_http_uri(s) {
+                    let (mut lv, mut cf) =
+                        open_lazy_http_layers(&[s.to_string()], &http_cfg).await?;
+                    vfs.append(&mut lv);
+                    cached.append(&mut cf);
+                } else {
+                    vfs.push(Self::open_ro_layer(Path::new(s)).await?);
+                }
+            }
+            Ok::<_, anyhow::Error>((vfs, cached))
+        })?;
+
+        Self::finish_open_remote_stack(rt_owner, layer_vfs, cached_files, upper_dir, read_only, sector_size)
+    }
+
+    fn finish_open_remote_stack(
+        rt_owner: RtOwner,
+        layer_vfs: Vec<Arc<dyn VirtualFile>>,
+        cached_files: Vec<Arc<CachedFile>>,
+        upper_dir: Option<&Path>,
+        read_only: bool,
+        sector_size: u32,
+    ) -> Result<Self> {
         let (image, virtual_size) = rt_owner.block_on(async {
-            let ro_stack = open_files_ro(&[layer_vf])
+            let ro_stack = open_files_ro(&layer_vfs)
                 .await
-                .context("open OverlayBD read-only stack over OCI layer")?;
+                .context("open OverlayBD read-only stack over remote layers")?;
             let vsize = ro_stack.size().await?;
             if read_only {
                 return Ok::<_, anyhow::Error>((ObdImage::Ro(Arc::new(ro_stack)), vsize));
             }
-            let udir = upper_dir.context("writable OCI mode requires upper_dir")?;
+            let udir = upper_dir.context("writable remote OverlayBD mode requires upper_dir")?;
             std::fs::create_dir_all(udir)?;
             let (data_path, index_path) = (udir.join("upper.data"), udir.join("upper.index"));
             if !data_path.exists() {
@@ -327,8 +425,39 @@ impl OverlayBdBackend {
             sector_size,
             read_only,
             export_compression: ObdCompression::Zstd,
-            oci_cached_file: Some(cached_file),
+            oci_cached_files: cached_files,
+            remote_layers: layer_vfs,
         })
+    }
+
+    /// Number of remote/lower layers tracked for live `SwitchFile` hot-swapping.
+    pub fn remote_layer_count(&self) -> usize {
+        self.remote_layers.len()
+    }
+
+    /// Hot-swap a running remote lower layer (0 = bottom-most) to a local sealed `.obd` / `.zstd.obd`
+    /// file using upstream `overlaybd::backend::switch::SwitchFile::set_switch_file`.
+    /// All subsequent reads go directly to local disk with zero VM downtime.
+    pub fn switch_layer_to_local(
+        &self,
+        layer_index: usize,
+        local_path: impl AsRef<Path>,
+    ) -> Result<()> {
+        let vf = self
+            .remote_layers
+            .get(layer_index)
+            .with_context(|| {
+                format!(
+                    "remote layer index {layer_index} out of bounds (len={})",
+                    self.remote_layers.len()
+                )
+            })?;
+        let switch = vf
+            .as_any()
+            .and_then(|a| a.downcast_ref::<SwitchFile>())
+            .with_context(|| format!("layer {layer_index} is not backed by SwitchFile"))?;
+        let path = local_path.as_ref().to_path_buf();
+        self.rt.block_on(switch.set_switch_file(&path))
     }
 
     /// Probe the virtual disk capacity (in bytes) of a sealed read-only OverlayBD layer file.
@@ -346,7 +475,7 @@ impl OverlayBdBackend {
     /// Seal current upper to `dest_layer`, reset upper to a fresh empty layer, and restack
     /// on top of `[existing_lowers..., dest_layer]`.
     pub fn restack_upper(&self, dest_layer: &Path) -> Result<()> {
-        ensure!(self.oci_cached_file.is_none(), "restack_upper is not supported for lazy OCI backends");
+        ensure!(self.oci_cached_files.is_empty(), "restack_upper is not supported for lazy OCI backends");
         self.export_snapshot_layer(dest_layer)?;
         let mut lowers = self.lower_layers.lock();
         lowers.push(dest_layer.to_path_buf());
@@ -510,7 +639,7 @@ impl BlockBackend for OverlayBdBackend {
     }
 
     fn flush(&self) -> Result<()> {
-        if let Some(cf) = &self.oci_cached_file {
+        for cf in &self.oci_cached_files {
             self.rt.block_on(cf.sync())?;
         }
         if self.read_only {
@@ -549,7 +678,7 @@ impl BlockBackend for OverlayBdBackend {
                 .await?;
             // Upstream `LSMTFile::commit_with_args` commits a single writable upper layer
             // (producing a true incremental delta layer without flattening lower read-only layers).
-            if self.lower_layers.lock().is_empty() && self.oci_cached_file.is_none() {
+            if self.lower_layers.lock().is_empty() && self.oci_cached_files.is_empty() {
                 img.commit_with_args(commit_args).await?;
             } else {
                 let data_vf: Arc<dyn VirtualFile> =
