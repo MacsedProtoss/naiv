@@ -12,6 +12,7 @@
 #import <dispatch/dispatch.h>
 #import <dlfcn.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 #import <os/lock.h>
 #import <stdatomic.h>
 #import <stdio.h>
@@ -547,14 +548,17 @@ static bool build_devices_locked(
 
     PGDeviceDescriptor *devDesc = [[PGDeviceDescriptor alloc] init];
     devDesc.device = h->mtl_device;
-    devDesc.memoryMapDescriptor = memMap;
     devDesc.mmioLength = h->cfg.gfx_mmio_len ? h->cfg.gfx_mmio_len : 0x10000;
     devDesc.usingIOSurfaceMapper = YES;
     if ([devDesc respondsToSelector:@selector(setEnableArgumentBuffers:)]) {
         devDesc.enableArgumentBuffers = YES;
     }
+
+    devDesc.memoryMapDescriptor = memMap;
+    const char *iso = getenv("NAI_PVG_PROCESS_ISOLATION");
+    bool use_process_isolation = (iso && strcmp(iso, "1") == 0);
     if ([devDesc respondsToSelector:@selector(setEnableProcessIsolation:)]) {
-        devDesc.enableProcessIsolation = YES;
+        devDesc.enableProcessIsolation = use_process_isolation ? YES : NO;
     }
     devDesc.displayPortCount = 1;
     devDesc.raiseInterrupt = ^(uint32_t vector) {
@@ -568,6 +572,50 @@ static bool build_devices_locked(
     if (!pgdev) {
         write_err(err_buf, err_buf_len, @"PGCreateDeviceWithDescriptor returned nil");
         return false;
+    }
+
+    if (!use_process_isolation) {
+        // Work around two Apple ParavirtualizedGraphics bugs on macOS 26.5 when
+        // enableProcessIsolation=NO with a PGMemoryMapDescriptor:
+        // 1. -[_PGDevice initWithDescriptor:] sets _supportsLargeUserTasks and
+        //    _supportsLargeKernelTasks to (memoryMap != nil) without checking
+        //    enableProcessIsolation, causing in-process createTaskID to reject guest
+        //    tasks > 32 GiB ("Task size too large") and hang WindowServer.
+        // 2. PGLocalTask implements -cursorFromVirtualOffsetInternal:length:needWritable:
+        //    (which builds and returns a std::shared_ptr<PGWritableVirtualMemoryCursor>
+        //    in the exact arm64 indirect x8 ABI without reading the bool arg), yet omits
+        //    -writableCursorFromVirtualOffset:length:, falling through to PGBaseTask's
+        //    abort() stub on PGDeserializerInfoDecoder heap-texture queries.
+        // Fixing both keeps PVG 100% in-process (0 ParavirtualizedGraphicsGPUTask XPC
+        // workers, 0 xpc_shmem_map shadow-object pinning, zero wired-RAM bloat).
+        static dispatch_once_t patchOnce;
+        dispatch_once(&patchOnce, ^{
+            Class localTaskCls = objc_getClass("PGLocalTask");
+            SEL writableSel = sel_registerName("writableCursorFromVirtualOffset:length:");
+            SEL internalSel = sel_registerName("cursorFromVirtualOffsetInternal:length:needWritable:");
+            if (localTaskCls) {
+                Method mBase = class_getInstanceMethod(class_getSuperclass(localTaskCls), writableSel);
+                Method mLocal = class_getInstanceMethod(localTaskCls, writableSel);
+                Method mInternal = class_getInstanceMethod(localTaskCls, internalSel);
+                if (mInternal && mLocal == mBase) {
+                    class_addMethod(
+                        localTaskCls,
+                        writableSel,
+                        method_getImplementation(mInternal),
+                        mBase ? method_getTypeEncoding(mBase) : method_getTypeEncoding(mInternal)
+                    );
+                }
+            }
+        });
+        Class pgCls = object_getClass(pgdev);
+        Ivar ivUser = class_getInstanceVariable(pgCls, "_supportsLargeUserTasks");
+        if (ivUser) {
+            *(bool *)((uint8_t *)(__bridge void *)pgdev + ivar_getOffset(ivUser)) = false;
+        }
+        Ivar ivKern = class_getInstanceVariable(pgCls, "_supportsLargeKernelTasks");
+        if (ivKern) {
+            *(bool *)((uint8_t *)(__bridge void *)pgdev + ivar_getOffset(ivKern)) = false;
+        }
     }
 
     bool restoring = (restore_pg_data && restore_pg_data.length > 0);
