@@ -990,6 +990,7 @@ pub struct PullArgs {
     pub local_name: Option<String>,
     pub username: Option<String>,
     pub password: Option<String>,
+    pub lazy: bool,
 }
 
 pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageRecord> {
@@ -1052,6 +1053,15 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
                     format!("layer-{idx}.zstd.obd")
                 }
             });
+        if args.lazy && !is_aux {
+            eprintln!(
+                "[pull] {title}: lazy (on-demand via RegistryFsV2, {:.1} MiB, {})",
+                layer.size as f64 / (1024.0 * 1024.0),
+                &layer.digest[..layer.digest.len().min(19)]
+            );
+            total_size = total_size.saturating_add(layer.size);
+            continue;
+        }
         let blob_path = client
             .download_blob_to_store(&blobs_dir, &layer.digest, layer.size, &title)
             .await?;
@@ -1077,10 +1087,27 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
         total_size = total_size.saturating_add(layer.size);
     }
 
-    let root_path = materialized_layers
-        .last()
-        .cloned()
-        .unwrap_or_else(|| img_dir.clone());
+    let root_path = if args.lazy {
+        let oci_scheme = if img.scheme == "http" {
+            "oci+http"
+        } else {
+            "oci"
+        };
+        let sep = if img.reference.starts_with("sha256:") {
+            "@"
+        } else {
+            ":"
+        };
+        PathBuf::from(format!(
+            "{oci_scheme}://{}/{}{sep}{}",
+            img.host, img.repo, img.reference
+        ))
+    } else {
+        materialized_layers
+            .last()
+            .cloned()
+            .unwrap_or_else(|| img_dir.clone())
+    };
     let created_at_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

@@ -52,6 +52,9 @@ pub enum ImageCmd {
         /// Optional registry password.
         #[arg(long)]
         password: Option<String>,
+        /// Register for on-demand partial pull via RegistryFsV2 (downloads only manifest/config/aux.img).
+        #[arg(long)]
+        lazy: bool,
         /// Skip registering the pulled image with `nai-manager` (download blobs & materialize links only).
         #[arg(long)]
         no_register: bool,
@@ -119,6 +122,7 @@ pub async fn handle(sub: ImageCmd, data_dir: &Path, sock: &Path) -> Result<()> {
             name,
             username,
             password,
+            lazy,
             no_register,
         } => {
             let rec = oci::pull_oci_image(
@@ -128,6 +132,7 @@ pub async fn handle(sub: ImageCmd, data_dir: &Path, sock: &Path) -> Result<()> {
                     local_name: name,
                     username,
                     password,
+                    lazy,
                 },
             )
             .await?;

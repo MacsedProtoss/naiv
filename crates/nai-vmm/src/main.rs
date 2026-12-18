@@ -20,7 +20,7 @@ use nai_machine::VmMachine;
 use nai_net::VmUserspaceNat;
 use nai_protocol::{BootMode, DiskBackendKind, VmConfig, FIRMWARE_BASE, RAM_BASE_GPA};
 use nai_snapshot::{CanonicalMemory, SnapshotStore, VmStateBlob};
-use nai_storage::{BlockBackend, OverlayBdBackend, RawApfsBackend};
+use nai_storage::{is_remote_layer_uri, BlockBackend, OverlayBdBackend, RawApfsBackend};
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -272,54 +272,97 @@ async fn async_main(args: Args) -> Result<()> {
     // 2. Open COW block backend (OverlayBD or RawAPFS)
     let root_disk: Arc<dyn BlockBackend> = match config.disk_backend {
         DiskBackendKind::OverlayBd => {
-            let mut lowers: Vec<PathBuf> = if !config.overlaybd_lower_layers.is_empty() {
-                config.overlaybd_lower_layers.clone()
-            } else if let Some(ref base) = args.root_disk {
-                vec![base.clone()]
-            } else if !config.root_disk.as_os_str().is_empty() && config.root_disk.exists() {
-                vec![config.root_disk.clone()]
+            let remote_layers: Vec<String> = if config
+                .overlaybd_lower_layers
+                .iter()
+                .any(|p| p.to_str().is_some_and(is_remote_layer_uri))
+            {
+                config
+                    .overlaybd_lower_layers
+                    .iter()
+                    .filter_map(|p| p.to_str().map(str::to_string))
+                    .collect()
+            } else if let Some(uri) = args
+                .root_disk
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .filter(|s| is_remote_layer_uri(s))
+                .or_else(|| config.root_disk.to_str().filter(|s| is_remote_layer_uri(s)))
+            {
+                vec![uri.to_string()]
             } else {
-                vec![]
+                Vec::new()
             };
-            let mut base_lowers = lowers.clone();
-            if let Some(ref snap_id) = config.snapshot_parent_id {
-                let chain = store.resolve_ancestor_chain(snap_id)?;
-                if lowers.is_empty() {
-                    if let Some(root_m) = chain.first() {
-                        for p in &root_m.disk_artifact.base_lower_layers {
-                            if p.exists() && !lowers.contains(p) {
-                                lowers.push(p.clone());
+
+            if !remote_layers.is_empty() {
+                let upper = run_dir.join("root-upper");
+                let cache_dir = snapshots_dir
+                    .parent()
+                    .unwrap_or(&run_dir)
+                    .join("remote-cache");
+                tracing::info!(
+                    remote_layers = ?remote_layers,
+                    cache_dir = %cache_dir.display(),
+                    "opening lazy remote OverlayBD root disk stack (oci/s3/http)"
+                );
+                Arc::new(OverlayBdBackend::open_remote(
+                    &remote_layers,
+                    &cache_dir,
+                    Some(&upper),
+                    false,
+                    512,
+                    None,
+                )?)
+            } else {
+                let mut lowers: Vec<PathBuf> = if !config.overlaybd_lower_layers.is_empty() {
+                    config.overlaybd_lower_layers.clone()
+                } else if let Some(ref base) = args.root_disk {
+                    vec![base.clone()]
+                } else if !config.root_disk.as_os_str().is_empty() && config.root_disk.exists() {
+                    vec![config.root_disk.clone()]
+                } else {
+                    vec![]
+                };
+                let mut base_lowers = lowers.clone();
+                if let Some(ref snap_id) = config.snapshot_parent_id {
+                    let chain = store.resolve_ancestor_chain(snap_id)?;
+                    if lowers.is_empty() {
+                        if let Some(root_m) = chain.first() {
+                            for p in &root_m.disk_artifact.base_lower_layers {
+                                if p.exists() && !lowers.contains(p) {
+                                    lowers.push(p.clone());
+                                }
                             }
+                            base_lowers = lowers.clone();
                         }
-                        base_lowers = lowers.clone();
+                    }
+                    for m in &chain {
+                        let delta = store.snapshot_dir(&m.snapshot_id).join("disk.obd");
+                        if delta.exists() && !lowers.contains(&delta) {
+                            lowers.push(delta);
+                        }
                     }
                 }
-                for m in &chain {
-                    let delta = store.snapshot_dir(&m.snapshot_id).join("disk.obd");
-                    if delta.exists() && !lowers.contains(&delta) {
-                        lowers.push(delta);
-                    }
-                }
+                // Persist resolved base lower layers into config so snapshots taken from
+                // this VM record their base image layers for future `nai-manager` forks.
+                config.overlaybd_lower_layers = base_lowers;
+                let upper = run_dir.join("root-upper");
+                let cap = if let Some(ref pm) = parent_manifest {
+                    pm.disk_artifact.virtual_size
+                } else if let Some(first_layer) = lowers.first() {
+                    OverlayBdBackend::probe_layer_virtual_size(first_layer)?
+                } else {
+                    64 * 1024 * 1024 * 1024u64
+                };
+                tracing::info!(
+                    layers = lowers.len(),
+                    virtual_size = cap,
+                    "opening OverlayBD root disk stack"
+                );
+                Arc::new(OverlayBdBackend::create_and_open(
+                    &upper, &lowers, cap, 512, "none", None,
+                )?)
             }
-            // Persist resolved base lower layers into config so snapshots taken from
-            // this VM record their base image layers for future `nai-manager` forks.
-            config.overlaybd_lower_layers = base_lowers;
-            let upper = run_dir.join("root-upper");
-            let cap = if let Some(ref pm) = parent_manifest {
-                pm.disk_artifact.virtual_size
-            } else if let Some(first_layer) = lowers.first() {
-                OverlayBdBackend::probe_layer_virtual_size(first_layer)?
-            } else {
-                64 * 1024 * 1024 * 1024u64
-            };
-            tracing::info!(
-                layers = lowers.len(),
-                virtual_size = cap,
-                "opening OverlayBD root disk stack"
-            );
-            Arc::new(OverlayBdBackend::create_and_open(
-                &upper, &lowers, cap, 512, "none", None,
-            )?)
         }
         DiskBackendKind::RawApfs => {
             let snap_disk = config.snapshot_parent_id.as_ref().and_then(|sid| {
