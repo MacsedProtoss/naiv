@@ -9,9 +9,12 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use nai_protocol::{RpcRequest, RpcResponse};
 use serde_json::{json, Value};
+use std::ffi::OsStr;
 use std::net::SocketAddr;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -72,6 +75,24 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+
+    /// Manage the background `nai-manager` daemon (start, status, macOS launchd install/uninstall).
+    Daemon {
+        #[command(subcommand)]
+        sub: DaemonCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum DaemonCmd {
+    /// Ensure `nai-manager` is running in the background.
+    Start,
+    /// Show whether `nai-manager` is running and whether the launchd agent is installed.
+    Status,
+    /// Install and load a per-user macOS LaunchAgent (`~/Library/LaunchAgents/com.nai.manager.plist`).
+    Install,
+    /// Unload and remove the per-user macOS LaunchAgent plist.
+    Uninstall,
 }
 
 pub(crate) fn resolve_ctrl_sock(data_dir: &Path, vm_id: &str, ctrl_sock: Option<&Path>) -> PathBuf {
@@ -155,6 +176,7 @@ async fn async_main(cli: Cli, data_dir: PathBuf) -> Result<()> {
             listen,
         } => cmd::net::run_tunnel(&data_dir, vm_id, guest_port, listen).await,
         Cmd::Gc { dry_run } => cmd::image::run_gc(&sock, dry_run).await,
+        Cmd::Daemon { sub } => handle_daemon(sub, &data_dir, &sock).await,
     }
 }
 
@@ -207,7 +229,7 @@ async fn run_doctor(data_dir: &Path, sock: &Path) -> Result<()> {
         }
     }
 
-    match send_rpc(sock, "ping", json!({})).await {
+    match send_rpc_direct(sock, "ping", json!({})).await {
         Ok(resp) if resp.error.is_none() => {
             if let Some(res) = resp.result {
                 println!(
@@ -219,18 +241,187 @@ async fn run_doctor(data_dir: &Path, sock: &Path) -> Result<()> {
         }
         _ => {
             println!(
-                "nai-manager      : NOT RUNNING (start with `nai-manager --data-dir {}`)",
-                data_dir.display()
+                "nai-manager      : NOT RUNNING (auto-starts on next `nai` command, or run `nai daemon install`)"
             );
         }
     }
     Ok(())
 }
 
-pub(crate) async fn send_rpc(sock: &Path, method: &str, params: Value) -> Result<RpcResponse> {
+fn find_manager_bin() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("nai-manager");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("nai-manager")
+}
+
+fn launch_agent_plist_path() -> PathBuf {
+    let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
+    PathBuf::from(home)
+        .join("Library/LaunchAgents")
+        .join("com.nai.manager.plist")
+}
+
+async fn ensure_manager_running(data_dir: &Path, sock: &Path) -> Result<()> {
+    if UnixStream::connect(sock).await.is_ok() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("create data dir {}", data_dir.display()))?;
+    let manager_bin = find_manager_bin();
+    let log_path = data_dir.join("manager.log");
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("open {}", log_path.display()))?;
+    let log_err = log_file.try_clone()?;
+
+    let mut cmd = Command::new(&manager_bin);
+    cmd.arg("--data-dir")
+        .arg(data_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+    // Detach into its own session so Ctrl+C in the CLI never kills the daemon.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().with_context(|| {
+        format!(
+            "auto-start `nai-manager` ({})",
+            manager_bin.display()
+        )
+    })?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if UnixStream::connect(sock).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    anyhow::bail!(
+        "auto-started `nai-manager` but {} did not become ready within 3s (check {})",
+        sock.display(),
+        log_path.display()
+    );
+}
+
+async fn handle_daemon(sub: DaemonCmd, data_dir: &Path, sock: &Path) -> Result<()> {
+    let plist = launch_agent_plist_path();
+    match sub {
+        DaemonCmd::Start => {
+            ensure_manager_running(data_dir, sock).await?;
+            println!("nai-manager is running at {}", sock.display());
+            Ok(())
+        }
+        DaemonCmd::Status => {
+            let running = send_rpc_direct(sock, "ping", json!({}))
+                .await
+                .ok()
+                .and_then(|r| if r.error.is_none() { r.result } else { None });
+            match running {
+                Some(res) => println!(
+                    "nai-manager : RUNNING (v{}, proxy={}, sock={})",
+                    res["version"].as_str().unwrap_or("?"),
+                    res["proxy_addr"].as_str().unwrap_or("?"),
+                    sock.display()
+                ),
+                None => println!("nai-manager : STOPPED (sock={})", sock.display()),
+            }
+            println!(
+                "LaunchAgent : {} ({})",
+                if plist.exists() { "INSTALLED" } else { "NOT INSTALLED" },
+                plist.display()
+            );
+            Ok(())
+        }
+        DaemonCmd::Install => {
+            let manager_bin = find_manager_bin();
+            let manager_bin = std::fs::canonicalize(&manager_bin).unwrap_or(manager_bin);
+            std::fs::create_dir_all(data_dir)?;
+            if let Some(parent) = plist.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let log_path = data_dir.join("manager.log");
+            let content = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.nai.manager</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{bin}</string>
+        <string>--data-dir</string>
+        <string>{data_dir}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#,
+                bin = manager_bin.display(),
+                data_dir = data_dir.display(),
+                log = log_path.display(),
+            );
+            std::fs::write(&plist, content)
+                .with_context(|| format!("write {}", plist.display()))?;
+            let _ = Command::new("launchctl")
+                .args(["unload", "-w"])
+                .arg(&plist)
+                .output();
+            let out = Command::new("launchctl")
+                .args(["load", "-w"])
+                .arg(&plist)
+                .output()
+                .context("run launchctl load")?;
+            if !out.status.success() {
+                anyhow::bail!(
+                    "launchctl load failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            println!("Installed and started LaunchAgent at {}", plist.display());
+            Ok(())
+        }
+        DaemonCmd::Uninstall => {
+            if plist.exists() {
+                let _ = Command::new("launchctl")
+                    .args(["unload", "-w"])
+                    .arg(&plist)
+                    .output();
+                std::fs::remove_file(&plist)
+                    .with_context(|| format!("remove {}", plist.display()))?;
+                println!("Unloaded and removed LaunchAgent at {}", plist.display());
+            } else {
+                println!("LaunchAgent not installed ({})", plist.display());
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn send_rpc_direct(sock: &Path, method: &str, params: Value) -> Result<RpcResponse> {
     let mut stream = UnixStream::connect(sock).await.with_context(|| {
         format!(
-            "connect to nai-manager at {} (is `nai-manager` running?)",
+            "connect to {} (is `nai-manager` or `nai-vmm` running?)",
             sock.display()
         )
     })?;
@@ -249,6 +440,17 @@ pub(crate) async fn send_rpc(sock: &Path, method: &str, params: Value) -> Result
     reader.read_line(&mut line).await?;
     let resp: RpcResponse = serde_json::from_str(line.trim())?;
     Ok(resp)
+}
+
+pub(crate) async fn send_rpc(sock: &Path, method: &str, params: Value) -> Result<RpcResponse> {
+    let is_manager_sock = sock.file_name() == Some(OsStr::new("manager.sock"));
+    let autostart_disabled = std::env::var("NAI_NO_AUTOSTART").as_deref() == Ok("1");
+    if is_manager_sock && !autostart_disabled && UnixStream::connect(sock).await.is_err() {
+        if let Some(data_dir) = sock.parent() {
+            ensure_manager_running(data_dir, sock).await?;
+        }
+    }
+    send_rpc_direct(sock, method, params).await
 }
 
 fn default_data_dir() -> PathBuf {
