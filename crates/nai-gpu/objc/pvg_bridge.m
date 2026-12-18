@@ -107,6 +107,7 @@ struct NaiPvgHandle {
     atomic_uint_fast64_t gfx_irq_count;
     atomic_uint_fast64_t iosfc_irq_count;
     atomic_bool          alive;
+    atomic_bool          process_isolation;
 };
 
 static atomic_uint_fast32_t g_next_display_serial = 0x4e414901U;
@@ -567,11 +568,19 @@ static bool build_devices_locked(
     }
 
     devDesc.memoryMapDescriptor = memMap;
+    // Default to Apple's production enableProcessIsolation=YES (PGRemoteTask).
+    // On macOS 26.5, Apple's in-process PGLocalTask path corrupts guest user-space
+    // Metal/RenderBox heaps (e.g., iconservicesagent crashing with free_list_checksum_botch
+    // and _Block_copy SIGSEGV, causing ~15-20s app-launch ANRs in Terminal/Finder).
+    // Opt out with NAI_PVG_PROCESS_ISOLATION=0 only for experimental memory testing.
     const char *iso = getenv("NAI_PVG_PROCESS_ISOLATION");
-    bool use_process_isolation = (iso && strcmp(iso, "1") == 0);
+    bool use_process_isolation = !(iso && strcmp(iso, "0") == 0);
+    bool applied_isolation = false;
     if ([devDesc respondsToSelector:@selector(setEnableProcessIsolation:)]) {
         devDesc.enableProcessIsolation = use_process_isolation ? YES : NO;
+        applied_isolation = use_process_isolation;
     }
+    atomic_store_explicit(&h->process_isolation, applied_isolation, memory_order_release);
     devDesc.displayPortCount = 1;
     devDesc.raiseInterrupt = ^(uint32_t vector) {
         atomic_fetch_add(&h->gfx_irq_count, 1);
@@ -1233,4 +1242,9 @@ void nai_pvg_get_stats(NaiPvgHandle *h, NaiPvgStats *out_stats) {
         out_stats->gfx_irq_count   = (uint64_t)atomic_load(&h->gfx_irq_count);
         out_stats->iosfc_irq_count = (uint64_t)atomic_load(&h->iosfc_irq_count);
     }
+}
+
+bool nai_pvg_process_isolation_enabled(const NaiPvgHandle *h) {
+    if (!h) return false;
+    return atomic_load_explicit(&h->process_isolation, memory_order_acquire);
 }

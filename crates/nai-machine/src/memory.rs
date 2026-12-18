@@ -69,6 +69,12 @@ pub struct MachineMemory {
     pub firmware: CanonicalMemory,
     pub config_block: CanonicalMemory,
     stage2_remap_lock: Mutex<()>,
+    /// Whether file-backed COW segments may be replaced with fresh anonymous `vm_object`s
+    /// via `VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE`. Disabled when `ParavirtualizedGraphics`
+    /// runs with `enableProcessIsolation = YES`, because remote `ParavirtualizedGraphicsGPUTask`
+    /// XPC workers hold `xpc_shmem` mappings of the original `vm_object`s and would lose
+    /// coherency if the VMM swapped the underlying VMA to a new `vm_object`.
+    allow_cow_overwrite: AtomicBool,
 }
 
 impl MachineMemory {
@@ -80,7 +86,16 @@ impl MachineMemory {
             firmware,
             config_block,
             stage2_remap_lock: Mutex::new(()),
+            allow_cow_overwrite: AtomicBool::new(true),
         })
+    }
+
+    pub fn set_allow_cow_overwrite(&self, allow: bool) {
+        self.allow_cow_overwrite.store(allow, Ordering::Release);
+    }
+
+    pub fn allow_cow_overwrite(&self) -> bool {
+        self.allow_cow_overwrite.load(Ordering::Acquire)
     }
 
     /// Reclaim a 16 KiB-aligned guest RAM range back to host macOS.
@@ -103,6 +118,10 @@ impl MachineMemory {
                 if let DiscardFastOutcome::Reclaimed(n) =
                     self.ram.discard_guest_range_fast(cursor, seg_len)
                 {
+                    total_reclaimed = total_reclaimed.saturating_add(n);
+                }
+            } else if !self.allow_cow_overwrite.load(Ordering::Acquire) {
+                if let Some(n) = self.ram.discard_guest_range_madv_free(cursor, seg_len) {
                     total_reclaimed = total_reclaimed.saturating_add(n);
                 }
             } else {
@@ -405,5 +424,16 @@ mod tests {
         );
         assert!(ranges[0].1 < MIN_COW_OVERWRITE_BYTES);
         assert!(ranges[1].1 >= MIN_COW_OVERWRITE_BYTES);
+    }
+
+    #[test]
+    fn allow_cow_overwrite_defaults_true_and_toggles() {
+        let ram = CanonicalMemory::allocate(0x1_0000_0000, PAGE_SIZE * 4).expect("alloc ram");
+        let mem = MachineMemory::new(ram).expect("new MachineMemory");
+        assert!(mem.allow_cow_overwrite());
+        mem.set_allow_cow_overwrite(false);
+        assert!(!mem.allow_cow_overwrite());
+        mem.set_allow_cow_overwrite(true);
+        assert!(mem.allow_cow_overwrite());
     }
 }

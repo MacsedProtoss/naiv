@@ -218,6 +218,7 @@ unsafe extern "C" {
     ) -> bool;
     fn nai_pvg_get_display_info(h: *mut NaiPvgHandle, out_info: *mut DisplayFrameInfo) -> bool;
     fn nai_pvg_get_stats(h: *mut NaiPvgHandle, out_stats: *mut GpuDisplayStats);
+    fn nai_pvg_process_isolation_enabled(h: *const NaiPvgHandle) -> bool;
     fn nai_pvg_viewer_attach(h: *mut NaiPvgHandle);
     fn nai_pvg_viewer_detach(h: *mut NaiPvgHandle);
     fn nai_pvg_set_min_frame_interval_ns(h: *mut NaiPvgHandle, min_interval_ns: u64);
@@ -621,6 +622,10 @@ impl ParavirtGpuSubsystem {
         let mut stats = GpuDisplayStats::default();
         unsafe { nai_pvg_get_stats(self.handle, &mut stats) };
         stats
+    }
+
+    pub fn process_isolation_enabled(&self) -> bool {
+        unsafe { nai_pvg_process_isolation_enabled(self.handle) }
     }
 }
 

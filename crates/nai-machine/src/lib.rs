@@ -218,12 +218,20 @@ impl VmMachine {
                 restored_gpu,
             )
             .context("initialize ParavirtualizedGraphics subsystem for macos-gui")?;
+            let process_isolation = subsystem.process_isolation_enabled();
+            if process_isolation {
+                // Keep remote ParavirtualizedGraphicsGPUTask xpc_shmem mappings coherent with
+                // guest RAM on snapshot forks: anonymous holes still reclaim via
+                // MADV_FREE_REUSABLE, while file-backed COW segments skip VM_FLAGS_OVERWRITE.
+                memory.set_allow_cow_overwrite(false);
+            }
             bus.register(APV_GFX_BASE, APV_GFX_SIZE, subsystem.gfx_mmio());
             bus.register(APV_IOSFC_BASE, APV_IOSFC_SIZE, subsystem.iosfc_mmio());
             tracing::info!(
                 width,
                 height,
                 restored = restored_gpu.is_some(),
+                process_isolation,
                 "registered ParavirtualizedGraphics (/arm-io/gfx @ 0x{:x}, /arm-io/iosurface-mapper @ 0x{:x})",
                 APV_GFX_BASE,
                 APV_IOSFC_BASE
