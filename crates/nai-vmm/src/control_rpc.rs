@@ -325,31 +325,55 @@ async fn handle_control_rpc(
             let req_w = req.params.get("width").and_then(|v| v.as_u64());
             let req_h = req.params.get("height").and_then(|v| v.as_u64());
             let hidpi_opt = req.params.get("hidpi").and_then(|v| v.as_bool());
-            if (req_w.is_some() != req_h.is_some()) || (req_w.is_none() && hidpi_opt.is_none()) {
+            let scale_opt = match req.params.get("scale") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(s @ 1..=3) => Some(s as u32),
+                    _ => {
+                        return RpcResponse::err(
+                            req.id,
+                            -32602,
+                            "'scale' must be an integer in 1..=3",
+                        );
+                    }
+                },
+            };
+            let explicit_scale = scale_opt.or_else(|| hidpi_opt.map(|h| if h { 2 } else { 1 }));
+            if (req_w.is_some() != req_h.is_some())
+                || (req_w.is_none() && explicit_scale.is_none())
+            {
                 return RpcResponse::err(
                     req.id,
                     -32602,
-                    "specify both 'width' and 'height' (in logical points), and/or 'hidpi' (bool)",
+                    "specify both 'width' and 'height' (in logical points), and/or 'scale' (1..=3) / 'hidpi' (bool)",
                 );
             }
             let stats = gpu.stats();
-            let cur_scale = stats.scale_factor.max(1);
-            let effective_hidpi = hidpi_opt.unwrap_or(cur_scale >= 2);
-            let logical_w = req_w
-                .map(|v| v as u32)
-                .unwrap_or_else(|| if stats.width > 0 { stats.width / cur_scale } else { 1280 });
-            let logical_h = req_h
-                .map(|v| v as u32)
-                .unwrap_or_else(|| if stats.height > 0 { stats.height / cur_scale } else { 800 });
+            let cur_scale = stats.scale_factor.clamp(1, 3);
+            let new_scale = explicit_scale.unwrap_or(cur_scale);
+            let effective_hidpi = new_scale >= 2;
+            let logical_w = req_w.map(|v| v as u32).unwrap_or_else(|| {
+                if stats.width > 0 {
+                    (stats.width + cur_scale / 2) / cur_scale
+                } else {
+                    1280
+                }
+            });
+            let logical_h = req_h.map(|v| v as u32).unwrap_or_else(|| {
+                if stats.height > 0 {
+                    (stats.height + cur_scale / 2) / cur_scale
+                } else {
+                    800
+                }
+            });
             let refresh_hz = req
                 .params
                 .get("refresh_hz")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(60) as u32;
             let (phys_w, phys_h) =
-                nai_gpu::logical_to_physical_dims(logical_w, logical_h, effective_hidpi);
-            let new_scale: u32 = if effective_hidpi { 2 } else { 1 };
-            match gpu.reconfigure_display(phys_w, phys_h, refresh_hz, hidpi_opt) {
+                nai_gpu::logical_to_physical_dims_scaled(logical_w, logical_h, new_scale);
+            match gpu.reconfigure_display_scaled(phys_w, phys_h, refresh_hz, explicit_scale) {
                 Ok(()) => RpcResponse::ok(
                     req.id,
                     serde_json::json!({

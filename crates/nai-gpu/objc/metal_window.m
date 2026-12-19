@@ -847,17 +847,22 @@ static void emit_resize_if_needed(NaiMetalWindow *w) {
     NSSize sz = w->view.bounds.size;
     uint32_t scale = (uint32_t)atomic_load_explicit(&w->guest_scale, memory_order_relaxed);
     if (scale < 1) scale = 1;
-    int32_t max_logical_w = (scale >= 2) ? 2560 : 3840;
-    int32_t max_logical_h = (scale >= 2) ? 1600 : 2400;
+    if (scale > 3) scale = 3;
+    int32_t min_logical_w = (scale >= 3) ? 108 : 640;
+    int32_t min_logical_h = (scale >= 3) ? 108 : 400;
+    int32_t max_logical_w = (scale >= 3) ? 1706 : ((scale == 2) ? 2560 : 3840);
+    int32_t max_logical_h = (scale >= 3) ? 1365 : ((scale == 2) ? 1600 : 2400);
     int32_t tw = (int32_t)llround(sz.width);
     int32_t th = (int32_t)llround(sz.height);
-    if (tw < 640) tw = 640;
+    if (tw < min_logical_w) tw = min_logical_w;
     if (tw > max_logical_w) tw = max_logical_w;
-    if (th < 400) th = 400;
+    if (th < min_logical_h) th = min_logical_h;
     if (th > max_logical_h) th = max_logical_h;
-    tw &= ~1;
-    th &= ~1;
-    uint32_t expected_phys_w = (scale >= 2) ? (((uint32_t)tw * scale) & ~15u) : ((uint32_t)tw & ~1u);
+    if (scale < 3) {
+        tw &= ~1;
+        th &= ~1;
+    }
+    uint32_t expected_phys_w = (scale == 2) ? (((uint32_t)tw * 2u) & ~15u) : (((uint32_t)tw * scale) & ~1u);
     uint32_t expected_phys_h = ((uint32_t)th * scale) & ~1u;
     uint32_t cur_w = (uint32_t)atomic_load_explicit(&w->guest_width, memory_order_relaxed);
     uint32_t cur_h = (uint32_t)atomic_load_explicit(&w->guest_height, memory_order_relaxed);
@@ -1020,7 +1025,7 @@ NaiMetalWindow *nai_metal_window_create(
 
         uint32_t iw = cfg->initial_width ? cfg->initial_width : 1280;
         uint32_t ih = cfg->initial_height ? cfg->initial_height : 800;
-        uint32_t scale = (cfg->initial_scale_factor >= 2) ? 2 : 1;
+        uint32_t scale = cfg->initial_scale_factor ? (cfg->initial_scale_factor > 3 ? 3 : cfg->initial_scale_factor) : 1;
         atomic_init(&w->guest_width, iw);
         atomic_init(&w->guest_height, ih);
         atomic_init(&w->guest_scale, scale);
