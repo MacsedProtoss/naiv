@@ -14,21 +14,22 @@
 
 use crate::shared_pool::{CachedKeyInfo, SharedPoolStats, SharedRemotePool, SharedRoStack};
 use ::overlaybd::{
-    backend::local::LocalFile,
     index_file::{
         open_files_ro_with_premerged_cache, LSMTReadOnlyFile, PremergedIndexCachePolicy,
     },
-    virtual_file::VirtualFile,
+    virtual_file::{BlockingRead, VirtualFile},
     zfile::{is_zfile, zfile_open_ro_vfile},
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use async_trait::async_trait;
+use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -39,10 +40,14 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 const HELLO_MAGIC: [u8; 4] = *b"NAIS";
+const PROMOTE_FD_MAGIC: [u8; 4] = *b"NAIF";
 const PROTO_VERSION: u16 = 1;
 const HANDSHAKE_LEN: usize = 16;
 const FRAME_HEADER_LEN: usize = 16;
 const MAX_CONTROL_PAYLOAD: usize = 4 * 1024 * 1024;
+const MAX_PROMOTE_FDS: usize = 64;
+const MAX_PROMOTE_KEY_LEN: usize = 4096;
+const MAX_PROMOTE_REPLY_LEN: usize = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default per-VM shared-memory slot count (concurrent in-flight reads per VM).
@@ -121,9 +126,23 @@ struct PromoteLocalReq {
 pub struct PromoteLocalResp {
     pub ready: bool,
     #[serde(default)]
+    pub promoted_layers: usize,
+    #[serde(default)]
+    pub total_layers: usize,
+    #[serde(default)]
     pub layer_paths: Vec<String>,
     #[serde(default)]
     pub premerged_index_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PromoteFdsReply {
+    ready: bool,
+    promoted_layers: usize,
+    total_layers: usize,
+    fd_count: usize,
+    #[serde(default)]
+    premerged_index_dir: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -434,6 +453,343 @@ fn recv_handshake_with_fd(sock: &StdUnixStream) -> Result<([u8; HANDSHAKE_LEN], 
 
     let fd = received_fd.ok_or_else(|| anyhow!("nai-storaged handshake omitted shm_fd"))?;
     Ok((payload, fd))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 `SCM_RIGHTS` multi-FD promotion handshake (`"NAIF"`)
+// ---------------------------------------------------------------------------
+
+#[repr(C, align(8))]
+struct MultiCmsgStorage([u8; 512]);
+
+fn encode_promote_fd_hello(stack_key_len: u32) -> [u8; HANDSHAKE_LEN] {
+    let mut buf = [0u8; HANDSHAKE_LEN];
+    buf[0..4].copy_from_slice(&PROMOTE_FD_MAGIC);
+    buf[4..6].copy_from_slice(&PROTO_VERSION.to_le_bytes());
+    buf[8..12].copy_from_slice(&stack_key_len.to_le_bytes());
+    buf
+}
+
+fn decode_promote_fd_hello(buf: &[u8; HANDSHAKE_LEN]) -> Result<usize> {
+    ensure!(
+        buf[0..4] == PROMOTE_FD_MAGIC,
+        "invalid promote-fd handshake magic"
+    );
+    let ver = u16::from_le_bytes([buf[4], buf[5]]);
+    ensure!(
+        ver == PROTO_VERSION,
+        "unsupported promote-fd protocol version {ver}"
+    );
+    let key_len = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
+    ensure!(
+        key_len > 0 && key_len <= MAX_PROMOTE_KEY_LEN,
+        "promote-fd stack_key length {key_len} out of range"
+    );
+    Ok(key_len)
+}
+
+fn send_promote_fds_reply(
+    sock: &StdUnixStream,
+    reply: &PromoteFdsReply,
+    files: &[std::fs::File],
+) -> Result<()> {
+    ensure!(
+        files.len() <= MAX_PROMOTE_FDS,
+        "promoted layer fd count {} exceeds MAX_PROMOTE_FDS ({MAX_PROMOTE_FDS})",
+        files.len()
+    );
+    let json = serde_json::to_vec(reply)?;
+    ensure!(
+        json.len() + 4 <= MAX_PROMOTE_REPLY_LEN,
+        "promote-fd reply too large ({} bytes)",
+        json.len()
+    );
+    let mut payload = Vec::with_capacity(4 + json.len());
+    payload.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&json);
+
+    if files.is_empty() {
+        let mut s = sock;
+        s.write_all(&payload)?;
+        s.flush()?;
+        return Ok(());
+    }
+
+    let raw_fds: Vec<RawFd> = files.iter().map(|f| f.as_raw_fd()).collect();
+    let fds_bytes = raw_fds.len() * std::mem::size_of::<RawFd>();
+    let mut cmsg_buf = MultiCmsgStorage([0u8; 512]);
+    let cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes as u32) } as usize;
+    ensure!(
+        cmsg_space <= cmsg_buf.0.len(),
+        "multi-fd cmsg buffer too small (need {cmsg_space} bytes)"
+    );
+
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr() as *mut libc::c_void,
+        iov_len: payload.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.0.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cmsg_space as _;
+
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        ensure!(!cmsg.is_null(), "CMSG_FIRSTHDR returned null");
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            raw_fds.as_ptr() as *const u8,
+            libc::CMSG_DATA(cmsg),
+            fds_bytes,
+        );
+    }
+
+    let sent = loop {
+        let n = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, 0) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).context("sendmsg SCM_RIGHTS promoted layer FDs failed");
+        }
+        break n as usize;
+    };
+    if sent < payload.len() {
+        let mut s = sock;
+        s.write_all(&payload[sent..])?;
+        s.flush()?;
+    }
+    Ok(())
+}
+
+fn recv_promote_fds_reply(sock: &StdUnixStream) -> Result<(PromoteFdsReply, Vec<std::fs::File>)> {
+    let mut buf = vec![0u8; MAX_PROMOTE_REPLY_LEN];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: buf.len(),
+    };
+    let mut cmsg_buf = MultiCmsgStorage([0u8; 512]);
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.0.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cmsg_buf.0.len() as _;
+
+    let first_n = loop {
+        let rc = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).context("recvmsg SCM_RIGHTS promoted layer FDs failed");
+        }
+        break rc as usize;
+    };
+    ensure!(first_n > 0, "nai-storaged closed promote-fd socket early");
+    ensure!(
+        (msg.msg_flags & libc::MSG_CTRUNC) == 0,
+        "SCM_RIGHTS promoted-layer control message truncated"
+    );
+
+    let mut owned_fds: Vec<OwnedFd> = Vec::new();
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let data_ptr = libc::CMSG_DATA(cmsg);
+                let header_len = (data_ptr as usize).saturating_sub(cmsg as usize);
+                let cmsg_len = (*cmsg).cmsg_len as usize;
+                let data_bytes = cmsg_len.saturating_sub(header_len);
+                let n_fds = data_bytes / std::mem::size_of::<RawFd>();
+                for i in 0..n_fds {
+                    let raw_fd = std::ptr::read_unaligned(
+                        (data_ptr as *const RawFd).add(i),
+                    );
+                    if raw_fd >= 0 {
+                        owned_fds.push(OwnedFd::from_raw_fd(raw_fd));
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+
+    let mut received = buf[..first_n].to_vec();
+    let mut s = sock;
+    while received.len() < 4 {
+        let mut rem = [0u8; 4];
+        let need = 4 - received.len();
+        s.read_exact(&mut rem[..need])?;
+        received.extend_from_slice(&rem[..need]);
+    }
+    let json_len =
+        u32::from_le_bytes([received[0], received[1], received[2], received[3]]) as usize;
+    ensure!(
+        json_len <= MAX_PROMOTE_REPLY_LEN - 4,
+        "promote-fd reply JSON length {json_len} exceeds limit"
+    );
+    let total_needed = 4 + json_len;
+    if received.len() < total_needed {
+        let old = received.len();
+        received.resize(total_needed, 0);
+        s.read_exact(&mut received[old..])?;
+    }
+
+    let reply: PromoteFdsReply = serde_json::from_slice(&received[4..total_needed])
+        .context("decode PromoteFdsReply JSON")?;
+    ensure!(
+        owned_fds.len() == reply.fd_count,
+        "SCM_RIGHTS fd count mismatch: received {}, expected {}",
+        owned_fds.len(),
+        reply.fd_count
+    );
+    let files: Vec<std::fs::File> = owned_fds.into_iter().map(std::fs::File::from).collect();
+    Ok((reply, files))
+}
+
+async fn fetch_promoted_layer_fds(
+    socket_path: &Path,
+    stack_key: &str,
+) -> Result<(PromoteFdsReply, Vec<std::fs::File>)> {
+    let sock_path = socket_path.to_path_buf();
+    let key = stack_key.to_string();
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut stream = StdUnixStream::connect(&sock_path).with_context(|| {
+            format!(
+                "connect to nai-storaged for Phase 2 FD promotion `{}`",
+                sock_path.display()
+            )
+        })?;
+        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+
+        let key_bytes = key.as_bytes();
+        ensure!(
+            key_bytes.len() <= MAX_PROMOTE_KEY_LEN,
+            "stack_key length {} exceeds limit",
+            key_bytes.len()
+        );
+        let hdr = encode_promote_fd_hello(key_bytes.len() as u32);
+        stream.write_all(&hdr)?;
+        stream.write_all(key_bytes)?;
+        stream.flush()?;
+
+        recv_promote_fds_reply(&stream)
+    })
+    .await
+    .context("join Phase 2 FD promotion task")?
+}
+
+/// Read-only `VirtualFile` + synchronous `BlockingRead` backed directly by a `std::fs::File`
+/// received over `SCM_RIGHTS` with an active kernel `flock(LOCK_SH)` lease.
+///
+/// Serves every Phase 2 read with a single positional `pread(2)` syscall — zero UDS IPC, zero
+/// path reopening inside `nai-vmm`, and immune to `FileCacheBackend` hole-punching or unlink races.
+struct OwnedFdVirtualFile {
+    file: Arc<std::fs::File>,
+    size: u64,
+}
+
+impl OwnedFdVirtualFile {
+    fn from_file(file: std::fs::File) -> Result<Self> {
+        let size = file
+            .metadata()
+            .context("fstat promoted layer FD")?
+            .len();
+        Ok(Self {
+            file: Arc::new(file),
+            size,
+        })
+    }
+}
+
+impl BlockingRead for OwnedFdVirtualFile {
+    fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        if dst.is_empty() || offset >= self.size {
+            return Ok(0);
+        }
+        let max_len = (self.size - offset).min(dst.len() as u64) as usize;
+        let mut done = 0usize;
+        while done < max_len {
+            match self
+                .file
+                .read_at(&mut dst[done..max_len], offset + done as u64)
+            {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("pread promoted layer FD at offset {}", offset + done as u64)
+                    })
+                }
+            }
+        }
+        Ok(done)
+    }
+}
+
+#[async_trait]
+impl VirtualFile for OwnedFdVirtualFile {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        if len == 0 || offset >= self.size {
+            return Ok(Bytes::new());
+        }
+        let to_read = (self.size - offset).min(len as u64) as usize;
+        let mut buf = vec![0u8; to_read];
+        let n = self.read_at_into_sync(offset, &mut buf)?;
+        buf.truncate(n);
+        Ok(Bytes::from(buf))
+    }
+
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.read_at_into_sync(offset, dst)
+    }
+
+    async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+        bail!("promoted read-only layer FD is immutable")
+    }
+
+    fn into_blocking_read(self: Arc<Self>) -> Option<Arc<dyn BlockingRead>> {
+        Some(self)
+    }
+
+    async fn size(&self) -> Result<u64> {
+        Ok(self.size)
+    }
+}
+
+async fn open_promoted_fds_ro(
+    files: Vec<std::fs::File>,
+    premerged_index_dir: &Path,
+) -> Result<Arc<LSMTReadOnlyFile>> {
+    ensure!(
+        !files.is_empty(),
+        "SCM_RIGHTS promotion returned zero layer FDs"
+    );
+    let mut layer_vfs: Vec<Arc<dyn VirtualFile>> = Vec::with_capacity(files.len());
+    for file in files {
+        let fd_vf: Arc<dyn VirtualFile> = Arc::new(OwnedFdVirtualFile::from_file(file)?);
+        let vf: Arc<dyn VirtualFile> = if is_zfile(Arc::clone(&fd_vf)).await? == 1 {
+            zfile_open_ro_vfile(fd_vf, false).await?
+        } else {
+            fd_vf
+        };
+        layer_vfs.push(vf);
+    }
+    let ro = open_files_ro_with_premerged_cache(
+        &layer_vfs,
+        premerged_index_dir,
+        PremergedIndexCachePolicy::hybrid(64),
+    )
+    .await
+    .context("open promoted SCM_RIGHTS LSMTReadOnlyFile")?;
+    Ok(Arc::new(ro))
 }
 
 // ---------------------------------------------------------------------------
@@ -760,6 +1116,7 @@ impl StorageDaemonClient {
             stack_key: info.stack_key,
             reused: info.reused,
             local_ro: Arc::new(RwLock::new(None)),
+            promoted_via_scm_rights: Arc::new(AtomicBool::new(false)),
             promote_lock: Arc::new(tokio::sync::Mutex::new(())),
             last_promote_probe: Mutex::new(None),
             ipc_reads: AtomicU64::new(0),
@@ -844,8 +1201,9 @@ impl StorageDaemonClient {
 /// Handle to one open shared read-only OverlayBD lower stack served by `nai-storaged`.
 ///
 /// Starts on Phase 1 (`shm` slot IPC over UDS) while remote layers are cold/partial, and
-/// transparently promotes to Phase 2 (direct in-process `LocalFile` + premerged `LSMTReadOnlyFile`
-/// with ZERO steady-state UDS IPC) once all lower layers are 100% materialized locally.
+/// transparently promotes to Phase 2 (direct in-process `SCM_RIGHTS` read-only FDs + premerged
+/// `LSMTReadOnlyFile` with ZERO steady-state UDS IPC) once all lower layers are 100% materialized
+/// locally onto APFS-cloned sealed files.
 pub struct StorageDaemonRoStack {
     client: Arc<StorageDaemonClient>,
     stack_id: u32,
@@ -853,40 +1211,11 @@ pub struct StorageDaemonRoStack {
     stack_key: String,
     reused: bool,
     local_ro: Arc<RwLock<Option<Arc<LSMTReadOnlyFile>>>>,
+    promoted_via_scm_rights: Arc<AtomicBool>,
     promote_lock: Arc<tokio::sync::Mutex<()>>,
     last_promote_probe: Mutex<Option<Instant>>,
     ipc_reads: AtomicU64,
     local_reads: AtomicU64,
-}
-
-async fn open_promoted_local_ro(resp: &PromoteLocalResp) -> Result<Arc<LSMTReadOnlyFile>> {
-    ensure!(
-        !resp.layer_paths.is_empty(),
-        "PromoteLocalResp returned empty layer_paths"
-    );
-    let mut layer_vfs: Vec<Arc<dyn VirtualFile>> = Vec::with_capacity(resp.layer_paths.len());
-    for raw_path in &resp.layer_paths {
-        let path = PathBuf::from(raw_path);
-        let lf: Arc<dyn VirtualFile> = Arc::new(
-            LocalFile::open_ro(&path)
-                .with_context(|| format!("open promoted local layer `{}`", path.display()))?,
-        );
-        let vf: Arc<dyn VirtualFile> = if is_zfile(Arc::clone(&lf)).await? == 1 {
-            zfile_open_ro_vfile(lf, false).await?
-        } else {
-            lf
-        };
-        layer_vfs.push(vf);
-    }
-    let premerged_dir = PathBuf::from(&resp.premerged_index_dir);
-    let ro = open_files_ro_with_premerged_cache(
-        &layer_vfs,
-        &premerged_dir,
-        PremergedIndexCachePolicy::hybrid(64),
-    )
-    .await
-    .context("open promoted local LSMTReadOnlyFile")?;
-    Ok(Arc::new(ro))
 }
 
 impl StorageDaemonRoStack {
@@ -915,6 +1244,12 @@ impl StorageDaemonRoStack {
         self.local_ro.read().is_some()
     }
 
+    /// Returns true when Phase 2 local reads are backed by read-only FDs received via `SCM_RIGHTS`
+    /// with kernel `flock(LOCK_SH)` leases.
+    pub fn is_promoted_via_scm_rights(&self) -> bool {
+        self.promoted_via_scm_rights.load(Ordering::Acquire)
+    }
+
     /// Number of chunk reads served via Phase 1 UDS + shm IPC.
     pub fn ipc_reads(&self) -> u64 {
         self.ipc_reads.load(Ordering::Relaxed)
@@ -925,10 +1260,10 @@ impl StorageDaemonRoStack {
         self.local_reads.load(Ordering::Relaxed)
     }
 
-    /// Probe `nai-storaged` for 100% local layer materialization and, if ready, atomically
-    /// hot-swap this handle onto a direct local read-only `LSMTReadOnlyFile` (zero steady-state
-    /// UDS IPC). Keeps the `stack_id` refcount alive on `nai-storaged` so cached files remain
-    /// pinned against eviction until this handle closes.
+    /// Probe `nai-storaged` for 100% local layer materialization via the `"NAIF"` `SCM_RIGHTS`
+    /// handshake and, if ready, atomically hot-swap this handle onto a direct local read-only
+    /// `LSMTReadOnlyFile` backed by `flock(LOCK_SH)`-leased FDs (zero steady-state UDS IPC).
+    /// Keeps the `stack_id` refcount alive on `nai-storaged` until this handle closes.
     pub async fn try_promote_local(&self) -> Result<bool> {
         if self.is_local_promoted() {
             return Ok(true);
@@ -938,17 +1273,21 @@ impl StorageDaemonRoStack {
             return Ok(true);
         }
         *self.last_promote_probe.lock() = Some(Instant::now());
-        let resp = self.client.promote_local(self.stack_id).await?;
-        if !resp.ready {
+        let (reply, files) =
+            fetch_promoted_layer_fds(self.client.socket_path(), &self.stack_key).await?;
+        if !reply.ready || files.is_empty() {
             return Ok(false);
         }
-        let ro = open_promoted_local_ro(&resp).await?;
+        let fd_count = files.len();
+        let premerged_dir = PathBuf::from(&reply.premerged_index_dir);
+        let ro = open_promoted_fds_ro(files, &premerged_dir).await?;
         *self.local_ro.write() = Some(ro);
+        self.promoted_via_scm_rights.store(true, Ordering::Release);
         tracing::info!(
             stack_id = self.stack_id,
             stack_key = %self.stack_key,
-            layers = resp.layer_paths.len(),
-            "hot-swapped StorageDaemonRoStack to Phase 2 zero-IPC local reads"
+            layers = fd_count,
+            "hot-swapped StorageDaemonRoStack to Phase 2 zero-IPC SCM_RIGHTS FD reads"
         );
         Ok(true)
     }
@@ -967,10 +1306,11 @@ impl StorageDaemonRoStack {
         if !should_probe {
             return;
         }
-        let client = Arc::clone(&self.client);
+        let sock_path = self.client.socket_path().to_path_buf();
         let stack_id = self.stack_id;
         let stack_key = self.stack_key.clone();
         let local_ro = Arc::clone(&self.local_ro);
+        let promoted_via_scm_rights = Arc::clone(&self.promoted_via_scm_rights);
         let promote_lock = Arc::clone(&self.promote_lock);
         tokio::spawn(async move {
             let Ok(_guard) = promote_lock.try_lock() else {
@@ -979,15 +1319,18 @@ impl StorageDaemonRoStack {
             if local_ro.read().is_some() {
                 return;
             }
-            if let Ok(resp) = client.promote_local(stack_id).await {
-                if resp.ready {
-                    if let Ok(ro) = open_promoted_local_ro(&resp).await {
+            if let Ok((reply, files)) = fetch_promoted_layer_fds(&sock_path, &stack_key).await {
+                if reply.ready && !files.is_empty() {
+                    let fd_count = files.len();
+                    let premerged_dir = PathBuf::from(&reply.premerged_index_dir);
+                    if let Ok(ro) = open_promoted_fds_ro(files, &premerged_dir).await {
                         *local_ro.write() = Some(ro);
+                        promoted_via_scm_rights.store(true, Ordering::Release);
                         tracing::info!(
                             stack_id,
                             stack_key = %stack_key,
-                            layers = resp.layer_paths.len(),
-                            "background-promoted StorageDaemonRoStack to Phase 2 zero-IPC local reads"
+                            layers = fd_count,
+                            "background-promoted StorageDaemonRoStack to Phase 2 zero-IPC SCM_RIGHTS FD reads"
                         );
                     }
                 }
@@ -1030,6 +1373,7 @@ impl StorageDaemonRoStack {
     /// Explicitly close this stack handle on `nai-storaged`.
     pub async fn close(&self) -> Result<()> {
         *self.local_ro.write() = None;
+        self.promoted_via_scm_rights.store(false, Ordering::Release);
         self.client.close_ro_stack(self.stack_id).await
     }
 }
@@ -1044,16 +1388,24 @@ struct ConnStackEntry {
 
 /// Serve one `nai-vmm` client connection on `nai-storaged`.
 ///
-/// Performs the `SCM_RIGHTS` shared-memory handshake, multiplexes control RPCs and concurrent
-/// `OP_READ_REQ` tasks, and automatically releases all stack refcounts when the client disconnects.
+/// Supports two handshakes on the same Unix socket:
+/// - `"NAIS"` (Phase 1): `SCM_RIGHTS` shared-memory slot session multiplexing control RPCs and
+///   concurrent `OP_READ_REQ` tasks, with automatic stack refcount cleanup on disconnect.
+/// - `"NAIF"` (Phase 2): ephemeral read-only FD promotion connection that sends `flock(LOCK_SH)`
+///   leased FDs for all APFS-sealed layers of an active stack via a single `SCM_RIGHTS` `sendmsg`.
 pub async fn serve_storaged_connection(
     stream: UnixStream,
     pool: Arc<SharedRemotePool>,
     shm_dir: PathBuf,
 ) -> Result<()> {
-    // 1. Synchronous SCM_RIGHTS handshake on a blocking worker.
+    enum HandshakeOutcome {
+        ShmSession(StdUnixStream, Arc<ShmSlotRegion>),
+        PromoteFds(StdUnixStream, String),
+    }
+
+    // 1. Synchronous handshake on a blocking worker.
     let std_stream = stream.into_std()?;
-    let (std_stream, shm) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let outcome = tokio::task::spawn_blocking(move || -> Result<HandshakeOutcome> {
         let mut s = std_stream;
         s.set_nonblocking(false)?;
         s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -1062,8 +1414,18 @@ pub async fn serve_storaged_connection(
         let mut hello = [0u8; HANDSHAKE_LEN];
         s.read_exact(&mut hello)
             .context("read client HELLO handshake")?;
-        let (req_slots, req_bytes) = decode_handshake(&hello)?;
 
+        if hello[0..4] == PROMOTE_FD_MAGIC {
+            let key_len = decode_promote_fd_hello(&hello)?;
+            let mut key_buf = vec![0u8; key_len];
+            s.read_exact(&mut key_buf)
+                .context("read promote-fd stack_key")?;
+            let stack_key =
+                String::from_utf8(key_buf).context("promote-fd stack_key is not valid UTF-8")?;
+            return Ok(HandshakeOutcome::PromoteFds(s, stack_key));
+        }
+
+        let (req_slots, req_bytes) = decode_handshake(&hello)?;
         let (shm, shm_fd) = ShmSlotRegion::create_anonymous(&shm_dir, req_slots, req_bytes)?;
         let ack = encode_handshake(req_slots, req_bytes);
         send_handshake_with_fd(&s, &ack, shm_fd.as_raw_fd())?;
@@ -1072,10 +1434,71 @@ pub async fn serve_storaged_connection(
         s.set_read_timeout(None)?;
         s.set_write_timeout(None)?;
         s.set_nonblocking(true)?;
-        Ok((s, shm))
+        Ok(HandshakeOutcome::ShmSession(s, shm))
     })
     .await
     .context("join server handshake task")??;
+
+    let (std_stream, shm) = match outcome {
+        HandshakeOutcome::PromoteFds(s, stack_key) => {
+            let (reply, files) = match pool.get_active_stack(&stack_key) {
+                Some(stack) => match pool.open_promoted_layer_fds(&stack).await {
+                    Ok((promoted_layers, total_layers, Some((files, premerged_dir)))) => (
+                        PromoteFdsReply {
+                            ready: true,
+                            promoted_layers,
+                            total_layers,
+                            fd_count: files.len(),
+                            premerged_index_dir: premerged_dir.to_string_lossy().into_owned(),
+                        },
+                        files,
+                    ),
+                    Ok((promoted_layers, total_layers, None)) => (
+                        PromoteFdsReply {
+                            ready: false,
+                            promoted_layers,
+                            total_layers,
+                            fd_count: 0,
+                            premerged_index_dir: String::new(),
+                        },
+                        Vec::new(),
+                    ),
+                    Err(err) => {
+                        tracing::warn!(
+                            stack_key = %stack_key,
+                            error = %err,
+                            "Phase 2 SCM_RIGHTS FD promotion failed"
+                        );
+                        (
+                            PromoteFdsReply {
+                                ready: false,
+                                promoted_layers: 0,
+                                total_layers: 0,
+                                fd_count: 0,
+                                premerged_index_dir: String::new(),
+                            },
+                            Vec::new(),
+                        )
+                    }
+                },
+                None => (
+                    PromoteFdsReply {
+                        ready: false,
+                        promoted_layers: 0,
+                        total_layers: 0,
+                        fd_count: 0,
+                        premerged_index_dir: String::new(),
+                    },
+                    Vec::new(),
+                ),
+            };
+            tokio::task::spawn_blocking(move || send_promote_fds_reply(&s, &reply, &files))
+                .await
+                .context("join promote-fd reply task")??;
+            return Ok(());
+        }
+        HandshakeOutcome::ShmSession(s, shm) => (s, shm),
+    };
 
     let tokio_stream = UnixStream::from_std(std_stream)?;
     let (mut reader, mut writer) = tokio_stream.into_split();
@@ -1298,28 +1721,30 @@ pub async fn serve_storaged_connection(
                         .await;
                     continue;
                 };
-                match pool.try_promote_stack_local(&stack).await {
-                    Ok(Some(promoted)) => {
-                        let resp = PromoteLocalResp {
-                            ready: true,
-                            layer_paths: promoted
-                                .layer_paths
-                                .iter()
-                                .map(|p| p.to_string_lossy().into_owned())
-                                .collect(),
-                            premerged_index_dir: promoted
-                                .premerged_index_dir
-                                .to_string_lossy()
-                                .into_owned(),
-                        };
-                        let body = serde_json::to_vec(&resp)?;
-                        let _ = tx.send(encode_frame(OP_JSON_OK, req_id, &body)).await;
-                    }
-                    Ok(None) => {
-                        let resp = PromoteLocalResp {
-                            ready: false,
-                            layer_paths: Vec::new(),
-                            premerged_index_dir: String::new(),
+                match pool.try_promote_stack_layers(&stack).await {
+                    Ok(status) => {
+                        let resp = match status.promoted {
+                            Some(promoted) => PromoteLocalResp {
+                                ready: true,
+                                promoted_layers: status.promoted_layers,
+                                total_layers: status.total_layers,
+                                layer_paths: promoted
+                                    .layer_paths
+                                    .iter()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .collect(),
+                                premerged_index_dir: promoted
+                                    .premerged_index_dir
+                                    .to_string_lossy()
+                                    .into_owned(),
+                            },
+                            None => PromoteLocalResp {
+                                ready: false,
+                                promoted_layers: status.promoted_layers,
+                                total_layers: status.total_layers,
+                                layer_paths: Vec::new(),
+                                premerged_index_dir: String::new(),
+                            },
                         };
                         let body = serde_json::to_vec(&resp)?;
                         let _ = tx.send(encode_frame(OP_JSON_OK, req_id, &body)).await;
@@ -1834,16 +2259,24 @@ mod tests {
                 );
             }
 
-            // Promote stack to Phase 2 zero-IPC local reads (SwitchFile + direct LocalFile).
+            // Promote stack to Phase 2 zero-IPC local reads (APFS sealed clone + SCM_RIGHTS FDs).
             let promoted = stack.try_promote_local().await.unwrap();
             assert!(promoted, "expected fully cached stack to promote to Phase 2");
             assert!(stack.is_local_promoted());
+            assert!(
+                stack.is_promoted_via_scm_rights(),
+                "Phase 2 promotion must transfer read-only FDs via SCM_RIGHTS"
+            );
 
             let st1 = client.stats().await.unwrap();
             assert!(
                 st1.local_promotions >= 1,
                 "expected local_promotions >= 1, got {}",
                 st1.local_promotions
+            );
+            assert_eq!(
+                st1.layer_promotions, 2,
+                "expected both remote layers to promote onto APFS sealed clones"
             );
 
             // Verify subsequent reads incur ZERO UDS IPC and ZERO HTTP Range requests.
@@ -1869,7 +2302,7 @@ mod tests {
                 "Phase 2 reads must not hit remote HTTP server"
             );
 
-            // A second VM opening the already-hot stack should auto-promote on open!
+            // A second VM opening the already-hot stack should auto-promote on open via SCM_RIGHTS!
             let client2 = StorageDaemonClient::connect(&sock_path).await.unwrap();
             let stack2 = client2.open_ro_stack(&layers).await.unwrap();
             assert!(stack2.reused());
@@ -1877,6 +2310,7 @@ mod tests {
                 stack2.is_local_promoted(),
                 "hot stack should auto-promote to Phase 2 on open"
             );
+            assert!(stack2.is_promoted_via_scm_rights());
             let mut probe = vec![0u8; 64 * 1024];
             stack2.read_at_into(64 * 1024, &mut probe).await.unwrap();
             assert_eq!(probe, expected[64 * 1024..128 * 1024]);
@@ -1884,6 +2318,208 @@ mod tests {
             assert_eq!(stack2.local_reads(), 1);
 
             stack2.close().await.unwrap();
+            stack.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn storaged_phase2_sealed_clone_survives_cache_hole_punch_and_flock_eviction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vsize = 4 * 1024 * 1024u64;
+        let (base_bytes, delta_bytes, expected) = build_two_layer_obd(tmp.path(), vsize);
+
+        let mut files = HashMap::new();
+        files.insert("/base.zstd.obd".to_string(), base_bytes);
+        files.insert("/delta.zstd.obd".to_string(), delta_bytes);
+        let (base_url, _, _) = spawn_range_http_server(files);
+        let layers = vec![
+            format!("{base_url}/base.zstd.obd"),
+            format!("{base_url}/delta.zstd.obd"),
+        ];
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let cache_dir = tmp.path().join("pool-sealed-isolation");
+        let sock_path = tmp.path().join("storaged-sealed.sock");
+        let pool = spawn_test_storaged(&rt, cache_dir.clone(), sock_path.clone());
+
+        rt.block_on(async {
+            let client = StorageDaemonClient::connect(&sock_path).await.unwrap();
+            let stack = client.open_ro_stack(&layers).await.unwrap();
+
+            // Populate every block so both layers materialize and promote via APFS clonefile + SCM_RIGHTS.
+            let mut full = vec![0u8; expected.len()];
+            stack.read_at_into(0, &mut full).await.unwrap();
+            assert_eq!(full, expected);
+            assert!(stack.try_promote_local().await.unwrap());
+            assert!(stack.is_promoted_via_scm_rights());
+
+            let sealed_count_before = std::fs::read_dir(pool.sealed_dir())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("layer"))
+                .count();
+            assert_eq!(sealed_count_before, 2, "expected 2 APFS sealed layer clones");
+
+            // Simulate upstream FileCacheBackend idle open-entry hole-punching by zeroing every
+            // `<cache_dir>/<sha256>/data` file directly!
+            let mut zeroed_data_files = 0usize;
+            for entry in std::fs::read_dir(&cache_dir).unwrap().flatten() {
+                let data_file = entry.path().join("data");
+                if data_file.is_file() {
+                    let len = std::fs::metadata(&data_file).unwrap().len() as usize;
+                    std::fs::write(&data_file, vec![0u8; len]).unwrap();
+                    zeroed_data_files += 1;
+                }
+            }
+            assert_eq!(zeroed_data_files, 2, "expected to zero both FileCacheBackend data files");
+
+            // Eviction while stack is active + holding flock(LOCK_SH) FDs must NOT remove sealed files!
+            let _ = pool.evict_bytes(u64::MAX).await.unwrap();
+            let sealed_while_active = std::fs::read_dir(pool.sealed_dir())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("layer"))
+                .count();
+            assert_eq!(
+                sealed_while_active, 2,
+                "active flock-leased sealed layers must never be evicted"
+            );
+
+            // Phase 2 client reads through SCM_RIGHTS FDs must STILL return 100% bit-exact data!
+            let mut verify = vec![0u8; expected.len()];
+            stack.read_at_into(0, &mut verify).await.unwrap();
+            assert_eq!(
+                verify, expected,
+                "APFS sealed clone must isolate Phase 2 readers from cache hole-punching"
+            );
+
+            // Also verify daemon-side SwitchFile reads directly return bit-exact data!
+            let daemon_stack = pool.get_active_stack(stack.stack_key()).unwrap();
+            let mut daemon_verify = vec![0u8; 256 * 1024];
+            daemon_stack
+                .file
+                .read_at_into(0, &mut daemon_verify)
+                .await
+                .unwrap();
+            assert_eq!(
+                daemon_verify,
+                expected[..256 * 1024],
+                "daemon-side SwitchFile must read immutable sealed clone"
+            );
+            drop(daemon_stack);
+
+            // Release stack + close SCM_RIGHTS FDs; now evict_bytes MUST reclaim the idle sealed files!
+            stack.close().await.unwrap();
+            let evicted = pool.evict_bytes(u64::MAX).await.unwrap();
+            assert!(evicted > 0, "expected idle unleased sealed files to be evicted");
+            let sealed_after_close = std::fs::read_dir(pool.sealed_dir())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("layer"))
+                .count();
+            assert_eq!(
+                sealed_after_close, 0,
+                "unleased idle sealed files should be reclaimed on evict_bytes"
+            );
+        });
+    }
+
+    #[test]
+    fn storaged_per_layer_promotion_without_short_circuit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vsize = 16 * 1024 * 1024u64;
+
+        // Build a large incompressible-ish base layer (> 1 MiB compressed, spanning >4 cache blocks)
+        // plus a tiny delta layer (< 256 KiB compressed, fits in 1 cache block).
+        let base_upper = tmp.path().join("big-base-upper");
+        let base_out = tmp.path().join("big-base.zstd.obd");
+        let mut raw = vec![0u8; 2 * 1024 * 1024];
+        let mut x = 0x1234_5678_9abc_def0u64;
+        for chunk in raw.chunks_exact_mut(8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            chunk.copy_from_slice(&x.to_le_bytes());
+        }
+        {
+            let d = OverlayBdBackend::create_and_open(&base_upper, &[], vsize, 512, "zstd", None)
+                .unwrap();
+            d.write_at(0, &raw).unwrap();
+            d.flush().unwrap();
+            d.export_snapshot_layer(&base_out).unwrap();
+        }
+        let delta_upper = tmp.path().join("tiny-delta-upper");
+        let delta_out = tmp.path().join("tiny-delta.zstd.obd");
+        {
+            let d = OverlayBdBackend::create_and_open(
+                &delta_upper,
+                &[base_out.clone()],
+                vsize,
+                512,
+                "zstd",
+                None,
+            )
+            .unwrap();
+            d.write_at(0, &vec![0xEFu8; 4096]).unwrap();
+            d.flush().unwrap();
+            d.export_snapshot_layer(&delta_out).unwrap();
+        }
+        let base_bytes = std::fs::read(&base_out).unwrap();
+        let delta_bytes = std::fs::read(&delta_out).unwrap();
+        assert!(
+            base_bytes.len() > 1024 * 1024,
+            "base layer must span multiple cache blocks (got {} bytes)",
+            base_bytes.len()
+        );
+        assert!(
+            delta_bytes.len() < 128 * 1024,
+            "delta layer must fit in a single cache block (got {} bytes)",
+            delta_bytes.len()
+        );
+
+        let mut files = HashMap::new();
+        files.insert("/big-base.zstd.obd".to_string(), base_bytes);
+        files.insert("/tiny-delta.zstd.obd".to_string(), delta_bytes);
+        let (base_url, _, _) = spawn_range_http_server(files);
+        let layers = vec![
+            format!("{base_url}/big-base.zstd.obd"),
+            format!("{base_url}/tiny-delta.zstd.obd"),
+        ];
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let sock_path = tmp.path().join("storaged-per-layer.sock");
+        let _pool = spawn_test_storaged(&rt, tmp.path().join("pool-per-layer"), sock_path.clone());
+
+        rt.block_on(async {
+            let client = StorageDaemonClient::connect(&sock_path).await.unwrap();
+            let stack = client.open_ro_stack(&layers).await.unwrap();
+
+            // Read ONLY [0..4096), which lives completely inside `tiny-delta` (layer 1), leaving
+            // `big-base` (layer 0) mostly uncached!
+            let mut buf = vec![0u8; 4096];
+            stack.read_at_into(0, &mut buf).await.unwrap();
+            assert_eq!(buf, vec![0xEFu8; 4096]);
+
+            // Probe promotion: layer 0 is incomplete, yet layer 1 MUST promote immediately!
+            let resp = client.promote_local(stack.stack_id()).await.unwrap();
+            assert!(!resp.ready, "full stack cannot promote while base layer is partial");
+            assert_eq!(resp.total_layers, 2);
+            assert_eq!(
+                resp.promoted_layers, 1,
+                "completed delta layer must promote independently without short-circuiting on base"
+            );
+            let st = client.stats().await.unwrap();
+            assert_eq!(st.layer_promotions, 1);
+            assert_eq!(st.local_promotions, 0);
+
             stack.close().await.unwrap();
         });
     }

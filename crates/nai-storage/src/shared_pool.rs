@@ -32,10 +32,15 @@ use anyhow::{bail, ensure, Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::CString;
+use std::fs::OpenOptions;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 const DEFAULT_POOL_CAPACITY_GIB: u64 = 64;
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -51,6 +56,9 @@ pub struct SharedRemotePoolConfig {
     pub block_size: u64,
     /// Directory for upstream `PremergedIndexCache` artifacts.
     pub premerged_index_dir: PathBuf,
+    /// Directory for immutable APFS-cloned sealed layer materializations used by Phase 2
+    /// `SwitchFile` + `SCM_RIGHTS` zero-IPC hot-swap (immune to `FileCacheBackend` hole-punching).
+    pub sealed_dir: PathBuf,
     /// S3/OSS backend settings (`NAI_S3_*` / `AWS_*`).
     pub s3: LazyS3Config,
     /// HTTP/HTTPS Range backend settings (`NAI_HTTP_*`).
@@ -66,7 +74,22 @@ impl SharedRemotePoolConfig {
             .filter(|&gb| gb > 0)
             .unwrap_or(DEFAULT_POOL_CAPACITY_GIB);
         let block_size = lazy_cache_block_size();
-        let premerged_index_dir = cache_dir.join("premerged-index");
+        // Keep metadata/sealed directories as siblings of `cache_dir` (not subdirectories) so
+        // upstream `FileCachePool::new` never scans them as incomplete cache entries on restart.
+        let sibling_dir = |suffix: &str| {
+            let name = cache_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("storaged-cache");
+            match cache_dir.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => {
+                    parent.join(format!("{name}-{suffix}"))
+                }
+                _ => PathBuf::from(format!("{name}-{suffix}")),
+            }
+        };
+        let premerged_index_dir = sibling_dir("premerged-index");
+        let sealed_dir = sibling_dir("sealed");
         Self {
             s3: LazyS3Config::from_env(&cache_dir),
             http: LazyHttpConfig::from_env(&cache_dir),
@@ -74,6 +97,7 @@ impl SharedRemotePoolConfig {
             capacity_bytes: capacity_gb.saturating_mul(GIB),
             block_size,
             premerged_index_dir,
+            sealed_dir,
         }
     }
 }
@@ -89,15 +113,28 @@ pub(crate) enum StackLayerBacking {
         cache_key: String,
         source_size: u64,
         promoted: AtomicBool,
+        sealed_path: Mutex<Option<PathBuf>>,
     },
 }
 
 /// Metadata returned when every layer in a `SharedRoStack` is 100% materialized locally and safe
-/// for direct zero-IPC `LocalFile` reads inside `nai-vmm`.
+/// for direct zero-IPC `LocalFile` / `SCM_RIGHTS` FD reads inside `nai-vmm`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PromotedLocalStack {
     pub layer_paths: Vec<PathBuf>,
     pub premerged_index_dir: PathBuf,
+}
+
+/// Result of inspecting/promoting all layers of a `SharedRoStack`.
+///
+/// Individual remote layers that reach 100% completion are immediately hot-swapped inside
+/// `nai-storaged` (`SwitchFile::set_switch_file`) onto APFS-cloned sealed files even while sibling
+/// layers are still streaming. `promoted` becomes `Some(...)` once `promoted_layers == total_layers`.
+#[derive(Clone, Debug)]
+pub struct PromoteStackStatus {
+    pub promoted_layers: usize,
+    pub total_layers: usize,
+    pub promoted: Option<PromotedLocalStack>,
 }
 
 /// Shared read-only OverlayBD lower-layer stack managed by `SharedRemotePool`.
@@ -131,6 +168,8 @@ pub struct SharedPoolStats {
     pub vm_ready_notifications: u64,
     #[serde(default)]
     pub local_promotions: u64,
+    #[serde(default)]
+    pub layer_promotions: u64,
 }
 
 /// Per-layer cache summary returned for observability and cache-aware cluster scheduling.
@@ -166,6 +205,136 @@ fn sha256_hex(s: &str) -> String {
     format!("{:x}", h.finalize())
 }
 
+/// Acquire a shared kernel advisory lease (`flock(LOCK_SH)`) on an open read-only layer file.
+///
+/// On POSIX/macOS, `flock(2)` locks bind to the open file description (OFD): acquiring `LOCK_SH`
+/// before passing the FD via `SCM_RIGHTS` keeps the lease held in the kernel for as long as the
+/// receiving `nai-vmm` keeps its FD open, even after `nai-storaged` closes its own FD.
+pub(crate) fn flock_shared(file: &std::fs::File) -> Result<()> {
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).context("flock(LOCK_SH) on promoted layer file");
+    }
+}
+
+/// Non-blocking exclusive lock probe used by sealed-layer eviction to verify zero active VMs hold
+/// a `LOCK_SH` FD lease on a sealed layer before unlinking it.
+fn try_flock_exclusive(file: &std::fs::File) -> Result<bool> {
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(false);
+        }
+        return Err(err).context("flock(LOCK_EX | LOCK_NB) on sealed layer file");
+    }
+}
+
+/// Atomically materialize an immutable copy-on-write clone of a 100%-filled cache `data` file into
+/// `sealed_dir`.
+///
+/// On Apple Silicon APFS, `clonefile(2)` is O(1) (<50 µs), consumes zero extra physical blocks
+/// while untouched, and completely isolates Phase 2 zero-IPC readers from `FileCacheBackend`'s
+/// open-entry idle hole-punching (`evict_open_entry_blocks`).
+fn materialize_sealed_clone(src_data: &Path, dst_sealed: &Path, expected_size: u64) -> Result<()> {
+    if let Ok(md) = std::fs::metadata(dst_sealed) {
+        if md.is_file() && md.len() == expected_size {
+            return Ok(());
+        }
+    }
+    if let Some(parent) = dst_sealed.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        dst_sealed
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("layer"),
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    );
+    let tmp_path = dst_sealed.with_file_name(tmp_name);
+
+    let cloned = {
+        #[cfg(target_os = "macos")]
+        {
+            let c_src = CString::new(src_data.as_os_str().as_bytes())
+                .context("nul byte in source cache path")?;
+            let c_tmp = CString::new(tmp_path.as_os_str().as_bytes())
+                .context("nul byte in temp sealed path")?;
+            let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_tmp.as_ptr(), 0) };
+            rc == 0
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    };
+
+    if !cloned {
+        if let Err(e) = std::fs::copy(src_data, &tmp_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e).with_context(|| {
+                format!(
+                    "copy materialized cache `{}` -> `{}`",
+                    src_data.display(),
+                    tmp_path.display()
+                )
+            });
+        }
+    }
+
+    let md = match std::fs::metadata(&tmp_path) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+    };
+    if md.len() != expected_size {
+        let _ = std::fs::remove_file(&tmp_path);
+        bail!(
+            "materialized sealed clone `{}` size mismatch ({} != expected {})",
+            tmp_path.display(),
+            md.len(),
+            expected_size
+        );
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, dst_sealed) {
+        let _ = std::fs::remove_file(&tmp_path);
+        // Another concurrent worker may have raced and materialized `dst_sealed` first.
+        if let Ok(existing) = std::fs::metadata(dst_sealed) {
+            if existing.is_file() && existing.len() == expected_size {
+                return Ok(());
+            }
+        }
+        return Err(e).with_context(|| {
+            format!(
+                "publish sealed clone `{}` -> `{}`",
+                tmp_path.display(),
+                dst_sealed.display()
+            )
+        });
+    }
+    Ok(())
+}
+
 /// Node-level singleton storage pool hosting one shared `FileCacheBackend` and a refcounted
 /// table of merged read-only OverlayBD lower stacks.
 pub struct SharedRemotePool {
@@ -182,6 +351,7 @@ pub struct SharedRemotePool {
     stack_reuses: AtomicU64,
     vm_ready_notifications: AtomicU64,
     local_promotions: AtomicU64,
+    layer_promotions: AtomicU64,
 }
 
 impl SharedRemotePool {
@@ -197,6 +367,12 @@ impl SharedRemotePool {
             format!(
                 "create SharedRemotePool premerged_index_dir `{}`",
                 config.premerged_index_dir.display()
+            )
+        })?;
+        std::fs::create_dir_all(&config.sealed_dir).with_context(|| {
+            format!(
+                "create SharedRemotePool sealed_dir `{}`",
+                config.sealed_dir.display()
             )
         })?;
 
@@ -235,6 +411,7 @@ impl SharedRemotePool {
             stack_reuses: AtomicU64::new(0),
             vm_ready_notifications: AtomicU64::new(0),
             local_promotions: AtomicU64::new(0),
+            layer_promotions: AtomicU64::new(0),
         }))
     }
 
@@ -244,6 +421,18 @@ impl SharedRemotePool {
 
     pub fn premerged_index_dir(&self) -> &Path {
         &self.config.premerged_index_dir
+    }
+
+    pub fn sealed_dir(&self) -> &Path {
+        &self.config.sealed_dir
+    }
+
+    /// Look up a currently active (refcount >= 1) shared stack by its canonical `stack_key`.
+    pub fn get_active_stack(&self, stack_key: &str) -> Option<Arc<SharedRoStack>> {
+        self.active_stacks
+            .lock()
+            .get(stack_key)
+            .map(|e| Arc::clone(&e.stack))
     }
 
     /// Release held background downloads (`bk_download`) for `device_key` once its VM has booted
@@ -402,6 +591,7 @@ impl SharedRemotePool {
             stack_reuses: self.stack_reuses.load(Ordering::Relaxed),
             vm_ready_notifications: self.vm_ready_notifications.load(Ordering::Relaxed),
             local_promotions: self.local_promotions.load(Ordering::Relaxed),
+            layer_promotions: self.layer_promotions.load(Ordering::Relaxed),
         }
     }
 
@@ -434,80 +624,244 @@ impl SharedRemotePool {
         out
     }
 
-    /// Check whether every layer in `stack` is 100% materialized locally on disk.
+    /// Inspect all layers in `stack` (bottom -> top) without short-circuiting.
     ///
-    /// For each remote layer whose `FileCacheBackend` bitmap is 100% filled (`bytes_used == source_size`
-    /// and backing `<cache_dir>/<sha256(store_key)>/data` matches `source_size`), hot-swaps its
-    /// internal `SwitchFile` onto the local file (`set_switch_file`). Once all layers in `stack`
-    /// are locally backed, returns `Some(PromotedLocalStack)` so `nai-vmm` clients can switch to
-    /// direct zero-IPC local reads while retaining their crash-safe stack refcount.
-    pub async fn try_promote_stack_local(
+    /// For EVERY remote layer whose `FileCacheBackend` bitmap is 100% filled (`bytes_used == source_size`
+    /// and backing `<cache_dir>/<sha256(store_key)>/data` matches `source_size`):
+    /// 1. Atomically materializes an immutable APFS copy-on-write clone (`clonefile(2)`) inside
+    ///    `<sealed_dir>/<sha256(store_key)>.layer`, decoupling Phase 2 readers from
+    ///    `FileCacheBackend`'s open-entry idle hole-punching (`evict_open_entry_blocks`).
+    /// 2. Immediately hot-swaps that layer's daemon-side `SwitchFile` (`set_switch_file`) onto the
+    ///    immutable sealed clone even while sibling layers are still streaming.
+    ///
+    /// Once ALL layers in `stack` are locally backed (`promoted_layers == total_layers`), returns
+    /// `promoted: Some(PromotedLocalStack)` so `nai-vmm` clients can receive read-only `flock(LOCK_SH)`
+    /// FDs over `SCM_RIGHTS` and switch to zero-IPC local reads.
+    pub async fn try_promote_stack_layers(
         &self,
         stack: &SharedRoStack,
-    ) -> Result<Option<PromotedLocalStack>> {
-        let mut layer_paths = Vec::with_capacity(stack.backings.len());
+    ) -> Result<PromoteStackStatus> {
+        let total_layers = stack.backings.len();
+        let mut promoted_layers = 0usize;
+        let mut layer_paths = Vec::with_capacity(total_layers);
+        let mut all_ready = total_layers > 0;
+
         for backing in &stack.backings {
             match backing {
                 StackLayerBacking::Local(path) => {
-                    if !path.is_file() {
-                        return Ok(None);
+                    if path.is_file() {
+                        promoted_layers += 1;
+                        layer_paths.push(path.clone());
+                    } else {
+                        all_ready = false;
                     }
-                    layer_paths.push(path.clone());
                 }
                 StackLayerBacking::Remote {
                     switch_file,
                     cache_key,
                     source_size,
                     promoted,
+                    sealed_path,
                 } => {
+                    // Already promoted earlier onto an immutable sealed clone?
+                    if promoted.load(Ordering::Acquire) {
+                        if let Some(p) = sealed_path.lock().clone() {
+                            if p.is_file() {
+                                promoted_layers += 1;
+                                layer_paths.push(p);
+                                continue;
+                            }
+                        }
+                    }
+
                     if *source_size == 0 {
-                        return Ok(None);
+                        all_ready = false;
+                        continue;
                     }
                     let Some(st) = self.cache_pool.file_stats_by_src_name(cache_key) else {
-                        return Ok(None);
+                        all_ready = false;
+                        continue;
                     };
                     if st.bytes_used < *source_size {
-                        return Ok(None);
+                        all_ready = false;
+                        continue;
                     }
-                    let data_path = self.config.cache_dir.join(sha256_hex(&st.key)).join("data");
+
+                    let store_hash = sha256_hex(&st.key);
+                    let data_path = self.config.cache_dir.join(&store_hash).join("data");
                     let Ok(md) = std::fs::metadata(&data_path) else {
-                        return Ok(None);
+                        all_ready = false;
+                        continue;
                     };
                     if !md.is_file() || md.len() != *source_size {
-                        return Ok(None);
+                        all_ready = false;
+                        continue;
                     }
-                    if !promoted.load(Ordering::Acquire) {
-                        switch_file.set_switch_file(&data_path).await.with_context(|| {
-                            format!(
-                                "hot-swap SwitchFile for cache_key `{cache_key}` onto `{}`",
-                                data_path.display()
-                            )
-                        })?;
-                        promoted.store(true, Ordering::Release);
+
+                    let dst_sealed = self.config.sealed_dir.join(format!("{store_hash}.layer"));
+                    materialize_sealed_clone(&data_path, &dst_sealed, *source_size)?;
+
+                    if !promoted.swap(true, Ordering::AcqRel) {
+                        if let Err(err) = switch_file.set_switch_file(&dst_sealed).await {
+                            promoted.store(false, Ordering::Release);
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "hot-swap SwitchFile for cache_key `{cache_key}` onto `{}`",
+                                    dst_sealed.display()
+                                )
+                            });
+                        }
+                        *sealed_path.lock() = Some(dst_sealed.clone());
+                        self.layer_promotions.fetch_add(1, Ordering::Relaxed);
                         tracing::info!(
                             cache_key = %cache_key,
-                            data_path = %data_path.display(),
+                            sealed_path = %dst_sealed.display(),
                             size_bytes = *source_size,
-                            "promoted remote layer SwitchFile onto materialized local cache file"
+                            "promoted remote layer SwitchFile onto APFS-cloned sealed file"
                         );
+                    } else {
+                        *sealed_path.lock() = Some(dst_sealed.clone());
                     }
-                    layer_paths.push(data_path);
+
+                    promoted_layers += 1;
+                    layer_paths.push(dst_sealed);
                 }
             }
         }
 
-        if !stack.stack_promoted.swap(true, Ordering::AcqRel) {
-            self.local_promotions.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(Some(PromotedLocalStack {
-            layer_paths,
-            premerged_index_dir: self.config.premerged_index_dir.clone(),
-        }))
+        let promoted = if all_ready && layer_paths.len() == total_layers {
+            if !stack.stack_promoted.swap(true, Ordering::AcqRel) {
+                self.local_promotions.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(PromotedLocalStack {
+                layer_paths,
+                premerged_index_dir: self.config.premerged_index_dir.clone(),
+            })
+        } else {
+            None
+        };
+
+        Ok(PromoteStackStatus {
+            promoted_layers,
+            total_layers,
+            promoted,
+        })
     }
 
-    /// Request eviction of up to `target_bytes` from the shared cache pool.
+    /// Convenience wrapper around [`Self::try_promote_stack_layers`] returning `Some(PromotedLocalStack)`
+    /// once all layers in `stack` are locally materialized.
+    pub async fn try_promote_stack_local(
+        &self,
+        stack: &SharedRoStack,
+    ) -> Result<Option<PromotedLocalStack>> {
+        Ok(self.try_promote_stack_layers(stack).await?.promoted)
+    }
+
+    /// Open read-only `flock(LOCK_SH)`-leased `std::fs::File` handles for every layer of `stack`
+    /// once all layers are locally materialized, ready to be transferred to `nai-vmm` via `SCM_RIGHTS`.
+    ///
+    /// Because BSD/macOS `flock(2)` leases attach to the open file description, the `LOCK_SH` lease
+    /// remains enforced by the kernel for as long as the receiving `nai-vmm` keeps its FD open —
+    /// even after `nai-storaged` closes its copy and even under concurrent `evict_bytes` calls.
+    pub async fn open_promoted_layer_fds(
+        &self,
+        stack: &SharedRoStack,
+    ) -> Result<(usize, usize, Option<(Vec<std::fs::File>, PathBuf)>)> {
+        let status = self.try_promote_stack_layers(stack).await?;
+        let Some(promoted) = status.promoted else {
+            return Ok((status.promoted_layers, status.total_layers, None));
+        };
+
+        let mut files = Vec::with_capacity(promoted.layer_paths.len());
+        for path in &promoted.layer_paths {
+            let file = OpenOptions::new()
+                .read(true)
+                .open(path)
+                .with_context(|| format!("open promoted sealed layer `{}`", path.display()))?;
+            flock_shared(&file)?;
+            files.push(file);
+        }
+        Ok((
+            status.promoted_layers,
+            status.total_layers,
+            Some((files, promoted.premerged_index_dir)),
+        ))
+    }
+
+    /// Request eviction of up to `target_bytes` from the shared cache pool and unleased sealed clones.
+    ///
+    /// Active stack entries (`open_count > 0`) are protected inside `FileCacheBackend::evict_by_size`.
+    /// Any `<sealed_dir>/*.layer` file currently referenced by an active stack OR holding a kernel
+    /// `flock(LOCK_SH)` lease from a Phase 2 `nai-vmm` client is skipped safely.
     pub async fn evict_bytes(&self, target_bytes: u64) -> Result<u64> {
-        self.cache_pool.evict_by_size(target_bytes).await
+        let mut evicted = self.cache_pool.evict_by_size(target_bytes).await?;
+        if evicted >= target_bytes {
+            return Ok(evicted);
+        }
+
+        // Collect all sealed paths currently referenced by active stacks so we never touch them.
+        let active_sealed: HashSet<PathBuf> = {
+            let map = self.active_stacks.lock();
+            let mut set = HashSet::new();
+            for entry in map.values() {
+                for b in &entry.stack.backings {
+                    if let StackLayerBacking::Remote { sealed_path, .. } = b {
+                        if let Some(p) = sealed_path.lock().clone() {
+                            set.insert(p);
+                        }
+                    }
+                }
+            }
+            set
+        };
+
+        // Reclaim idle, unleased `<sealed_dir>/*.layer` clones oldest-mtime-first.
+        let Ok(rd) = std::fs::read_dir(&self.config.sealed_dir) else {
+            return Ok(evicted);
+        };
+        let mut candidates: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("layer") {
+                continue;
+            }
+            if active_sealed.contains(&path) {
+                continue;
+            }
+            if let Ok(md) = entry.metadata() {
+                if md.is_file() {
+                    let mtime = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    candidates.push((path, md.len(), mtime));
+                }
+            }
+        }
+        candidates.sort_by_key(|(_, _, mtime)| *mtime);
+
+        for (path, len, _) in candidates {
+            if evicted >= target_bytes {
+                break;
+            }
+            let Ok(f) = OpenOptions::new().read(true).open(&path) else {
+                continue;
+            };
+            // Only unlink if ZERO running VMs hold a kernel `flock(LOCK_SH)` lease on this inode.
+            match try_flock_exclusive(&f) {
+                Ok(true) => {
+                    if std::fs::remove_file(&path).is_ok() {
+                        evicted = evicted.saturating_add(len);
+                    }
+                }
+                Ok(false) => {
+                    tracing::debug!(
+                        path = %path.display(),
+                        "skipping eviction of flock-leased sealed layer"
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+
+        Ok(evicted)
     }
 
     async fn open_stack_fresh(
@@ -572,6 +926,7 @@ impl SharedRemotePool {
                         cache_key: layer.cache_key,
                         source_size: layer.source_size,
                         promoted: AtomicBool::new(false),
+                        sealed_path: Mutex::new(None),
                     });
                 }
             } else {

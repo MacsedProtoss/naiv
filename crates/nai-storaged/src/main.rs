@@ -130,7 +130,7 @@ async fn main() -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create socket parent dir `{}`", parent.display()))?;
     }
-    let shm_dir = cache_dir.join("shm");
+    let shm_dir = data_dir.join("storaged-shm");
     std::fs::create_dir_all(&shm_dir)?;
 
     let pool = SharedRemotePool::new(cfg).await?;

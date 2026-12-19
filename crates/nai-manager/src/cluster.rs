@@ -9,10 +9,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use nai_protocol::{MachineProfile, VmState};
 use nai_storage::StorageDaemonClient;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -405,21 +406,97 @@ pub(crate) fn disk_free_gb(path: &Path) -> usize {
 // `nai-storaged` supervision & telemetry helpers
 // ---------------------------------------------------------------------------
 
-/// Guard that terminates a managed `nai-storaged` child process on drop.
+/// Guard that supervises a managed `nai-storaged` child process (auto-restarting on unexpected
+/// crashes with exponential backoff) and terminates it cleanly on drop.
 pub(crate) struct StoragedGuard {
-    child: Option<Child>,
+    child: Arc<std::sync::Mutex<Option<Child>>>,
+    stop: Arc<AtomicBool>,
+    supervisor: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for StoragedGuard {
     fn drop(&mut self) {
-        if let Some(ref mut c) = self.child {
-            let _ = c.kill();
-            let _ = c.wait();
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.supervisor.take() {
+            handle.abort();
+        }
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(ref mut c) = *guard {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
     }
 }
 
+async fn spawn_and_wait_storaged(
+    data_dir: &Path,
+    sock_path: &Path,
+    storaged_bin: &Path,
+) -> Result<Child> {
+    let log_path = data_dir.join("storaged.log");
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("open {}", log_path.display()))?;
+    let log_err = log_file.try_clone()?;
+
+    let mut child = Command::new(storaged_bin)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("--socket")
+        .arg(sock_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .with_context(|| format!("spawn nai-storaged ({})", storaged_bin.display()))?;
+    let pid = child.id();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            bail!(
+                "nai-storaged ({}) exited immediately with status {status} (check {})",
+                storaged_bin.display(),
+                log_path.display()
+            );
+        }
+        if sock_path.exists() {
+            if let Ok(Ok(client)) = tokio::time::timeout(
+                Duration::from_millis(500),
+                StorageDaemonClient::connect(sock_path),
+            )
+            .await
+            {
+                if client.ping().await.is_ok() {
+                    tracing::info!(
+                        socket = %sock_path.display(),
+                        pid,
+                        "supervised node-level nai-storaged ready"
+                    );
+                    return Ok(child);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    bail!(
+        "spawned nai-storaged ({}) but {} did not respond within 5s (check {})",
+        storaged_bin.display(),
+        sock_path.display(),
+        log_path.display()
+    );
+}
+
 /// Optionally spawn and supervise a sibling `nai-storaged` daemon if `sock_path` is not yet live.
+///
+/// When `nai-manager` owns the spawned child, a lightweight background task monitors it and
+/// automatically respawns `nai-storaged` with exponential backoff (1s -> 10s) if it crashes.
 pub(crate) async fn ensure_storaged_running(
     data_dir: &Path,
     sock_path: &Path,
@@ -437,61 +514,93 @@ pub(crate) async fn ensure_storaged_running(
                     socket = %sock_path.display(),
                     "reusing existing node-level nai-storaged"
                 );
-                return Ok(StoragedGuard { child: None });
+                return Ok(StoragedGuard {
+                    child: Arc::new(std::sync::Mutex::new(None)),
+                    stop: Arc::new(AtomicBool::new(false)),
+                    supervisor: None,
+                });
             }
         }
     }
 
-    let log_path = data_dir.join("storaged.log");
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .with_context(|| format!("open {}", log_path.display()))?;
-    let log_err = log_file.try_clone()?;
+    let child = spawn_and_wait_storaged(data_dir, sock_path, storaged_bin).await?;
+    let shared_child = Arc::new(std::sync::Mutex::new(Some(child)));
+    let stop = Arc::new(AtomicBool::new(false));
 
-    let child = Command::new(storaged_bin)
-        .arg("--data-dir")
-        .arg(data_dir)
-        .arg("--socket")
-        .arg(sock_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err))
-        .spawn()
-        .with_context(|| format!("spawn nai-storaged ({})", storaged_bin.display()))?;
-    let pid = child.id();
-    // Wrap immediately so any timeout/cancellation terminates and reaps the spawned daemon.
-    let guard = StoragedGuard { child: Some(child) };
+    let sup_child = Arc::clone(&shared_child);
+    let sup_stop = Arc::clone(&stop);
+    let sup_data_dir = data_dir.to_path_buf();
+    let sup_sock = sock_path.to_path_buf();
+    let sup_bin = storaged_bin.to_path_buf();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
-        if sock_path.exists() {
-            if let Ok(Ok(client)) = tokio::time::timeout(
-                Duration::from_millis(500),
-                StorageDaemonClient::connect(sock_path),
-            )
-            .await
-            {
-                if client.ping().await.is_ok() {
-                    tracing::info!(
-                        socket = %sock_path.display(),
-                        pid,
-                        "supervised node-level nai-storaged ready"
-                    );
-                    return Ok(guard);
+    let supervisor = tokio::spawn(async move {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if sup_stop.load(Ordering::Acquire) {
+                break;
+            }
+            let exited = {
+                let Ok(mut guard) = sup_child.lock() else {
+                    break;
+                };
+                match guard.as_mut() {
+                    Some(c) => match c.try_wait() {
+                        Ok(Some(status)) => {
+                            *guard = None;
+                            Some(status)
+                        }
+                        Ok(None) => None,
+                        Err(_) => None,
+                    },
+                    None => None,
+                }
+            };
+            if let Some(status) = exited {
+                if sup_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                tracing::warn!(
+                    socket = %sup_sock.display(),
+                    status = %status,
+                    backoff_secs = backoff.as_secs(),
+                    "supervised nai-storaged exited unexpectedly; respawning"
+                );
+                tokio::time::sleep(backoff).await;
+                if sup_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                match spawn_and_wait_storaged(&sup_data_dir, &sup_sock, &sup_bin).await {
+                    Ok(new_child) => {
+                        backoff = Duration::from_secs(1);
+                        if let Ok(mut guard) = sup_child.lock() {
+                            if sup_stop.load(Ordering::Acquire) {
+                                let mut c = new_child;
+                                let _ = c.kill();
+                                let _ = c.wait();
+                                break;
+                            }
+                            *guard = Some(new_child);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            socket = %sup_sock.display(),
+                            error = %err,
+                            "failed to respawn nai-storaged; retrying"
+                        );
+                        backoff = (backoff * 2).min(Duration::from_secs(10));
+                    }
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    });
 
-    bail!(
-        "spawned nai-storaged ({}) but {} did not respond within 5s (check {})",
-        storaged_bin.display(),
-        sock_path.display(),
-        log_path.display()
-    );
+    Ok(StoragedGuard {
+        child: shared_child,
+        stop,
+        supervisor: Some(supervisor),
+    })
 }
 
 /// Query cached remote layer keys and pool stats from `nai-storaged` (best-effort).
@@ -538,6 +647,85 @@ pub(crate) async fn query_storaged_inventory(
     };
 
     (cached_layers, stats_tuple)
+}
+
+/// Query detailed node-level storage cache stats & cached layer inventory for local HTTP APIs.
+pub(crate) async fn query_storaged_details(sock_path: Option<&Path>) -> Value {
+    let Some(path) = sock_path else {
+        return json!({
+            "connected": false,
+            "socket": null,
+            "stats": null,
+            "cached_layers": [],
+        });
+    };
+    if !path.exists() {
+        return json!({
+            "connected": false,
+            "socket": path.to_string_lossy(),
+            "stats": null,
+            "cached_layers": [],
+        });
+    }
+    let Ok(Ok(client)) =
+        tokio::time::timeout(Duration::from_secs(2), StorageDaemonClient::connect(path)).await
+    else {
+        return json!({
+            "connected": false,
+            "socket": path.to_string_lossy(),
+            "stats": null,
+            "cached_layers": [],
+        });
+    };
+
+    let stats = tokio::time::timeout(Duration::from_secs(2), client.stats())
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+    let cached_layers = tokio::time::timeout(Duration::from_secs(2), client.list_cached())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+
+    json!({
+        "connected": stats.is_some(),
+        "socket": path.to_string_lossy(),
+        "stats": stats,
+        "cached_layers": cached_layers,
+    })
+}
+
+/// Request `nai-storaged` to evict idle cache entries down to `max_bytes`.
+/// Returns `Some((evicted_bytes, remaining_bytes))` when `nai-storaged` is reachable.
+pub(crate) async fn evict_storaged_cache(sock_path: &Path, max_bytes: u64) -> Option<(u64, u64)> {
+    if !sock_path.exists() {
+        return None;
+    }
+    let client =
+        tokio::time::timeout(Duration::from_secs(2), StorageDaemonClient::connect(sock_path))
+            .await
+            .ok()?
+            .ok()?;
+    let before = tokio::time::timeout(Duration::from_secs(2), client.stats())
+        .await
+        .ok()?
+        .ok()?;
+    if before.bytes_used <= max_bytes {
+        return Some((0, before.bytes_used));
+    }
+    let target = before.bytes_used.saturating_sub(max_bytes);
+    let evicted = tokio::time::timeout(Duration::from_secs(10), client.evict(target))
+        .await
+        .ok()?
+        .ok()?;
+    let after_bytes = tokio::time::timeout(Duration::from_secs(2), client.stats())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .map(|s| s.bytes_used)
+        .unwrap_or_else(|| before.bytes_used.saturating_sub(evicted));
+    Some((evicted, after_bytes))
 }
 
 /// Notify `nai-storaged` that VM `device_key` has booted so `download_gate` releases background prefetch.

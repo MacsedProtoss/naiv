@@ -983,10 +983,7 @@ impl ManagerState {
 
         // Propagate node-level `nai-storaged` socket path into `nai-vmm` when present so
         // remote OverlayBD / chunked layers share the host-wide cache pool & QoS gate.
-        let effective_storaged_sock = self.storaged_sock.clone().or_else(|| {
-            let candidate = self.data_dir.join("storaged.sock");
-            candidate.exists().then_some(candidate)
-        });
+        let effective_storaged_sock = self.effective_storaged_sock();
         if let Some(ref sock) = effective_storaged_sock {
             cmd.env("NAI_STORAGED_SOCK", sock);
         }
@@ -1010,7 +1007,8 @@ impl ManagerState {
 
         // Asynchronously push mounts / ResumeContext to in-guest `nai-agent` once reachable,
         // track `vm_starting_count` for cluster boot-storm throttling, and notify `nai-storaged`
-        // when the guest agent comes up so QoS background prefetch resumes.
+        // when the guest agent comes up (or after the boot-settle timeout fallback for images
+        // without `nai-agent`) so QoS background prefetch resumes cleanly.
         if let Some(ctx) = resume_ctx {
             let dial_sock = out.dial_sock.clone();
             let vm_id_owned = vm_id.to_string();
@@ -1025,16 +1023,16 @@ impl ManagerState {
                     tracing::warn!(
                         vm_id = %vm_id_owned,
                         error = %e,
-                        "post-fork nai-agent resume push did not complete (agent may not be running in guest)"
+                        "post-fork nai-agent resume push did not complete (releasing storaged boot gate via timeout fallback)"
                     );
                 } else {
                     tracing::info!(
                         vm_id = %vm_id_owned,
                         "post-fork ResumeContext & mounts applied via nai-agent"
                     );
-                    if let Some(sock) = storaged {
-                        crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
-                    }
+                }
+                if let Some(sock) = storaged {
+                    crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
                 }
             });
         } else if !persisted.config.mounts.is_empty() {
@@ -1056,16 +1054,16 @@ impl ManagerState {
                     tracing::debug!(
                         vm_id = %vm_id_owned,
                         error = %e,
-                        "auto-mount via nai-agent timed out (run `nai mount sync {vm_id_owned}` once guest boots)"
+                        "auto-mount via nai-agent timed out (run `nai mount sync {vm_id_owned}` once guest boots; releasing storaged boot gate via fallback)"
                     );
                 } else {
                     tracing::info!(
                         vm_id = %vm_id_owned,
                         "auto-mounted configured volumes via nai-agent"
                     );
-                    if let Some(sock) = storaged {
-                        crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
-                    }
+                }
+                if let Some(sock) = storaged {
+                    crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
                 }
             });
         } else {
@@ -1081,13 +1079,15 @@ impl ManagerState {
                 } else {
                     Duration::from_secs(30)
                 };
-                if push_agent_with_retry(&dial_sock, payload, timeout)
-                    .await
-                    .is_ok()
-                {
-                    if let Some(sock) = storaged {
-                        crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
-                    }
+                if let Err(e) = push_agent_with_retry(&dial_sock, payload, timeout).await {
+                    tracing::debug!(
+                        vm_id = %vm_id_owned,
+                        error = %e,
+                        "nai-agent ping timed out (releasing storaged boot gate via timeout fallback)"
+                    );
+                }
+                if let Some(sock) = storaged {
+                    crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
                 }
             });
         }
@@ -1099,6 +1099,13 @@ impl ManagerState {
             json!({ "vm_id": out.vm_id, "state": out.state, "pid": out.pid }),
         );
         Ok(out)
+    }
+
+    pub(crate) fn effective_storaged_sock(&self) -> Option<PathBuf> {
+        self.storaged_sock.clone().or_else(|| {
+            let candidate = self.data_dir.join("storaged.sock");
+            candidate.exists().then_some(candidate)
+        })
     }
 
     fn is_child_alive(&self, vm_id: &str) -> bool {

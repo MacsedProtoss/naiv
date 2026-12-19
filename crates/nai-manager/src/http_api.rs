@@ -287,6 +287,7 @@ fn build_router(state: Arc<ManagerState>) -> Router {
             "/v1/images/{id}/layers/{digest}/bitmap",
             get(image_layer_bitmap),
         )
+        .route("/v1/storage/cached", get(storage_cached))
         .route("/v1/storage/cache/prune", post(storage_cache_prune))
         // VMs: Lifecycle, Fork, Snapshots, Metrics, Ports, Mounts, Logs
         .route("/v1/vms", get(vms_list).post(vms_create))
@@ -661,13 +662,45 @@ async fn image_layer_bitmap(
     Ok(json_status(StatusCode::OK, &bm))
 }
 
+async fn storage_cached(State(state): State<Arc<ManagerState>>) -> ApiResult<Json<Value>> {
+    let sock = state.effective_storaged_sock();
+    let res = crate::cluster::query_storaged_details(sock.as_deref()).await;
+    Ok(Json(res))
+}
+
 async fn storage_cache_prune(
     State(state): State<Arc<ManagerState>>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let val = parse_optional_json(&body)?;
     let max_bytes = val.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
-    let res = state.prune_lazy_cache(max_bytes)?;
+    let mut res = state.prune_lazy_cache(max_bytes)?;
+    if let Some(sock) = state.effective_storaged_sock() {
+        if let Some((evicted, remaining)) =
+            crate::cluster::evict_storaged_cache(&sock, max_bytes).await
+        {
+            if let Some(obj) = res.as_object_mut() {
+                let prev_reclaimed = obj
+                    .get("bytes_reclaimed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let prev_remaining = obj
+                    .get("remaining_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                obj.insert(
+                    "bytes_reclaimed".to_string(),
+                    json!(prev_reclaimed.saturating_add(evicted)),
+                );
+                obj.insert(
+                    "remaining_bytes".to_string(),
+                    json!(prev_remaining.saturating_add(remaining)),
+                );
+                obj.insert("storaged_evicted_bytes".to_string(), json!(evicted));
+                obj.insert("storaged_remaining_bytes".to_string(), json!(remaining));
+            }
+        }
+    }
     Ok(Json(res))
 }
 
@@ -2377,6 +2410,91 @@ mod tests {
             "percent-encoding should be preserved verbatim: resp={resp}"
         );
 
+        state.shutdown.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+    }
+
+    #[tokio::test]
+    async fn storage_cached_and_prune_endpoints_wire_to_storaged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(&tmp);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            serve_tcp_listener(listener, srv_state).await;
+        });
+
+        // 1. Before nai-storaged starts, GET /v1/storage/cached returns connected=false cleanly.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            b"GET /v1/storage/cached HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["connected"], false);
+
+        // 2. Start an in-process nai-storaged listener on `<data_dir>/storaged.sock`.
+        let cache_dir = tmp.path().join("storaged-cache");
+        let shm_dir = cache_dir.join("shm");
+        std::fs::create_dir_all(&shm_dir).unwrap();
+        let cfg = nai_storage::SharedRemotePoolConfig::from_env(&cache_dir);
+        let pool = nai_storage::SharedRemotePool::new(cfg).await.unwrap();
+        let sock_path = tmp.path().join("storaged.sock");
+        let uds = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let pool_srv = Arc::clone(&pool);
+        let storaged_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = uds.accept().await {
+                let p = Arc::clone(&pool_srv);
+                let shm = shm_dir.clone();
+                tokio::spawn(async move {
+                    let _ = nai_storage::serve_storaged_connection(stream, p, shm).await;
+                });
+            }
+        });
+
+        // 3. GET /v1/storage/cached now returns connected=true + stats JSON.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            b"GET /v1/storage/cached HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["connected"], true);
+        assert!(v["stats"]["capacity_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(v["cached_layers"].is_array());
+
+        // 4. POST /v1/storage/cache/prune queries & evicts nai-storaged too.
+        let req_body = r#"{"max_bytes":0}"#;
+        let req = format!(
+            "POST /v1/storage/cache/prune HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_body.len(),
+            req_body
+        );
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert!(
+            v.get("storaged_evicted_bytes").is_some(),
+            "expected storaged_evicted_bytes field in prune response: {v}"
+        );
+
+        storaged_task.abort();
         state.shutdown.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
     }
