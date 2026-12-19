@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 #[derive(Subcommand, Debug)]
 pub enum VolumeCmd {
-    /// Create a managed volume (`dir` virtio-fs by default; `--size` infers `raw` block disk).
+    /// Create a managed volume (`dir` virtio-fs by default; `--size` infers `raw`; `--from` / `--from-dir` infers `obd`).
     Create {
         /// Volume name.
         name: String,
@@ -20,9 +20,15 @@ pub enum VolumeCmd {
         /// Volume format: `dir` (default virtio-fs shared directory), `raw` (sparse APFS disk), or `obd` (OverlayBD COW disk).
         #[arg(long)]
         format: Option<String>,
-        /// Attachment mode: `shared` or `ro` for `dir`; `exclusive` or `ro` for `raw`/`obd`.
+        /// Attachment mode: `shared`|`ro` for `dir`; `exclusive`|`ro` for local `raw`/`obd`; `cow`|`ro` for remote `--from`.
         #[arg(long)]
         mode: Option<String>,
+        /// Remote OverlayBD layer URI(s) (`oci://`, `s3://`, `oss://`, `http(s)://`, repeatable bottom-to-top) for zero-download lazy COW/RO mounting.
+        #[arg(long = "from")]
+        from: Vec<String>,
+        /// Package a local host directory into a pre-populated APFS block volume (`obd` by default, or `raw`) via macOS `hdiutil`.
+        #[arg(long = "from-dir", conflicts_with = "from")]
+        from_dir: Option<PathBuf>,
         /// Optional metadata labels (`KEY=VALUE`, repeatable).
         #[arg(long = "label")]
         labels: Vec<String>,
@@ -81,6 +87,8 @@ pub async fn handle(client: &NaiClient, sub: VolumeCmd, out: OutputCtx) -> Resul
             size,
             format,
             mode,
+            from,
+            from_dir,
             labels,
             path,
         } => {
@@ -95,6 +103,7 @@ pub async fn handle(client: &NaiClient, sub: VolumeCmd, out: OutputCtx) -> Resul
                 None => None,
             };
             let abs_path = path.as_deref().map(absolutize_path).transpose()?;
+            let abs_from_dir = from_dir.as_deref().map(absolutize_path).transpose()?;
             let parsed_labels = parse_label_flags(&labels)?;
             let mut params = json!({
                 "name": name,
@@ -108,6 +117,12 @@ pub async fn handle(client: &NaiClient, sub: VolumeCmd, out: OutputCtx) -> Resul
             }
             if let Some(ref m) = mode {
                 params["mode"] = json!(m);
+            }
+            if !from.is_empty() {
+                params["remote_layers"] = json!(from);
+            }
+            if let Some(d) = abs_from_dir {
+                params["from_dir"] = json!(d);
             }
             if let Some(p) = abs_path {
                 params["path"] = json!(p);

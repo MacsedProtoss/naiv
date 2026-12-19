@@ -62,6 +62,10 @@ pub(crate) struct VolumeRecord {
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub anonymous: bool,
+    /// Optional ordered remote OverlayBD layer URIs (bottom-to-top: `oci://`, `s3://`, `oss://`,
+    /// `http://`, `https://`) for zero-download lazy remote volumes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_layers: Vec<String>,
 }
 
 pub(crate) struct ManagerState {
@@ -868,14 +872,38 @@ impl ManagerState {
                     bail!("volume '{name}' already exists");
                 }
                 let explicit_size = params.get("size_bytes").and_then(|v| v.as_u64());
-                // Plan A default: `dir` (virtio-fs) when neither `--format` nor `--size` is passed;
-                // `raw` block disk automatically when `--size` is given without `--format`.
+                let remote_layers: Vec<String> = params
+                    .get("remote_layers")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()
+                    .context("parse volume `remote_layers`")?
+                    .unwrap_or_default();
+                let from_dir: Option<PathBuf> = params
+                    .get("from_dir")
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from);
+                if !remote_layers.is_empty() && from_dir.is_some() {
+                    bail!("cannot combine `--from` remote URI with `--from-dir`");
+                }
+                for uri in &remote_layers {
+                    if !nai_protocol::is_remote_uri(uri) {
+                        bail!("invalid remote volume URI '{uri}' (expected oci://, s3://, oss://, http://, or https://)");
+                    }
+                }
+
+                // Plan A default:
+                // - `--from <uri>` -> `obd` (lazy remote OverlayBD, zero download)
+                // - `--from-dir <dir>` without `--format` -> `obd` (offline APFS -> zstd.obd)
+                // - `--size` without `--format` -> `raw`
+                // - otherwise -> `dir` (shared virtio-fs directory)
                 let format_raw = params
                     .get("format")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_ascii_lowercase())
                     .unwrap_or_else(|| {
-                        if explicit_size.is_some() {
+                        if !remote_layers.is_empty() || from_dir.is_some() {
+                            "obd".to_string()
+                        } else if explicit_size.is_some() {
                             "raw".to_string()
                         } else {
                             "dir".to_string()
@@ -892,59 +920,98 @@ impl ManagerState {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
 
-                let (canonical_format, mode, size_bytes, path) = match format_raw.as_str() {
-                    "dir" | "directory" | "virtiofs" | "virtio-fs" => {
-                        if let Some(sz) = explicit_size.filter(|&s| s > 0) {
-                            bail!(
-                                "directory volume ('--format dir') does not accept --size ({sz}); omit --size or pass --format raw|obd"
-                            );
-                        }
-                        let mode = params
-                            .get("mode")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("shared")
-                            .to_string();
-                        if !matches!(mode.as_str(), "shared" | "ro") {
-                            bail!("invalid dir volume mode '{mode}' (expected shared or ro)");
-                        }
-                        let path = params
-                            .get("path")
-                            .and_then(|v| v.as_str())
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| self.data_dir.join("volumes").join(name));
-                        std::fs::create_dir_all(&path)?;
-                        ("dir".to_string(), mode, 0u64, path)
+                let (canonical_format, mode, size_bytes, path) = if !remote_layers.is_empty() {
+                    if !matches!(format_raw.as_str(), "obd" | "overlaybd") {
+                        bail!("remote `--from` volumes require `--format obd`");
                     }
-                    "obd" | "overlaybd" | "raw" | "img" => {
-                        let ext = if matches!(format_raw.as_str(), "obd" | "overlaybd") {
-                            "obd"
-                        } else {
-                            "raw"
-                        };
-                        let size_bytes = explicit_size.unwrap_or(DEFAULT_VOLUME_SIZE_BYTES);
-                        if size_bytes == 0 || !size_bytes.is_multiple_of(512) {
-                            bail!("volume size ({size_bytes} bytes) must be a non-zero multiple of 512 bytes");
-                        }
-                        let mode = params
-                            .get("mode")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("exclusive")
-                            .to_string();
-                        if !matches!(mode.as_str(), "exclusive" | "ro") {
-                            bail!("invalid block volume mode '{mode}' (expected exclusive or ro)");
-                        }
-                        let path = params
-                            .get("path")
-                            .and_then(|v| v.as_str())
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| {
-                                self.data_dir.join("volumes").join(format!("{name}.{ext}"))
-                            });
-                        create_host_data_disk(&path, size_bytes, ext)?;
-                        (ext.to_string(), mode, size_bytes, path)
+                    let mode = params
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("cow")
+                        .to_string();
+                    if !matches!(mode.as_str(), "cow" | "ro") {
+                        bail!("invalid remote volume mode '{mode}' (expected cow or ro)");
                     }
-                    other => {
-                        bail!("unsupported volume format '{other}' (expected dir, raw, or obd)")
+                    ("obd".to_string(), mode, 0u64, PathBuf::from(&remote_layers[0]))
+                } else if let Some(ref src_dir) = from_dir {
+                    if !src_dir.is_dir() {
+                        bail!("--from-dir '{}' is not an existing directory", src_dir.display());
+                    }
+                    let ext = match format_raw.as_str() {
+                        "obd" | "overlaybd" => "obd",
+                        "raw" | "img" => "raw",
+                        other => bail!(
+                            "--from-dir requires block format 'obd' or 'raw' (got '{other}')"
+                        ),
+                    };
+                    let mode = params
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(if ext == "obd" { "cow" } else { "exclusive" })
+                        .to_string();
+                    let dst_path = params
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| self.data_dir.join("volumes").join(format!("{name}.{ext}")));
+                    let virtual_size =
+                        package_dir_to_apfs_volume(src_dir, &dst_path, ext, name, explicit_size)?;
+                    (ext.to_string(), mode, virtual_size, dst_path)
+                } else {
+                    match format_raw.as_str() {
+                        "dir" | "directory" | "virtiofs" | "virtio-fs" => {
+                            if let Some(sz) = explicit_size.filter(|&s| s > 0) {
+                                bail!(
+                                    "directory volume ('--format dir') does not accept --size ({sz}); omit --size or pass --format raw|obd"
+                                );
+                            }
+                            let mode = params
+                                .get("mode")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("shared")
+                                .to_string();
+                            if !matches!(mode.as_str(), "shared" | "ro") {
+                                bail!("invalid dir volume mode '{mode}' (expected shared or ro)");
+                            }
+                            let path = params
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .map(PathBuf::from)
+                                .unwrap_or_else(|| self.data_dir.join("volumes").join(name));
+                            std::fs::create_dir_all(&path)?;
+                            ("dir".to_string(), mode, 0u64, path)
+                        }
+                        "obd" | "overlaybd" | "raw" | "img" => {
+                            let ext = if matches!(format_raw.as_str(), "obd" | "overlaybd") {
+                                "obd"
+                            } else {
+                                "raw"
+                            };
+                            let size_bytes = explicit_size.unwrap_or(DEFAULT_VOLUME_SIZE_BYTES);
+                            if size_bytes == 0 || !size_bytes.is_multiple_of(512) {
+                                bail!("volume size ({size_bytes} bytes) must be a non-zero multiple of 512 bytes");
+                            }
+                            let mode = params
+                                .get("mode")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("exclusive")
+                                .to_string();
+                            if !matches!(mode.as_str(), "exclusive" | "ro") {
+                                bail!("invalid block volume mode '{mode}' (expected exclusive or ro)");
+                            }
+                            let path = params
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .map(PathBuf::from)
+                                .unwrap_or_else(|| {
+                                    self.data_dir.join("volumes").join(format!("{name}.{ext}"))
+                                });
+                            create_host_data_disk(&path, size_bytes, ext)?;
+                            (ext.to_string(), mode, size_bytes, path)
+                        }
+                        other => {
+                            bail!("unsupported volume format '{other}' (expected dir, raw, or obd)")
+                        }
                     }
                 };
 
@@ -957,6 +1024,7 @@ impl ManagerState {
                     created_at_unix_ms: now_unix_ms(),
                     labels,
                     anonymous,
+                    remote_layers,
                 };
                 self.volumes.lock().insert(name.to_string(), rec.clone());
                 self.persist_volumes()?;
@@ -1405,6 +1473,7 @@ impl ManagerState {
                 created_at_unix_ms: now_unix_ms(),
                 labels: BTreeMap::new(),
                 anonymous,
+                remote_layers: Vec::new(),
             }
         } else {
             let ext = if default_format == "obd" { "obd" } else { "raw" };
@@ -1419,6 +1488,7 @@ impl ManagerState {
                 created_at_unix_ms: now_unix_ms(),
                 labels: BTreeMap::new(),
                 anonymous,
+                remote_layers: Vec::new(),
             }
         };
         self.volumes.lock().insert(name.clone(), rec.clone());
@@ -1521,6 +1591,32 @@ impl ManagerState {
                             xattr: nai_protocol::FsXattrMode::On,
                             copy_up: !read_only,
                         }))
+                    } else if !rec.remote_layers.is_empty() {
+                        // Lazy remote OverlayBD volume (`oci://`, `s3://`, `oss://`, `http(s)://`):
+                        // zero pre-download; routes through `nai-storaged` SplitDaemon on VMM boot!
+                        d.volume_name = Some(rec.name.clone());
+                        d.source_path = PathBuf::from(&rec.remote_layers[0]);
+                        d.overlaybd_lower_layers =
+                            rec.remote_layers.iter().map(PathBuf::from).collect();
+                        d.backend = Some(DiskBackendKind::OverlayBd);
+                        if rec.mode == "ro" {
+                            d.mode = nai_protocol::DiskMountMode::ReadOnly;
+                        } else if d.mode == nai_protocol::DiskMountMode::Direct {
+                            d.mode = nai_protocol::DiskMountMode::Cow;
+                        }
+                        // Remote volumes already contain formatted filesystems; never erase/copy-up!
+                        d.fs_type = None;
+                        d.copy_up = false;
+                        let seed = format!(
+                            "{}:{}",
+                            rec.name,
+                            d.guest_path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default()
+                        );
+                        d.id = nai_protocol::sanitize_disk_id(&rec.name, &seed);
+                        None
                     } else {
                         d.volume_name = Some(rec.name.clone());
                         d.source_path = rec.path.clone();
@@ -1896,10 +1992,79 @@ fn refresh_volume_display_size(mut rec: VolumeRecord) -> VolumeRecord {
 }
 
 fn remove_volume_backing_path(path: &std::path::Path) {
+    if path.to_str().is_some_and(nai_protocol::is_remote_uri) {
+        return;
+    }
     if path.is_dir() {
         let _ = std::fs::remove_dir_all(path);
     } else if path.exists() {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Package a local host directory into a raw GPT+APFS disk image via macOS `hdiutil create -fs APFS
+/// -srcfolder` (rootless, zero FSKit), then either keep it as `.raw` or import it into a compressed
+/// `.zstd.obd` OverlayBD layer via `nai_storage::import_raw_to_layer`.
+fn package_dir_to_apfs_volume(
+    src_dir: &std::path::Path,
+    dst_path: &std::path::Path,
+    ext: &str,
+    vol_name: &str,
+    explicit_size_bytes: Option<u64>,
+) -> Result<u64> {
+    if let Some(parent) = dst_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let clean_volname: String = vol_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect();
+    let clean_volname = if clean_volname.is_empty() {
+        "NAI_VOL".to_string()
+    } else {
+        clean_volname
+    };
+
+    let tmp_dir = tempfile::tempdir()?;
+    let tmp_dmg = tmp_dir.path().join("vol.dmg");
+    let mut cmd = std::process::Command::new("/usr/bin/hdiutil");
+    cmd.args(["create", "-fs", "APFS", "-volname", &clean_volname])
+        .arg("-srcfolder")
+        .arg(src_dir)
+        .args(["-format", "UDRW", "-ov"]);
+    if let Some(sz) = explicit_size_bytes {
+        // hdiutil accepts `<N>b` for exact byte size (rounded up to sector boundary)
+        cmd.arg("-size").arg(format!("{sz}b"));
+    }
+    cmd.arg(&tmp_dmg);
+    let out = cmd
+        .output()
+        .context("invoke /usr/bin/hdiutil create -fs APFS -srcfolder")?;
+    if !out.status.success() {
+        bail!(
+            "hdiutil create from '{}' failed: {}{}",
+            src_dir.display(),
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    let raw_size = std::fs::metadata(&tmp_dmg)?.len();
+    if ext == "obd" {
+        let _ = std::fs::remove_file(dst_path);
+        let vsize = nai_storage::import_raw_to_layer(&tmp_dmg, dst_path, "zstd")
+            .with_context(|| format!("import APFS volume into OverlayBD '{}'", dst_path.display()))?;
+        Ok(vsize)
+    } else {
+        let _ = std::fs::remove_file(dst_path);
+        match std::fs::rename(&tmp_dmg, dst_path) {
+            Ok(()) => {}
+            Err(_) => {
+                std::fs::copy(&tmp_dmg, dst_path)?;
+            }
+        }
+        Ok(raw_size)
     }
 }
 

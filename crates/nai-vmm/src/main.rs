@@ -505,11 +505,27 @@ async fn async_main(args: Args) -> Result<()> {
     };
 
     // 5b. Open extra data disks & resolve virtio-fs slots (preserving exact parent PCIe order on restore)
+    let data_cache_dir = run_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(&run_dir)
+        .join("registryfs-cache");
+    let data_default_sock = run_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(&run_dir)
+        .join("storaged.sock");
+    let data_storaged_sock = args
+        .storage_sock
+        .clone()
+        .or_else(|| data_default_sock.exists().then_some(data_default_sock));
     let attachments = attachments::build_machine_attachments(
         &config,
         &run_dir,
         &store,
         parent_manifest.as_ref(),
+        data_storaged_sock.as_deref(),
+        &data_cache_dir,
     )?;
 
     // Build VmMachine

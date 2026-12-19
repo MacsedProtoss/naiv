@@ -8,8 +8,24 @@ use crate::mounts::{
 use crate::{DiskBackendKind, MachineProfile};
 use std::path::PathBuf;
 
-/// Detect default block backend from file extension (`.obd` -> `OverlayBd`, else `RawApfs`).
+/// Return `true` if `s` is a remote lazy OverlayBD layer URI (`oci://`, `oci+http://`, `s3://`,
+/// `oss://`, `http://`, `https://`).
+pub fn is_remote_uri(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("oci://")
+        || t.starts_with("oci+http://")
+        || t.starts_with("s3://")
+        || t.starts_with("oss://")
+        || t.starts_with("http://")
+        || t.starts_with("https://")
+}
+
+/// Detect default block backend from file extension or remote URI (`.obd` or remote URI ->
+/// `OverlayBd`, else `RawApfs`).
 pub fn detect_disk_backend(path: &std::path::Path) -> DiskBackendKind {
+    if path.to_str().is_some_and(is_remote_uri) {
+        return DiskBackendKind::OverlayBd;
+    }
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -22,6 +38,9 @@ pub fn detect_disk_backend(path: &std::path::Path) -> DiskBackendKind {
 }
 
 fn is_disk_image_extension(path: &std::path::Path) -> bool {
+    if path.to_str().is_some_and(is_remote_uri) {
+        return true;
+    }
     matches!(
         path.extension()
             .and_then(|e| e.to_str())
@@ -187,17 +206,54 @@ fn parse_backend_kind(s: &str) -> Result<DiskBackendKind, String> {
     }
 }
 
+/// Split `-v` spec into `(src, dst, opts)` while preserving `:` inside remote URIs such as
+/// `oci://hub.internal:5000/org/repo:main:/Volumes/repo:cow` or `s3://bucket/base.obd:/Volumes/repo`.
+fn split_volume_flag_parts(spec: &str) -> Result<(&str, &str, &str), String> {
+    if is_remote_uri(spec) {
+        let after_scheme = spec
+            .find("://")
+            .map(|i| i + 3)
+            .unwrap_or(0);
+        let rel_split = spec[after_scheme..].find(":/").ok_or_else(|| {
+            format!(
+                "invalid remote -v spec {:?}: expected <URI>:/guest/path[:OPTIONS]",
+                spec
+            )
+        })?;
+        let split_at = after_scheme + rel_split;
+        let src = &spec[..split_at];
+        let rest = &spec[split_at + 1..]; // starts with '/'
+        let (dst, opts) = match rest.split_once(':') {
+            Some((d, o)) => (d, o),
+            None => (rest, ""),
+        };
+        return Ok((src.trim(), dst.trim(), opts));
+    }
+    let parts: Vec<&str> = spec.splitn(3, ':').collect();
+    if parts.len() < 2 {
+        return Err(format!(
+            "invalid -v spec {:?}: expected SRC:DST[:OPTIONS]",
+            spec
+        ));
+    }
+    Ok((
+        parts[0].trim(),
+        parts[1].trim(),
+        parts.get(2).copied().unwrap_or(""),
+    ))
+}
+
 /// Parse Docker-style `-v [SRC:]DST[:OPT,OPT,...]` mount syntax.
 ///
 /// - `-v /guest/path` -> anonymous managed volume (auto-created by `nai-manager`)
 /// - `-v myvol:/guest/path[:ro|rw|cow|direct|snapshot|fs=...]` -> named managed volume (`myvol` has no `/` and is not a disk filename)
+/// - `-v s3://bucket/repo.obd:/guest/path[:cow|ro]` / `oci://...` / `http(s)://...` -> lazy remote OverlayBD data disk
 /// - `-v /host/dir:/guest/path[:ro|rw]` -> `virtio-fs` host bind mount (preserves spaces in `.app` paths)
 /// - `-v /host/disk.raw:/guest/path[:direct|cow|ro]` -> `virtio-blk` host disk mount
 pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
-    let parts: Vec<&str> = spec.splitn(3, ':').collect();
-    if parts.len() == 1 {
+    if !is_remote_uri(spec) && !spec.contains(':') {
         // Docker anonymous volume: `-v /Volumes/data`
-        let dst_str = parts[0].trim();
+        let dst_str = spec.trim();
         if !dst_str.starts_with('/') {
             return Err(format!(
                 "invalid -v spec {:?}: expected SRC:DST[:OPTIONS] or absolute guest path for anonymous volume",
@@ -225,9 +281,7 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
             copy_up: true,
         }));
     }
-    let src_str = parts[0].trim();
-    let dst_str = parts[1].trim();
-    let opts_str = parts.get(2).copied().unwrap_or("");
+    let (src_str, dst_str, opts_str) = split_volume_flag_parts(spec)?;
     if src_str.is_empty() || dst_str.is_empty() {
         return Err(format!(
             "invalid -v spec {:?}: source and destination paths must be non-empty",
@@ -925,6 +979,38 @@ mod tests {
             MountSpec::Disk(d) => {
                 assert_eq!(d.volume_name.as_deref(), Some(""));
                 assert_eq!(d.guest_path, Some(PathBuf::from("/cache")));
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // Direct remote S3 / OCI URIs in `-v` (including colons in :port and :tag!)
+        match parse_volume_flag("s3://my-bucket/repos/base.zstd.obd:/Volumes/repo").unwrap() {
+            MountSpec::Disk(d) => {
+                assert!(d.volume_name.is_none());
+                assert_eq!(
+                    d.source_path,
+                    PathBuf::from("s3://my-bucket/repos/base.zstd.obd")
+                );
+                assert_eq!(d.guest_path, Some(PathBuf::from("/Volumes/repo")));
+                assert_eq!(d.effective_backend(), DiskBackendKind::OverlayBd);
+                assert_eq!(d.mode, DiskMountMode::Cow);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        match parse_volume_flag(
+            "oci://hub.internal:5000/org/repo:2026-12-18:/Volumes/repo:ro",
+        )
+        .unwrap()
+        {
+            MountSpec::Disk(d) => {
+                assert_eq!(
+                    d.source_path,
+                    PathBuf::from("oci://hub.internal:5000/org/repo:2026-12-18")
+                );
+                assert_eq!(d.guest_path, Some(PathBuf::from("/Volumes/repo")));
+                assert_eq!(d.effective_backend(), DiskBackendKind::OverlayBd);
+                assert_eq!(d.mode, DiskMountMode::ReadOnly);
             }
             other => panic!("expected Disk, got {other:?}"),
         }

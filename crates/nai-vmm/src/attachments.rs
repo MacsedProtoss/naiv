@@ -5,14 +5,16 @@ use nai_protocol::{
     SnapshotManifest, VmConfig,
 };
 use nai_snapshot::SnapshotStore;
-use nai_storage::open_data_disk;
-use std::path::PathBuf;
+use nai_storage::{open_data_disk_with_remote, DataDiskRemoteCtx};
+use std::path::{Path, PathBuf};
 
 pub(crate) fn build_machine_attachments(
     config: &VmConfig,
-    run_dir: &std::path::Path,
+    run_dir: &Path,
     store: &SnapshotStore,
     parent_manifest: Option<&SnapshotManifest>,
+    storaged_sock: Option<&Path>,
+    remote_cache_dir: &Path,
 ) -> Result<MachineAttachments> {
     let mut slots = Vec::new();
 
@@ -105,8 +107,18 @@ pub(crate) fn build_machine_attachments(
                     }
 
                     let disk_run_dir = run_dir.join("data-disks").join(&spec.id);
-                    let backend = open_data_disk(&spec, &disk_run_dir, &snap_layers)
-                        .with_context(|| format!("open restored data disk '{}'", spec.id))?;
+                    let dev_key = format!("{}-disk-{}", config.vm_id, spec.id);
+                    let backend = open_data_disk_with_remote(
+                        &spec,
+                        &disk_run_dir,
+                        &snap_layers,
+                        Some(DataDiskRemoteCtx {
+                            storaged_sock,
+                            cache_dir: remote_cache_dir,
+                            device_key: Some(&dev_key),
+                        }),
+                    )
+                    .with_context(|| format!("open restored data disk '{}'", spec.id))?;
                     slots.push(MountSlotAttach::DataDisk { spec, backend });
                 }
             }
@@ -126,8 +138,18 @@ pub(crate) fn build_machine_attachments(
             match mount {
                 MountSpec::Disk(d) => {
                     let disk_run_dir = run_dir.join("data-disks").join(&d.id);
-                    let backend = open_data_disk(d, &disk_run_dir, &[])
-                        .with_context(|| format!("open data disk '{}'", d.id))?;
+                    let dev_key = format!("{}-disk-{}", config.vm_id, d.id);
+                    let backend = open_data_disk_with_remote(
+                        d,
+                        &disk_run_dir,
+                        &[],
+                        Some(DataDiskRemoteCtx {
+                            storaged_sock,
+                            cache_dir: remote_cache_dir,
+                            device_key: Some(&dev_key),
+                        }),
+                    )
+                    .with_context(|| format!("open data disk '{}'", d.id))?;
                     slots.push(MountSlotAttach::DataDisk {
                         spec: d.clone(),
                         backend,

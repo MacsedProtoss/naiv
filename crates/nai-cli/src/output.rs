@@ -378,6 +378,8 @@ pub struct VolumeRecordView {
     pub labels: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub anonymous: bool,
+    #[serde(default)]
+    pub remote_layers: Vec<String>,
 }
 
 #[derive(Tabled)]

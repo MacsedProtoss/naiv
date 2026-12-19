@@ -479,6 +479,98 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     let vls_final = run_nai(&data_dir, &["volume", "ls", "-o", "json"]);
     let vols_final: Vec<Value> = serde_json::from_slice(&vls_final.stdout).unwrap();
     assert!(vols_final.is_empty());
+
+    // 5. Remote lazy OBD volume (`--from s3://...` multi-layer) + direct `-v oci://...:/Volumes/direct`
+    //    + local `--from-dir` offline APFS -> zstd.obd packaging!
+    let vc_rem = run_nai(
+        &data_dir,
+        &[
+            "volume",
+            "create",
+            "remote-repo",
+            "--from",
+            "s3://bucket/repos/base.zstd.obd",
+            "--from",
+            "s3://bucket/repos/2026-12-18.zstd.obd",
+            "-o",
+            "json",
+        ],
+    );
+    assert!(
+        vc_rem.status.success(),
+        "remote volume create failed: {}",
+        String::from_utf8_lossy(&vc_rem.stderr)
+    );
+    let rem_json: Value = serde_json::from_slice(&vc_rem.stdout).unwrap();
+    assert_eq!(rem_json["format"], "obd");
+    assert_eq!(rem_json["mode"], "cow");
+    assert_eq!(rem_json["remote_layers"].as_array().unwrap().len(), 2);
+
+    // Local `--from-dir` packages a host directory into a real compressed APFS `.obd` volume via hdiutil!
+    let host_repo = tmp.path().join("host-repo");
+    std::fs::create_dir_all(&host_repo).unwrap();
+    std::fs::write(host_repo.join("README.md"), b"# hello from local repo\n").unwrap();
+    let vc_from_dir = run_nai(
+        &data_dir,
+        &[
+            "volume",
+            "create",
+            "local-obd",
+            "--from-dir",
+            host_repo.to_str().unwrap(),
+            "-o",
+            "json",
+        ],
+    );
+    assert!(
+        vc_from_dir.status.success(),
+        "--from-dir obd volume create failed: {}",
+        String::from_utf8_lossy(&vc_from_dir.stderr)
+    );
+    let from_dir_json: Value = serde_json::from_slice(&vc_from_dir.stdout).unwrap();
+    assert_eq!(from_dir_json["format"], "obd");
+    assert!(from_dir_json["size_bytes"].as_u64().unwrap() > 0);
+    assert!(std::path::Path::new(from_dir_json["path"].as_str().unwrap()).is_file());
+
+    // Attach named multi-layer remote volume + direct one-shot `oci://` URI + packaged local-obd!
+    let cr_rem = run_nai(
+        &data_dir,
+        &[
+            "create",
+            "base:vol",
+            "--name",
+            "vm-remote-vol",
+            "-v",
+            "remote-repo:/Volumes/repo",
+            "-v",
+            "oci://hub.internal:5000/org/repo:2026-12-18:/Volumes/pinned",
+            "-v",
+            "local-obd:/Volumes/local-repo",
+        ],
+    );
+    assert!(
+        cr_rem.status.success(),
+        "create VM with remote + from-dir volumes failed: {}",
+        String::from_utf8_lossy(&cr_rem.stderr)
+    );
+    let insp_rem = run_nai(&data_dir, &["inspect", "vm-remote-vol", "-o", "json"]);
+    assert!(insp_rem.status.success());
+    let vm_rem: Value = serde_json::from_slice(&insp_rem.stdout).unwrap();
+    let rem_mounts = vm_rem["config"]["mounts"].as_array().unwrap();
+    assert_eq!(rem_mounts.len(), 3);
+    assert_eq!(rem_mounts[0]["type"], "disk");
+    assert_eq!(rem_mounts[0]["mode"], "cow");
+    assert_eq!(rem_mounts[0]["overlaybd_lower_layers"].as_array().unwrap().len(), 2);
+    assert!(rem_mounts[0]["fs_type"].is_null());
+    assert_eq!(
+        rem_mounts[1]["source_path"],
+        "oci://hub.internal:5000/org/repo:2026-12-18"
+    );
+    assert_eq!(rem_mounts[1]["mode"], "cow");
+
+    // Cleanup VM and remote volume
+    assert!(run_nai(&data_dir, &["rm", "-f", "vm-remote-vol"]).status.success());
+    assert!(run_nai(&data_dir, &["volume", "rm", "remote-repo", "local-obd"]).status.success());
 }
 
 #[test]
