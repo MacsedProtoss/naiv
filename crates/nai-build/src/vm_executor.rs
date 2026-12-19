@@ -794,13 +794,16 @@ impl VmmControlClient {
             .unwrap_or(false))
     }
 
-    /// Capture a live VM snapshot into `SnapshotStore` via `nai-vmm`'s `"snapshot"` RPC.
+    /// Capture a live VM snapshot into `SnapshotStore` via `nai-vmm`'s `"snapshot"` RPC,
+    /// enabling pre-save memory reclaim (`reclaim_before_save: true`) so Warm Snapshots
+    /// exclude cold UBC and freed pages from `ram.base`.
     pub async fn save_snapshot(&self, snap_id: &str) -> Result<serde_json::Value> {
         self.call(
             "snapshot",
             serde_json::json!({
                 "snapshot_id": snap_id,
                 "mode": "sealed",
+                "reclaim_before_save": true,
             }),
         )
         .await

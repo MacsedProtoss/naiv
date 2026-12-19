@@ -291,6 +291,7 @@ fn build_router(state: Arc<ManagerState>) -> Router {
         .route("/v1/images/import-ipsw", post(images_import_ipsw))
         .route("/v1/images/{id}", get(image_get).delete(image_delete))
         .route("/v1/images/{id}/materialize", post(image_materialize))
+        .route("/v1/images/{id}/warm", post(image_warm))
         .route(
             "/v1/images/{id}/layers/{digest}/bitmap",
             get(image_layer_bitmap),
@@ -708,6 +709,16 @@ async fn image_materialize(
     Ok(json_status(StatusCode::ACCEPTED, &accepted))
 }
 
+async fn image_warm(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let val = parse_optional_json(&body)?;
+    let res = state.warm_image(&id, val).await?;
+    Ok(json_status(StatusCode::OK, &res))
+}
+
 async fn image_layer_bitmap(
     State(state): State<Arc<ManagerState>>,
     AxumPath((id, digest)): AxumPath<(String, String)>,
@@ -838,7 +849,38 @@ async fn vms_create(
 ) -> ApiResult<Response> {
     let val = parse_optional_json(&body)?;
     let start_after = val.get("start").and_then(|v| v.as_bool()).unwrap_or(false);
+    let cold = val.get("cold").and_then(|v| v.as_bool()).unwrap_or(false);
+    let prefer_warm = val
+        .get("prefer_warm_snapshot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let warm_opts = crate::state::WarmForkOptions {
+        explicit_cpus: val
+            .get("explicit_cpus")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        explicit_memory: val
+            .get("explicit_memory")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        explicit_profile: val
+            .get("explicit_profile")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    };
     let config_val = val.get("config").cloned().unwrap_or(val);
+
+    if start_after && prefer_warm && !cold {
+        if let Ok(cfg) = serde_json::from_value::<nai_protocol::VmConfig>(config_val.clone()) {
+            if let Some(forked) = state
+                .try_start_from_image_warm_snapshot(&cfg, warm_opts)
+                .await
+            {
+                return Ok(json_status(StatusCode::CREATED, &forked));
+            }
+        }
+    }
+
     let created = state
         .dispatch_rpc("create_vm", json!({ "config": config_val }))
         .await?;

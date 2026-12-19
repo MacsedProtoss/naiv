@@ -484,6 +484,7 @@ mod tests {
             sha256_digests: BTreeMap::new(),
             data_disks: vec![],
             mount_slots: vec![],
+            host_abi: Some(nai_protocol::current_host_abi()),
         }
     }
 

@@ -206,6 +206,7 @@ impl VmMachine {
             sha256_digests: Default::default(),
             data_disks: data_disk_artifacts,
             mount_slots: self.mount_slots_meta.clone(),
+            host_abi: Some(nai_protocol::current_host_abi()),
         };
         store.publish_snapshot(&manifest, mode)?;
         Ok(manifest)

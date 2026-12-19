@@ -248,6 +248,7 @@ async fn agent_v2_client_roundtrip_against_real_nai_agent_binary() {
             paths: vec![guest_dst.display().to_string()],
             clean_caches: false,
             trim: false,
+            trim_ubc: false,
         })
         .await
         .unwrap();
@@ -300,6 +301,10 @@ async fn vmm_control_client_uses_snapshot_rpc_and_repoint_lower_layer() {
     assert_eq!(
         calls[1].0, "snapshot",
         "must call nai-vmm 'snapshot' RPC, NOT nonexistent 'save_snapshot'!"
+    );
+    assert_eq!(
+        calls[1].1["reclaim_before_save"], true,
+        "Warm Builder Snapshot capture must enable reclaim_before_save"
     );
     assert_eq!(calls[1].1["snapshot_id"], "builder-abc");
     assert_eq!(calls[1].1["mode"], "sealed");

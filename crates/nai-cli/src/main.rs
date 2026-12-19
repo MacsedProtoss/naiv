@@ -746,5 +746,35 @@ mod tests {
                 sub: NodeCmd::Undrain { ref node_id }
             } if node_id == "mac-01"
         ));
+
+        // Default Template = Warm Snapshot COW Fork CLI flags (`--cold`, `--no-snapshot`, `nai image warm`)
+        let c = Cli::try_parse_from(["nai", "run", "--cold", "demo:v1"]).unwrap();
+        let Cmd::Run(r) = c.cmd else {
+            panic!("expected Run");
+        };
+        assert!(r.cold);
+        assert!(r.profile.is_none());
+
+        let c = Cli::try_parse_from(["nai", "build", "--no-snapshot", "-t", "app:v1", "."]).unwrap();
+        let Cmd::Build(b) = c.cmd else {
+            panic!("expected Build");
+        };
+        assert!(b.no_snapshot && !b.snapshot);
+
+        let c = Cli::try_parse_from([
+            "nai", "image", "warm", "demo:v1", "--cpus", "4", "-m", "4G", "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Image {
+                sub: ImageCmd::Warm {
+                    ref image,
+                    cpus: Some(4),
+                    force: true,
+                    ..
+                }
+            } if image == "demo:v1"
+        ));
     }
 }

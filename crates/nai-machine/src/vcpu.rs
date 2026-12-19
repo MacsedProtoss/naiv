@@ -41,7 +41,7 @@ impl VmMachine {
         // Ordered creation gate so vCPU 0..nr_cpus call `hv_vcpu_create` in strict ascending index order
         let create_turn = Arc::new((Mutex::new(0usize), Condvar::new()));
         let created_barrier = Arc::new((Mutex::new(0usize), Condvar::new()));
-        let gic_ready = Arc::new((Mutex::new(false), Condvar::new()));
+        let gic_barrier = Arc::new(GicRestoreBarrier::new());
         let vtimer_shift = Arc::new(AtomicU64::new(0));
 
         let mut threads = Vec::with_capacity(nr_cpus);
@@ -50,7 +50,7 @@ impl VmMachine {
             let saved_vcpu = restored_vcpus[cpu_idx].clone();
             let create_t = Arc::clone(&create_turn);
             let created_b = Arc::clone(&created_barrier);
-            let gic_r = Arc::clone(&gic_ready);
+            let gic_b = Arc::clone(&gic_barrier);
             let vt_shift = Arc::clone(&vtimer_shift);
             let blob_for_cpu0 = if cpu_idx == 0 {
                 restored_blob.clone()
@@ -64,12 +64,33 @@ impl VmMachine {
                     {
                         let (mu, cv) = &*create_t;
                         let mut turn = mu.lock();
-                        while *turn != cpu_idx {
+                        while *turn != cpu_idx && !machine.shutdown_flag.load(Ordering::Acquire) {
                             cv.wait(&mut turn);
                         }
                     }
-                    let vcpu = HvfVcpu::create(cpu_idx as u32, machine.vm.has_gic())
-                        .with_context(|| format!("create vCPU {cpu_idx}"))?;
+                    if machine.shutdown_flag.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let vcpu = match HvfVcpu::create(cpu_idx as u32, machine.vm.has_gic())
+                        .with_context(|| format!("create vCPU {cpu_idx}"))
+                    {
+                        Ok(v) => v,
+                        Err(err) => {
+                            machine.shutdown_flag.store(true, Ordering::Release);
+                            {
+                                let (mu, cv) = &*create_t;
+                                *mu.lock() = nr_cpus;
+                                cv.notify_all();
+                            }
+                            {
+                                let (mu, cv) = &*created_b;
+                                *mu.lock() = nr_cpus;
+                                cv.notify_all();
+                            }
+                            gic_b.mark_failed(format!("{err:#}"));
+                            return Err(err);
+                        }
+                    };
                     // Ensure MPIDR_EL1 Aff0 matches cpu_idx (AppleARMGICv3 matches GICR_TYPER affinity)
                     let mpidr = 0x8000_0000u64 | (cpu_idx as u64);
                     let _ = vcpu.set_sys_reg(nai_hvf::ffi::HV_SYS_REG_MPIDR_EL1, mpidr);
@@ -106,20 +127,34 @@ impl VmMachine {
                         *c += 1;
                         cv.notify_all();
                         if cpu_idx == 0 {
-                            while *c < nr_cpus {
+                            while *c < nr_cpus && !machine.shutdown_flag.load(Ordering::Acquire) {
                                 cv.wait(&mut c);
                             }
                         }
                     }
 
                     if cpu_idx == 0 {
+                        if machine.shutdown_flag.load(Ordering::Acquire) {
+                            gic_b.mark_failed("vCPU creation aborted before GIC restore");
+                            return Ok(());
+                        }
                         if let Some(ref blob) = blob_for_cpu0 {
                             if !blob.gic_state.is_empty() {
                                 if let Err(e) = machine.vm.restore_gic_state(&blob.gic_state) {
-                                    tracing::warn!(error = %e, len = blob.gic_state.len(), "restore_gic_state failed");
-                                } else {
-                                    tracing::info!(len = blob.gic_state.len(), "GICv3 state restored");
+                                    let msg = format!(
+                                        "restore_gic_state failed (fail-closed; snapshot GICv3 blob of {} bytes incompatible with host HVF): {e}",
+                                        blob.gic_state.len()
+                                    );
+                                    tracing::error!(
+                                        error = %e,
+                                        len = blob.gic_state.len(),
+                                        "restore_gic_state failed; aborting restore (fail-closed)"
+                                    );
+                                    machine.shutdown_flag.store(true, Ordering::Release);
+                                    gic_b.mark_failed(msg.clone());
+                                    return Err(anyhow::anyhow!(msg));
                                 }
+                                tracing::info!(len = blob.gic_state.len(), "GICv3 state restored");
                             }
                             if blob.saved_host_cntpct != 0 {
                                 let shift = host_cntpct().wrapping_sub(blob.saved_host_cntpct);
@@ -131,22 +166,25 @@ impl VmMachine {
                                 );
                             }
                         }
-                        let (mu, cv) = &*gic_r;
-                        *mu.lock() = true;
-                        cv.notify_all();
-                    } else {
-                        let (mu, cv) = &*gic_r;
-                        let mut ready = mu.lock();
-                        while !*ready {
-                            cv.wait(&mut ready);
-                        }
+                        gic_b.mark_ready();
+                    } else if gic_b.wait_ready().is_err() {
+                        // CPU 0 failed closed during GICv3 restore; exit cleanly without entering guest.
+                        return Ok(());
                     }
 
                     let mut powered_on = if let Some(ref st) = saved_vcpu {
-                        vcpu.restore_state(st)?;
+                        if let Err(err) = vcpu.restore_state(st) {
+                            machine.shutdown_flag.store(true, Ordering::Release);
+                            return Err(err.into());
+                        }
                         let shift = vt_shift.load(Ordering::Acquire);
                         if shift != 0 {
-                            vcpu.set_vtimer_offset(st.vtimer_offset.wrapping_add(shift))?;
+                            if let Err(err) =
+                                vcpu.set_vtimer_offset(st.vtimer_offset.wrapping_add(shift))
+                            {
+                                machine.shutdown_flag.store(true, Ordering::Release);
+                                return Err(err.into());
+                            }
                         }
                         st.powered_on
                     } else if cpu_idx == 0 {
@@ -541,6 +579,61 @@ impl VmMachine {
     }
 }
 
+/// Multi-vCPU GICv3 restore coordination barrier.
+///
+/// Guarantees fail-closed semantics without deadlocking secondary vCPU threads:
+/// if CPU 0 fails `hv_gic_set_state` (e.g. opaque GICv3 blob mismatch across host macOS versions),
+/// `mark_failed` immediately wakes all waiting secondary vCPUs so they exit cleanly instead of
+/// hanging in `Condvar::wait` or entering guest execution with broken interrupts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GicRestoreOutcome {
+    Pending,
+    Ready,
+    Failed(String),
+}
+
+struct GicRestoreBarrier {
+    state: Mutex<GicRestoreOutcome>,
+    cv: Condvar,
+}
+
+impl GicRestoreBarrier {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GicRestoreOutcome::Pending),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn mark_ready(&self) {
+        let mut guard = self.state.lock();
+        if matches!(*guard, GicRestoreOutcome::Pending) {
+            *guard = GicRestoreOutcome::Ready;
+            self.cv.notify_all();
+        }
+    }
+
+    fn mark_failed(&self, reason: impl Into<String>) {
+        let mut guard = self.state.lock();
+        if matches!(*guard, GicRestoreOutcome::Pending) {
+            *guard = GicRestoreOutcome::Failed(reason.into());
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_ready(&self) -> Result<(), String> {
+        let mut guard = self.state.lock();
+        while matches!(*guard, GicRestoreOutcome::Pending) {
+            self.cv.wait(&mut guard);
+        }
+        match &*guard {
+            GicRestoreOutcome::Ready => Ok(()),
+            GicRestoreOutcome::Failed(msg) => Err(msg.clone()),
+            GicRestoreOutcome::Pending => unreachable!(),
+        }
+    }
+}
+
 fn machine_err_capture(slot: &mut Option<anyhow::Error>, err: anyhow::Error) {
     if slot.is_none() {
         *slot = Some(err);
@@ -571,5 +664,52 @@ pub(crate) fn host_cntpct() -> u64 {
     #[cfg(not(target_arch = "aarch64"))]
     {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn gic_restore_barrier_unblocks_secondaries_on_ready() {
+        let barrier = Arc::new(GicRestoreBarrier::new());
+        let ok_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let b = Arc::clone(&barrier);
+            let c = Arc::clone(&ok_count);
+            handles.push(std::thread::spawn(move || {
+                b.wait_ready().expect("expected Ready");
+                c.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        barrier.mark_ready();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(ok_count.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn gic_restore_barrier_fails_closed_without_deadlock() {
+        let barrier = Arc::new(GicRestoreBarrier::new());
+        let failed_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let b = Arc::clone(&barrier);
+            let f = Arc::clone(&failed_count);
+            handles.push(std::thread::spawn(move || {
+                let err = b.wait_ready().expect_err("expected fail-closed error");
+                assert!(err.contains("incompatible GICv3"));
+                f.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        barrier.mark_failed("incompatible GICv3 blob");
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(failed_count.load(Ordering::SeqCst), 3);
     }
 }

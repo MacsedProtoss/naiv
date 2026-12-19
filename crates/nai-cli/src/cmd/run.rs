@@ -58,9 +58,12 @@ pub struct RunArgs {
     /// Treat `<TARGET>` explicitly as a local snapshot ID (COW fork).
     #[arg(long, conflicts_with = "from_image")]
     pub from_snapshot: bool,
-    /// Treat `<TARGET>` explicitly as an image name / OCI reference (cold boot).
+    /// Treat `<TARGET>` explicitly as an image name / OCI reference.
     #[arg(long, conflicts_with = "from_snapshot")]
     pub from_image: bool,
+    /// Force a full cold boot from the image instead of COW-forking its local warm snapshot.
+    #[arg(long, conflicts_with = "from_snapshot")]
+    pub cold: bool,
     /// Policy for pulling remote OCI images (`missing`, `always`, `never`).
     #[arg(long, value_enum, default_value_t = PullPolicy::Missing)]
     pub pull: PullPolicy,
@@ -73,9 +76,9 @@ pub struct RunArgs {
     /// Memory size (e.g. `4G`, `4096M`, or plain MiB; default `4G` on cold boot).
     #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"])]
     pub memory: Option<String>,
-    /// Machine profile: `headless` (`macos-headless`) or `gui` (`macos-gui`).
-    #[arg(long, default_value = "headless")]
-    pub profile: String,
+    /// Machine profile: `headless` (`macos-headless`) or `gui` (`macos-gui`; inherits image/snapshot profile if omitted).
+    #[arg(long)]
+    pub profile: Option<String>,
     /// Virtual display logical size `WxH` when using `gui` profile (default `1280x800`).
     #[arg(long, default_value = "1280x800")]
     pub display: String,
@@ -430,11 +433,12 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
         snaps.into_iter().map(|s| s.snapshot_id).collect()
     };
 
-    let mut img_names: Vec<String> = match client.get_typed::<Vec<ImageDetail>>("/v1/images").await {
-        Ok(imgs) => imgs.into_iter().map(|i| i.image_id).collect(),
-        Err(_) if client.is_remote() => vec![args.target.clone()],
+    let img_details: Vec<ImageDetail> = match client.get_typed::<Vec<ImageDetail>>("/v1/images").await {
+        Ok(imgs) => imgs,
+        Err(_) if client.is_remote() => Vec::new(),
         Err(e) => return Err(e),
     };
+    let mut img_names: Vec<String> = img_details.iter().map(|i| i.image_id.clone()).collect();
     if client.is_remote() && !args.from_snapshot && !snap_ids.iter().any(|s| s == &args.target) {
         if !img_names.iter().any(|i| i == &args.target) {
             img_names.push(args.target.clone());
@@ -444,7 +448,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
     let resolved = resolve_run_target(
         &args.target,
         args.from_snapshot,
-        args.from_image,
+        args.from_image || args.cold,
         args.pull,
         &snap_ids,
         &img_names,
@@ -478,7 +482,12 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                 .await?
         }
         ResolvedTarget::LocalImage(image_name) => {
-            create_and_start_from_image(client, &args, image_name).await?
+            let default_profile = img_details
+                .iter()
+                .find(|i| i.image_id == image_name)
+                .map(|i| i.profile.as_str().to_string());
+            create_and_start_from_image(client, &args, image_name, default_profile.as_deref())
+                .await?
         }
         ResolvedTarget::PullOciImage(reference) => {
             if !out.is_json() {
@@ -504,7 +513,13 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
                 .unwrap_or(reference);
-            create_and_start_from_image(client, &args, image_name).await?
+            let default_profile = client
+                .get_typed::<ImageDetail>(&format!("/v1/images/{}", percent_encode(&image_name)))
+                .await
+                .ok()
+                .map(|d| d.profile.as_str().to_string());
+            create_and_start_from_image(client, &args, image_name, default_profile.as_deref())
+                .await?
         }
     };
 
@@ -639,13 +654,19 @@ async fn create_and_start_from_image(
     client: &NaiClient,
     args: &RunArgs,
     image_name: String,
+    default_profile: Option<&str>,
 ) -> Result<VmRecord> {
     let vm_id = args.name.clone().unwrap_or_else(|| generate_id("nai"));
+    let effective_profile = args
+        .profile
+        .as_deref()
+        .or(default_profile)
+        .unwrap_or("headless");
     let cfg = build_vm_config(
         client.data_dir(),
         vm_id.clone(),
         image_name,
-        &args.profile,
+        effective_profile,
         &args.display,
         args.hidpi,
         args.cpus.unwrap_or(4),
@@ -663,11 +684,16 @@ async fn create_and_start_from_image(
         &args.memory_reclaim,
         args.memory_min.as_deref(),
     )?;
-    let _created: VmRecord = client
-        .post_typed("/v1/vms", &json!({ "config": cfg }))
-        .await?;
-    let start_url = format!("/v1/vms/{}/start", percent_encode(&vm_id));
-    match client.post_typed::<VmRecord>(&start_url, &json!({})).await {
+    let req_body = json!({
+        "config": cfg,
+        "start": true,
+        "cold": args.cold,
+        "prefer_warm_snapshot": !args.cold,
+        "explicit_cpus": args.cpus.is_some(),
+        "explicit_memory": args.memory.is_some(),
+        "explicit_profile": args.profile.is_some(),
+    });
+    match client.post_typed::<VmRecord>("/v1/vms", &req_body).await {
         Ok(started) => Ok(started),
         Err(err) => {
             if args.rm {
@@ -752,12 +778,12 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
 }
 
 fn print_started_summary(rec: &VmRecord) {
-    let source = rec
-        .parent_snapshot
-        .as_ref()
-        .map(|s| format!("snapshot:{s}"))
-        .or_else(|| rec.image_id.clone())
-        .unwrap_or_else(|| "-".to_string());
+    let source = match (&rec.image_id, &rec.parent_snapshot) {
+        (Some(img), Some(snap)) => format!("{img} (warm:{snap})"),
+        (None, Some(snap)) => format!("snapshot:{snap}"),
+        (Some(img), None) => img.clone(),
+        (None, None) => "-".to_string(),
+    };
     println!(
         "Started VM {} (profile={}, source={}, cpus={}, mem={}, ports={})",
         rec.vm_id,
