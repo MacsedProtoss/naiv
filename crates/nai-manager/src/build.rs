@@ -252,11 +252,14 @@ impl VmRuntimeProvider for ManagerVmProvider {
         }
 
         // 2. Cold boot from `[base_layers...]` (Local or External via SplitDaemon / nai-storaged).
-        let lower_layers: Vec<PathBuf> = req
-            .base_layers
-            .iter()
-            .map(|l| PathBuf::from(l.storage_spec()))
-            .collect();
+        let mut lower_layers: Vec<PathBuf> = Vec::new();
+        for l in &req.base_layers {
+            let spec = PathBuf::from(l.storage_spec());
+            if l.is_external() && lower_layers.last() == Some(&spec) {
+                continue;
+            }
+            lower_layers.push(spec);
+        }
         if lower_layers.is_empty() {
             bail!("cannot start build VM with empty base_layers");
         }

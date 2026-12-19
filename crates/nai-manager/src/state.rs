@@ -1173,11 +1173,16 @@ impl ManagerState {
         });
         if let Some(ref img) = resolved_img {
             if persisted.config.overlaybd_lower_layers.is_empty() {
-                let eff_layers: Vec<PathBuf> = img
-                    .effective_layer_refs()
-                    .into_iter()
-                    .map(|lref| PathBuf::from(lref.storage_spec()))
-                    .collect();
+                let mut eff_layers: Vec<PathBuf> = Vec::new();
+                for lref in img.effective_layer_refs() {
+                    let spec = PathBuf::from(lref.storage_spec());
+                    // Multiple `LayerRef::External` entries from the same OCI manifest share one
+                    // `oci://` / `oci+http://` URI (which opens all layers of that manifest once).
+                    if lref.is_external() && eff_layers.last() == Some(&spec) {
+                        continue;
+                    }
+                    eff_layers.push(spec);
+                }
                 if !eff_layers.is_empty() {
                     persisted.config.overlaybd_lower_layers = eff_layers;
                 }
