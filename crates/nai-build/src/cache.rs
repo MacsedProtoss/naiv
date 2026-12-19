@@ -144,6 +144,60 @@ impl BlobStore {
         sync_dir_best_effort(&self.root);
         Ok((digest, data.len() as u64, dst))
     }
+
+    /// Copy (or APFS clonefile) an existing file into `<blobs>/sha256/<hex>` **without** deleting
+    /// `src_path` (e.g., inheriting a base image's `aux.img` into the content-addressed store).
+    /// Skips re-hashing and copying completely when `known_digest` is already stored.
+    pub fn ingest_copy_or_existing(
+        &self,
+        src_path: &Path,
+        known_digest: Option<&str>,
+    ) -> Result<(String, u64, PathBuf)> {
+        std::fs::create_dir_all(&self.root)?;
+        if let Some(d) = known_digest {
+            let norm = normalize_digest(d)?;
+            let dst = self.blob_path(&norm)?;
+            if dst.is_file() {
+                let sz = std::fs::metadata(&dst)?.len();
+                return Ok((norm, sz, dst));
+            }
+        }
+        let (digest, size_bytes) = match known_digest {
+            Some(d) => {
+                let sz = std::fs::metadata(src_path)
+                    .with_context(|| format!("stat '{}'", src_path.display()))?
+                    .len();
+                (normalize_digest(d)?, sz)
+            }
+            None => sha256_file(src_path)?,
+        };
+        let dst = self.blob_path(&digest)?;
+        if dst.is_file() {
+            let existing_sz = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(size_bytes);
+            return Ok((digest, existing_sz, dst));
+        }
+        let tmp = self.root.join(format!(".ingest-{}.tmp", uuid::Uuid::new_v4()));
+        nai_storage::apfs_clonefile(src_path, &tmp).with_context(|| {
+            format!(
+                "clone/copy blob '{}' -> '{}'",
+                src_path.display(),
+                tmp.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444));
+        }
+        if let Ok(f) = File::open(&tmp) {
+            let _ = f.sync_all();
+        }
+        std::fs::rename(&tmp, &dst).with_context(|| {
+            format!("commit blob '{}' -> '{}'", tmp.display(), dst.display())
+        })?;
+        sync_dir_best_effort(&self.root);
+        Ok((digest, size_bytes, dst))
+    }
 }
 
 pub fn normalize_digest(raw: &str) -> Result<String> {
@@ -230,6 +284,7 @@ pub struct CacheKeyInput<'a> {
     pub workdir: &'a str,
     pub user: Option<&'a str>,
     pub copy_content_hash: Option<&'a str>,
+    pub capture_aux: bool,
 }
 
 /// Compute deterministic `sha256:...` cache key for step `i` following design doc §7.1.
@@ -258,6 +313,9 @@ pub fn compute_step_cache_key(input: &CacheKeyInput<'_>) -> String {
     if let Some(ch) = input.copy_content_hash {
         hasher.update(ch.as_bytes());
     }
+    if input.capture_aux {
+        hasher.update(b"\0capture_aux=1");
+    }
     format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
@@ -278,6 +336,9 @@ pub struct CacheEntry {
     /// Host ABI fingerprint recorded when `builder_snapshot_id` was captured (must match for fork).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_abi: Option<String>,
+    /// Optional captured `aux.img` blob digest (`sha256:...`) when `--capture-aux` was enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_digest: Option<String>,
     pub created_at: u64,
     pub last_used_at: u64,
     #[serde(default)]
@@ -404,6 +465,12 @@ impl BuildCache {
                     }
                 }
             }
+            if let Some(ref ad) = entry.aux_digest {
+                if !self.blob_store.exists(ad) {
+                    idx.entries.remove(cache_key);
+                    return Ok(None);
+                }
+            }
             entry.last_used_at = now_unix_secs();
             Ok(Some(entry.clone()))
         })
@@ -430,6 +497,9 @@ impl BuildCache {
             for e in idx.entries.values() {
                 if let Some(ref d) = e.layer_digest {
                     blobs.insert(d.clone());
+                }
+                if let Some(ref ad) = e.aux_digest {
+                    blobs.insert(ad.clone());
                 }
                 if let Some(ref s) = e.builder_snapshot_id {
                     snaps.insert(s.clone());
@@ -501,6 +571,9 @@ impl BuildCache {
                     if let Some(d) = e.layer_digest {
                         candidate_blobs.insert(d);
                     }
+                    if let Some(ad) = e.aux_digest {
+                        candidate_blobs.insert(ad);
+                    }
                     if let Some(s) = e.builder_snapshot_id {
                         candidate_snaps.insert(s);
                     }
@@ -509,6 +582,9 @@ impl BuildCache {
             for e in idx.entries.values() {
                 if let Some(ref d) = e.layer_digest {
                     remaining_cache_blobs.insert(d.clone());
+                }
+                if let Some(ref ad) = e.aux_digest {
+                    remaining_cache_blobs.insert(ad.clone());
                 }
                 if let Some(ref s) = e.builder_snapshot_id {
                     remaining_cache_snaps.insert(s.clone());

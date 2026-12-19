@@ -281,6 +281,7 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         step_timeout_secs: args.timeout,
         squash: args.squash,
         keep_failed_vm: args.keep_failed_vm,
+        capture_aux: args.capture_aux,
         secrets,
     };
 
@@ -372,10 +373,7 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
                     ecid: None,
                     boot_args: None,
                     extra_tags: Vec::new(),
-                    profile: args
-                        .profile
-                        .clone()
-                        .unwrap_or_else(|| "macos-headless".to_string()),
+                    profile: args.profile.clone(),
                     block_size: None,
                     prefetch: None,
                     startup_manifest: None,

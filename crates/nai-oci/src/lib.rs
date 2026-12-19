@@ -1419,6 +1419,7 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
 
     let mut img_ecid: Option<u64> = None;
     let mut img_boot_args: Option<String> = None;
+    let mut img_profile = nai_protocol::MachineProfile::default();
     let mut img_kind = ImageKind::default();
     let mut img_rootfs_fs = RootfsFsKind::default();
     let mut img_boot_contract = BootContractKind::default();
@@ -1426,36 +1427,61 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
     if let Ok(cfg_bytes) = client.get_blob_bytes(&manifest.config.digest).await {
         let _ = tokio::fs::write(img_dir.join("config.json"), &cfg_bytes).await;
         if let Ok(cfg_val) = serde_json::from_slice::<Value>(&cfg_bytes) {
-            if let Some(ecid_str) = cfg_val.get("ecid").and_then(|v| v.as_str()) {
+            // Support both legacy flat v1 config JSON and `nai build` v2 `oci-spec` + `nai` block.
+            let nai_sec = cfg_val.get("nai").unwrap_or(&cfg_val);
+            if let Some(ecid_str) = nai_sec
+                .get("ecid")
+                .or_else(|| cfg_val.get("ecid"))
+                .and_then(|v| v.as_str())
+            {
                 img_ecid = parse_ecid(ecid_str).ok();
-            } else if let Some(ecid_num) = cfg_val.get("ecid").and_then(|v| v.as_u64()) {
+            } else if let Some(ecid_num) = nai_sec
+                .get("ecid")
+                .or_else(|| cfg_val.get("ecid"))
+                .and_then(|v| v.as_u64())
+            {
                 img_ecid = Some(ecid_num);
             }
-            if let Some(ba) = cfg_val.get("bootArgs").and_then(|v| v.as_str()) {
+            if let Some(ba) = nai_sec
+                .get("bootArgs")
+                .or_else(|| cfg_val.get("bootArgs"))
+                .and_then(|v| v.as_str())
+            {
                 if !ba.trim().is_empty() {
                     img_boot_args = Some(ba.to_string());
                 }
             }
-            if let Some(k) = cfg_val
+            if let Some(p) = nai_sec
+                .get("profile")
+                .or_else(|| cfg_val.get("profile"))
+                .and_then(|v| serde_json::from_value::<nai_protocol::MachineProfile>(v.clone()).ok())
+            {
+                img_profile = p;
+            }
+            if let Some(k) = nai_sec
                 .get("imageKind")
+                .or_else(|| cfg_val.get("imageKind"))
                 .and_then(|v| serde_json::from_value::<ImageKind>(v.clone()).ok())
             {
                 img_kind = k;
             }
-            if let Some(fs) = cfg_val
+            if let Some(fs) = nai_sec
                 .get("rootfsFs")
+                .or_else(|| cfg_val.get("rootfsFs"))
                 .and_then(|v| serde_json::from_value::<RootfsFsKind>(v.clone()).ok())
             {
                 img_rootfs_fs = fs;
             }
-            if let Some(bc) = cfg_val
+            if let Some(bc) = nai_sec
                 .get("bootContract")
+                .or_else(|| cfg_val.get("bootContract"))
                 .and_then(|v| serde_json::from_value::<BootContractKind>(v.clone()).ok())
             {
                 img_boot_contract = bc;
             }
-            if let Some(rc) = cfg_val
+            if let Some(rc) = nai_sec
                 .get("runtimeConfig")
+                .or_else(|| cfg_val.get("runtimeConfig"))
                 .and_then(|v| serde_json::from_value::<ImageRuntimeConfig>(v.clone()).ok())
             {
                 img_runtime_config = rc;
@@ -1478,6 +1504,7 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
     let mut materialized_layers = Vec::with_capacity(manifest.layers.len());
     let mut layer_refs = Vec::with_capacity(manifest.layers.len());
     let mut aux_path: Option<PathBuf> = None;
+    let mut aux_digest: Option<String> = None;
     let mut total_size: u64 = 0;
     for (idx, layer) in manifest.layers.iter().enumerate() {
         let is_startup_manifest = layer.media_type == NAI_STARTUP_MANIFEST_MEDIA_TYPE
@@ -1544,6 +1571,7 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
             })?;
         if is_aux {
             aux_path = Some(link_path);
+            aux_digest = Some(layer.digest.clone());
         } else {
             layer_refs.push(LayerRef::Local {
                 path: link_path.clone(),
@@ -1575,11 +1603,13 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
         layers: materialized_layers,
         layer_refs,
         aux_path,
+        aux_digest,
         ecid: img_ecid,
         kernel_path: None,
         boot_args: img_boot_args,
         oci_reference: Some(args.reference),
         oci_digest: Some(manifest_digest),
+        profile: img_profile,
         kind: img_kind,
         rootfs_fs: img_rootfs_fs,
         boot_contract: img_boot_contract,

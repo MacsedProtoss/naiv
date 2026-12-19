@@ -233,28 +233,43 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
         }
     }
 
-    // Handle aux.img inheritance (copy into image_dir + optional OCI auxiliary layer)
+    // Handle aux.img via content-addressed BlobStore symlink (deduplicated across tags & builds;
+    // supports both inherited base `aux.img` and `--capture-aux` NVRAM/LocalPolicy edits).
     let mut final_aux_path: Option<PathBuf> = None;
+    let mut final_aux_digest: Option<String> = None;
     if let Some(ref src_aux) = input.aux_path {
         if src_aux.is_file() {
+            let (aux_sha, aux_sz, aux_blob) =
+                blob_store.ingest_copy_or_existing(src_aux, input.aux_digest.as_deref())?;
             let dst_aux = image_dir.join("aux.img");
-            if src_aux != &dst_aux {
+            if dst_aux.exists() || dst_aux.symlink_metadata().is_ok() {
                 let _ = std::fs::remove_file(&dst_aux);
-                std::fs::copy(src_aux, &dst_aux).with_context(|| {
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&aux_blob, &dst_aux).with_context(|| {
                     format!(
-                        "copy aux.img '{}' -> '{}'",
-                        src_aux.display(),
-                        dst_aux.display()
+                        "symlink aux.img '{}' -> '{}'",
+                        dst_aux.display(),
+                        aux_blob.display()
                     )
                 })?;
             }
-            let (aux_sha, aux_sz) = sha256_file(&dst_aux)?;
+            #[cfg(not(unix))]
+            {
+                std::fs::copy(&aux_blob, &dst_aux)?;
+            }
             final_aux_path = Some(dst_aux);
+            final_aux_digest = Some(aux_sha.clone());
+            let mut aux_ann = HashMap::new();
+            aux_ann.insert("org.opencontainers.image.title".to_string(), "aux.img".to_string());
+            aux_ann.insert("io.nai.layer.role".to_string(), "aux-disk".to_string());
             let oci_dig = OciDigest::from_str(&aux_sha)?;
             let desc = DescriptorBuilder::default()
                 .media_type(MediaType::from(NAI_AUX_DISK_MEDIA_TYPE))
                 .digest(oci_dig)
                 .size(aux_sz)
+                .annotations(aux_ann)
                 .build()
                 .context("build OCI aux layer descriptor")?;
             manifest_layers.push(desc);
@@ -445,11 +460,13 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
         layers: local_layer_paths,
         layer_refs: canonical_layer_refs,
         aux_path: final_aux_path,
+        aux_digest: final_aux_digest,
         ecid: input.ecid,
         kernel_path: None,
         boot_args: input.boot_args,
         oci_reference: None,
         oci_digest: Some(manifest_digest.clone()),
+        profile: input.profile,
         kind: input.image_kind,
         rootfs_fs: input.rootfs_fs,
         boot_contract: input.boot_contract,

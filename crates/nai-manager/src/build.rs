@@ -36,8 +36,27 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Default OverlayBD cache volume size (16 GiB sparse virtual size; allocates only written blocks).
-const DEFAULT_CACHE_VOLUME_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Default APFS-formatted OverlayBD cache volume size (4 GiB; override with `NAI_BUILD_CACHE_VOLUME_MIB`).
+const DEFAULT_CACHE_VOLUME_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Automatically flatten a cache volume's incremental delta chain once layer count exceeds this limit.
+const DEFAULT_CACHE_VOLUME_COMPACT_THRESHOLD: usize = 16;
+
+fn cache_volume_compact_threshold() -> usize {
+    std::env::var("NAI_CACHE_VOLUME_COMPACT_THRESHOLD")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 2)
+        .unwrap_or(DEFAULT_CACHE_VOLUME_COMPACT_THRESHOLD)
+}
+
+fn effective_cache_volume_bytes() -> u64 {
+    std::env::var("NAI_BUILD_CACHE_VOLUME_MIB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&mib| mib >= 128)
+        .map(|mib| mib * 1024 * 1024)
+        .unwrap_or(DEFAULT_CACHE_VOLUME_BYTES)
+}
 
 // =============================================================================
 // BaseImageResolver backed by ManagerState + lazy nai-oci pull
@@ -121,12 +140,12 @@ fn image_record_to_resolved_base(rec: nai_protocol::ImageRecord) -> ResolvedBase
         image_kind: rec.kind,
         rootfs_fs: rec.rootfs_fs,
         boot_contract: rec.boot_contract,
-        profile: nai_protocol::MachineProfile::MacosHeadless,
+        profile: rec.profile,
         os_version,
         virtual_size: rec.virtual_size,
         layer_refs,
         aux_path: rec.aux_path,
-        aux_digest: None,
+        aux_digest: rec.aux_digest,
         boot_args: rec.boot_args,
         ecid: rec.ecid,
         runtime_config: rec.runtime_config,
@@ -168,8 +187,10 @@ impl ManagerVmProvider {
         format!("{os}-{arch}-{release}")
     }
 
-    /// Ensure an OverlayBD cache volume exists under `<data_dir>/cache-volumes/<safe_id>.obd`.
-    fn ensure_cache_volume_layer(&self, cache_id: &str) -> Result<PathBuf> {
+    /// Ensure an APFS-formatted OverlayBD cache volume layer stack exists under
+    /// `<data_dir>/cache-volumes/<safe_id>/` (`0000-base.zstd.obd`, `0001-delta.zstd.obd`, ...),
+    /// returning the cache directory and ordered bottom-to-top layers.
+    fn ensure_cache_volume_layers(&self, cache_id: &str) -> Result<(PathBuf, Vec<PathBuf>)> {
         let safe: String = cache_id
             .chars()
             .map(|c| match c {
@@ -177,23 +198,163 @@ impl ManagerVmProvider {
                 _ => '_',
             })
             .collect();
-        let dir = self.state.data_dir.join("cache-volumes");
-        std::fs::create_dir_all(&dir)?;
-        let layer_path = dir.join(format!("{safe}.zstd.obd"));
-        if !layer_path.is_file() {
-            let init_tmp = tempfile::tempdir_in(&dir)?;
-            let backend = nai_storage::OverlayBdBackend::create_and_open(
-                init_tmp.path(),
-                &[],
-                DEFAULT_CACHE_VOLUME_BYTES,
-                512,
-                "zstd",
-                None,
-            )?;
-            nai_storage::BlockBackend::flush(&backend)?;
-            nai_storage::BlockBackend::export_snapshot_layer(&backend, &layer_path)?;
+        let safe = if safe.is_empty() {
+            "default".to_string()
+        } else {
+            safe
+        };
+        let vol_dir = self.state.data_dir.join("cache-volumes").join(&safe);
+        std::fs::create_dir_all(&vol_dir)?;
+        let base_layer = vol_dir.join("0000-base.zstd.obd");
+        if !base_layer.is_file() {
+            let vol_bytes = effective_cache_volume_bytes();
+            let empty_src = tempfile::tempdir_in(&vol_dir)?;
+            let tmp_base = vol_dir.join(format!(".base-{}.tmp.zstd.obd", uuid::Uuid::new_v4()));
+            #[cfg(target_os = "macos")]
+            {
+                crate::state::package_dir_to_apfs_volume(
+                    empty_src.path(),
+                    &tmp_base,
+                    "obd",
+                    &format!("nai-cache-{safe}"),
+                    Some(vol_bytes),
+                )
+                .with_context(|| format!("format APFS cache volume '{cache_id}'"))?;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let backend = nai_storage::OverlayBdBackend::create_and_open(
+                    empty_src.path(),
+                    &[],
+                    vol_bytes,
+                    512,
+                    "zstd",
+                    None,
+                )?;
+                nai_storage::BlockBackend::flush(&backend)?;
+                nai_storage::BlockBackend::export_snapshot_layer(&backend, &tmp_base)?;
+            }
+            if !base_layer.is_file() {
+                std::fs::rename(&tmp_base, &base_layer)?;
+            } else {
+                let _ = std::fs::remove_file(&tmp_base);
+            }
         }
-        Ok(layer_path)
+        let mut layers: Vec<PathBuf> = std::fs::read_dir(&vol_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| !n.starts_with('.') && n.ends_with(".zstd.obd"))
+            })
+            .collect();
+        layers.sort();
+        if layers.is_empty() {
+            bail!("cache volume directory '{}' contains no layers", vol_dir.display());
+        }
+        Ok((vol_dir, layers))
+    }
+
+    fn build_cache_disk_mounts(
+        &self,
+        cache_mount_ids: &[String],
+    ) -> Result<(Vec<MountSpec>, HashMap<String, String>, Vec<(String, PathBuf)>)> {
+        let mut mounts: Vec<MountSpec> = Vec::new();
+        let mut cache_mounts_map: HashMap<String, String> = HashMap::new();
+        let mut cache_records: Vec<(String, PathBuf)> = Vec::new();
+        for (idx, cache_id) in cache_mount_ids.iter().enumerate() {
+            let (vol_dir, vol_layers) = self.ensure_cache_volume_layers(cache_id)?;
+            let guest_mnt = format!("/Volumes/nai-cache-{idx}");
+            let disk_id = format!("cache-{idx}");
+            mounts.push(MountSpec::Disk(DiskMountSpec {
+                id: disk_id,
+                volume_name: None,
+                source_path: vol_layers[0].clone(),
+                guest_path: Some(PathBuf::from(&guest_mnt)),
+                mode: DiskMountMode::Cow,
+                backend: Some(DiskBackendKind::OverlayBd),
+                fs_type: None,
+                snapshot: false,
+                overlaybd_lower_layers: vol_layers,
+                copy_up: false,
+            }));
+            cache_mounts_map.insert(cache_id.clone(), guest_mnt);
+            cache_records.push((cache_id.clone(), vol_dir));
+        }
+        Ok((mounts, cache_mounts_map, cache_records))
+    }
+
+    /// Flatten a cache volume's incremental delta chain (`0000-base` + `0001-delta` + ...) back
+    /// into a single `0000-base.zstd.obd` once layer count exceeds `threshold`, keeping layer depth
+    /// bounded cleanly (matching BuildKit's unbounded cache mount ergonomics).
+    async fn compact_cache_volume_if_needed(vol_dir: &Path, cache_id: &str, threshold: usize) {
+        let mut layers: Vec<PathBuf> = match std::fs::read_dir(vol_dir) {
+            Ok(rd) => rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| !n.starts_with('.') && n.ends_with(".zstd.obd"))
+                })
+                .collect(),
+            Err(_) => return,
+        };
+        layers.sort();
+        if layers.len() <= threshold {
+            return;
+        }
+        let tmp_flat = vol_dir.join(format!(".compact-{}.tmp.zstd.obd", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_file(&tmp_flat);
+        let layers_for_task = layers.clone();
+        let out_for_task = tmp_flat.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            nai_storage::flatten_layers_to_layer(&layers_for_task, &out_for_task, "zstd")
+        })
+        .await;
+        match res {
+            Ok(Ok(_vsize)) => {
+                let base_dst = vol_dir.join("0000-base.zstd.obd");
+                if let Err(e) = std::fs::rename(&tmp_flat, &base_dst) {
+                    tracing::warn!(
+                        cache_id = %cache_id,
+                        error = %e,
+                        "failed to swap compacted cache volume base layer"
+                    );
+                    let _ = std::fs::remove_file(&tmp_flat);
+                    return;
+                }
+                for old in &layers {
+                    if old != &base_dst {
+                        let _ = std::fs::remove_file(old);
+                    }
+                }
+                tracing::info!(
+                    cache_id = %cache_id,
+                    compacted_layers = layers.len(),
+                    "compacted OverlayBD cache volume delta chain back into single base layer"
+                );
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    cache_id = %cache_id,
+                    error = %e,
+                    "cache volume compaction failed; retaining existing delta chain"
+                );
+                let _ = std::fs::remove_file(&tmp_flat);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    cache_id = %cache_id,
+                    error = %e,
+                    "cache volume compaction task join failed"
+                );
+                let _ = std::fs::remove_file(&tmp_flat);
+            }
+        }
     }
 }
 
@@ -217,7 +378,14 @@ impl VmRuntimeProvider for ManagerVmProvider {
         let scratch_dir = run_dir.join("build-scratch");
         std::fs::create_dir_all(&scratch_dir)?;
 
+        // Prepare any `RUN --mount=type=cache` APFS-formatted OverlayBD cache volume stacks upfront
+        // so both COW-fork and cold-boot paths attach the exact same cache disks.
+        let (mounts, cache_mounts_map, cache_records) =
+            self.build_cache_disk_mounts(&req.cache_mount_ids)?;
+
         // 1. Prefer instant COW fork when a valid Warm Builder Snapshot exists in SnapshotStore!
+        // If the stage needs cache disk mounts that the snapshot's fixed PCIe slots don't support,
+        // `fork_vm` returns an error and we cleanly fall through to cold boot with cache disks attached.
         if let Some(ref snap_id) = req.warm_snapshot_id {
             if self.state.snapshots.load_manifest(snap_id).is_ok() {
                 let fork_res = self
@@ -228,11 +396,17 @@ impl VmRuntimeProvider for ManagerVmProvider {
                             "snapshot_id": snap_id,
                             "vm_id": vm_id,
                             "name": format!("builder-{}", req.stage_name),
+                            "mounts": mounts,
                         }),
                     )
                     .await;
                 if let Ok(val) = fork_res {
                     let rec: nai_protocol::VmRecord = serde_json::from_value(val)?;
+                    if !cache_records.is_empty() {
+                        self.attached_caches
+                            .lock()
+                            .insert(vm_id.clone(), cache_records);
+                    }
                     return Ok(LiveBuildVm {
                         vm_id: rec.vm_id.clone(),
                         pid: rec.pid.unwrap_or(0),
@@ -242,10 +416,11 @@ impl VmRuntimeProvider for ManagerVmProvider {
                             guest_port: NAI_AGENT_GUEST_PORT,
                         },
                         upper_dir: run_dir.join("root-upper"),
+                        aux_raw_path: Some(run_dir.join("aux.raw")),
                         scratch_dir,
                         virtiofs_slot: None,
                         forked_from_snapshot: true,
-                        cache_mounts: HashMap::new(),
+                        cache_mounts: cache_mounts_map,
                     });
                 }
             }
@@ -262,31 +437,6 @@ impl VmRuntimeProvider for ManagerVmProvider {
         }
         if lower_layers.is_empty() {
             bail!("cannot start build VM with empty base_layers");
-        }
-
-        // Attach any `RUN --mount=type=cache` OverlayBD cache volumes as COW data disks!
-        let mut mounts: Vec<MountSpec> = Vec::new();
-        let mut cache_mounts_map: HashMap<String, String> = HashMap::new();
-        let mut cache_records: Vec<(String, PathBuf)> = Vec::new();
-        for (idx, cache_id) in req.cache_mount_ids.iter().enumerate() {
-            if let Ok(vol_layer) = self.ensure_cache_volume_layer(cache_id) {
-                let guest_mnt = format!("/Volumes/nai-cache-{idx}");
-                let disk_id = format!("cache-{idx}");
-                mounts.push(MountSpec::Disk(DiskMountSpec {
-                    id: disk_id,
-                    volume_name: None,
-                    source_path: vol_layer.clone(),
-                    guest_path: Some(PathBuf::from(&guest_mnt)),
-                    mode: DiskMountMode::Cow,
-                    backend: Some(DiskBackendKind::OverlayBd),
-                    fs_type: None,
-                    snapshot: false,
-                    overlaybd_lower_layers: vec![vol_layer.clone()],
-                    copy_up: false,
-                }));
-                cache_mounts_map.insert(cache_id.clone(), guest_mnt);
-                cache_records.push((cache_id.clone(), vol_layer));
-            }
         }
 
         let root_disk = lower_layers[0].clone();
@@ -350,11 +500,20 @@ impl VmRuntimeProvider for ManagerVmProvider {
                 guest_port: NAI_AGENT_GUEST_PORT,
             },
             upper_dir: run_dir.join("root-upper"),
+            aux_raw_path: Some(run_dir.join("aux.raw")),
             scratch_dir,
             virtiofs_slot: None,
             forked_from_snapshot: false,
             cache_mounts: cache_mounts_map,
         })
+    }
+
+    async fn sync_build_vm_mounts(&self, vm_id: &str) -> Result<()> {
+        let _ = self
+            .state
+            .dispatch_rpc("sync_mounts", json!({ "vm_id": vm_id }))
+            .await?;
+        Ok(())
     }
 
     async fn register_builder_snapshot(
@@ -384,22 +543,101 @@ impl VmRuntimeProvider for ManagerVmProvider {
             return Ok(());
         };
         let run_dir = self.state.data_dir.join("run").join(vm_id);
-        for (idx, (_cache_id, base_vol_layer)) in entries.into_iter().enumerate() {
-            let disk_upper = run_dir.join(format!("data-disk-cache-{idx}-upper"));
-            if !disk_upper.is_dir() {
-                continue;
-            }
-            let tmp_out = base_vol_layer.with_extension("next.zstd.obd");
+        let control_sock = run_dir.join(format!("vm-{vm_id}.ctrl.sock"));
+        let vm_alive = self.state.is_child_alive(vm_id) && control_sock.exists();
+
+        for (idx, (cache_id, vol_dir)) in entries.into_iter().enumerate() {
+            let disk_id = format!("cache-{idx}");
+            // Real data-disk upper path opened by `nai-vmm/src/attachments.rs` + `nai-storage/src/data_disk.rs`:
+            // `<run_dir>/data-disks/<disk_id>/data-<disk_id>-upper`
+            let disk_upper = run_dir
+                .join("data-disks")
+                .join(&disk_id)
+                .join(format!("data-{disk_id}-upper"));
+
+            // Determine next ordered sequence number (`0001-delta.zstd.obd`, `0002-delta.zstd.obd`, ...).
+            let next_seq: u32 = std::fs::read_dir(&vol_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') || !name.ends_with(".zstd.obd") {
+                        return None;
+                    }
+                    name.split('-').next()?.parse::<u32>().ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+
+            let tmp_out = vol_dir.join(format!(".delta-{}.tmp.zstd.obd", uuid::Uuid::new_v4()));
             let _ = std::fs::remove_file(&tmp_out);
-            if let Ok(nai_storage::SealResult::Sealed { path, .. }) =
-                nai_storage::seal_upper_offline(&disk_upper, &tmp_out, "zstd")
-            {
-                // Replace cache base layer with latest merged/updated layer atomically!
-                // Wait: because `disk_upper` is an incremental delta over `base_vol_layer`, keep
-                // updating a sidecar delta or rename only if standalone. Here we store per-cache
-                // incremental layer chain cleanly in `<cache-volumes>/<safe>.delta.zstd.obd` if needed.
-                let delta_dst = base_vol_layer.with_extension("delta.zstd.obd");
-                let _ = std::fs::rename(&path, &delta_dst);
+
+            let sealed_path = if vm_alive {
+                let vmm = nai_build::VmmControlClient::new(control_sock.clone());
+                match vmm.seal_disk_layer(&tmp_out, "zstd", Some(&disk_id)).await {
+                    Ok(resp) if resp.sealed && !resp.empty => Some(tmp_out.clone()),
+                    Ok(_) => None,
+                    Err(e) => {
+                        tracing::warn!(
+                            vm_id = %vm_id,
+                            cache_id = %cache_id,
+                            error = %e,
+                            "live seal_layer failed for cache volume"
+                        );
+                        None
+                    }
+                }
+            } else if disk_upper.is_dir() {
+                let upper_owned = disk_upper.clone();
+                let out_owned = tmp_out.clone();
+                match tokio::task::spawn_blocking(move || {
+                    nai_storage::seal_upper_offline(&upper_owned, &out_owned, "zstd")
+                })
+                .await
+                {
+                    Ok(Ok(nai_storage::SealResult::Sealed { path, .. })) => Some(path),
+                    Ok(Ok(nai_storage::SealResult::Empty)) => None,
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            vm_id = %vm_id,
+                            cache_id = %cache_id,
+                            error = %e,
+                            "offline seal failed for cache volume"
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            vm_id = %vm_id,
+                            cache_id = %cache_id,
+                            error = %e,
+                            "offline seal task join failed for cache volume"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some(src_path) = sealed_path {
+                let delta_dst = vol_dir.join(format!("{next_seq:04}-delta.zstd.obd"));
+                if let Err(e) = std::fs::rename(&src_path, &delta_dst) {
+                    tracing::warn!(
+                        cache_id = %cache_id,
+                        dst = %delta_dst.display(),
+                        error = %e,
+                        "failed to commit cache volume delta"
+                    );
+                    let _ = std::fs::remove_file(&src_path);
+                } else {
+                    Self::compact_cache_volume_if_needed(&vol_dir, &cache_id, cache_volume_compact_threshold()).await;
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp_out);
             }
         }
         Ok(())
@@ -778,6 +1016,9 @@ pub(crate) async fn builder_prune(
                     blobs.insert(d.to_string());
                 }
             }
+            if let Some(ref ad) = img.aux_digest {
+                blobs.insert(ad.clone());
+            }
             if let Some(ref sid) = img.warm_snapshot_id {
                 snaps.insert(sid.clone());
             }
@@ -814,5 +1055,125 @@ pub(crate) async fn builder_prune(
             }),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nai_storage::{BlockBackend, OverlayBdBackend};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_volume_commits_from_real_data_disks_upper_and_reloads_delta_stack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = ManagerState::new(
+            tmp.path().to_path_buf(),
+            PathBuf::from("/usr/bin/true"),
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        let provider = ManagerVmProvider::new(Arc::clone(&state), NetworkMode::DynamicProxy);
+
+        // Seed a fast minimal base layer directly into cache-volumes/brew/0000-base.zstd.obd
+        // (avoids 5s hdiutil formatting in unit tests while testing the exact directory & reload flow).
+        let vol_dir = tmp.path().join("cache-volumes").join("brew");
+        std::fs::create_dir_all(&vol_dir).unwrap();
+        let base_path = vol_dir.join("0000-base.zstd.obd");
+        let cap = 2 * 1024 * 1024u64;
+        {
+            let init_upper = tmp.path().join("init-upper");
+            let b = OverlayBdBackend::create_and_open(&init_upper, &[], cap, 512, "zstd", None)
+                .unwrap();
+            b.write_at(0, &vec![0x11u8; 4096]).unwrap();
+            b.flush().unwrap();
+            b.export_snapshot_layer(&base_path).unwrap();
+        }
+
+        // First build loads `[0000-base.zstd.obd]`
+        let (dir1, layers1) = provider.ensure_cache_volume_layers("brew").unwrap();
+        assert_eq!(dir1, vol_dir);
+        assert_eq!(layers1, vec![base_path.clone()]);
+
+        // Simulate `nai-vmm` opening the data disk at `<run_dir>/data-disks/cache-0/data-cache-0-upper`
+        // and writing a new cached block!
+        let vm_id = "build-cache-test";
+        let disk_upper = tmp
+            .path()
+            .join("run")
+            .join(vm_id)
+            .join("data-disks")
+            .join("cache-0")
+            .join("data-cache-0-upper");
+        {
+            let b = OverlayBdBackend::create_and_open(
+                &disk_upper,
+                &layers1,
+                cap,
+                512,
+                "none",
+                None,
+            )
+            .unwrap();
+            b.write_at(4096, &vec![0x22u8; 4096]).unwrap();
+            b.flush().unwrap();
+        }
+
+        provider
+            .attached_caches
+            .lock()
+            .insert(vm_id.to_string(), vec![("brew".to_string(), vol_dir.clone())]);
+        provider.commit_cache_volumes(vm_id).await.unwrap();
+
+        // Next build MUST automatically load `[0000-base.zstd.obd, 0001-delta.zstd.obd]` with both writes intact!
+        let (_dir2, layers2) = provider.ensure_cache_volume_layers("brew").unwrap();
+        assert_eq!(layers2.len(), 2, "expected base + committed delta: {layers2:?}");
+        assert_eq!(layers2[0], base_path);
+        assert!(layers2[1].ends_with("0001-delta.zstd.obd"));
+
+        let ro = OverlayBdBackend::open_read_only(&layers2, 512, None).unwrap();
+        let mut buf = vec![0u8; 8192];
+        ro.read_at(0, &mut buf).unwrap();
+        assert!(buf[0..4096].iter().all(|&b| b == 0x11));
+        assert!(buf[4096..8192].iter().all(|&b| b == 0x22));
+
+        // Append a third delta layer and compact with threshold=2 -> flattens back to 1 layer!
+        let disk_upper2 = tmp
+            .path()
+            .join("run")
+            .join("build-cache-test-2")
+            .join("data-disks")
+            .join("cache-0")
+            .join("data-cache-0-upper");
+        {
+            let b = OverlayBdBackend::create_and_open(
+                &disk_upper2,
+                &layers2,
+                cap,
+                512,
+                "none",
+                None,
+            )
+            .unwrap();
+            b.write_at(8192, &vec![0x33u8; 4096]).unwrap();
+            b.flush().unwrap();
+        }
+        let delta2 = vol_dir.join("0002-delta.zstd.obd");
+        assert!(matches!(
+            nai_storage::seal_upper_offline(&disk_upper2, &delta2, "zstd").unwrap(),
+            nai_storage::SealResult::Sealed { .. }
+        ));
+        ManagerVmProvider::compact_cache_volume_if_needed(&vol_dir, "brew", 2).await;
+
+        let (_dir3, layers3) = provider.ensure_cache_volume_layers("brew").unwrap();
+        assert_eq!(layers3.len(), 1, "expected compacted single base layer: {layers3:?}");
+        assert_eq!(layers3[0], base_path);
+        let ro_flat = OverlayBdBackend::open_read_only(&layers3, 512, None).unwrap();
+        let mut flat_buf = vec![0u8; 12288];
+        ro_flat.read_at(0, &mut flat_buf).unwrap();
+        assert!(flat_buf[0..4096].iter().all(|&b| b == 0x11));
+        assert!(flat_buf[4096..8192].iter().all(|&b| b == 0x22));
+        assert!(flat_buf[8192..12288].iter().all(|&b| b == 0x33));
     }
 }

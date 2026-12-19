@@ -163,10 +163,14 @@ pub struct ImageDetail {
     pub layers: Vec<ImageLayerSummary>,
     #[serde(default)]
     pub aux_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_digest: Option<String>,
     #[serde(default)]
     pub ecid: Option<u64>,
     #[serde(default)]
     pub boot_args: Option<String>,
+    #[serde(default)]
+    pub profile: MachineProfile,
     #[serde(default)]
     pub image_kind: ImageKind,
     #[serde(default)]
@@ -325,6 +329,11 @@ pub struct BuildRequest {
     /// Retain the temporary build VM on failure for debugging (`--keep-failed-vm`).
     #[serde(default)]
     pub keep_failed_vm: bool,
+    /// Explicitly capture the build VM's modified `aux.raw` (NVRAM / LocalPolicy) into the output
+    /// image (`--capture-aux`). Defaults to `false` so derived images inherit and deduplicate
+    /// `FROM`'s `aux.img` blob cleanly.
+    #[serde(default)]
+    pub capture_aux: bool,
     /// Ephemeral build secrets (`id -> base64 bytes`) used ONLY in-memory for `RUN --mount=type=secret`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub secrets: std::collections::BTreeMap<String, String>,

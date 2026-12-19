@@ -207,6 +207,7 @@ fn build_cache_flock_concurrency_and_lease_gc_protection() {
                         empty_layer: false,
                         builder_snapshot_id: None,
                         host_abi: Some("arm64-test".to_string()),
+                        aux_digest: None,
                         created_at: 0,
                         last_used_at: 0,
                         instruction: format!("RUN step {t}-{j}"),
@@ -233,6 +234,7 @@ fn build_cache_flock_concurrency_and_lease_gc_protection() {
             empty_layer: false,
             builder_snapshot_id: None,
             host_abi: None,
+            aux_digest: None,
             created_at: 0,
             last_used_at: 0,
             instruction: "RUN pinned".to_string(),
@@ -270,6 +272,7 @@ fn build_cache_flock_concurrency_and_lease_gc_protection() {
             empty_layer: false,
             builder_snapshot_id: None,
             host_abi: None,
+            aux_digest: None,
             created_at: 0,
             last_used_at: 0,
             instruction: "RUN pinned".to_string(),
@@ -312,6 +315,7 @@ struct MockExecutorState {
     commits: Mutex<Vec<CommitLayerOpts>>,
     observed_secrets: Mutex<Vec<(String, String)>>,
     last_copied_files: Mutex<BTreeMap<String, Vec<u8>>>,
+    ensured_workdirs: Mutex<Vec<(String, Option<String>)>>,
 }
 
 struct MockBuildExecutor {
@@ -326,6 +330,7 @@ impl MockBuildExecutor {
             commits: Mutex::new(Vec::new()),
             observed_secrets: Mutex::new(Vec::new()),
             last_copied_files: Mutex::new(BTreeMap::new()),
+            ensured_workdirs: Mutex::new(Vec::new()),
         });
         (
             Self {
@@ -381,6 +386,17 @@ impl BuildSession for MockSession {
         Some(self.vm_id.clone())
     }
 
+    async fn ensure_workdir(&mut self, workdir: &str, user: Option<&str>) -> Result<()> {
+        self.state
+            .ensured_workdirs
+            .lock()
+            .unwrap()
+            .push((workdir.to_string(), user.map(str::to_string)));
+        self.dirty_payload
+            .extend_from_slice(format!("WORKDIR:{workdir}").as_bytes());
+        Ok(())
+    }
+
     async fn apply_copy(
         &mut self,
         op: &CopyOp,
@@ -393,13 +409,13 @@ impl BuildSession for MockSession {
             let fname = entry.file_name().to_string_lossy().into_owned();
             if entry.path().is_file() {
                 let bytes = std::fs::read(entry.path())?;
-                self.guest_files
-                    .insert(format!("{}/{}", op.dest.trim_end_matches('/'), fname), bytes.clone());
-                self.state
-                    .last_copied_files
-                    .lock()
-                    .unwrap()
-                    .insert(fname.clone(), bytes);
+                let full_dst = format!("{}/{}", op.dest.trim_end_matches('/'), fname);
+                self.guest_files.insert(full_dst.clone(), bytes.clone());
+                {
+                    let mut map = self.state.last_copied_files.lock().unwrap();
+                    map.insert(fname.clone(), bytes.clone());
+                    map.insert(full_dst, bytes);
+                }
             }
             names.push(fname);
         }
@@ -456,6 +472,12 @@ impl BuildSession for MockSession {
             self.guest_files
                 .insert("/out/artifact.bin".to_string(), b"COMPILED-BINARY-V1".to_vec());
         }
+        if script.contains("EMIT_DUAL_BASENAME") {
+            self.guest_files
+                .insert("/dir_a/app.bin".to_string(), b"ALPHA-PAYLOAD".to_vec());
+            self.guest_files
+                .insert("/dir_b/app.bin".to_string(), b"BETA-PAYLOAD".to_vec());
+        }
         self.dirty_payload
             .extend_from_slice(format!("RUN:{}:{script}", ctx.workdir).as_bytes());
         Ok(RunOutcome {
@@ -469,10 +491,12 @@ impl BuildSession for MockSession {
         guest_paths: &[String],
         host_dest_dir: &Path,
     ) -> Result<()> {
-        for gp in guest_paths {
+        for (idx, gp) in guest_paths.iter().enumerate() {
             if let Some(bytes) = self.guest_files.get(gp) {
+                let slot_dir = host_dest_dir.join(format!("p{idx}"));
+                std::fs::create_dir_all(&slot_dir)?;
                 let fname = Path::new(gp).file_name().unwrap();
-                std::fs::write(host_dest_dir.join(fname), bytes)?;
+                std::fs::write(slot_dir.join(fname), bytes)?;
             } else {
                 anyhow::bail!("mock stage file '{gp}' not found");
             }
@@ -486,6 +510,12 @@ impl BuildSession for MockSession {
         opts: CommitLayerOpts,
     ) -> Result<CommittedLayer> {
         self.state.commits.lock().unwrap().push(opts.clone());
+        let captured_aux = if opts.capture_aux {
+            let (ad, _sz, abp) = blob_store.ingest_bytes(b"MODIFIED-AUX-NVRAM-POLICY")?;
+            Some((ad, abp))
+        } else {
+            None
+        };
         if self.dirty_payload.is_empty() {
             return Ok(CommittedLayer {
                 empty: true,
@@ -494,6 +524,7 @@ impl BuildSession for MockSession {
                 blob_path: None,
                 builder_snapshot_id: None,
                 host_abi: Some("darwin-arm64-mock-v1".to_string()),
+                captured_aux,
             });
         }
         let payload = std::mem::take(&mut self.dirty_payload);
@@ -513,6 +544,7 @@ impl BuildSession for MockSession {
             blob_path: Some(blob_path),
             builder_snapshot_id: snap_id,
             host_abi: Some("darwin-arm64-mock-v1".to_string()),
+            captured_aux,
         })
     }
 
@@ -904,4 +936,171 @@ VOLUME /var/cache/app
     assert!(vols_obj.contains_key("/data"));
     assert!(vols_obj.contains_key("/srv/logs"));
     assert!(vols_obj.contains_key("/var/cache/app"));
+}
+
+#[tokio::test]
+async fn orchestrator_materializes_leading_mid_and_trailing_workdirs_while_keeping_meta_fast_path() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let (executor, exec_state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(
+        Arc::new(MockResolver {
+            base: hybrid_base_image(),
+        }),
+        Arc::new(executor),
+    );
+
+    // 1. Metadata-only Dockerfile (zero COPY/RUN) keeps the 0-VM fast path!
+    let df_meta = "FROM base:26.5\nWORKDIR /meta-dir\nENV FOO=bar\n";
+    let out_meta = orch
+        .execute(
+            BuildJob {
+                build_id: "b-wd-meta".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df_meta.to_string()),
+                    tags: vec!["wdmeta:v1".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 0);
+    assert_eq!(out_meta.primary_image.layer_refs.len(), 1);
+    assert_eq!(
+        out_meta.primary_image.runtime_config.workdir.as_deref(),
+        Some("/meta-dir")
+    );
+
+    // 2. Leading WORKDIR + RUN + mid WORKDIR + RUN + trailing WORKDIR materializes ALL 3 dirs!
+    let df_both = "FROM base:26.5\nWORKDIR /build-dir\nRUN echo step1\nWORKDIR /mid-dir\nRUN echo step2\nWORKDIR /final-dir\n";
+    let _out3 = orch
+        .execute(
+            BuildJob {
+                build_id: "b-wd-3".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df_both.to_string()),
+                    tags: vec!["wdboth:v1".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let ensured = exec_state.ensured_workdirs.lock().unwrap().clone();
+    assert!(ensured.iter().any(|(p, _)| p == "/build-dir"), "ensured={ensured:?}");
+    assert!(ensured.iter().any(|(p, _)| p == "/mid-dir"), "ensured={ensured:?}");
+    assert!(ensured.iter().any(|(p, _)| p == "/final-dir"), "ensured={ensured:?}");
+}
+
+#[tokio::test]
+async fn multistage_copy_from_isolates_same_basename_preserves_gui_profile_and_capture_aux_blobs() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let base_aux_src = data_dir.path().join("orig-aux.img");
+    std::fs::write(&base_aux_src, b"BASE-AUX-NVRAM-DEFAULT").unwrap();
+
+    let mut base = hybrid_base_image();
+    base.profile = MachineProfile::MacosGui;
+    base.aux_path = Some(base_aux_src.clone());
+
+    let (executor, exec_state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(
+        Arc::new(MockResolver { base }),
+        Arc::new(executor),
+    );
+
+    // Two distinct upstream paths sharing basename `app.bin` copied by two separate COPY --from steps!
+    let df = r#"
+FROM base:gui AS builder
+RUN EMIT_DUAL_BASENAME
+
+FROM base:gui AS final
+COPY --from=builder /dir_a/app.bin /out/alpha/
+COPY --from=builder /dir_b/app.bin /out/beta/
+"#;
+
+    // 1. Default build (capture_aux = false): inherits base aux.img via BlobStore symlink & preserves MacosGui!
+    let out1 = orch
+        .execute(
+            BuildJob {
+                build_id: "b-gui-1".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    tags: vec!["gui-app:v1".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // P1 #3: GUI profile preserved!
+    assert_eq!(out1.primary_image.profile, MachineProfile::MacosGui);
+    // P2 #6: BOTH same-basename upstream paths arrived cleanly at their distinct destinations!
+    {
+        let copied = exec_state.last_copied_files.lock().unwrap();
+        assert_eq!(
+            copied.get("/out/alpha/app.bin").map(Vec::as_slice),
+            Some(b"ALPHA-PAYLOAD".as_slice())
+        );
+        assert_eq!(
+            copied.get("/out/beta/app.bin").map(Vec::as_slice),
+            Some(b"BETA-PAYLOAD".as_slice())
+        );
+    }
+    // P2 #7: aux.img is a symlink into global BlobStore with matching content & digest!
+    let aux1 = out1.primary_image.aux_path.as_ref().unwrap();
+    assert!(
+        std::fs::symlink_metadata(aux1).unwrap().file_type().is_symlink(),
+        "aux.img should be symlinked into BlobStore, not hard-copied!"
+    );
+    assert_eq!(std::fs::read(aux1).unwrap(), b"BASE-AUX-NVRAM-DEFAULT");
+    let base_aux_digest = out1.primary_image.aux_digest.clone().unwrap();
+
+    // 2. Opt-in `--capture-aux`: captures modified NVRAM/LocalPolicy into a NEW BlobStore entry!
+    let out2 = orch
+        .execute(
+            BuildJob {
+                build_id: "b-gui-2".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some("FROM base:gui\nRUN nvram boot-args=-v\n".to_string()),
+                    tags: vec!["gui-app:custom-nvram".to_string()],
+                    capture_aux: true,
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let aux2 = out2.primary_image.aux_path.as_ref().unwrap();
+    assert!(std::fs::symlink_metadata(aux2).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(aux2).unwrap(), b"MODIFIED-AUX-NVRAM-POLICY");
+    let custom_aux_digest = out2.primary_image.aux_digest.clone().unwrap();
+    assert_ne!(
+        base_aux_digest, custom_aux_digest,
+        "--capture-aux must record the new NVRAM/LocalPolicy blob digest!"
+    );
 }

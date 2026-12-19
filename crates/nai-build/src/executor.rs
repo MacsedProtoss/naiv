@@ -123,6 +123,9 @@ pub struct CommitLayerOpts {
     pub final_clean: bool,
     /// When true, capture a local Warm Builder Snapshot for fast subsequent incremental builds.
     pub save_builder_checkpoint: bool,
+    /// When true (with `final_clean`), capture the build VM's `aux.raw` (NVRAM / LocalPolicy) into
+    /// `BlobStore` instead of inheriting `FROM`'s `aux.img` verbatim.
+    pub capture_aux: bool,
     /// Layer compression codec (`"zstd"`, `"lz4"`, `"none"`).
     pub compression: String,
     /// Optional human-readable cache key prefix used to name `builder-<short>` snapshots.
@@ -138,6 +141,9 @@ pub struct CommittedLayer {
     pub blob_path: Option<PathBuf>,
     pub builder_snapshot_id: Option<String>,
     pub host_abi: Option<String>,
+    /// Populated when `capture_aux == true` and the build VM had an `aux.raw` disk.
+    /// Tuple of `(sha256_digest, blob_path)`.
+    pub captured_aux: Option<(String, PathBuf)>,
 }
 
 /// Abstract build backend factory (Stage 1: `Stage1VmExecutor`; Stage 2: `HybridExecutor`; Stage 3: `RunnerContainerExecutor`).
@@ -162,6 +168,12 @@ pub trait BuildSession: Send {
     /// Optional VM identifier exposed when `--keep-failed-vm` retains a failed session for debugging.
     fn vm_id(&self) -> Option<String> {
         None
+    }
+
+    /// Ensure a `WORKDIR` path exists inside the build environment (`mkdir -p` + optional ownership),
+    /// matching Docker's requirement that `WORKDIR` creates missing directories.
+    async fn ensure_workdir(&mut self, _workdir: &str, _user: Option<&str>) -> Result<()> {
+        Ok(())
     }
 
     /// Execute a `COPY`/`ADD` instruction whose inputs have already been filtered & staged into

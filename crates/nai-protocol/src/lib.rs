@@ -104,6 +104,15 @@ pub enum MachineProfile {
     MacosGui,
 }
 
+impl MachineProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MacosHeadless => "macos-headless",
+            Self::MacosGui => "macos-gui",
+        }
+    }
+}
+
 impl Default for MachineProfile {
     fn default() -> Self {
         Self::MacosHeadless
@@ -534,6 +543,9 @@ pub struct ImageRecord {
     pub layer_refs: Vec<LayerRef>,
     #[serde(default)]
     pub aux_path: Option<PathBuf>,
+    /// Optional content-addressed SHA-256 digest (`sha256:...`) of `aux_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_digest: Option<String>,
     #[serde(default)]
     pub ecid: Option<u64>,
     #[serde(default)]
@@ -546,6 +558,9 @@ pub struct ImageRecord {
     /// Optional OCI manifest digest (`sha256:...`).
     #[serde(default)]
     pub oci_digest: Option<String>,
+    /// Machine profile (`macos-headless` or `macos-gui`) preserved across pull, build, and push.
+    #[serde(default)]
+    pub profile: MachineProfile,
     #[serde(default)]
     pub kind: ImageKind,
     #[serde(default)]

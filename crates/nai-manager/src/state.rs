@@ -327,11 +327,13 @@ impl ManagerState {
                         size_bytes: None,
                     }],
                     aux_path: None,
+                    aux_digest: None,
                     ecid: None,
                     kernel_path: None,
                     boot_args: None,
                     oci_reference: None,
                     oci_digest: None,
+                    profile: Default::default(),
                     kind: Default::default(),
                     rootfs_fs: Default::default(),
                     boot_contract: Default::default(),
@@ -1360,7 +1362,7 @@ impl ManagerState {
         })
     }
 
-    fn is_child_alive(&self, vm_id: &str) -> bool {
+    pub(crate) fn is_child_alive(&self, vm_id: &str) -> bool {
         let mut children = self.children.lock();
         let Some(child) = children.get_mut(vm_id) else {
             return false;
@@ -2010,7 +2012,7 @@ fn remove_volume_backing_path(path: &std::path::Path) {
 /// Package a local host directory into a raw GPT+APFS disk image via macOS `hdiutil create -fs APFS
 /// -srcfolder` (rootless, zero FSKit), then either keep it as `.raw` or import it into a compressed
 /// `.zstd.obd` OverlayBD layer via `nai_storage::import_raw_to_layer`.
-fn package_dir_to_apfs_volume(
+pub(crate) fn package_dir_to_apfs_volume(
     src_dir: &std::path::Path,
     dst_path: &std::path::Path,
     ext: &str,
@@ -2153,11 +2155,13 @@ mod tests {
             layers: vec![root_file],
             layer_refs: Vec::new(),
             aux_path: None,
+            aux_digest: None,
             ecid: None,
             kernel_path: None,
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
+            profile: Default::default(),
             kind: Default::default(),
             rootfs_fs: Default::default(),
             boot_contract: Default::default(),
@@ -2296,11 +2300,13 @@ mod tests {
             layers: vec![root_file.clone()],
             layer_refs: Vec::new(),
             aux_path: None,
+            aux_digest: None,
             ecid: None,
             kernel_path: None,
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
+            profile: Default::default(),
             kind: Default::default(),
             rootfs_fs: Default::default(),
             boot_contract: Default::default(),

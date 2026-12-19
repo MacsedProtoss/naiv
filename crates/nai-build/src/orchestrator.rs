@@ -68,8 +68,10 @@ struct StageResult {
     runtime_config: ImageRuntimeConfig,
     history: Vec<OciHistoryEntry>,
     warm_snapshot_id: Option<String>,
-    /// Exported directory on host containing artifacts extracted for downstream `COPY --from=<this_stage>`.
+    /// Exported directory on host containing isolated `p{idx}/` slots for downstream `COPY --from=<this_stage>`.
     exported_stage_dir: Option<tempfile::TempDir>,
+    /// Map of exact guest source path -> isolated host slot directory (`export_tmp/p{idx}`).
+    exported_stage_slots: HashMap<String, PathBuf>,
 }
 
 /// High-level build engine orchestrating Dockerfile parsing, caching, multi-stage execution, and
@@ -294,27 +296,35 @@ impl BuildOrchestrator {
                             let dep = stage_results.get(src_s).ok_or_else(|| {
                                 anyhow!("COPY --from stage {src_s} has not been built")
                             })?;
-                            let export_root = dep
+                            let _export_root = dep
                                 .exported_stage_dir
                                 .as_ref()
-                                .map(|d| d.path().to_path_buf())
                                 .ok_or_else(|| {
                                     anyhow!("COPY --from stage {src_s} had no exported artifacts")
                                 })?;
-                            let rel_patterns: Vec<String> = paths
-                                .iter()
-                                .map(|p| {
-                                    Path::new(p)
-                                        .file_name()
-                                        .map(|f| f.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| p.trim_start_matches('/').to_string())
-                                })
-                                .collect();
-                            copy_entries = collect_context_entries(
-                                &export_root,
-                                &DockerIgnore::default(),
-                                &rel_patterns,
-                            )?;
+                            // Each exported guest path lives in its own isolated slot directory (`p{idx}`)
+                            // so distinct paths sharing a basename (e.g. `/a/foo` and `/b/foo`) never collide!
+                            let mut merged: BTreeMap<String, ContextEntry> = BTreeMap::new();
+                            for gp in paths {
+                                let slot_dir = dep.exported_stage_slots.get(gp).ok_or_else(|| {
+                                    anyhow!(
+                                        "COPY --from stage {src_s} missing exported slot for '{gp}'"
+                                    )
+                                })?;
+                                let rel_name = Path::new(gp)
+                                    .file_name()
+                                    .map(|f| f.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| ".".to_string());
+                                let slot_entries = collect_context_entries(
+                                    slot_dir,
+                                    &DockerIgnore::default(),
+                                    &[rel_name],
+                                )?;
+                                for e in slot_entries {
+                                    merged.insert(e.staged_rel_path.clone(), e);
+                                }
+                            }
+                            copy_entries = merged.into_values().collect();
                             Some(compute_copy_content_hash(&copy_entries)?)
                         }
                         CopySource::Image { reference, .. } => {
@@ -338,6 +348,7 @@ impl BuildOrchestrator {
                     workdir: &cur_workdir,
                     user: cur_user.as_deref(),
                     copy_content_hash: copy_hash.as_deref(),
+                    capture_aux: req.capture_aux,
                 });
 
                 // Execution env = in-scope ARG + ENV (ENV overrides ARG)
@@ -381,9 +392,14 @@ impl BuildOrchestrator {
 
             // 4. Longest Cached Prefix matching!
             let mut layer_refs = base.layer_refs.clone();
+            let mut effective_aux_path = base.aux_path.clone();
+            let mut effective_aux_digest = base.aux_digest.clone();
             let mut history: Vec<OciHistoryEntry> = Vec::new();
             let mut warm_snapshot_candidate = base.warm_snapshot_id.clone();
             let mut first_miss_idx = stage.steps.len();
+            // Track `WORKDIR` paths (with active user) that have not yet been materialized on disk
+            // by a subsequent cached disk-mutating step (or a cached workdir-only commit).
+            let mut unmaterialized_workdirs: Vec<(String, Option<String>, String)> = Vec::new();
 
             if req.no_cache || req.squash {
                 first_miss_idx = 0;
@@ -399,6 +415,37 @@ impl BuildOrchestrator {
                         });
                         if let BuildStep::Meta(meta) = step {
                             meta.apply_to_runtime_config(&mut runtime_cfg);
+                            if let MetaOp::Workdir { path } = meta {
+                                if path != "/" {
+                                    // If a prior build already materialized & cached this workdir-only step, reuse it!
+                                    if let Some(entry) = cache.lookup(&prep.cache_key)? {
+                                        if !entry.empty_layer {
+                                            if let Some(ref d) = entry.layer_digest {
+                                                let bp = cache.blob_store().blob_path(d)?;
+                                                lease.pin_blob(d)?;
+                                                layer_refs.push(LayerRef::Local {
+                                                    path: bp,
+                                                    digest: Some(d.clone()),
+                                                    size_bytes: Some(entry.layer_size_bytes),
+                                                });
+                                            }
+                                        }
+                                        if let Some(ref sid) = entry.builder_snapshot_id {
+                                            if entry.host_abi.as_deref() == Some(host_abi.as_str()) {
+                                                lease.pin_snapshot(sid)?;
+                                                warm_snapshot_candidate = Some(sid.clone());
+                                            }
+                                        }
+                                        unmaterialized_workdirs.clear();
+                                    } else {
+                                        unmaterialized_workdirs.push((
+                                            path.clone(),
+                                            prep.user.clone(),
+                                            prep.cache_key.clone(),
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         history.push(OciHistoryEntry {
                             created: utc_rfc3339_now(),
@@ -443,6 +490,14 @@ impl BuildOrchestrator {
                                 warm_snapshot_candidate = Some(sid.clone());
                             }
                         }
+                        if let Some(ref ad) = entry.aux_digest {
+                            let abp = cache.blob_store().blob_path(ad)?;
+                            lease.pin_blob(ad)?;
+                            effective_aux_path = Some(abp);
+                            effective_aux_digest = Some(ad.clone());
+                        }
+                        // Any prior WORKDIRs were already materialized on disk by this cached step.
+                        unmaterialized_workdirs.clear();
                         history.push(OciHistoryEntry {
                             created: utc_rfc3339_now(),
                             created_by: step.display_instruction(),
@@ -475,6 +530,7 @@ impl BuildOrchestrator {
                 .any(|s| s.mutates_disk());
 
             let mut exported_stage_dir: Option<tempfile::TempDir> = None;
+            let mut exported_stage_slots: HashMap<String, PathBuf> = HashMap::new();
 
             if !remaining_has_disk_mutation && !needs_export {
                 // ZERO-VM FAST PATH: only MetaOps remain (or 100% cache hit)!
@@ -549,210 +605,270 @@ impl BuildOrchestrator {
 
                 let mut step_failure: Option<(usize, Option<i32>, anyhow::Error)> = None;
 
-                for i in first_miss_idx..stage.steps.len() {
-                    if cancel.is_cancelled() {
-                        step_failure = Some((
-                            prepared[i].global_idx,
-                            None,
-                            anyhow!("build cancelled by client"),
-                        ));
+                // Materialize any `WORKDIR` directories declared in the cached prefix before
+                // `first_miss_idx` so the first uncached `RUN` finds the directory on disk.
+                for (wd_path, wd_user, _) in &unmaterialized_workdirs {
+                    if let Err(e) = session.ensure_workdir(wd_path, wd_user.as_deref()).await {
+                        step_failure = Some((global_step_cursor, None, e));
                         break;
                     }
-                    let step = &stage.steps[i];
-                    let prep = &prepared[i];
-                    let step_start = Instant::now();
+                }
 
-                    observer.on_event(BuildEvent::StepStart {
-                        stage: stage_label.clone(),
-                        step_index: prep.global_idx,
-                        total_steps,
-                        instruction: step.display_instruction(),
-                    });
+                if step_failure.is_none() {
+                    for i in first_miss_idx..stage.steps.len() {
+                        if cancel.is_cancelled() {
+                            step_failure = Some((
+                                prepared[i].global_idx,
+                                None,
+                                anyhow!("build cancelled by client"),
+                            ));
+                            break;
+                        }
+                        let step = &stage.steps[i];
+                        let prep = &prepared[i];
+                        let step_start = Instant::now();
 
-                    let ctx = StepExecCtx {
-                        step_index: prep.global_idx,
-                        workdir: prep.workdir.clone(),
-                        user: prep.user.clone(),
-                        env: prep.env.clone(),
-                        secrets: secrets.clone(),
-                    };
+                        observer.on_event(BuildEvent::StepStart {
+                            stage: stage_label.clone(),
+                            step_index: prep.global_idx,
+                            total_steps,
+                            instruction: step.display_instruction(),
+                        });
 
-                    match step {
-                        BuildStep::Meta(meta) => {
-                            meta.apply_to_runtime_config(&mut runtime_cfg);
+                        let ctx = StepExecCtx {
+                            step_index: prep.global_idx,
+                            workdir: prep.workdir.clone(),
+                            user: prep.user.clone(),
+                            env: prep.env.clone(),
+                            secrets: secrets.clone(),
+                        };
+
+                        match step {
+                            BuildStep::Meta(meta) => {
+                                meta.apply_to_runtime_config(&mut runtime_cfg);
+                                if let MetaOp::Workdir { path } = meta {
+                                    if path != "/" {
+                                        // Only call into guest if VM has not already powered off at `last_disk_idx`
+                                        // (trailing WORKDIRs after `last_disk_idx` were already materialized before final seal).
+                                        let already_powered_off =
+                                            last_disk_idx.is_some_and(|ld| i > ld);
+                                        if !already_powered_off {
+                                            if let Err(e) = session
+                                                .ensure_workdir(path, prep.user.as_deref())
+                                                .await
+                                            {
+                                                step_failure = Some((prep.global_idx, None, e));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                history.push(OciHistoryEntry {
+                                    created: utc_rfc3339_now(),
+                                    created_by: step.display_instruction(),
+                                    empty_layer: true,
+                                });
+                                observer.on_event(BuildEvent::StepDone {
+                                    step_index: prep.global_idx,
+                                    duration_ms: step_start.elapsed().as_millis() as u64,
+                                    cached: true,
+                                });
+                                cached_steps += 1;
+                                continue;
+                            }
+                            BuildStep::Copy(cp) => {
+                                let staging_dir = tempfile::tempdir()?;
+                                let stage_res = match &cp.source {
+                                    CopySource::Inline { filename, content } => {
+                                        std::fs::write(staging_dir.path().join(filename), content)
+                                            .map_err(anyhow::Error::from)
+                                    }
+                                    CopySource::Context { .. } | CopySource::Stage { .. } => {
+                                        stage_entries_to_dir(&prep.copy_entries, staging_dir.path())
+                                    }
+                                    CopySource::Image { reference, .. } => {
+                                        Err(anyhow!("COPY --from image '{reference}' unsupported"))
+                                    }
+                                };
+                                if let Err(e) = stage_res {
+                                    step_failure = Some((prep.global_idx, None, e));
+                                    break;
+                                }
+                                if let Err(e) =
+                                    session.apply_copy(cp, staging_dir.path(), &ctx).await
+                                {
+                                    step_failure = Some((prep.global_idx, None, e));
+                                    break;
+                                }
+                                executed_steps += 1;
+                            }
+                            BuildStep::Run(run_op) => {
+                                let mut eff_run = run_op.clone();
+                                if eff_run.timeout_secs.is_none() {
+                                    eff_run.timeout_secs = req.step_timeout_secs;
+                                }
+                                match session
+                                    .apply_run(&eff_run, &ctx, observer.as_ref(), cancel.clone())
+                                    .await
+                                {
+                                    Ok(outcome) if outcome.success() => {
+                                        executed_steps += 1;
+                                    }
+                                    Ok(outcome) => {
+                                        step_failure = Some((
+                                            prep.global_idx,
+                                            Some(outcome.exit_code),
+                                            anyhow!(
+                                                "RUN command exited with non-zero code {}",
+                                                outcome.exit_code
+                                            ),
+                                        ));
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        step_failure = Some((prep.global_idx, None, e));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Layer sealing decision
+                        let is_last_disk = last_disk_idx == Some(i);
+                        let should_seal = is_last_disk || !req.squash;
+
+                        // Materialize any trailing `WORKDIR` steps declared AFTER `last_disk_idx`
+                        // before final clean Poweroff so they exist on disk in the sealed image!
+                        if is_last_disk {
+                            for j in (i + 1)..stage.steps.len() {
+                                if let BuildStep::Meta(MetaOp::Workdir { path }) = &stage.steps[j] {
+                                    if path != "/" {
+                                        if let Err(e) = session
+                                            .ensure_workdir(path, prepared[j].user.as_deref())
+                                            .await
+                                        {
+                                            step_failure = Some((prepared[j].global_idx, None, e));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if step_failure.is_some() {
+                                break;
+                            }
+                        }
+
+                        // Export stage files right before final clean Poweroff if a downstream stage needs them!
+                        if is_last_disk && needs_export {
+                            if let Some(paths) = stage_export_paths.get(&stage_idx) {
+                                let export_tmp = tempfile::tempdir()?;
+                                if let Err(e) = session
+                                    .export_stage_files(paths, export_tmp.path())
+                                    .await
+                                {
+                                    step_failure = Some((prep.global_idx, None, e));
+                                    break;
+                                }
+                                for (pidx, gp) in paths.iter().enumerate() {
+                                    exported_stage_slots
+                                        .insert(gp.clone(), export_tmp.path().join(format!("p{pidx}")));
+                                }
+                                exported_stage_dir = Some(export_tmp);
+                            }
+                        }
+
+                        if should_seal {
+                            let seal_start = Instant::now();
+                            let tag_short = prep
+                                .cache_key
+                                .strip_prefix("sha256:")
+                                .unwrap_or(&prep.cache_key)
+                                .chars()
+                                .take(12)
+                                .collect::<String>();
+                            let save_ckpt = (!req.squash && !is_last_disk)
+                                || (is_last_disk && (req.save_warm_snapshot || !req.squash));
+                            let committed = match session
+                                .commit_layer(
+                                    cache.blob_store(),
+                                    CommitLayerOpts {
+                                        final_clean: is_last_disk,
+                                        save_builder_checkpoint: save_ckpt,
+                                        capture_aux: req.capture_aux && is_last_disk,
+                                        compression: compression.clone(),
+                                        checkpoint_tag: Some(tag_short),
+                                    },
+                                )
+                                .await
+                            {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    step_failure = Some((prep.global_idx, None, e));
+                                    break;
+                                }
+                            };
+                            let seal_ms = seal_start.elapsed().as_millis() as u64;
+                            observer.on_event(BuildEvent::StepSeal {
+                                step_index: prep.global_idx,
+                                layer_digest: committed.digest.clone(),
+                                size_bytes: committed.size_bytes,
+                                empty: committed.empty,
+                                duration_ms: seal_ms,
+                            });
+                            if !committed.empty {
+                                if let (Some(d), Some(bp)) =
+                                    (committed.digest.clone(), committed.blob_path.clone())
+                                {
+                                    lease.pin_blob(&d)?;
+                                    layer_refs.push(LayerRef::Local {
+                                        path: bp,
+                                        digest: Some(d),
+                                        size_bytes: Some(committed.size_bytes),
+                                    });
+                                }
+                            }
+                            if let Some((ref ad, ref abp)) = committed.captured_aux {
+                                lease.pin_blob(ad)?;
+                                effective_aux_path = Some(abp.clone());
+                                effective_aux_digest = Some(ad.clone());
+                            }
+                            if let Some(ref sid) = committed.builder_snapshot_id {
+                                lease.pin_snapshot(sid)?;
+                                warm_snapshot_candidate = Some(sid.clone());
+                            }
+                            history.push(OciHistoryEntry {
+                                created: utc_rfc3339_now(),
+                                created_by: step.display_instruction(),
+                                empty_layer: committed.empty,
+                            });
+                            if !req.squash {
+                                cache.put(CacheEntry {
+                                    cache_key: prep.cache_key.clone(),
+                                    layer_digest: committed.digest,
+                                    layer_size_bytes: committed.size_bytes,
+                                    empty_layer: committed.empty,
+                                    builder_snapshot_id: committed.builder_snapshot_id,
+                                    host_abi: committed.host_abi.or_else(|| Some(host_abi.clone())),
+                                    aux_digest: committed.captured_aux.map(|(d, _)| d),
+                                    created_at: 0,
+                                    last_used_at: 0,
+                                    instruction: step.display_instruction(),
+                                })?;
+                            }
+                        } else {
                             history.push(OciHistoryEntry {
                                 created: utc_rfc3339_now(),
                                 created_by: step.display_instruction(),
                                 empty_layer: true,
                             });
-                            observer.on_event(BuildEvent::StepDone {
-                                step_index: prep.global_idx,
-                                duration_ms: step_start.elapsed().as_millis() as u64,
-                                cached: true,
-                            });
-                            cached_steps += 1;
-                            continue;
                         }
-                        BuildStep::Copy(cp) => {
-                            let staging_dir = tempfile::tempdir()?;
-                            let stage_res = match &cp.source {
-                                CopySource::Inline { filename, content } => {
-                                    std::fs::write(staging_dir.path().join(filename), content)
-                                        .map_err(anyhow::Error::from)
-                                }
-                                CopySource::Context { .. } | CopySource::Stage { .. } => {
-                                    stage_entries_to_dir(&prep.copy_entries, staging_dir.path())
-                                }
-                                CopySource::Image { reference, .. } => {
-                                    Err(anyhow!("COPY --from image '{reference}' unsupported"))
-                                }
-                            };
-                            if let Err(e) = stage_res {
-                                step_failure = Some((prep.global_idx, None, e));
-                                break;
-                            }
-                            if let Err(e) =
-                                session.apply_copy(cp, staging_dir.path(), &ctx).await
-                            {
-                                step_failure = Some((prep.global_idx, None, e));
-                                break;
-                            }
-                            executed_steps += 1;
-                        }
-                        BuildStep::Run(run_op) => {
-                            let mut eff_run = run_op.clone();
-                            if eff_run.timeout_secs.is_none() {
-                                eff_run.timeout_secs = req.step_timeout_secs;
-                            }
-                            match session
-                                .apply_run(&eff_run, &ctx, observer.as_ref(), cancel.clone())
-                                .await
-                            {
-                                Ok(outcome) if outcome.success() => {
-                                    executed_steps += 1;
-                                }
-                                Ok(outcome) => {
-                                    step_failure = Some((
-                                        prep.global_idx,
-                                        Some(outcome.exit_code),
-                                        anyhow!(
-                                            "RUN command exited with non-zero code {}",
-                                            outcome.exit_code
-                                        ),
-                                    ));
-                                    break;
-                                }
-                                Err(e) => {
-                                    step_failure = Some((prep.global_idx, None, e));
-                                    break;
-                                }
-                            }
-                        }
-                    }
 
-                    // Layer sealing decision
-                    let is_last_disk = last_disk_idx == Some(i);
-                    let should_seal = is_last_disk || !req.squash;
-
-                    // Export stage files right before final clean Poweroff if a downstream stage needs them!
-                    if is_last_disk && needs_export {
-                        if let Some(paths) = stage_export_paths.get(&stage_idx) {
-                            let export_tmp = tempfile::tempdir()?;
-                            if let Err(e) = session
-                                .export_stage_files(paths, export_tmp.path())
-                                .await
-                            {
-                                step_failure = Some((prep.global_idx, None, e));
-                                break;
-                            }
-                            exported_stage_dir = Some(export_tmp);
-                        }
-                    }
-
-                    if should_seal {
-                        let seal_start = Instant::now();
-                        let tag_short = prep
-                            .cache_key
-                            .strip_prefix("sha256:")
-                            .unwrap_or(&prep.cache_key)
-                            .chars()
-                            .take(12)
-                            .collect::<String>();
-                        let save_ckpt = (!req.squash && !is_last_disk)
-                            || (is_last_disk && (req.save_warm_snapshot || !req.squash));
-                        let committed = match session
-                            .commit_layer(
-                                cache.blob_store(),
-                                CommitLayerOpts {
-                                    final_clean: is_last_disk,
-                                    save_builder_checkpoint: save_ckpt,
-                                    compression: compression.clone(),
-                                    checkpoint_tag: Some(tag_short),
-                                },
-                            )
-                            .await
-                        {
-                            Ok(c) => c,
-                            Err(e) => {
-                                step_failure = Some((prep.global_idx, None, e));
-                                break;
-                            }
-                        };
-                        let seal_ms = seal_start.elapsed().as_millis() as u64;
-                        observer.on_event(BuildEvent::StepSeal {
+                        observer.on_event(BuildEvent::StepDone {
                             step_index: prep.global_idx,
-                            layer_digest: committed.digest.clone(),
-                            size_bytes: committed.size_bytes,
-                            empty: committed.empty,
-                            duration_ms: seal_ms,
-                        });
-                        if !committed.empty {
-                            if let (Some(d), Some(bp)) =
-                                (committed.digest.clone(), committed.blob_path.clone())
-                            {
-                                lease.pin_blob(&d)?;
-                                layer_refs.push(LayerRef::Local {
-                                    path: bp,
-                                    digest: Some(d),
-                                    size_bytes: Some(committed.size_bytes),
-                                });
-                            }
-                        }
-                        if let Some(ref sid) = committed.builder_snapshot_id {
-                            lease.pin_snapshot(sid)?;
-                            warm_snapshot_candidate = Some(sid.clone());
-                        }
-                        history.push(OciHistoryEntry {
-                            created: utc_rfc3339_now(),
-                            created_by: step.display_instruction(),
-                            empty_layer: committed.empty,
-                        });
-                        if !req.squash {
-                            cache.put(CacheEntry {
-                                cache_key: prep.cache_key.clone(),
-                                layer_digest: committed.digest,
-                                layer_size_bytes: committed.size_bytes,
-                                empty_layer: committed.empty,
-                                builder_snapshot_id: committed.builder_snapshot_id,
-                                host_abi: committed.host_abi.or_else(|| Some(host_abi.clone())),
-                                created_at: 0,
-                                last_used_at: 0,
-                                instruction: step.display_instruction(),
-                            })?;
-                        }
-                    } else {
-                        history.push(OciHistoryEntry {
-                            created: utc_rfc3339_now(),
-                            created_by: step.display_instruction(),
-                            empty_layer: true,
+                            duration_ms: step_start.elapsed().as_millis() as u64,
+                            cached: false,
                         });
                     }
-
-                    observer.on_event(BuildEvent::StepDone {
-                        step_index: prep.global_idx,
-                        duration_ms: step_start.elapsed().as_millis() as u64,
-                        cached: false,
-                    });
                 }
 
                 // Stage had 0 uncached disk mutations yet a downstream stage needs `COPY --from`!
@@ -762,6 +878,10 @@ impl BuildOrchestrator {
                         if let Err(e) = session.export_stage_files(paths, export_tmp.path()).await {
                             step_failure = Some((global_step_cursor, None, e));
                         } else {
+                            for (pidx, gp) in paths.iter().enumerate() {
+                                exported_stage_slots
+                                    .insert(gp.clone(), export_tmp.path().join(format!("p{pidx}")));
+                            }
                             exported_stage_dir = Some(export_tmp);
                         }
                     }
@@ -804,14 +924,15 @@ impl BuildOrchestrator {
                     os_version: base.os_version,
                     virtual_size: base.virtual_size,
                     layer_refs,
-                    aux_path: base.aux_path,
-                    aux_digest: base.aux_digest,
+                    aux_path: effective_aux_path,
+                    aux_digest: effective_aux_digest,
                     boot_args: effective_boot_args,
                     ecid: base.ecid,
                     runtime_config: runtime_cfg,
                     history,
                     warm_snapshot_id: warm_snapshot_candidate,
                     exported_stage_dir,
+                    exported_stage_slots,
                 },
             );
 

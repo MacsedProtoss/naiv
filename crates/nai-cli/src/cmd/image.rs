@@ -51,9 +51,9 @@ pub struct PushCmdArgs {
     /// Additional tags to point to the same manifest (repeatable).
     #[arg(short = 't', long = "tag")]
     pub extra_tags: Vec<String>,
-    /// Machine profile recorded in the OCI image config.
-    #[arg(long, default_value = "macos-gui")]
-    pub profile: String,
+    /// Machine profile recorded in the OCI image config (inherits image profile when pushing a local image).
+    #[arg(long)]
+    pub profile: Option<String>,
     /// Recommended per-image lazy cache block size (`org.naios.storage.block-size`, e.g. `256k`, `1m`, `4m`).
     #[arg(long = "block-size")]
     pub block_size: Option<String>,
@@ -192,6 +192,7 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
         aux_disk,
         parsed_ecid,
         boot_args,
+        profile,
         runtime_config,
         image_kind,
         rootfs_fs,
@@ -242,6 +243,9 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
         } else {
             Some(detail.runtime_config)
         };
+        let eff_profile = args
+            .profile
+            .unwrap_or_else(|| detail.profile.as_str().to_string());
         (
             push_ref,
             layers,
@@ -249,6 +253,7 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             args.aux_disk.or_else(|| detail.aux_path.map(PathBuf::from)),
             ecid,
             args.boot_args.or(detail.boot_args),
+            eff_profile,
             rc,
             detail.image_kind,
             detail.rootfs_fs,
@@ -263,6 +268,7 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             args.aux_disk,
             ecid,
             args.boot_args,
+            args.profile.unwrap_or_else(|| "macos-gui".to_string()),
             None,
             Default::default(),
             Default::default(),
@@ -299,7 +305,7 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             ecid: parsed_ecid,
             boot_args,
             extra_tags: args.extra_tags,
-            profile: args.profile,
+            profile,
             runtime_config,
             image_kind,
             rootfs_fs,

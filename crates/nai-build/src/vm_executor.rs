@@ -17,8 +17,8 @@ use nai_protocol::{
 };
 use nai_storage::{seal_upper_offline, SealResult};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -58,6 +58,147 @@ pub struct AgentRespLine {
 #[derive(Clone, Debug)]
 pub struct AgentV2Client {
     endpoint: AgentEndpoint,
+}
+
+/// Safely wrap a string in POSIX single quotes (`'` -> `'\''`).
+fn shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Join a normalized guest destination directory with a relative entry path cleanly.
+fn join_guest_path(dest_dir: &str, rel: &str) -> String {
+    let rel_clean = rel.trim_start_matches("./").trim_start_matches('/');
+    let base = dest_dir.trim_end_matches('/');
+    if base.is_empty() {
+        format!("/{rel_clean}")
+    } else if rel_clean.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}/{rel_clean}")
+    }
+}
+
+/// For numeric octal modes lacking execute bits for classes that have read permission (e.g. `0644`
+/// or `0600`), add search bits for directories (`val | ((val & 0o444) >> 2)`), mirroring `chmod a+X`
+/// so newly copied subdirectories remain traversable while regular files keep the exact mode.
+fn effective_dir_mode(mode: &str) -> String {
+    let trimmed = mode.trim();
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        if let Ok(val) = u32::from_str_radix(trimmed, 8) {
+            let exec_from_read = (val & 0o444) >> 2;
+            return format!("{:04o}", val | exec_from_read);
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Walk `staged_host_dir` and return `(files, dirs, all)` as exact guest destination paths.
+/// Never includes `dest_dir` itself so pre-existing siblings inside `dest_dir` (e.g. `/usr/local/bin`
+/// or `/`) are NEVER modified by `--chown` / `--chmod` / quarantine stripping.
+fn collect_staged_guest_targets(
+    staged_host_dir: &Path,
+    dest_dir: &str,
+) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    let mut all = Vec::new();
+    fn walk(
+        cur_dir: &Path,
+        rel_prefix: &str,
+        dest_dir: &str,
+        files: &mut Vec<String>,
+        dirs: &mut Vec<String>,
+        all: &mut Vec<String>,
+    ) -> Result<()> {
+        let mut entries: Vec<_> = std::fs::read_dir(cur_dir)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let guest_p = join_guest_path(dest_dir, &rel);
+            let meta = std::fs::symlink_metadata(entry.path())?;
+            let ft = meta.file_type();
+            all.push(guest_p.clone());
+            if ft.is_symlink() {
+                // Symlinks receive chown -h / xattr, never chmod (macOS chmod follows symlinks).
+            } else if ft.is_dir() {
+                dirs.push(guest_p);
+                walk(&entry.path(), &rel, dest_dir, files, dirs, all)?;
+            } else {
+                files.push(guest_p);
+            }
+        }
+        Ok(())
+    }
+    walk(staged_host_dir, "", dest_dir, &mut files, &mut dirs, &mut all)?;
+    Ok((files, dirs, all))
+}
+
+/// List archive member paths cleanly via host `tar -tf` (rejecting absolute or `..` traversal paths)
+/// so `--chown` / `--chmod` on `ADD <archive>` only touches extracted members, never `dest_dir`.
+fn list_archive_guest_targets(
+    archive_path: &Path,
+    dest_dir: &str,
+) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+    let out = std::process::Command::new("/usr/bin/tar")
+        .arg("-tf")
+        .arg(archive_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| format!("list archive '{}'", archive_path.display()))?;
+    if !out.status.success() {
+        bail!(
+            "tar -tf '{}' failed: {}",
+            archive_path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    let mut all = Vec::new();
+    let mut seen = HashSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let raw = line.trim();
+        let is_dir_entry = raw.ends_with('/');
+        let rel = raw.trim_start_matches("./").trim_end_matches('/');
+        if rel.is_empty() || rel == "." || rel.starts_with('/') {
+            continue;
+        }
+        if Path::new(rel)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        {
+            continue;
+        }
+        let guest_p = join_guest_path(dest_dir, rel);
+        if !seen.insert(guest_p.clone()) {
+            continue;
+        }
+        all.push(guest_p.clone());
+        if is_dir_entry {
+            dirs.push(guest_p);
+        } else {
+            files.push(guest_p);
+        }
+    }
+    Ok((files, dirs, all))
 }
 
 impl AgentV2Client {
@@ -303,7 +444,8 @@ impl AgentV2Client {
 
     /// Stream-upload a host directory into guest `dest_dir` via `cp_upload` (tar over TCP, zero
     /// `virtio-fs` slots required), creating `dest_dir` first and applying optional `chown`/`chmod`
-    /// and quarantine removal.
+    /// and quarantine removal **strictly** to the newly copied entries (never recursively modifying
+    /// pre-existing sibling files inside `dest_dir`).
     pub async fn upload_staged_dir(
         &self,
         staged_host_dir: &Path,
@@ -313,6 +455,14 @@ impl AgentV2Client {
         chmod: Option<&str>,
         strip_quarantine: bool,
     ) -> Result<()> {
+        // Collect exact destination paths BEFORE extraction so we never touch pre-existing files
+        // inside `dest_dir` (e.g. `/usr/local/bin` or `/`).
+        let (target_files, target_dirs, target_all) = if let Some(archive_path) = unpack_single_archive {
+            list_archive_guest_targets(archive_path, dest_dir)?
+        } else {
+            collect_staged_guest_targets(staged_host_dir, dest_dir)?
+        };
+
         // Ensure destination directory exists in guest.
         let mkdir_resp = self
             .rpc_json(&serde_json::json!({
@@ -325,12 +475,9 @@ impl AgentV2Client {
             bail!("guest mkdir -p '{dest_dir}' failed: {:?}", mkdir_resp.error);
         }
 
-        // Pack tar bytes from staged_host_dir (or read archive directly for ADD unpack).
-        let tar_bytes = if let Some(archive_path) = unpack_single_archive {
-            // Re-tar via BSD tar `-xf` inside guest by streaming archive bytes through tar `-C dest -xpf -`
-            // Actually `cp_upload` invokes `/usr/bin/tar -C dest -xp -f -` which handles tar, gzip, bzip2, xz automatically!
-            std::fs::read(archive_path)
-                .with_context(|| format!("read archive '{}'", archive_path.display()))?
+        // Validate non-empty staging directory before opening a network stream.
+        let staged_entries: Option<Vec<String>> = if unpack_single_archive.is_some() {
+            None
         } else {
             let mut entries = Vec::new();
             for entry in std::fs::read_dir(staged_host_dir)? {
@@ -341,33 +488,16 @@ impl AgentV2Client {
                 return Ok(());
             }
             entries.sort();
-            let mut tar_cmd = std::process::Command::new("/usr/bin/tar");
-            tar_cmd
-                .env("COPYFILE_DISABLE", "1")
-                .arg("-C")
-                .arg(staged_host_dir)
-                .arg("-cf")
-                .arg("-")
-                .arg("--")
-                .args(&entries)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let out = tar_cmd.output().context("spawn host /usr/bin/tar for cp_upload")?;
-            if !out.status.success() {
-                bail!(
-                    "host tar pack failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            out.stdout
+            Some(entries)
         };
 
         let mut stream = self.connect().await?;
+        // Pass `archive: false` (`tar -xp --no-same-owner`) so copied files default to `0:0`
+        // (`root:wheel`) per Docker COPY semantics instead of leaking the host user's uid/gid.
         let req = serde_json::json!({
             "op": "cp_upload",
             "dest_dir": dest_dir,
-            "archive": true,
+            "archive": false,
         });
         let mut req_bytes = serde_json::to_vec(&req)?;
         req_bytes.push(b'\n');
@@ -382,7 +512,44 @@ impl AgentV2Client {
             bail!("cp_upload rejected: {:?}", ready.error);
         }
 
-        br.get_mut().write_all(&tar_bytes).await?;
+        // Stream tar payload directly over the socket without buffering multi-GiB archives in RAM.
+        if let Some(archive_path) = unpack_single_archive {
+            let mut file = tokio::fs::File::open(archive_path)
+                .await
+                .with_context(|| format!("open archive '{}'", archive_path.display()))?;
+            tokio::io::copy(&mut file, br.get_mut()).await?;
+        } else if let Some(entries) = staged_entries {
+            let mut tar_cmd = tokio::process::Command::new("/usr/bin/tar");
+            tar_cmd
+                .env("COPYFILE_DISABLE", "1")
+                .arg("-C")
+                .arg(staged_host_dir)
+                .arg("-cf")
+                .arg("-")
+                .arg("--")
+                .args(&entries)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = tar_cmd
+                .spawn()
+                .context("spawn host /usr/bin/tar for streaming cp_upload")?;
+            let mut tar_stdout = child.stdout.take().expect("piped tar stdout");
+            let mut tar_stderr = child.stderr.take().expect("piped tar stderr");
+            let err_task = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = tar_stderr.read_to_end(&mut buf).await;
+                String::from_utf8_lossy(&buf).trim().to_string()
+            });
+            let copy_res = tokio::io::copy(&mut tar_stdout, br.get_mut()).await;
+            drop(tar_stdout);
+            let status = child.wait().await?;
+            let stderr_text = err_task.await.unwrap_or_default();
+            copy_res?;
+            if !status.success() {
+                bail!("host tar pack failed: {stderr_text}");
+            }
+        }
         br.get_mut().shutdown().await?;
 
         let mut done_line = String::new();
@@ -392,39 +559,79 @@ impl AgentV2Client {
             bail!("cp_upload extract failed: {:?}", done.error);
         }
 
-        // Apply optional chown / chmod / quarantine stripping cleanly inside guest.
+        // Apply optional chown / chmod / quarantine stripping strictly to copied paths (NO `-R` on
+        // `dest_dir`!), chunked to stay well under `ARG_MAX`.
+        const BATCH: usize = 200;
+
         if let Some(owner) = chown {
-            let r = self
-                .rpc_json(&serde_json::json!({
-                    "op": "exec",
-                    "cmd": "/usr/sbin/chown",
-                    "args": ["-Rh", owner, dest_dir],
-                }))
-                .await?;
-            if !r.ok {
-                bail!("guest chown '{owner}' on '{dest_dir}' failed: {:?}", r.error);
+            for chunk in target_all.chunks(BATCH) {
+                let mut args = Vec::with_capacity(chunk.len() + 3);
+                args.push("-h".to_string());
+                args.push("--".to_string());
+                args.push(owner.to_string());
+                args.extend(chunk.iter().cloned());
+                let r = self
+                    .rpc_json(&serde_json::json!({
+                        "op": "exec",
+                        "cmd": "/usr/sbin/chown",
+                        "args": args,
+                    }))
+                    .await?;
+                if !r.ok {
+                    bail!("guest chown '{owner}' on copied paths failed: {:?}", r.error);
+                }
             }
         }
         if let Some(mode) = chmod {
-            let r = self
-                .rpc_json(&serde_json::json!({
-                    "op": "exec",
-                    "cmd": "/bin/chmod",
-                    "args": ["-R", mode, dest_dir],
-                }))
-                .await?;
-            if !r.ok {
-                bail!("guest chmod '{mode}' on '{dest_dir}' failed: {:?}", r.error);
+            for chunk in target_files.chunks(BATCH) {
+                let mut args = Vec::with_capacity(chunk.len() + 2);
+                args.push("--".to_string());
+                args.push(mode.to_string());
+                args.extend(chunk.iter().cloned());
+                let r = self
+                    .rpc_json(&serde_json::json!({
+                        "op": "exec",
+                        "cmd": "/bin/chmod",
+                        "args": args,
+                    }))
+                    .await?;
+                if !r.ok {
+                    bail!("guest chmod '{mode}' on copied files failed: {:?}", r.error);
+                }
+            }
+            let dir_mode = effective_dir_mode(mode);
+            for chunk in target_dirs.chunks(BATCH) {
+                let mut args = Vec::with_capacity(chunk.len() + 2);
+                args.push("--".to_string());
+                args.push(dir_mode.clone());
+                args.extend(chunk.iter().cloned());
+                let r = self
+                    .rpc_json(&serde_json::json!({
+                        "op": "exec",
+                        "cmd": "/bin/chmod",
+                        "args": args,
+                    }))
+                    .await?;
+                if !r.ok {
+                    bail!("guest chmod '{dir_mode}' on copied dirs failed: {:?}", r.error);
+                }
             }
         }
         if strip_quarantine {
-            let _ = self
-                .rpc_json(&serde_json::json!({
-                    "op": "exec",
-                    "cmd": "/usr/bin/xattr",
-                    "args": ["-dr", "com.apple.quarantine", dest_dir],
-                }))
-                .await;
+            for chunk in target_all.chunks(BATCH) {
+                let mut args = Vec::with_capacity(chunk.len() + 3);
+                args.push("-d".to_string());
+                args.push("--".to_string());
+                args.push("com.apple.quarantine".to_string());
+                args.extend(chunk.iter().cloned());
+                let _ = self
+                    .rpc_json(&serde_json::json!({
+                        "op": "exec",
+                        "cmd": "/usr/bin/xattr",
+                        "args": args,
+                    }))
+                    .await;
+            }
         }
         Ok(())
     }
@@ -454,10 +661,8 @@ impl AgentV2Client {
                 hdr.error
             );
         }
-        let mut tar_bytes = Vec::new();
-        br.read_to_end(&mut tar_bytes).await?;
-
-        let mut child = std::process::Command::new("/usr/bin/tar")
+        // Stream tar bytes straight from `cp_download` into host `tar -xpf -` (constant RAM).
+        let mut child = tokio::process::Command::new("/usr/bin/tar")
             .arg("-C")
             .arg(host_dest_dir)
             .arg("-xpf")
@@ -467,16 +672,23 @@ impl AgentV2Client {
             .stderr(Stdio::piped())
             .spawn()
             .context("spawn host /usr/bin/tar to extract stage artifact")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            stdin.write_all(&tar_bytes)?;
-        }
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
+        let mut tar_stdin = child.stdin.take().expect("piped tar stdin");
+        let mut tar_stderr = child.stderr.take().expect("piped tar stderr");
+        let err_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = tar_stderr.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        });
+        let copy_res = tokio::io::copy(&mut br, &mut tar_stdin).await;
+        drop(tar_stdin);
+        let status = child.wait().await?;
+        let stderr_text = err_task.await.unwrap_or_default();
+        copy_res?;
+        if !status.success() {
             bail!(
                 "extract stage artifact '{}' failed: {}",
                 guest_path,
-                String::from_utf8_lossy(&out.stderr).trim()
+                stderr_text
             );
         }
         Ok(())
@@ -543,30 +755,61 @@ impl VmmControlClient {
         dest_path: &Path,
         compression: &str,
     ) -> Result<SealLayerRpcResp> {
-        let val = self
-            .call(
-                "seal_layer",
-                serde_json::json!({
-                    "dest_path": dest_path.display().to_string(),
-                    "compression": compression,
-                }),
-            )
-            .await?;
+        self.seal_disk_layer(dest_path, compression, None).await
+    }
+
+    pub async fn seal_disk_layer(
+        &self,
+        dest_path: &Path,
+        compression: &str,
+        disk_id: Option<&str>,
+    ) -> Result<SealLayerRpcResp> {
+        let mut params = serde_json::json!({
+            "dest_path": dest_path.display().to_string(),
+            "compression": compression,
+        });
+        if let Some(id) = disk_id {
+            params["disk_id"] = serde_json::Value::String(id.to_string());
+        }
+        let val = self.call("seal_layer", params).await?;
         Ok(serde_json::from_value(val)?)
     }
 
-    pub async fn save_snapshot(&self, snap_dir: &Path, snap_id: &str) -> Result<serde_json::Value> {
+    /// Update a recorded lower-layer path inside `nai-vmm` (after `BlobStore::ingest_file`
+    /// atomically relocates a scratch layer into `<data_dir>/blobs/sha256/<hex>`) so subsequent
+    /// Warm Builder Snapshots persist durable immutable blob paths rather than ephemeral scratch paths.
+    pub async fn repoint_lower_layer(&self, old_path: &Path, new_path: &Path) -> Result<bool> {
+        let val = self
+            .call(
+                "repoint_lower_layer",
+                serde_json::json!({
+                    "old_path": old_path.display().to_string(),
+                    "new_path": new_path.display().to_string(),
+                }),
+            )
+            .await?;
+        Ok(val
+            .get("updated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+
+    /// Capture a live VM snapshot into `SnapshotStore` via `nai-vmm`'s `"snapshot"` RPC.
+    pub async fn save_snapshot(&self, snap_id: &str) -> Result<serde_json::Value> {
         self.call(
-            "save_snapshot",
+            "snapshot",
             serde_json::json!({
-                "snapshot_dir": snap_dir.display().to_string(),
                 "snapshot_id": snap_id,
-                "mode": "cow",
+                "mode": "sealed",
             }),
         )
         .await
     }
 
+    // Reserved for a future node-local zero-copy COPY fast path (`nai-build-design.md` §6.1).
+    // Disabled until `nai-vmm/src/control_rpc.rs` implements live `virtiofs_rebind` / `virtiofs_unbind`
+    // RPC handlers; streaming `cp_upload` is the universal default path.
+    /*
     pub async fn virtiofs_rebind(
         &self,
         slot_index: usize,
@@ -595,6 +838,7 @@ impl VmmControlClient {
             .await?;
         Ok(())
     }
+    */
 }
 
 /// Handle to a live build VM spawned by [`VmRuntimeProvider`] (implemented by `nai-manager`).
@@ -606,9 +850,11 @@ pub struct LiveBuildVm {
     pub agent_endpoint: AgentEndpoint,
     /// Path to this VM's writable `upper/` directory (for `seal_upper_offline` after `Poweroff`).
     pub upper_dir: PathBuf,
+    /// Optional path to this VM's writable `aux.raw` NVRAM/LocalPolicy disk (used when `--capture-aux` is set).
+    pub aux_raw_path: Option<PathBuf>,
     /// Directory where intermediate sealed layers are staged before `BlobStore::ingest_file`.
     pub scratch_dir: PathBuf,
-    /// Optional reserved `virtio-fs` slot index + guest mount path for fast host-local `COPY`.
+    /// Optional reserved `virtio-fs` slot index + guest mount path (reserved for future hot-rebind COPY fast path).
     pub virtiofs_slot: Option<(usize, String)>,
     /// True when started via COW fork from a Warm Builder Snapshot (requires `ApplyResume`).
     pub forked_from_snapshot: bool,
@@ -625,6 +871,12 @@ pub trait VmRuntimeProvider: Send + Sync {
 
     /// Spawn (or COW-fork from `req.warm_snapshot_id`) a build VM and return its control handles.
     async fn start_build_vm(&self, req: &SessionStartReq) -> Result<LiveBuildVm>;
+
+    /// Synchronize configured guest mounts (e.g. `RUN --mount=type=cache` OverlayBD APFS volumes)
+    /// once `nai-agent` is reachable so cache directories are mounted before the first `RUN` step.
+    async fn sync_build_vm_mounts(&self, _vm_id: &str) -> Result<()> {
+        Ok(())
+    }
 
     /// Register a newly saved Warm Builder Snapshot in `ManagerState` (marked `internal = true`).
     async fn register_builder_snapshot(
@@ -655,10 +907,15 @@ pub struct Stage1VmExecutor {
 
 impl Stage1VmExecutor {
     pub fn new(provider: Arc<dyn VmRuntimeProvider>) -> Self {
+        let poweroff_secs = std::env::var("NAI_BUILD_POWEROFF_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v >= 5)
+            .unwrap_or(30);
         Self {
             provider,
             agent_ready_timeout: Duration::from_secs(180),
-            poweroff_timeout: Duration::from_secs(8),
+            poweroff_timeout: Duration::from_secs(poweroff_secs),
         }
     }
 }
@@ -703,6 +960,12 @@ impl BuildExecutor for Stage1VmExecutor {
             };
             agent.apply_resume(&ctx).await?;
         }
+        if !vm.cache_mounts.is_empty() {
+            if let Err(e) = self.provider.sync_build_vm_mounts(&vm.vm_id).await {
+                let _ = self.provider.destroy_build_vm(&vm.vm_id, false).await;
+                return Err(e.context("sync cache volume mounts in build VM"));
+            }
+        }
         let vmm = VmmControlClient::new(vm.control_sock.clone());
         Ok(Box::new(Stage1VmSession {
             provider: Arc::clone(&self.provider),
@@ -712,6 +975,7 @@ impl BuildExecutor for Stage1VmExecutor {
             poweroff_timeout: self.poweroff_timeout,
             powered_off: false,
             step_counter: 0,
+            ensured_workdirs: HashSet::new(),
         }))
     }
 }
@@ -724,6 +988,114 @@ struct Stage1VmSession {
     poweroff_timeout: Duration,
     powered_off: bool,
     step_counter: usize,
+    ensured_workdirs: HashSet<(String, Option<String>)>,
+}
+
+impl Stage1VmSession {
+    async fn save_builder_snapshot_if_requested(&self, opts: &CommitLayerOpts) -> Option<String> {
+        if !opts.save_builder_checkpoint || self.powered_off {
+            return None;
+        }
+        let short = opts
+            .checkpoint_tag
+            .as_deref()
+            .unwrap_or("step")
+            .chars()
+            .take(12)
+            .collect::<String>();
+        let snap_id = format!("builder-{short}");
+        let snap_dir = self.provider.data_dir().join("snapshots").join(&snap_id);
+        if snap_dir.join("manifest.json").is_file() {
+            return Some(snap_id);
+        }
+        match self.vmm.save_snapshot(&snap_id).await {
+            Ok(_) => match self
+                .provider
+                .register_builder_snapshot(&snap_id, &snap_dir, &self.vm.vm_id)
+                .await
+            {
+                Ok(()) => Some(snap_id),
+                Err(e) => {
+                    tracing::warn!(
+                        vm_id = %self.vm.vm_id,
+                        snap_id = %snap_id,
+                        error = %e,
+                        "failed to register Warm Builder Snapshot"
+                    );
+                    None
+                }
+            },
+            Err(e) => {
+                tracing::warn!(
+                    vm_id = %self.vm.vm_id,
+                    snap_id = %snap_id,
+                    error = %e,
+                    "failed to save Warm Builder Snapshot via nai-vmm 'snapshot' RPC"
+                );
+                None
+            }
+        }
+    }
+
+    /// Unconditionally tear down temporary RAM secret tmpfs mounts, secret symlinks, and cache
+    /// volume symlinks after a `RUN` step completes (or errors/cancels) so neither plaintext
+    /// secrets nor dangling `/Volumes/nai-cache-*` symlinks ever leak into sealed OCI layers.
+    async fn cleanup_run_mounts(
+        &self,
+        secret_tmpfs_mount: Option<&str>,
+        secret_symlinks: &[String],
+        cache_links: &[(String, Option<String>)],
+    ) -> Result<()> {
+        for sym in secret_symlinks {
+            let q = shell_single_quote(sym);
+            let _ = self
+                .agent
+                .rpc_json(&serde_json::json!({
+                    "op": "exec",
+                    "cmd": "/bin/sh",
+                    "args": ["-c", format!("if [ -L {q} ]; then /bin/rm -f -- {q}; fi")],
+                }))
+                .await;
+        }
+        if let Some(tmpfs_dir) = secret_tmpfs_mount {
+            let q = shell_single_quote(tmpfs_dir);
+            let script = format!(
+                "/sbin/umount -f {q} 2>/dev/null || true; /bin/rmdir {q} 2>/dev/null || true"
+            );
+            let _ = self
+                .agent
+                .rpc_json(&serde_json::json!({
+                    "op": "exec",
+                    "cmd": "/bin/sh",
+                    "args": ["-c", script],
+                }))
+                .await;
+        }
+        for (target, stash) in cache_links {
+            let q_target = shell_single_quote(target);
+            let script = if let Some(st) = stash {
+                let q_stash = shell_single_quote(st);
+                format!(
+                    "if [ -L {q_target} ]; then /bin/rm -f -- {q_target}; fi; \
+                     if [ -e {q_stash} ]; then /bin/mv -- {q_stash} {q_target}; \
+                     else /bin/mkdir -p -- {q_target}; fi"
+                )
+            } else {
+                format!(
+                    "if [ -L {q_target} ]; then /bin/rm -f -- {q_target} && /bin/mkdir -p -- {q_target}; fi"
+                )
+            };
+            let _ = self
+                .agent
+                .rpc_json(&serde_json::json!({
+                    "op": "exec",
+                    "cmd": "/bin/sh",
+                    "args": ["-c", script],
+                }))
+                .await;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -732,13 +1104,51 @@ impl BuildSession for Stage1VmSession {
         Some(self.vm.vm_id.clone())
     }
 
+    async fn ensure_workdir(&mut self, workdir: &str, user: Option<&str>) -> Result<()> {
+        let trimmed = workdir.trim();
+        if trimmed.is_empty() || trimmed == "/" {
+            return Ok(());
+        }
+        let cache_key = (trimmed.to_string(), user.map(str::to_string));
+        if self.ensured_workdirs.contains(&cache_key) {
+            return Ok(());
+        }
+        let q_wd = shell_single_quote(trimmed);
+        let script = if let Some(u) = user {
+            let q_u = shell_single_quote(u);
+            // Match Docker WORKDIR: create missing directory and apply active USER ownership ONLY
+            // if the directory did not already exist (never clobbering pre-existing system dirs).
+            format!(
+                "if [ ! -d {q_wd} ]; then /bin/mkdir -p -- {q_wd} && /usr/sbin/chown -- {q_u} {q_wd}; fi"
+            )
+        } else {
+            format!("/bin/mkdir -p -- {q_wd}")
+        };
+        let resp = self
+            .agent
+            .rpc_json(&serde_json::json!({
+                "op": "exec",
+                "cmd": "/bin/sh",
+                "args": ["-c", script],
+            }))
+            .await?;
+        if !resp.ok {
+            bail!("guest ensure_workdir '{trimmed}' failed: {:?}", resp.error);
+        }
+        self.ensured_workdirs.insert(cache_key);
+        Ok(())
+    }
+
     async fn apply_copy(
         &mut self,
         op: &CopyOp,
         staged_host_dir: &Path,
         _ctx: &StepExecCtx,
     ) -> Result<()> {
-        // Optional fast path: if a `virtio-fs` slot is reserved, rebind -> copy_from_path -> ALWAYS unbind!
+        // Reserved node-local zero-copy COPY fast path via `virtio-fs` hot-rebind (`nai-build-design.md` §6.1).
+        // Kept commented out until `nai-vmm/src/control_rpc.rs` implements `virtiofs_rebind` / `virtiofs_unbind`;
+        // streaming `cp_upload` below handles all COPY sizes with constant memory.
+        /*
         if let Some((slot_idx, ref guest_mount)) = self.vm.virtiofs_slot {
             self.vmm
                 .virtiofs_rebind(slot_idx, staged_host_dir, true)
@@ -758,6 +1168,7 @@ impl BuildSession for Stage1VmSession {
             let _ = self.vmm.virtiofs_unbind(slot_idx).await;
             return copy_res;
         }
+        */
 
         // Universal default path: stream tar over `cp_upload` (zero virtio-fs slots needed!).
         let unpack_archive_file = if op.unpack_archive {
@@ -816,97 +1227,264 @@ impl BuildSession for Stage1VmSession {
         observer: &dyn BuildObserver,
         cancel: CancellationToken,
     ) -> Result<RunOutcome> {
-        // Materialize ephemeral `--mount=type=secret` files right before RUN and unconditionally
-        // shred & delete them immediately after RUN finishes!
-        let mut mounted_secret_paths: Vec<String> = Vec::new();
-        let mut pre_commands: Vec<String> = Vec::new();
+        // Docker WORKDIR semantics: guarantee `ctx.workdir` exists before spawning `exec_stream`.
+        self.ensure_workdir(&ctx.workdir, ctx.user.as_deref())
+            .await?;
 
+        // 1. Collect resolved `--mount=type=secret` items.
+        let mut resolved_secrets: Vec<(String, String, Vec<u8>)> = Vec::new();
         for mount in &op.mounts {
-            match mount {
-                RunMount::Secret {
-                    id,
-                    target,
-                    mode,
-                    required,
-                } => {
-                    let Some(secret_bytes) = ctx.secrets.get(id) else {
-                        if *required {
-                            bail!("required build secret '{id}' was not provided");
-                        }
-                        continue;
-                    };
-                    let tmp_host = tempfile::tempdir()?;
-                    let target_path = Path::new(target);
-                    let fname = target_path
-                        .file_name()
-                        .ok_or_else(|| anyhow!("invalid secret target '{target}'"))?
-                        .to_string_lossy()
-                        .into_owned();
+            if let RunMount::Secret {
+                id,
+                target,
+                mode,
+                required,
+            } = mount
+            {
+                match ctx.secrets.get(id) {
+                    Some(bytes) => {
+                        resolved_secrets.push((target.clone(), mode.clone(), bytes.clone()));
+                    }
+                    None if *required => {
+                        bail!("required build secret '{id}' was not provided");
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        // Materialize secrets strictly inside a RAM-backed macOS `tmpfs` so plaintext secret bytes
+        // NEVER touch the writable APFS root disk or leak into sealed OverlayBD `upper.data` blocks!
+        let mut secret_tmpfs_mount: Option<String> = None;
+        let mut secret_symlinks: Vec<String> = Vec::new();
+        if !resolved_secrets.is_empty() {
+            const DEFAULT_SECRETS_DIR: &str = "/run/secrets";
+            const STAGING_TMPFS_DIR: &str = "/private/var/run/nai-build-secrets";
+
+            // Fast & O_NOFOLLOW-safe path: if every secret lives directly under `/run/secrets/<name>`
+            // and `/run/secrets` doesn't already exist on rootfs, mount RAM tmpfs right at `/run/secrets`.
+            let all_direct_run_secrets = resolved_secrets.iter().all(|(target, _, _)| {
+                Path::new(target)
+                    .parent()
+                    .and_then(|p| p.to_str())
+                    == Some(DEFAULT_SECRETS_DIR)
+            });
+            let run_secrets_absent = if all_direct_run_secrets {
+                let st = self
+                    .agent
+                    .rpc_json(&serde_json::json!({
+                        "op": "stat_path",
+                        "path": DEFAULT_SECRETS_DIR,
+                        "follow_link": false,
+                    }))
+                    .await
+                    .ok()
+                    .and_then(|r| r.stat);
+                !st.map(|s| s.exists).unwrap_or(true)
+            } else {
+                false
+            };
+
+            let direct_mode = all_direct_run_secrets && run_secrets_absent;
+            let tmpfs_dir = if direct_mode {
+                DEFAULT_SECRETS_DIR
+            } else {
+                STAGING_TMPFS_DIR
+            };
+            let q_tmpfs = shell_single_quote(tmpfs_dir);
+            let dir_perm = if ctx.user.is_some() { "0711" } else { "0700" };
+            let mount_script = format!(
+                "/bin/mkdir -p -- {q_tmpfs} && /sbin/mount_tmpfs -s 16m {q_tmpfs} && /bin/chmod -- {dir_perm} {q_tmpfs}"
+            );
+            let m_resp = self
+                .agent
+                .rpc_json(&serde_json::json!({
+                    "op": "exec",
+                    "cmd": "/bin/sh",
+                    "args": ["-c", mount_script],
+                }))
+                .await?;
+            if !m_resp.ok {
+                bail!(
+                    "failed to mount RAM tmpfs at '{tmpfs_dir}' for build secrets (refusing to write plaintext secrets to APFS root disk): {:?}",
+                    m_resp.error
+                );
+            }
+            secret_tmpfs_mount = Some(tmpfs_dir.to_string());
+
+            for (idx, (target, mode, bytes)) in resolved_secrets.iter().enumerate() {
+                let target_path = Path::new(target);
+                let target_fname = target_path
+                    .file_name()
+                    .ok_or_else(|| anyhow!("invalid secret target '{target}'"))?
+                    .to_string_lossy()
+                    .into_owned();
+                let tmpfs_fname = if direct_mode {
+                    target_fname
+                } else {
+                    format!("s{idx}")
+                };
+                let tmp_host = tempfile::tempdir()?;
+                std::fs::write(tmp_host.path().join(&tmpfs_fname), bytes)?;
+                let upload_res = self
+                    .agent
+                    .upload_staged_dir(
+                        tmp_host.path(),
+                        tmpfs_dir,
+                        None,
+                        ctx.user.as_deref(),
+                        Some(mode),
+                        false,
+                    )
+                    .await;
+                if let Err(e) = upload_res {
+                    let _ = self
+                        .cleanup_run_mounts(secret_tmpfs_mount.as_deref(), &secret_symlinks, &[])
+                        .await;
+                    return Err(e);
+                }
+
+                if !direct_mode {
+                    let backing_path = format!("{tmpfs_dir}/{tmpfs_fname}");
                     let parent = target_path
                         .parent()
                         .map(|p| p.to_string_lossy().into_owned())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "/".to_string());
-                    std::fs::write(tmp_host.path().join(&fname), secret_bytes)?;
-                    self.agent
-                        .upload_staged_dir(
-                            tmp_host.path(),
-                            &parent,
-                            None,
-                            None,
-                            Some(mode),
-                            false,
-                        )
-                        .await?;
-                    mounted_secret_paths.push(target.clone());
-                }
-                RunMount::Cache { id, target, .. } => {
-                    if let Some(guest_vol_mount) = self.vm.cache_mounts.get(id) {
-                        // Bind/symlink cache volume path into requested target directory.
-                        pre_commands.push(format!(
-                            "mkdir -p '{}' '{}' && if [ ! -L '{}' ]; then rm -rf '{}' && ln -s '{}' '{}'; fi",
-                            guest_vol_mount,
-                            Path::new(target).parent().map(|p| p.display().to_string()).unwrap_or_else(|| "/".to_string()),
-                            target,
-                            target,
-                            guest_vol_mount,
-                            target
-                        ));
-                    } else {
-                        // Fallback if no external volume was pre-attached: ensure target directory exists.
-                        pre_commands.push(format!("mkdir -p '{target}'"));
+                    let q_parent = shell_single_quote(&parent);
+                    let q_target = shell_single_quote(target);
+                    let q_backing = shell_single_quote(&backing_path);
+                    let link_script = format!(
+                        "/bin/mkdir -p -- {q_parent} && /bin/rm -f -- {q_target} && /bin/ln -s -- {q_backing} {q_target}"
+                    );
+                    let l_resp = self
+                        .agent
+                        .rpc_json(&serde_json::json!({
+                            "op": "exec",
+                            "cmd": "/bin/sh",
+                            "args": ["-c", link_script],
+                        }))
+                        .await;
+                    match l_resp {
+                        Ok(r) if r.ok => secret_symlinks.push(target.clone()),
+                        Ok(r) => {
+                            let _ = self
+                                .cleanup_run_mounts(
+                                    secret_tmpfs_mount.as_deref(),
+                                    &secret_symlinks,
+                                    &[],
+                                )
+                                .await;
+                            bail!("failed to link secret target '{target}': {:?}", r.error);
+                        }
+                        Err(e) => {
+                            let _ = self
+                                .cleanup_run_mounts(
+                                    secret_tmpfs_mount.as_deref(),
+                                    &secret_symlinks,
+                                    &[],
+                                )
+                                .await;
+                            return Err(e);
+                        }
                     }
+                }
+            }
+        }
+
+        // 2. Attach `RUN --mount=type=cache` symlinks as root right before RUN and unconditionally
+        // tear them down right after RUN so ZERO dangling `/Volumes/nai-cache-*` symlinks leak into
+        // the sealed OCI image layer!
+        let mut mounted_cache_links: Vec<(String, Option<String>)> = Vec::new();
+        for mount in &op.mounts {
+            if let RunMount::Cache { id, target, .. } = mount {
+                let target_clean = target.trim_end_matches('/');
+                if target_clean.is_empty() || target_clean == "/" {
+                    continue;
+                }
+                let q_target = shell_single_quote(target_clean);
+                if let Some(guest_vol_mount) = self.vm.cache_mounts.get(id) {
+                    let parent = Path::new(target_clean)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "/".to_string());
+                    let stash = format!("{target_clean}.nai-cache-orig-{}", ctx.step_index);
+                    let q_parent = shell_single_quote(&parent);
+                    let q_vol = shell_single_quote(guest_vol_mount);
+                    let q_stash = shell_single_quote(&stash);
+                    let chown_vol = match ctx.user.as_deref() {
+                        Some(u) => format!(" && /usr/sbin/chown -- {} {q_vol}", shell_single_quote(u)),
+                        None => String::new(),
+                    };
+                    let script = format!(
+                        "/bin/mkdir -p -- {q_vol} {q_parent}{chown_vol} && \
+                         if [ -L {q_target} ]; then /bin/rm -f -- {q_target}; \
+                         elif [ -e {q_target} ]; then /bin/rm -rf -- {q_stash} && /bin/mv -- {q_target} {q_stash}; fi && \
+                         /bin/ln -s -- {q_vol} {q_target}"
+                    );
+                    let c_resp = self
+                        .agent
+                        .rpc_json(&serde_json::json!({
+                            "op": "exec",
+                            "cmd": "/bin/sh",
+                            "args": ["-c", script],
+                        }))
+                        .await;
+                    match c_resp {
+                        Ok(r) if r.ok => {
+                            mounted_cache_links.push((target_clean.to_string(), Some(stash)));
+                        }
+                        Ok(r) => {
+                            let _ = self
+                                .cleanup_run_mounts(
+                                    secret_tmpfs_mount.as_deref(),
+                                    &secret_symlinks,
+                                    &mounted_cache_links,
+                                )
+                                .await;
+                            bail!(
+                                "failed to bind cache mount '{id}' -> '{target_clean}': {:?}",
+                                r.error
+                            );
+                        }
+                        Err(e) => {
+                            let _ = self
+                                .cleanup_run_mounts(
+                                    secret_tmpfs_mount.as_deref(),
+                                    &secret_symlinks,
+                                    &mounted_cache_links,
+                                )
+                                .await;
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    let script = format!("/bin/mkdir -p -- {q_target}");
+                    let _ = self
+                        .agent
+                        .rpc_json(&serde_json::json!({
+                            "op": "exec",
+                            "cmd": "/bin/sh",
+                            "args": ["-c", script],
+                        }))
+                        .await;
                 }
             }
         }
 
         let (cmd, args) = match &op.command {
             RunCommand::Shell { script, shell } => {
-                let full_script = if pre_commands.is_empty() {
-                    script.clone()
-                } else {
-                    format!("{}\n{}", pre_commands.join(" && "), script)
-                };
                 let mut argv = shell.clone();
                 let exe = if argv.is_empty() {
                     "/bin/sh".to_string()
                 } else {
                     argv.remove(0)
                 };
-                argv.push(full_script);
+                argv.push(script.clone());
                 (exe, argv)
             }
             RunCommand::Exec { argv } => {
-                if !pre_commands.is_empty() {
-                    let _ = self
-                        .agent
-                        .rpc_json(&serde_json::json!({
-                            "op": "exec",
-                            "cmd": "/bin/sh",
-                            "args": ["-c", pre_commands.join(" && ")],
-                        }))
-                        .await;
-                }
                 let exe = argv.first().cloned().unwrap_or_else(|| "/bin/sh".to_string());
                 let rest = argv.iter().skip(1).cloned().collect();
                 (exe, rest)
@@ -936,17 +1514,14 @@ impl BuildSession for Stage1VmSession {
             .exec_stream(&params, ctx.step_index, observer, cancel)
             .await;
 
-        // Unconditionally destroy ephemeral secret files immediately after RUN!
-        for sec_path in &mounted_secret_paths {
-            let _ = self
-                .agent
-                .rpc_json(&serde_json::json!({
-                    "op": "exec",
-                    "cmd": "/bin/rm",
-                    "args": ["-f", sec_path],
-                }))
-                .await;
-        }
+        // Unconditionally unmount RAM secret tmpfs & strip temporary cache symlinks after RUN!
+        let _ = self
+            .cleanup_run_mounts(
+                secret_tmpfs_mount.as_deref(),
+                &secret_symlinks,
+                &mounted_cache_links,
+            )
+            .await;
 
         run_res
     }
@@ -956,8 +1531,11 @@ impl BuildSession for Stage1VmSession {
         guest_paths: &[String],
         host_dest_dir: &Path,
     ) -> Result<()> {
-        for gp in guest_paths {
-            self.agent.download_path(gp, host_dest_dir).await?;
+        // Isolate each exported guest path inside its own `p{idx}/` directory so distinct source
+        // paths sharing a basename (e.g. `/a/foo` and `/b/foo`) never overwrite each other.
+        for (idx, gp) in guest_paths.iter().enumerate() {
+            let slot_dir = host_dest_dir.join(format!("p{idx}"));
+            self.agent.download_path(gp, &slot_dir).await?;
         }
         Ok(())
     }
@@ -974,101 +1552,115 @@ impl BuildSession for Stage1VmSession {
             .join(format!("step-{:03}.zstd.obd", self.step_counter));
         let _ = std::fs::remove_file(&scratch_layer);
 
-        // Flush guest filesystem buffers (including macOS writable `/System/Volumes/Data`) first!
+        // Flush guest filesystem buffers (writable `/System/Volumes/Data` + any mounted cache volumes).
+        // Match Docker semantics: NEVER silently wipe `/tmp` or `/Library/Caches` (`clean_caches: false`);
+        // users control cleanup explicitly in Dockerfile `RUN` instructions or via `--mount=type=cache`.
+        let mut quiesce_paths = vec!["/System/Volumes/Data".to_string()];
+        if opts.final_clean {
+            for mp in self.vm.cache_mounts.values() {
+                if !quiesce_paths.contains(mp) {
+                    quiesce_paths.push(mp.clone());
+                }
+            }
+        }
         self.agent
             .quiesce_fs(&AgentQuiesceFsParams {
-                paths: vec!["/System/Volumes/Data".to_string()],
-                clean_caches: opts.final_clean,
+                paths: quiesce_paths,
+                clean_caches: false,
                 trim: opts.final_clean,
             })
             .await?;
 
-        // Optionally capture Warm Builder Snapshot BEFORE poweroff so next incremental build forks in ms!
-        let mut builder_snapshot_id = None;
-        if opts.save_builder_checkpoint && !self.powered_off {
-            let short = opts
-                .checkpoint_tag
-                .as_deref()
-                .unwrap_or("step")
-                .chars()
-                .take(12)
-                .collect::<String>();
-            let snap_id = format!("builder-{short}");
-            let snap_dir = self.provider.data_dir().join("snapshots").join(&snap_id);
-            if !snap_dir.exists() {
-                if self.vmm.save_snapshot(&snap_dir, &snap_id).await.is_ok() {
-                    if self
-                        .provider
-                        .register_builder_snapshot(&snap_id, &snap_dir, &self.vm.vm_id)
-                        .await
-                        .is_ok()
-                    {
-                        builder_snapshot_id = Some(snap_id);
+        if opts.final_clean {
+            // Capture final Warm Builder Snapshot BEFORE Poweroff (all earlier intermediate layers
+            // were already repointed to durable `blobs/sha256/<hex>` paths!).
+            let builder_snapshot_id = self.save_builder_snapshot_if_requested(&opts).await;
+
+            // Final clean seal: `/sbin/halt` (no `-q`) -> XNU `vfs_unmountall` + `PSCI_SYSTEM_OFF`
+            // -> `nai-vmm` flushes root/aux/data disks & exits 0 -> `seal_upper_offline`!
+            // Fail closed if poweroff times out rather than sealing a mid-shutdown dirty APFS state.
+            self.agent
+                .poweroff(self.poweroff_timeout.as_secs())
+                .await
+                .context("request clean guest halt before final layer seal")?;
+            let clean_exit = self
+                .provider
+                .wait_vm_clean_exit(&self.vm.vm_id, self.vm.pid, self.poweroff_timeout)
+                .await?;
+            if !clean_exit {
+                bail!(
+                    "build VM '{}' did not complete clean halt within {}s; refusing to seal mid-shutdown dirty APFS layer (override timeout via NAI_BUILD_POWEROFF_TIMEOUT_SECS)",
+                    self.vm.vm_id,
+                    self.poweroff_timeout.as_secs()
+                );
+            }
+
+            self.powered_off = true;
+            // Optionally capture the VM's flushed `aux.raw` (NVRAM / LocalPolicy edits) into BlobStore.
+            let captured_aux = if opts.capture_aux {
+                if let Some(ref aux_raw) = self.vm.aux_raw_path {
+                    if aux_raw.is_file() {
+                        let (aux_digest, _sz, aux_blob) =
+                            blob_store.ingest_copy_or_existing(aux_raw, None)?;
+                        Some((aux_digest, aux_blob))
+                    } else {
+                        None
                     }
+                } else {
+                    None
                 }
             } else {
-                builder_snapshot_id = Some(snap_id);
-            }
-        }
-
-        if opts.final_clean {
-            // Final clean seal: Poweroff -> wait for PSCI_SYSTEM_OFF flush & exit 0 -> seal_upper_offline!
-            let clean_exit = match self.agent.poweroff(self.poweroff_timeout.as_secs()).await {
-                Ok(()) => self
-                    .provider
-                    .wait_vm_clean_exit(&self.vm.vm_id, self.vm.pid, self.poweroff_timeout)
-                    .await
-                    .unwrap_or(false),
-                Err(_) => false,
+                None
             };
 
-            if clean_exit {
-                self.powered_off = true;
-                let comp = opts.compression.clone();
-                let upper_dir = self.vm.upper_dir.clone();
-                let dst = scratch_layer.clone();
-                let seal_res =
-                    tokio::task::spawn_blocking(move || seal_upper_offline(&upper_dir, &dst, &comp))
-                        .await??;
-                return match seal_res {
-                    SealResult::Empty => Ok(CommittedLayer {
-                        empty: true,
-                        digest: None,
-                        size_bytes: 0,
-                        blob_path: None,
+            let comp = opts.compression.clone();
+            let upper_dir = self.vm.upper_dir.clone();
+            let dst = scratch_layer.clone();
+            let seal_res =
+                tokio::task::spawn_blocking(move || seal_upper_offline(&upper_dir, &dst, &comp))
+                    .await??;
+            return match seal_res {
+                SealResult::Empty => Ok(CommittedLayer {
+                    empty: true,
+                    digest: None,
+                    size_bytes: 0,
+                    blob_path: None,
+                    builder_snapshot_id,
+                    host_abi: Some(self.provider.host_abi()),
+                    captured_aux,
+                }),
+                SealResult::Sealed {
+                    path,
+                    sha256,
+                    ..
+                } => {
+                    let (digest, size_bytes, blob_path) =
+                        blob_store.ingest_file(&path, Some(&sha256))?;
+                    Ok(CommittedLayer {
+                        empty: false,
+                        digest: Some(digest),
+                        size_bytes,
+                        blob_path: Some(blob_path),
                         builder_snapshot_id,
                         host_abi: Some(self.provider.host_abi()),
-                    }),
-                    SealResult::Sealed {
-                        path,
-                        sha256,
-                        ..
-                    } => {
-                        let (digest, size_bytes, blob_path) =
-                            blob_store.ingest_file(&path, Some(&sha256))?;
-                        Ok(CommittedLayer {
-                            empty: false,
-                            digest: Some(digest),
-                            size_bytes,
-                            blob_path: Some(blob_path),
-                            builder_snapshot_id,
-                            host_abi: Some(self.provider.host_abi()),
-                        })
-                    }
-                };
-            }
-            tracing::warn!(
-                vm_id = %self.vm.vm_id,
-                "guest poweroff timed out before final seal; falling back to online seal_layer"
-            );
+                        captured_aux,
+                    })
+                }
+            };
         }
 
-        // Intermediate live seal (or fallback): pure-disk `seal_layer` Control RPC!
+        // Intermediate live seal:
+        // 1. Seal active upper -> scratch_layer and restack empty upper;
+        // 2. Ingest scratch_layer into durable immutable `blobs/sha256/<hex>`;
+        // 3. Repoint `nai-vmm`'s recorded lower_layer path from ephemeral `scratch_layer` to `blob_path`;
+        // 4. ONLY THEN capture Warm Builder Snapshot so `manifest.json`'s `base_lower_layers`
+        //    references permanent `blobs/sha256/<hex>` paths that survive build VM teardown!
         let rpc_resp = self
             .vmm
             .seal_layer(&scratch_layer, &opts.compression)
             .await?;
         if rpc_resp.empty || !rpc_resp.sealed {
+            let builder_snapshot_id = self.save_builder_snapshot_if_requested(&opts).await;
             return Ok(CommittedLayer {
                 empty: true,
                 digest: None,
@@ -1076,10 +1668,21 @@ impl BuildSession for Stage1VmSession {
                 blob_path: None,
                 builder_snapshot_id,
                 host_abi: Some(self.provider.host_abi()),
+                captured_aux: None,
             });
         }
         let (digest, size_bytes, blob_path) =
             blob_store.ingest_file(&scratch_layer, rpc_resp.sha256.as_deref())?;
+        if let Err(e) = self.vmm.repoint_lower_layer(&scratch_layer, &blob_path).await {
+            tracing::warn!(
+                vm_id = %self.vm.vm_id,
+                old = %scratch_layer.display(),
+                new = %blob_path.display(),
+                error = %e,
+                "failed to repoint sealed lower layer path in nai-vmm"
+            );
+        }
+        let builder_snapshot_id = self.save_builder_snapshot_if_requested(&opts).await;
         Ok(CommittedLayer {
             empty: false,
             digest: Some(digest),
@@ -1087,6 +1690,7 @@ impl BuildSession for Stage1VmSession {
             blob_path: Some(blob_path),
             builder_snapshot_id,
             host_abi: Some(self.provider.host_abi()),
+            captured_aux: None,
         })
     }
 
