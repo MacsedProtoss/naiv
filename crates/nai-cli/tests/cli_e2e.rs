@@ -84,7 +84,7 @@ fn spawn_manager(data_dir: &Path, fake_vmm: &Path) -> ManagerGuard {
         .expect("spawn nai-manager");
 
     let sock = data_dir.join("manager.sock");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if sock.exists() {
             break;
@@ -1052,31 +1052,17 @@ async fn http_request_uds(
     (status, body_part.to_string())
 }
 
-async fn open_ws_uds(sock: &Path, path: &str) -> nai_protocol::ws::WsConn<tokio::net::UnixStream> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::UnixStream::connect(sock).await.unwrap();
-    let key = nai_protocol::ws::generate_ws_key();
-    let expected = nai_protocol::ws::compute_ws_accept_key(&key);
-    let req = format!(
-        "GET {path} HTTP/1.1\r\n\
-         Host: localhost\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: {key}\r\n\
-         Sec-WebSocket-Version: 13\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    let mut byte = [0u8; 1];
-    while !buf.ends_with(b"\r\n\r\n") {
-        let n = stream.read(&mut byte).await.unwrap();
-        assert!(n > 0, "unexpected EOF during WS handshake");
-        buf.push(byte[0]);
-    }
-    let head = String::from_utf8_lossy(&buf);
-    assert!(head.starts_with("HTTP/1.1 101"), "expected 101, got: {head}");
-    assert!(head.contains(&expected), "Sec-WebSocket-Accept mismatch in: {head}");
-    nai_protocol::ws::WsConn::client(stream)
+async fn open_ws_uds(
+    sock: &Path,
+    path: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio::net::UnixStream> {
+    let stream = tokio::net::UnixStream::connect(sock).await.unwrap();
+    let url = format!("ws://localhost{path}");
+    let (ws, resp) = tokio_tungstenite::client_async(url, stream)
+        .await
+        .expect("WS handshake failed");
+    assert_eq!(resp.status(), http::StatusCode::SWITCHING_PROTOCOLS);
+    ws
 }
 
 #[test]
@@ -1424,6 +1410,9 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         assert!(saw_stats, "expected VmMetricsSample from GET /v1/vms/dev3a/stats");
 
         // (d) WebSocket `/v1/vms/dev3a/console`
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
         let mut ws_console = open_ws_uds(&api_sock, "/v1/vms/dev3a/console").await;
         {
             let mut f = std::fs::OpenOptions::new().append(true).open(&serial_log).unwrap();
@@ -1432,12 +1421,12 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         let mut collected = String::new();
         let dl = tokio::time::Instant::now() + Duration::from_secs(4);
         while tokio::time::Instant::now() < dl && !collected.contains("ws-console-marker") {
-            match tokio::time::timeout(Duration::from_secs(2), ws_console.read_message()).await {
-                Ok(Ok(Some(nai_protocol::ws::WsMessage::Binary(b)))) => {
+            match tokio::time::timeout(Duration::from_secs(2), ws_console.next()).await {
+                Ok(Some(Ok(WsMessage::Binary(b)))) => {
                     collected.push_str(&String::from_utf8_lossy(&b));
                 }
-                Ok(Ok(Some(nai_protocol::ws::WsMessage::Text(t)))) => {
-                    collected.push_str(&t);
+                Ok(Some(Ok(WsMessage::Text(t)))) => {
+                    collected.push_str(t.as_str());
                 }
                 _ => break,
             }
@@ -1454,17 +1443,17 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         )
         .await;
         ws_tunnel
-            .write_message(&nai_protocol::ws::WsMessage::Binary(b"ping-tunnel-3a".to_vec()))
+            .send(WsMessage::Binary(b"ping-tunnel-3a".to_vec().into()))
             .await
             .unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(4), ws_tunnel.read_message())
+        let reply = tokio::time::timeout(Duration::from_secs(4), ws_tunnel.next())
             .await
             .expect("WS tunnel reply timeout")
-            .unwrap()
-            .expect("WS tunnel closed early");
+            .expect("WS tunnel closed early")
+            .unwrap();
         assert_eq!(
             reply,
-            nai_protocol::ws::WsMessage::Binary(b"ping-tunnel-3a".to_vec())
+            WsMessage::Binary(b"ping-tunnel-3a".to_vec().into())
         );
     });
 

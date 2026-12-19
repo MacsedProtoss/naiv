@@ -10,14 +10,20 @@ use nai_protocol::{
     encode_agent_frame_header, encode_exit_payload, AgentExecStreamParams, AgentStreamTag,
     AGENT_FRAME_HEADER_LEN,
 };
-use std::ffi::CString;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use nix::errno::Errno;
+use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+use nix::pty::{openpty, Winsize};
+use nix::sys::signal::{kill, Signal};
+use nix::unistd::{setsid, Group, Pid, Uid, User};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+
+nix::ioctl_write_ptr_bad!(tiocswinsz, nix::libc::TIOCSWINSZ, Winsize);
 
 pub(crate) struct ResolvedUser {
     pub uid: u32,
@@ -26,7 +32,7 @@ pub(crate) struct ResolvedUser {
     pub home: Option<String>,
 }
 
-/// Resolve a Docker-style `user[:group]` spec (name or numeric uid/gid).
+/// Resolve a Docker-style `user[:group]` spec (name or numeric uid/gid) using thread-safe `nix::unistd`.
 pub(crate) fn resolve_user_spec(spec: &str) -> Result<ResolvedUser> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
@@ -38,51 +44,35 @@ pub(crate) fn resolve_user_spec(spec: &str) -> Result<ResolvedUser> {
     };
 
     let (uid, default_gid, username, home) = if let Ok(num_uid) = user_part.parse::<u32>() {
-        unsafe {
-            let pw = libc::getpwuid(num_uid as libc::uid_t);
-            if !pw.is_null() {
-                let name = std::ffi::CStr::from_ptr((*pw).pw_name)
-                    .to_string_lossy()
-                    .into_owned();
-                let dir = std::ffi::CStr::from_ptr((*pw).pw_dir)
-                    .to_string_lossy()
-                    .into_owned();
-                (num_uid, (*pw).pw_gid as u32, Some(name), Some(dir))
-            } else {
-                (num_uid, num_uid, None, None)
-            }
+        match User::from_uid(Uid::from_raw(num_uid)).ok().flatten() {
+            Some(pw) => (
+                num_uid,
+                pw.gid.as_raw(),
+                Some(pw.name),
+                Some(pw.dir.to_string_lossy().into_owned()),
+            ),
+            None => (num_uid, num_uid, None, None),
         }
     } else {
-        let c_user = CString::new(user_part).context("invalid username")?;
-        unsafe {
-            let pw = libc::getpwnam(c_user.as_ptr());
-            if pw.is_null() {
-                bail!("unknown user '{user_part}'");
-            }
-            let dir = std::ffi::CStr::from_ptr((*pw).pw_dir)
-                .to_string_lossy()
-                .into_owned();
-            (
-                (*pw).pw_uid as u32,
-                (*pw).pw_gid as u32,
-                Some(user_part.to_string()),
-                Some(dir),
-            )
-        }
+        let pw = User::from_name(user_part)
+            .with_context(|| format!("lookup user '{user_part}'"))?
+            .ok_or_else(|| anyhow!("unknown user '{user_part}'"))?;
+        (
+            pw.uid.as_raw(),
+            pw.gid.as_raw(),
+            Some(pw.name),
+            Some(pw.dir.to_string_lossy().into_owned()),
+        )
     };
 
     let gid = if let Some(gp) = group_part {
         if let Ok(num_gid) = gp.parse::<u32>() {
             num_gid
         } else {
-            let c_grp = CString::new(gp).context("invalid group name")?;
-            unsafe {
-                let gr = libc::getgrnam(c_grp.as_ptr());
-                if gr.is_null() {
-                    bail!("unknown group '{gp}'");
-                }
-                (*gr).gr_gid as u32
-            }
+            let gr = Group::from_name(gp)
+                .with_context(|| format!("lookup group '{gp}'"))?
+                .ok_or_else(|| anyhow!("unknown group '{gp}'"))?;
+            gr.gid.as_raw()
         }
     } else {
         default_gid
@@ -254,7 +244,7 @@ async fn run_piped_stream(
 
     send_json_line(&mut client, &AgentResp::ok_empty()).await?;
 
-    let child_pid = child.id().map(|p| p as libc::pid_t);
+    let child_pid = child.id().map(|p| Pid::from_raw(p as i32));
     let mut child_stdin = child.stdin.take();
     let child_stdout = child.stdout.take().expect("piped stdout");
     let child_stderr = child.stderr.take().expect("piped stderr");
@@ -333,9 +323,9 @@ async fn run_piped_stream(
                     child_stdin = None;
                 }
                 AgentStreamTag::Signal => {
-                    if let (Some(sig), Some(pid)) = (decode_signal_payload(&payload), child_pid) {
-                        unsafe {
-                            let _ = libc::kill(pid, sig);
+                    if let (Some(sig_num), Some(pid)) = (decode_signal_payload(&payload), child_pid) {
+                        if let Ok(sig) = Signal::try_from(sig_num) {
+                            let _ = kill(pid, sig);
                         }
                     }
                 }
@@ -362,45 +352,27 @@ async fn run_piped_stream(
 }
 
 fn open_pty(cols: u16, rows: u16) -> Result<(OwnedFd, OwnedFd)> {
-    let mut master: RawFd = -1;
-    let mut slave: RawFd = -1;
-    let mut ws = libc::winsize {
+    let ws = Winsize {
         ws_row: rows.max(1),
         ws_col: cols.max(1),
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    let rc = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut ws,
-        )
-    };
-    if rc != 0 {
-        return Err(anyhow!(
-            "openpty failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    unsafe {
-        let _ = libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
-        let _ = libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
-        Ok((OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)))
-    }
+    let pty = openpty(&ws, None).context("openpty failed")?;
+    let _ = fcntl(&pty.master, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
+    let _ = fcntl(&pty.slave, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
+    Ok((pty.master, pty.slave))
 }
 
 fn set_pty_winsize(master_fd: RawFd, cols: u16, rows: u16) {
-    let ws = libc::winsize {
+    let ws = Winsize {
         ws_row: rows.max(1),
         ws_col: cols.max(1),
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
     unsafe {
-        let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws);
+        let _ = tiocswinsz(master_fd, &ws);
     }
 }
 
@@ -420,28 +392,24 @@ async fn run_pty_stream(
         }
     };
 
-    // Dup slave fd for stdin/stdout/stderr so Stdio owns three distinct FDs.
-    let slave_raw = slave_fd.as_raw_fd();
-    let fd_in = unsafe { libc::dup(slave_raw) };
-    let fd_out = unsafe { libc::dup(slave_raw) };
-    let fd_err = unsafe { libc::dup(slave_raw) };
-    if fd_in < 0 || fd_out < 0 || fd_err < 0 {
-        for fd in [fd_in, fd_out, fd_err] {
-            if fd >= 0 {
-                unsafe { libc::close(fd) };
-            }
+    // Clone slave fd safely for stdin/stdout/stderr so Stdio owns three distinct OwnedFds.
+    let (fd_in, fd_out, fd_err) = match (
+        slave_fd.try_clone(),
+        slave_fd.try_clone(),
+        slave_fd.try_clone(),
+    ) {
+        (Ok(i), Ok(o), Ok(e)) => (i, o, e),
+        _ => {
+            let _ = send_json_line(&mut client, &AgentResp::err("dup PTY slave fd failed")).await;
+            return Ok(());
         }
-        let _ = send_json_line(&mut client, &AgentResp::err("dup PTY slave fd failed")).await;
-        return Ok(());
-    }
+    };
 
     let mut cmd = std::process::Command::new(&params.cmd);
-    cmd.args(&params.args);
-    unsafe {
-        cmd.stdin(Stdio::from_raw_fd(fd_in))
-            .stdout(Stdio::from_raw_fd(fd_out))
-            .stderr(Stdio::from_raw_fd(fd_err));
-    }
+    cmd.args(&params.args)
+        .stdin(Stdio::from(fd_in))
+        .stdout(Stdio::from(fd_out))
+        .stderr(Stdio::from(fd_err));
 
     let has_term = params.env.iter().any(|(k, _)| k == "TERM");
     if !has_term {
@@ -465,12 +433,10 @@ async fn run_pty_stream(
 
     unsafe {
         cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
+            setsid().map_err(std::io::Error::from)?;
             // Acquire controlling terminal on stdin (fd 0 = PTY slave).
             #[allow(clippy::unnecessary_cast)]
-            if libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) == -1 {
+            if nix::libc::ioctl(0, nix::libc::TIOCSCTTY as nix::libc::c_ulong, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -493,7 +459,7 @@ async fn run_pty_stream(
 
     send_json_line(&mut client, &AgentResp::ok_empty()).await?;
 
-    let child_pid = child.id() as libc::pid_t;
+    let child_pgrp = Pid::from_raw(-(child.id() as i32));
     let master = Arc::new(master_fd);
     let (sock_r, mut sock_w) = client.into_split();
     let mut framed_r = std::io::Cursor::new(initial_buf).chain(sock_r);
@@ -513,26 +479,21 @@ async fn run_pty_stream(
     let master_read = Arc::clone(&master);
     let tx_pty = tx.clone();
     let pty_read_task = tokio::task::spawn_blocking(move || {
-        let fd = master_read.as_raw_fd();
         let mut buf = vec![0u8; 16 * 1024];
         loop {
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n > 0 {
-                if tx_pty
-                    .blocking_send((AgentStreamTag::Stdout, buf[..n as usize].to_vec()))
-                    .is_err()
-                {
-                    break;
+            match nix::unistd::read(&master_read, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx_pty
+                        .blocking_send((AgentStreamTag::Stdout, buf[..n].to_vec()))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            } else if n == 0 {
-                break;
-            } else {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
+                Err(Errno::EINTR) => continue,
                 // EIO / EBADF on macOS/Linux means all slave FDs closed.
-                break;
+                Err(_) => break,
             }
         }
     });
@@ -543,26 +504,16 @@ async fn run_pty_stream(
         while let Ok(Some((tag, payload))) = read_frame(&mut framed_r).await {
             match tag {
                 AgentStreamTag::Stdin => {
-                    let fd = master_write.as_raw_fd();
+                    let fd = Arc::clone(&master_write);
                     let data = payload;
                     let _ = tokio::task::spawn_blocking(move || {
                         let mut written = 0usize;
                         while written < data.len() {
-                            let n = unsafe {
-                                libc::write(
-                                    fd,
-                                    data[written..].as_ptr() as *const libc::c_void,
-                                    data.len() - written,
-                                )
-                            };
-                            if n > 0 {
-                                written += n as usize;
-                            } else {
-                                let err = std::io::Error::last_os_error();
-                                if err.kind() == std::io::ErrorKind::Interrupted {
-                                    continue;
-                                }
-                                break;
+                            match nix::unistd::write(fd.as_fd(), &data[written..]) {
+                                Ok(0) => break,
+                                Ok(n) => written += n,
+                                Err(Errno::EINTR) => continue,
+                                Err(_) => break,
                             }
                         }
                     })
@@ -570,24 +521,18 @@ async fn run_pty_stream(
                 }
                 AgentStreamTag::StdinEof => {
                     // Send Ctrl-D (0x04) to PTY if client signals EOF
-                    let fd = master_write.as_raw_fd();
-                    let eof = [0x04u8];
-                    unsafe {
-                        let _ = libc::write(fd, eof.as_ptr() as *const libc::c_void, 1);
-                    }
+                    let _ = nix::unistd::write(master_write.as_fd(), &[0x04u8]);
                 }
                 AgentStreamTag::Resize => {
                     if let Some((c, r)) = decode_resize_payload(&payload) {
                         set_pty_winsize(master_write.as_raw_fd(), c, r);
-                        unsafe {
-                            let _ = libc::kill(-child_pid, libc::SIGWINCH);
-                        }
+                        let _ = kill(child_pgrp, Signal::SIGWINCH);
                     }
                 }
                 AgentStreamTag::Signal => {
-                    if let Some(sig) = decode_signal_payload(&payload) {
-                        unsafe {
-                            let _ = libc::kill(-child_pid, sig);
+                    if let Some(sig_num) = decode_signal_payload(&payload) {
+                        if let Ok(sig) = Signal::try_from(sig_num) {
+                            let _ = kill(child_pgrp, sig);
                         }
                     }
                 }

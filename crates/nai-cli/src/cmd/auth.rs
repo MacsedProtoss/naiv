@@ -5,7 +5,7 @@ use crate::client::NaiClient;
 use crate::output::OutputCtx;
 use anyhow::{bail, Result};
 use clap::Args;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 
 #[derive(Args, Debug)]
 pub struct LoginArgs {
@@ -99,52 +99,14 @@ fn prompt_line(prompt: &str) -> Result<String> {
 }
 
 fn prompt_password(prompt: &str) -> Result<String> {
+    if io::stdin().is_terminal() {
+        return Ok(rpassword::prompt_password(prompt)?);
+    }
     let mut err = io::stderr().lock();
     write!(err, "{prompt}")?;
     err.flush()?;
     drop(err);
-
-    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
-    let _guard = if is_tty {
-        EchoOffGuard::enter(libc::STDIN_FILENO).ok()
-    } else {
-        None
-    };
-
     let mut line = String::new();
-    let res = io::stdin().lock().read_line(&mut line);
-    drop(_guard);
-    if is_tty {
-        eprintln!();
-    }
-    res?;
+    io::stdin().lock().read_line(&mut line)?;
     Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
-}
-
-struct EchoOffGuard {
-    fd: libc::c_int,
-    orig: libc::termios,
-}
-
-impl EchoOffGuard {
-    fn enter(fd: libc::c_int) -> Result<Self> {
-        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let mut noecho = orig;
-        noecho.c_lflag &= !libc::ECHO;
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &noecho) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        Ok(Self { fd, orig })
-    }
-}
-
-impl Drop for EchoOffGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
-        }
-    }
 }

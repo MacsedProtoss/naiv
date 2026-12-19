@@ -2,12 +2,15 @@ use crate::client::{percent_encode, NaiClient};
 use crate::output::{format_profile, format_vm_state, render_vms, OutputCtx};
 use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
-use nai_protocol::ws::WsMessage;
+use futures_util::{SinkExt, StreamExt};
 use nai_protocol::{VmRecord, VmState};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 #[derive(Args, Debug)]
 pub struct PsArgs {
@@ -445,31 +448,34 @@ pub async fn handle_tunnel(client: &NaiClient, args: TunnelArgs) -> Result<()> {
                             n = tcp_r.read(&mut buf) => {
                                 match n {
                                     Ok(0) | Err(_) => {
-                                        let _ = ws.write_close(1000, "tcp eof").await;
+                                        let _ = ws.send(WsMessage::Close(Some(CloseFrame {
+                                            code: CloseCode::Normal,
+                                            reason: "tcp eof".into(),
+                                        }))).await;
                                         break;
                                     }
                                     Ok(k) => {
-                                        if ws.write_binary(&buf[..k]).await.is_err() {
+                                        if ws.send(WsMessage::Binary(buf[..k].to_vec().into())).await.is_err() {
                                             break;
                                         }
                                     }
                                 }
                             }
-                            msg = ws.read_message() => {
+                            msg = ws.next() => {
                                 match msg {
-                                    Ok(Some(WsMessage::Binary(data))) => {
+                                    Some(Ok(WsMessage::Binary(data))) => {
                                         if tcp_w.write_all(&data).await.is_err() {
                                             break;
                                         }
                                     }
-                                    Ok(Some(WsMessage::Ping(p))) => {
-                                        let _ = ws.write_message(&WsMessage::Pong(p)).await;
+                                    Some(Ok(WsMessage::Ping(p))) => {
+                                        let _ = ws.send(WsMessage::Pong(p)).await;
                                     }
-                                    Ok(Some(WsMessage::Close(_))) | Ok(None) | Err(_) => {
+                                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => {
                                         let _ = tcp_w.shutdown().await;
                                         break;
                                     }
-                                    Ok(Some(_)) => {}
+                                    Some(Ok(_)) => {}
                                 }
                             }
                         }

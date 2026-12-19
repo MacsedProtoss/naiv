@@ -1,7 +1,6 @@
 //! High-level control-plane domain services on `ManagerState` powering the unified
 //! `~/.nai/nai.sock` OpenAPI v1 server (`http_api.rs`).
 
-use crate::metrics::sample_process_metrics;
 use crate::state::{dir_size_recursive, ManagerState};
 use crate::{now_unix_ms, send_uds_rpc};
 use anyhow::{bail, Context, Result};
@@ -70,7 +69,7 @@ impl ManagerState {
                             let now = now_unix_ms();
                             for (vm_id, pid, alloc_bytes, run_dir) in targets {
                                 let upper_bytes = dir_size_recursive(&run_dir.join("root-upper"));
-                                let sample = sample_process_metrics(pid, alloc_bytes, upper_bytes, now);
+                                let sample = st_bg.metrics.sample_process(pid, alloc_bytes, upper_bytes, now);
                                 st_bg.metrics.record(&vm_id, sample);
                             }
                         })

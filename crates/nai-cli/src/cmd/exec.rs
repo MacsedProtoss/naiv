@@ -6,17 +6,20 @@ use crate::error::ExitCodeError;
 use crate::output::OutputCtx;
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Args;
-use nai_protocol::ws::WsMessage;
+use futures_util::{SinkExt, StreamExt};
 use nai_protocol::{
     decode_exit_payload, encode_resize_payload, encode_signal_payload, posix_exit_code,
     AgentExecStreamParams, AgentStreamTag, VmRecord, VmState,
 };
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 #[derive(Args, Debug)]
 pub struct ExecArgs {
@@ -169,7 +172,7 @@ pub async fn exec_stream_via_api(
     mut params: AgentExecStreamParams,
     retry_timeout: Duration,
 ) -> Result<ExecStreamOutcome> {
-    let local_stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+    let local_stdin_is_tty = std::io::stdin().is_terminal();
     if params.tty && params.cols.is_none() {
         if let Some((c, r)) = query_tty_size() {
             params.cols = Some(c);
@@ -210,19 +213,15 @@ async fn run_ws_exec_once(
 
     let init_json = serde_json::to_string(params)
         .map_err(|e| ExecAttemptError::Fatal(e.into()))?;
-    ws.write_text(&init_json)
+    ws.send(WsMessage::Text(init_json.into()))
         .await
         .map_err(|e| ExecAttemptError::TransientBeforeOutput(e.into()))?;
 
     if params.detach {
         loop {
-            match ws
-                .read_message()
-                .await
-                .map_err(|e| ExecAttemptError::Fatal(e.into()))?
-            {
-                Some(WsMessage::Text(text)) => {
-                    let ack: Value = serde_json::from_str(&text)
+            match ws.next().await {
+                Some(Ok(WsMessage::Text(text))) => {
+                    let ack: Value = serde_json::from_str(text.as_str())
                         .with_context(|| format!("invalid detached exec ack: {text}"))
                         .map_err(ExecAttemptError::Fatal)?;
                     if !ack.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -241,7 +240,7 @@ async fn run_ws_exec_once(
                         detached_output: detail,
                     });
                 }
-                Some(WsMessage::Binary(frame)) if !frame.is_empty() => {
+                Some(Ok(WsMessage::Binary(frame))) if !frame.is_empty() => {
                     if AgentStreamTag::from_u8(frame[0]) == Some(AgentStreamTag::Error) {
                         let msg = String::from_utf8_lossy(&frame[1..]).into_owned();
                         if msg.contains("connect nai-agent") || msg.contains("dial ") {
@@ -250,22 +249,23 @@ async fn run_ws_exec_once(
                         return Err(ExecAttemptError::Fatal(anyhow!("guest exec failed: {msg}")));
                     }
                 }
-                Some(WsMessage::Ping(p)) => {
-                    let _ = ws.write_message(&WsMessage::Pong(p)).await;
+                Some(Ok(WsMessage::Ping(p))) => {
+                    let _ = ws.send(WsMessage::Pong(p)).await;
                 }
-                Some(WsMessage::Close(_)) | None => {
+                Some(Ok(WsMessage::Close(_))) | None => {
                     return Err(ExecAttemptError::TransientBeforeOutput(anyhow!(
                         "daemon closed exec WebSocket before detached ack"
                     )));
                 }
-                Some(_) => {}
+                Some(Err(e)) => return Err(ExecAttemptError::Fatal(e.into())),
+                Some(Ok(_)) => {}
             }
         }
     }
 
     // Put local terminal into raw mode for PTY sessions (restored unconditionally on Drop).
     let _raw_guard = if params.tty && local_stdin_is_tty {
-        RawModeGuard::enter(libc::STDIN_FILENO).ok()
+        RawModeGuard::enter().ok()
     } else {
         None
     };
@@ -400,14 +400,14 @@ async fn run_ws_exec_once(
             biased;
             outgoing = rx.recv() => {
                 if let Some(frame) = outgoing {
-                    if ws.write_binary(&frame).await.is_err() {
+                    if ws.send(WsMessage::Binary(frame.into())).await.is_err() {
                         break;
                     }
                 }
             }
-            incoming = ws.read_message() => {
+            incoming = ws.next() => {
                 match incoming {
-                    Ok(Some(WsMessage::Binary(frame))) => {
+                    Some(Ok(WsMessage::Binary(frame))) => {
                         if frame.is_empty() {
                             continue;
                         }
@@ -442,12 +442,12 @@ async fn run_ws_exec_once(
                             _ => {}
                         }
                     }
-                    Ok(Some(WsMessage::Ping(p))) => {
-                        let _ = ws.write_message(&WsMessage::Pong(p)).await;
+                    Some(Ok(WsMessage::Ping(p))) => {
+                        let _ = ws.send(WsMessage::Pong(p)).await;
                     }
-                    Ok(Some(WsMessage::Close(_))) | Ok(None) => break,
-                    Ok(Some(_)) => {}
-                    Err(e) => {
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => {
                         if exit_code.is_none() && remote_err.is_none() {
                             remote_err = Some(e.to_string());
                         }
@@ -470,7 +470,12 @@ async fn run_ws_exec_once(
     if let Some(h) = stdin_thread {
         let _ = h.join();
     }
-    let _ = ws.write_close(1000, "done").await;
+    let _ = ws
+        .send(WsMessage::Close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "done".into(),
+        })))
+        .await;
 
     if let Some(err) = remote_err {
         if !saw_output && (err.contains("connect nai-agent") || err.contains("dial ")) {
@@ -486,40 +491,23 @@ async fn run_ws_exec_once(
 }
 
 fn query_tty_size() -> Option<(u16, u16)> {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut ws) };
-    if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
-        Some((ws.ws_col, ws.ws_row))
-    } else {
-        None
-    }
+    crossterm::terminal::size()
+        .ok()
+        .filter(|&(cols, rows)| cols > 0 && rows > 0)
 }
 
-struct RawModeGuard {
-    fd: libc::c_int,
-    orig: libc::termios,
-}
+struct RawModeGuard;
 
 impl RawModeGuard {
-    fn enter(fd: libc::c_int) -> Result<Self> {
-        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
-            bail!("tcgetattr failed: {}", std::io::Error::last_os_error());
-        }
-        let mut raw = orig;
-        unsafe { libc::cfmakeraw(&mut raw) };
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
-            bail!("tcsetattr failed: {}", std::io::Error::last_os_error());
-        }
-        Ok(Self { fd, orig })
+    fn enter() -> Result<Self> {
+        crossterm::terminal::enable_raw_mode().context("enable terminal raw mode")?;
+        Ok(Self)
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        unsafe {
-            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
-        }
+        let _ = crossterm::terminal::disable_raw_mode();
     }
 }
 

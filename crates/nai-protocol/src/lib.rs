@@ -4,7 +4,6 @@ mod agent;
 pub mod api;
 mod mount_parse;
 mod mounts;
-pub mod ws;
 
 pub use agent::*;
 pub use api::*;

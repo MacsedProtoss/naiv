@@ -1,74 +1,58 @@
 //! Unified HTTP/1.1 + SSE + RFC 6455 WebSocket + Streaming Tar control-plane API server
-//! listening on `<data_dir>/nai.sock` (mode `0600`).
+//! listening on `<data_dir>/nai.sock` (mode `0600`), powered by `axum` / `hyper` / `tokio-tungstenite`.
 
 use crate::state::ManagerState;
 use anyhow::{anyhow, bail, Context, Result};
+use axum::body::Body;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
+use axum::http::{StatusCode, Uri};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
 use bytes::Bytes;
-use http::{Method, StatusCode};
+use futures_util::StreamExt;
 use nai_net::dial_guest_tcp;
-use nai_protocol::ws::async_io::WsConn;
-use nai_protocol::ws::{compute_ws_accept_key, WsMessage};
 use nai_protocol::{
     decode_agent_frame_header, encode_agent_frame_header, AgentExecStreamParams, AgentStreamTag,
     ApiError, ImagePullRequest, AGENT_FRAME_HEADER_LEN, NAI_AGENT_GUEST_PORT,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::convert::Infallible;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::io::ReaderStream;
 
-const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-struct ParsedHead {
-    method: Method,
-    path: String,
-    query: HashMap<String, String>,
-    headers: HashMap<String, String>,
-    content_length: Option<usize>,
-    chunked: bool,
-    keep_alive: bool,
+// =============================================================================
+// Error & Response Helpers
+// =============================================================================
+
+struct ApiErr {
+    status: StatusCode,
+    body: ApiError,
 }
 
-enum ApiReply {
-    Fixed {
-        status: StatusCode,
-        content_type: &'static str,
-        body: Vec<u8>,
-    },
-    Stream {
-        status: StatusCode,
-        content_type: &'static str,
-        extra_headers: Vec<(String, String)>,
-        rx: mpsc::Receiver<Bytes>,
-    },
-}
-
-impl ApiReply {
-    fn json<T: Serialize>(status: StatusCode, val: &T) -> Self {
-        let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
-        Self::Fixed {
+impl ApiErr {
+    fn new(status: StatusCode, code: &str, message: impl Into<String>) -> Self {
+        Self {
             status,
-            content_type: "application/json",
-            body,
-        }
-    }
-
-    fn api_err(status: StatusCode, code: &str, message: impl Into<String>) -> Self {
-        Self::json(
-            status,
-            &ApiError {
+            body: ApiError {
                 code: code.to_string(),
                 message: message.into(),
             },
-        )
+        }
     }
 
     fn from_anyhow(err: anyhow::Error) -> Self {
@@ -102,36 +86,49 @@ impl ApiReply {
         } else {
             (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
         };
-        Self::api_err(status, code, msg)
-    }
-
-    fn sse(rx: mpsc::Receiver<Bytes>) -> Self {
-        Self::Stream {
-            status: StatusCode::OK,
-            content_type: "text/event-stream; charset=utf-8",
-            extra_headers: vec![
-                ("Cache-Control".to_string(), "no-cache".to_string()),
-                ("X-Accel-Buffering".to_string(), "no".to_string()),
-            ],
-            rx,
-        }
+        Self::new(status, code, msg)
     }
 }
 
-fn format_sse(event: &str, id: Option<u64>, data: &str) -> Bytes {
-    let mut s = String::with_capacity(data.len() + 64);
-    if let Some(seq) = id {
-        s.push_str(&format!("id: {seq}\n"));
+impl From<anyhow::Error> for ApiErr {
+    fn from(err: anyhow::Error) -> Self {
+        Self::from_anyhow(err)
     }
-    s.push_str(&format!("event: {event}\n"));
-    for line in data.split('\n') {
-        s.push_str("data: ");
-        s.push_str(line);
-        s.push('\n');
-    }
-    s.push('\n');
-    Bytes::from(s)
 }
+
+impl IntoResponse for ApiErr {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.body)).into_response()
+    }
+}
+
+type ApiResult<T> = std::result::Result<T, ApiErr>;
+
+fn json_status<T: Serialize>(status: StatusCode, value: &T) -> Response {
+    (status, Json(value)).into_response()
+}
+
+fn parse_optional_json(bytes: &[u8]) -> ApiResult<Value> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|e| ApiErr::new(StatusCode::BAD_REQUEST, "bad_request", format!("bad JSON body: {e}")))
+}
+
+fn sse_response(
+    rx: mpsc::Receiver<std::result::Result<Event, Infallible>>,
+) -> impl IntoResponse {
+    Sse::new(ReceiverStream::new(rx)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
+}
+
+// =============================================================================
+// Socket Binding & Axum Router Entry Point
+// =============================================================================
 
 /// Bind `<data_dir>/nai.sock` with mode `0600` and return the `UnixListener`.
 pub(crate) fn bind_api_socket(sock_path: &Path) -> Result<UnixListener> {
@@ -149,943 +146,245 @@ pub(crate) fn bind_api_socket(sock_path: &Path) -> Result<UnixListener> {
 /// Serve HTTP/1.1 + SSE + WebSocket connections over an already-bound `UnixListener`
 /// until `state.shutdown` fires.
 pub(crate) async fn serve_http_listener(listener: UnixListener, state: Arc<ManagerState>) {
-    loop {
-        tokio::select! {
-            _ = state.shutdown.notified() => break,
-            accept_res = listener.accept() => {
-                let Ok((stream, _)) = accept_res else {
-                    continue;
-                };
-                let st = Arc::clone(&state);
-                tokio::spawn(async move {
-                    if let Err(e) = serve_http_connection(stream, st).await {
-                        tracing::debug!(error = %e, "nai.sock HTTP connection closed");
-                    }
-                });
-            }
-        }
-    }
-}
-
-pub(crate) async fn serve_http_connection(stream: UnixStream, state: Arc<ManagerState>) -> Result<()> {
-    let mut io = BufReader::new(stream);
-    loop {
-        let Some(head) = read_http_head(&mut io).await? else {
-            return Ok(());
-        };
-
-        let segments: Vec<String> = head
-            .path
-            .trim_matches('/')
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(percent_decode)
-            .collect();
-        let segs: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
-
-        // Special-case 1: WebSocket Upgrades take full ownership of the upgraded socket.
-        if head.method == Method::GET {
-            match segs.as_slice() {
-                ["v1", "vms", id, "exec"] => {
-                    return handle_ws_exec_upgrade(state, (*id).to_string(), &head, io).await;
-                }
-                ["v1", "vms", id, "console"] => {
-                    return handle_ws_console_upgrade(state, (*id).to_string(), &head, io).await;
-                }
-                ["v1", "vms", id, "tunnel"] => {
-                    return handle_ws_tunnel_upgrade(state, (*id).to_string(), &head, io).await;
-                }
-                _ => {}
-            }
-        }
-
-        // Special-case 2: Streaming tar upload `PUT /v1/vms/{id}/cp` streams straight to nai-agent!
-        if head.method == Method::PUT {
-            if let ["v1", "vms", id, "cp"] = segs.as_slice() {
-                let reply = handle_cp_upload_streaming(Arc::clone(&state), id, &head, &mut io).await;
-                write_reply(&mut io, reply, head.keep_alive).await?;
-                if !head.keep_alive {
-                    return Ok(());
-                }
-                continue;
-            }
-        }
-
-        // Normal buffered JSON/empty body request
-        let body_bytes = read_request_body_buffered(&mut io, &head).await?;
-        let reply = route_buffered_request(Arc::clone(&state), &head, &segs, &body_bytes).await;
-        let is_stream = matches!(reply, ApiReply::Stream { .. });
-        write_reply(&mut io, reply, head.keep_alive && !is_stream).await?;
-        if is_stream || !head.keep_alive {
-            return Ok(());
-        }
-    }
-}
-
-async fn read_http_head<R: AsyncRead + Unpin>(io: &mut BufReader<R>) -> Result<Option<ParsedHead>> {
-    let mut raw = Vec::with_capacity(1024);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = io.read_until(b'\n', &mut line).await?;
-        if n == 0 {
-            if raw.is_empty() {
-                return Ok(None);
-            }
-            bail!("unexpected EOF while reading HTTP headers");
-        }
-        raw.extend_from_slice(&line);
-        if raw.len() > MAX_HEADER_BYTES {
-            bail!("HTTP request headers exceed {} bytes", MAX_HEADER_BYTES);
-        }
-        if line == b"\r\n" || line == b"\n" {
-            break;
-        }
-    }
-
-    let mut hdrs = [httparse::EMPTY_HEADER; 64];
-    let mut req = httparse::Request::new(&mut hdrs);
-    match req.parse(&raw) {
-        Ok(httparse::Status::Complete(_)) => {}
-        Ok(httparse::Status::Partial) => bail!("incomplete HTTP request headers"),
-        Err(e) => bail!("malformed HTTP request: {e}"),
-    }
-
-    let method = Method::from_bytes(req.method.unwrap_or("GET").as_bytes())
-        .context("invalid HTTP method")?;
-    let target = req.path.unwrap_or("/");
-    let (path, query_str) = match target.split_once('?') {
-        Some((p, q)) => (p.to_string(), Some(q)),
-        None => (target.to_string(), None),
-    };
-    let query = parse_query(query_str);
-
-    let mut headers = HashMap::new();
-    for h in req.headers.iter() {
-        let name = h.name.to_ascii_lowercase();
-        let val = String::from_utf8_lossy(h.value).trim().to_string();
-        headers.insert(name, val);
-    }
-
-    let content_length = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok());
-    let chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let version = req.version.unwrap_or(1);
-    let conn_hdr = headers
-        .get("connection")
-        .map(|v| v.to_ascii_lowercase())
-        .unwrap_or_default();
-    let keep_alive = if version == 0 {
-        conn_hdr.contains("keep-alive")
-    } else {
-        !conn_hdr.contains("close")
-    };
-
-    Ok(Some(ParsedHead {
-        method,
-        path,
-        query,
-        headers,
-        content_length,
-        chunked,
-        keep_alive,
-    }))
-}
-
-async fn read_request_body_buffered<R: AsyncRead + Unpin>(
-    io: &mut BufReader<R>,
-    head: &ParsedHead,
-) -> Result<Vec<u8>> {
-    if head.chunked {
-        let mut out = Vec::new();
-        stream_chunked_body(io, |chunk| {
-            if out.len().saturating_add(chunk.len()) > MAX_JSON_BODY_BYTES {
-                return Err(anyhow!("request body exceeds limit"));
-            }
-            out.extend_from_slice(chunk);
-            Ok(())
+    let shutdown = Arc::clone(&state.shutdown);
+    let app = build_router(state);
+    if let Err(e) = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown.notified().await;
         })
-        .await?;
-        return Ok(out);
-    }
-    let len = head.content_length.unwrap_or(0);
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    if len > MAX_JSON_BODY_BYTES {
-        bail!("request body exceeds {} bytes", MAX_JSON_BODY_BYTES);
-    }
-    let mut buf = vec![0u8; len];
-    io.read_exact(&mut buf).await?;
-    Ok(buf)
-}
-
-async fn stream_chunked_body<R, F>(io: &mut BufReader<R>, mut on_chunk: F) -> Result<()>
-where
-    R: AsyncRead + Unpin,
-    F: FnMut(&[u8]) -> Result<()>,
-{
-    let mut size_line = String::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        size_line.clear();
-        if io.read_line(&mut size_line).await? == 0 {
-            bail!("unexpected EOF in chunked body");
-        }
-        let hex_part = size_line.trim().split(';').next().unwrap_or("");
-        let chunk_size = usize::from_str_radix(hex_part, 16)
-            .with_context(|| format!("invalid chunk size '{hex_part}'"))?;
-        if chunk_size == 0 {
-            // Drain trailer lines up to terminating empty CRLF
-            loop {
-                size_line.clear();
-                let n = io.read_line(&mut size_line).await?;
-                if n == 0 || size_line == "\r\n" || size_line == "\n" {
-                    break;
-                }
-            }
-            return Ok(());
-        }
-        let mut remaining = chunk_size;
-        while remaining > 0 {
-            let to_read = remaining.min(buf.len());
-            io.read_exact(&mut buf[..to_read]).await?;
-            on_chunk(&buf[..to_read])?;
-            remaining -= to_read;
-        }
-        // Consume trailing CRLF after chunk data
-        let mut crlf = [0u8; 2];
-        io.read_exact(&mut crlf).await?;
+        .await
+    {
+        tracing::error!(error = %e, "nai.sock axum server exited with error");
     }
 }
 
-async fn write_reply<W: AsyncWrite + Unpin>(
-    w: &mut W,
-    reply: ApiReply,
-    keep_alive: bool,
-) -> Result<()> {
-    match reply {
-        ApiReply::Fixed {
-            status,
-            content_type,
-            body,
-        } => {
-            let reason = status.canonical_reason().unwrap_or("OK");
-            let conn = if keep_alive { "keep-alive" } else { "close" };
-            let head = format!(
-                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
-                status.as_u16(),
-                reason,
-                content_type,
-                body.len(),
-                conn
-            );
-            w.write_all(head.as_bytes()).await?;
-            if !body.is_empty() {
-                w.write_all(&body).await?;
-            }
-            w.flush().await?;
-        }
-        ApiReply::Stream {
-            status,
-            content_type,
-            extra_headers,
-            mut rx,
-        } => {
-            let reason = status.canonical_reason().unwrap_or("OK");
-            let mut head = format!(
-                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n",
-                status.as_u16(),
-                reason,
-                content_type
-            );
-            for (k, v) in extra_headers {
-                head.push_str(&format!("{k}: {v}\r\n"));
-            }
-            head.push_str("\r\n");
-            w.write_all(head.as_bytes()).await?;
-            w.flush().await?;
+fn build_router(state: Arc<ManagerState>) -> Router {
+    // Separate streaming `/cp` route so tar uploads aren't bounded by the JSON body cap.
+    let cp_routes = Router::new()
+        .route("/v1/vms/{id}/cp", get(vm_cp_download).put(vm_cp_upload))
+        .layer(DefaultBodyLimit::disable());
 
-            while let Some(chunk) = rx.recv().await {
-                if chunk.is_empty() {
-                    continue;
-                }
-                let size_hdr = format!("{:x}\r\n", chunk.len());
-                if w.write_all(size_hdr.as_bytes()).await.is_err() {
-                    return Ok(());
-                }
-                if w.write_all(&chunk).await.is_err() {
-                    return Ok(());
-                }
-                if w.write_all(b"\r\n").await.is_err() {
-                    return Ok(());
-                }
-                if w.flush().await.is_err() {
-                    return Ok(());
-                }
-            }
-            let _ = w.write_all(b"0\r\n\r\n").await;
-            let _ = w.flush().await;
-        }
-    }
-    Ok(())
-}
-
-fn parse_json_slice(bytes: &[u8]) -> Result<Value> {
-    if bytes.is_empty() {
-        return Ok(json!({}));
-    }
-    serde_json::from_slice(bytes).map_err(|e| anyhow!("bad json body: {e}"))
-}
-
-fn parse_query(query: Option<&str>) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Some(q) = query else { return map };
-    for pair in q.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        map.insert(percent_decode(k), percent_decode(v));
-    }
-    map
-}
-
-fn query_bool(q: &HashMap<String, String>, key: &str, default: bool) -> bool {
-    q.get(key)
-        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
-        .unwrap_or(default)
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn from_hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-async fn route_buffered_request(
-    state: Arc<ManagerState>,
-    head: &ParsedHead,
-    segs: &[&str],
-    body_bytes: &[u8],
-) -> ApiReply {
-    let query = &head.query;
-    match (head.method.clone(), segs) {
-        // =====================================================================
+    Router::new()
         // System & Daemon
-        // =====================================================================
-        (Method::GET, ["v1", "system", "info"]) => ApiReply::json(StatusCode::OK, &state.system_info()),
-        (Method::GET, ["v1", "system", "doctor"]) => {
-            ApiReply::json(StatusCode::OK, &state.system_doctor())
-        }
-        (Method::GET, ["v1", "system", "df"]) => {
-            match state.dispatch_rpc("system_df", json!({})).await {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::GET, ["v1", "events"]) => handle_sse_events(state, query),
-        (Method::POST, ["v1", "daemon", "shutdown"]) => {
-            let st = Arc::clone(&state);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                st.shutdown.notify_waiters();
-            });
-            ApiReply::json(StatusCode::ACCEPTED, &json!({ "shutting_down": true }))
-        }
-
-        // =====================================================================
+        .route("/v1/system/info", get(system_info))
+        .route("/v1/system/doctor", get(system_doctor))
+        .route("/v1/system/df", get(system_df))
+        .route("/v1/events", get(system_events_sse))
+        .route("/v1/daemon/shutdown", post(daemon_shutdown))
         // Images & Lazy Cache
-        // =====================================================================
-        (Method::GET, ["v1", "images"]) => {
-            ApiReply::json(StatusCode::OK, &state.list_images_detailed())
-        }
-        (Method::POST, ["v1", "images", "pull"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => match serde_json::from_value::<ImagePullRequest>(body) {
-                Ok(pull_req) => {
-                    let accepted = state.start_pull_image_task(pull_req);
-                    ApiReply::json(StatusCode::ACCEPTED, &accepted)
-                }
-                Err(e) => ApiReply::api_err(StatusCode::BAD_REQUEST, "bad_request", format!("{e}")),
-            },
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::POST, ["v1", "images", "tag"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => match state.dispatch_rpc("tag_image", body).await {
-                Ok(val) => {
-                    if let Ok(rec) = serde_json::from_value::<nai_protocol::ImageRecord>(val.clone()) {
-                        ApiReply::json(StatusCode::OK, &state.image_detail(&rec))
-                    } else {
-                        ApiReply::json(StatusCode::OK, &val)
-                    }
-                }
-                Err(e) => ApiReply::from_anyhow(e),
-            },
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::POST, ["v1", "images", "register"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => {
-                let params = if body.get("record").is_some() {
-                    body
-                } else {
-                    json!({ "record": body })
-                };
-                match state.dispatch_rpc("register_image", params).await {
-                    Ok(val) => {
-                        if let Ok(rec) =
-                            serde_json::from_value::<nai_protocol::ImageRecord>(val.clone())
-                        {
-                            ApiReply::json(StatusCode::CREATED, &state.image_detail(&rec))
-                        } else {
-                            ApiReply::json(StatusCode::CREATED, &val)
-                        }
-                    }
-                    Err(e) => ApiReply::from_anyhow(e),
-                }
-            }
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::POST, ["v1", "images", "import-raw"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => {
-                let Some(image_id) = body.get("image_id").and_then(|v| v.as_str()) else {
-                    return ApiReply::api_err(
-                        StatusCode::BAD_REQUEST,
-                        "bad_request",
-                        "missing string parameter `image_id`",
-                    );
-                };
-                let Some(raw_path) = body.get("raw_path").and_then(|v| v.as_str()) else {
-                    return ApiReply::api_err(
-                        StatusCode::BAD_REQUEST,
-                        "bad_request",
-                        "missing string parameter `raw_path`",
-                    );
-                };
-                let compression = body
-                    .get("compression")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("zstd")
-                    .to_string();
-                let accepted = state.start_import_raw_task(
-                    image_id.to_string(),
-                    std::path::PathBuf::from(raw_path),
-                    compression,
-                );
-                ApiReply::json(StatusCode::ACCEPTED, &accepted)
-            }
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::POST, ["v1", "images", "import-ipsw"]) => ApiReply::api_err(
-            StatusCode::NOT_IMPLEMENTED,
-            "not_implemented",
-            "IPSW import runs via `nai image import-ipsw` and registers via POST /v1/images/register",
-        ),
-        (Method::GET, ["v1", "images", id]) => match state.get_image_detailed(id) {
-            Ok(detail) => ApiReply::json(StatusCode::OK, &detail),
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::DELETE, ["v1", "images", id]) => {
-            let force = query_bool(query, "force", false);
-            match state
-                .dispatch_rpc("delete_image", json!({ "image_id": id, "force": force }))
-                .await
-            {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::POST, ["v1", "images", id, "materialize"]) => {
-            match state.start_materialize_image_task((*id).to_string()) {
-                Ok(accepted) => ApiReply::json(StatusCode::ACCEPTED, &accepted),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::GET, ["v1", "images", id, "layers", digest, "bitmap"]) => {
-            let buckets = query
-                .get("buckets")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(256);
-            match state.get_image_layer_bitmap(id, digest, buckets) {
-                Ok(bm) => ApiReply::json(StatusCode::OK, &bm),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::POST, ["v1", "storage", "cache", "prune"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => {
-                let max_bytes = body.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
-                match state.prune_lazy_cache(max_bytes) {
-                    Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                    Err(e) => ApiReply::from_anyhow(e),
-                }
-            }
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-
-        // =====================================================================
-        // VMs: Lifecycle, Fork, Metrics, Logs, Ports, Mounts
-        // =====================================================================
-        (Method::GET, ["v1", "vms"]) => match state.dispatch_rpc("list_vms", json!({})).await {
-            Ok(val) => ApiReply::json(StatusCode::OK, &val),
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::POST, ["v1", "vms"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => {
-                let start_after = body.get("start").and_then(|v| v.as_bool()).unwrap_or(false);
-                let config_val = body.get("config").cloned().unwrap_or(body);
-                match state
-                    .dispatch_rpc("create_vm", json!({ "config": config_val }))
-                    .await
-                {
-                    Ok(created) => {
-                        if start_after {
-                            let vm_id = created
-                                .get("vm_id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string();
-                            match state
-                                .dispatch_rpc("start_vm", json!({ "vm_id": vm_id }))
-                                .await
-                            {
-                                Ok(started) => ApiReply::json(StatusCode::CREATED, &started),
-                                Err(e) => ApiReply::from_anyhow(e),
-                            }
-                        } else {
-                            ApiReply::json(StatusCode::CREATED, &created)
-                        }
-                    }
-                    Err(e) => ApiReply::from_anyhow(e),
-                }
-            }
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::GET, ["v1", "vms", id]) => {
-            match state
-                .dispatch_rpc("inspect_vm", json!({ "vm_id": id }))
-                .await
-            {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::DELETE, ["v1", "vms", id]) => {
-            let force = query_bool(query, "force", false);
-            match state
-                .dispatch_rpc("delete_vm", json!({ "vm_id": id, "force": force }))
-                .await
-            {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::POST, ["v1", "vms", id, "start"]) => {
-            match state.dispatch_rpc("start_vm", json!({ "vm_id": id })).await {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::POST, ["v1", "vms", id, "stop"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => {
-                let timeout_secs = body
-                    .get("timeout_secs")
-                    .or_else(|| body.get("timeout"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(15);
-                let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-                match state
-                    .dispatch_rpc(
-                        "stop_vm",
-                        json!({ "vm_id": id, "timeout_secs": timeout_secs, "force": force }),
-                    )
-                    .await
-                {
-                    Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                    Err(e) => ApiReply::from_anyhow(e),
-                }
-            }
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::POST, ["v1", "vms", id, "pause"]) => {
-            match state.dispatch_rpc("pause_vm", json!({ "vm_id": id })).await {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::POST, ["v1", "vms", id, "resume"]) => {
-            match state
-                .dispatch_rpc("resume_vm", json!({ "vm_id": id }))
-                .await
-            {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::POST, ["v1", "vms", id, "fork"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => match state.fork_running_vm(id, body).await {
-                Ok(val) => ApiReply::json(StatusCode::CREATED, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            },
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::POST, ["v1", "vms", id, "snapshots"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => match state.create_vm_snapshot(id, body).await {
-                Ok(val) => ApiReply::json(StatusCode::CREATED, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            },
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::GET, ["v1", "vms", id, "metrics"]) => {
-            if !state.vms.lock().contains_key(*id) {
-                return ApiReply::api_err(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    format!("unknown vm '{id}'"),
-                );
-            }
-            let start_ms = query.get("start_ms").and_then(|s| s.parse::<u64>().ok());
-            let end_ms = query.get("end_ms").and_then(|s| s.parse::<u64>().ok());
-            ApiReply::json(StatusCode::OK, &state.metrics.history(id, start_ms, end_ms))
-        }
-        (Method::GET, ["v1", "vms", id, "stats"]) => {
-            if !state.vms.lock().contains_key(*id) {
-                return ApiReply::api_err(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    format!("unknown vm '{id}'"),
-                );
-            }
-            handle_sse_vm_stats(state, (*id).to_string())
-        }
-        (Method::GET, ["v1", "vms", id, "ports"]) => match state.vm_ports(id) {
-            Ok(ports) => ApiReply::json(StatusCode::OK, &ports),
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::GET, ["v1", "vms", id, "mounts"]) => {
-            match state
-                .dispatch_rpc("list_mounts", json!({ "vm_id": id }))
-                .await
-            {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::POST, ["v1", "vms", id, "mounts", "sync"]) => {
-            match state
-                .dispatch_rpc("sync_mounts", json!({ "vm_id": id }))
-                .await
-            {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::GET, ["v1", "vms", id, "logs"]) => handle_vm_logs(state, id, query),
-
-        // =====================================================================
-        // VMs: GUI / Display / Recording / HID Input / Virtual Camera (`ctrl.sock` proxy)
-        // =====================================================================
-        (Method::GET, ["v1", "vms", id, "display"]) => {
-            match state.proxy_vmm_rpc(id, "display_info", json!({})).await {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::PATCH | Method::PUT, ["v1", "vms", id, "display"]) => {
-            match parse_json_slice(body_bytes) {
-            Ok(body) => match state.proxy_vmm_rpc(id, "display_resize", body).await {
-                Ok(val) => {
-                    state.events.emit("display.resized", "vm", *id, val.clone());
-                    ApiReply::json(StatusCode::OK, &val)
-                }
-                Err(e) => ApiReply::from_anyhow(e),
-            },
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::GET, ["v1", "vms", id, "display", "events"]) => {
-            handle_sse_vm_display_events(state, (*id).to_string())
-        }
-        (Method::GET, ["v1", "vms", id, "screenshot"]) => match state.screenshot_png(id).await {
-            Ok(png) => ApiReply::Fixed {
-                status: StatusCode::OK,
-                content_type: "image/png",
-                body: png,
-            },
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::POST, ["v1", "vms", id, "input"]) => match parse_json_slice(body_bytes) {
-            Ok(mut body) => {
-                let rpc_method = if let Some(m) = body
-                    .as_object_mut()
-                    .and_then(|o| o.remove("method"))
-                    .and_then(|v| v.as_str().map(str::to_string))
-                {
-                    if let Some(inner) = body.get("params").cloned() {
-                        body = inner;
-                    }
-                    m
-                } else if let Some(k) = body
-                    .as_object_mut()
-                    .and_then(|o| o.remove("kind"))
-                    .and_then(|v| v.as_str().map(str::to_string))
-                {
-                    if k.starts_with("input_") {
-                        k
-                    } else {
-                        format!("input_{k}")
-                    }
-                } else {
-                    "input".to_string()
-                };
-                match state.proxy_vmm_rpc(id, &rpc_method, body).await {
-                    Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                    Err(e) => ApiReply::from_anyhow(e),
-                }
-            }
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::GET, ["v1", "vms", id, "recording"]) => {
-            match state.proxy_vmm_rpc(id, "record_status", json!({})).await {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::POST, ["v1", "vms", id, "recording"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => match state.proxy_vmm_rpc(id, "record_start", body).await {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            },
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::DELETE, ["v1", "vms", id, "recording"]) => {
-            match state.proxy_vmm_rpc(id, "record_stop", json!({})).await {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::GET, ["v1", "vms", id, "camera"]) => {
-            match state.proxy_vmm_rpc(id, "camera_status", json!({})).await {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::PUT, ["v1", "vms", id, "camera"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => {
-                let rpc_method = if body.get("source").is_some() {
-                    "camera_attach"
-                } else {
-                    "camera_set_label"
-                };
-                match state.proxy_vmm_rpc(id, rpc_method, body).await {
-                    Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                    Err(e) => ApiReply::from_anyhow(e),
-                }
-            }
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::DELETE, ["v1", "vms", id, "camera"]) => {
-            match state.proxy_vmm_rpc(id, "camera_detach", json!({})).await {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-
-        // =====================================================================
-        // VMs: `/cp/stat` and streaming tar download `GET /cp`
-        // =====================================================================
-        (Method::GET, ["v1", "vms", id, "cp", "stat"]) => handle_cp_stat(state, id, query).await,
-        (Method::GET, ["v1", "vms", id, "cp"]) => handle_cp_download(state, id, query).await,
-
-        // =====================================================================
-        // Snapshots (DAG, Promote, Fork, Prune)
-        // =====================================================================
-        (Method::GET, ["v1", "snapshots"]) => match state.list_snapshots_detailed() {
-            Ok(list) => ApiReply::json(StatusCode::OK, &list),
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::GET, ["v1", "snapshots", "tree"]) => match state.get_snapshot_tree() {
-            Ok(tree) => ApiReply::json(StatusCode::OK, &tree),
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::POST, ["v1", "snapshots", "prune"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => {
-                let dry_run = body.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
-                match state
-                    .dispatch_rpc("gc_snapshots", json!({ "dry_run": dry_run }))
-                    .await
-                {
-                    Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                    Err(e) => ApiReply::from_anyhow(e),
-                }
-            }
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::GET, ["v1", "snapshots", id]) => {
-            match state
-                .dispatch_rpc("inspect_snapshot", json!({ "snapshot_id": id }))
-                .await
-            {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::DELETE, ["v1", "snapshots", id]) => {
-            let force = query_bool(query, "force", false);
-            match state
-                .dispatch_rpc(
-                    "delete_snapshot",
-                    json!({ "snapshot_id": id, "force": force }),
-                )
-                .await
-            {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::POST, ["v1", "snapshots", id, "promote"]) => {
-            match state.start_promote_snapshot_task((*id).to_string()) {
-                Ok(accepted) => ApiReply::json(StatusCode::ACCEPTED, &accepted),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::POST, ["v1", "snapshots", id, "fork"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => match state.fork_from_snapshot(id, body).await {
-                Ok(val) => ApiReply::json(StatusCode::CREATED, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            },
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-
-        // =====================================================================
+        .route("/v1/images", get(images_list))
+        .route("/v1/images/pull", post(images_pull))
+        .route("/v1/images/tag", post(images_tag))
+        .route("/v1/images/register", post(images_register))
+        .route("/v1/images/import-raw", post(images_import_raw))
+        .route("/v1/images/import-ipsw", post(images_import_ipsw))
+        .route("/v1/images/{id}", get(image_get).delete(image_delete))
+        .route("/v1/images/{id}/materialize", post(image_materialize))
+        .route(
+            "/v1/images/{id}/layers/{digest}/bitmap",
+            get(image_layer_bitmap),
+        )
+        .route("/v1/storage/cache/prune", post(storage_cache_prune))
+        // VMs: Lifecycle, Fork, Snapshots, Metrics, Ports, Mounts, Logs
+        .route("/v1/vms", get(vms_list).post(vms_create))
+        .route("/v1/vms/{id}", get(vm_get).delete(vm_delete))
+        .route("/v1/vms/{id}/start", post(vm_start))
+        .route("/v1/vms/{id}/stop", post(vm_stop))
+        .route("/v1/vms/{id}/pause", post(vm_pause))
+        .route("/v1/vms/{id}/resume", post(vm_resume))
+        .route("/v1/vms/{id}/fork", post(vm_fork))
+        .route("/v1/vms/{id}/snapshots", post(vm_create_snapshot))
+        .route("/v1/vms/{id}/metrics", get(vm_metrics))
+        .route("/v1/vms/{id}/stats", get(vm_stats_sse))
+        .route("/v1/vms/{id}/ports", get(vm_ports))
+        .route("/v1/vms/{id}/mounts", get(vm_mounts))
+        .route("/v1/vms/{id}/mounts/sync", post(vm_mounts_sync))
+        .route("/v1/vms/{id}/logs", get(vm_logs))
+        // VMs: GUI / Display / Screenshot / Input / Recording / Camera
+        .route(
+            "/v1/vms/{id}/display",
+            get(vm_display_get)
+                .patch(vm_display_resize)
+                .put(vm_display_resize),
+        )
+        .route("/v1/vms/{id}/display/events", get(vm_display_events_sse))
+        .route("/v1/vms/{id}/screenshot", get(vm_screenshot))
+        .route("/v1/vms/{id}/input", post(vm_input))
+        .route(
+            "/v1/vms/{id}/recording",
+            get(vm_recording_status)
+                .post(vm_recording_start)
+                .delete(vm_recording_stop),
+        )
+        .route(
+            "/v1/vms/{id}/camera",
+            get(vm_camera_status)
+                .put(vm_camera_update)
+                .delete(vm_camera_detach),
+        )
+        // VMs: WebSocket Interactive Streams & `/cp/stat`
+        .route("/v1/vms/{id}/exec", any(vm_ws_exec))
+        .route("/v1/vms/{id}/console", any(vm_ws_console))
+        .route("/v1/vms/{id}/tunnel", any(vm_ws_tunnel))
+        .route("/v1/vms/{id}/cp/stat", get(vm_cp_stat))
+        // Snapshots
+        .route("/v1/snapshots", get(snapshots_list))
+        .route("/v1/snapshots/tree", get(snapshots_tree))
+        .route("/v1/snapshots/prune", post(snapshots_prune))
+        .route(
+            "/v1/snapshots/{id}",
+            get(snapshot_get).delete(snapshot_delete),
+        )
+        .route("/v1/snapshots/{id}/promote", post(snapshot_promote))
+        .route("/v1/snapshots/{id}/fork", post(snapshot_fork))
         // Volumes & Host Disks
-        // =====================================================================
-        (Method::GET, ["v1", "volumes"]) => {
-            match state.dispatch_rpc("list_volumes", json!({})).await {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::POST, ["v1", "volumes"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => match state.dispatch_rpc("create_volume", body).await {
-                Ok(val) => ApiReply::json(StatusCode::CREATED, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            },
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::GET, ["v1", "volumes", id]) => {
-            match state
-                .dispatch_rpc("inspect_volume", json!({ "name": id }))
-                .await
-            {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::DELETE, ["v1", "volumes", id]) => {
-            let force = query_bool(query, "force", false);
-            match state
-                .dispatch_rpc("delete_volume", json!({ "name": id, "force": force }))
-                .await
-            {
-                Ok(val) => ApiReply::json(StatusCode::OK, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            }
-        }
-        (Method::POST, ["v1", "disks"]) => match parse_json_slice(body_bytes) {
-            Ok(body) => match state.dispatch_rpc("create_disk", body).await {
-                Ok(val) => ApiReply::json(StatusCode::CREATED, &val),
-                Err(e) => ApiReply::from_anyhow(e),
-            },
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-
-        // =====================================================================
+        .route("/v1/volumes", get(volumes_list).post(volumes_create))
+        .route(
+            "/v1/volumes/{id}",
+            get(volume_get).delete(volume_delete),
+        )
+        .route("/v1/disks", post(disks_create))
         // Async Managed Tasks
-        // =====================================================================
-        (Method::GET, ["v1", "tasks"]) => ApiReply::json(StatusCode::OK, &state.tasks.list_tasks()),
-        (Method::GET, ["v1", "tasks", id]) => match state.tasks.get_task(id) {
-            Some(info) => ApiReply::json(StatusCode::OK, &info),
-            None => ApiReply::api_err(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                format!("unknown task '{id}'"),
-            ),
-        },
-        (Method::DELETE, ["v1", "tasks", id]) => match state.tasks.cancel_task(id) {
-            Ok(info) => ApiReply::json(StatusCode::OK, &info),
-            Err(e) => ApiReply::from_anyhow(e),
-        },
-        (Method::GET, ["v1", "tasks", id, "events"]) => handle_sse_task_events(state, id),
+        .route("/v1/tasks", get(tasks_list))
+        .route("/v1/tasks/{id}", get(task_get).delete(task_cancel))
+        .route("/v1/tasks/{id}/events", get(task_events_sse))
+        .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
+        .merge(cp_routes)
+        .fallback(fallback_not_found)
+        .with_state(state)
+}
 
-        _ => ApiReply::api_err(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            format!("no route for {} {}", head.method, head.path),
-        ),
-    }
+async fn fallback_not_found(method: axum::http::Method, uri: Uri) -> ApiErr {
+    ApiErr::new(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        format!("no route for {method} {}", uri.path()),
+    )
 }
 
 // =============================================================================
-// SSE Handlers
+// Query Parameter Types
 // =============================================================================
 
-fn handle_sse_events(state: Arc<ManagerState>, query: &HashMap<String, String>) -> ApiReply {
-    let since_seq = query.get("since_seq").and_then(|s| s.parse::<u64>().ok());
-    let resource_type = query.get("resource_type").cloned();
-    let (backlog, mut rx) = state.events.subscribe(since_seq, resource_type.as_deref());
-    let (tx, body_rx) = mpsc::channel::<Bytes>(64);
+#[derive(Deserialize, Default)]
+struct ForceQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct EventsQuery {
+    since_seq: Option<u64>,
+    resource_type: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct BitmapQuery {
+    buckets: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+struct MetricsQuery {
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct LogsQuery {
+    tail: Option<usize>,
+    #[serde(default)]
+    follow: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct ConsoleQuery {
+    tail_bytes: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct TunnelQuery {
+    port: Option<u16>,
+}
+
+#[derive(Deserialize, Default)]
+struct CpStatQuery {
+    path: Option<String>,
+    #[serde(default)]
+    follow_link: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct CpDownloadQuery {
+    path: Option<String>,
+    #[serde(default)]
+    archive: bool,
+    #[serde(default)]
+    follow_link: bool,
+    user: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct CpUploadQuery {
+    path: Option<String>,
+    #[serde(default)]
+    archive: bool,
+    user: Option<String>,
+}
+
+// =============================================================================
+// System & Daemon Handlers
+// =============================================================================
+
+async fn system_info(State(state): State<Arc<ManagerState>>) -> impl IntoResponse {
+    Json(state.system_info())
+}
+
+async fn system_doctor(State(state): State<Arc<ManagerState>>) -> impl IntoResponse {
+    Json(state.system_doctor())
+}
+
+async fn system_df(State(state): State<Arc<ManagerState>>) -> ApiResult<Json<Value>> {
+    let val = state.dispatch_rpc("system_df", json!({})).await?;
+    Ok(Json(val))
+}
+
+async fn daemon_shutdown(State(state): State<Arc<ManagerState>>) -> impl IntoResponse {
     let st = Arc::clone(&state);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        st.shutdown.notify_waiters();
+    });
+    (StatusCode::ACCEPTED, Json(json!({ "shutting_down": true })))
+}
+
+async fn system_events_sse(
+    State(state): State<Arc<ManagerState>>,
+    Query(q): Query<EventsQuery>,
+) -> impl IntoResponse {
+    let (backlog, mut rx) = state
+        .events
+        .subscribe(q.since_seq, q.resource_type.as_deref());
+    let (tx, body_rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
+    let st = Arc::clone(&state);
+    let resource_type = q.resource_type;
+    let since_seq = q.since_seq;
 
     tokio::spawn(async move {
         let mut last_seq = since_seq.unwrap_or(0);
         for env in backlog {
             last_seq = last_seq.max(env.seq);
             let data = serde_json::to_string(&env).unwrap_or_default();
-            if tx
-                .send(format_sse(&env.event_type, Some(env.seq), &data))
-                .await
-                .is_err()
-            {
+            let ev = Event::default()
+                .event(env.event_type)
+                .id(env.seq.to_string())
+                .data(data);
+            if tx.send(Ok(ev)).await.is_err() {
                 return;
             }
         }
-        let mut keepalive = tokio::time::interval(Duration::from_secs(15));
-        keepalive.tick().await;
         loop {
             tokio::select! {
                 _ = st.shutdown.notified() => break,
-                _ = keepalive.tick() => {
-                    if tx.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
-                        break;
-                    }
-                }
                 recv = rx.recv() => {
                     match recv {
                         Ok(env) => {
@@ -1099,7 +398,11 @@ fn handle_sse_events(state: Arc<ManagerState>, query: &HashMap<String, String>) 
                             }
                             last_seq = env.seq;
                             let data = serde_json::to_string(&env).unwrap_or_default();
-                            if tx.send(format_sse(&env.event_type, Some(env.seq), &data)).await.is_err() {
+                            let ev = Event::default()
+                                .event(env.event_type)
+                                .id(env.seq.to_string())
+                                .data(data);
+                            if tx.send(Ok(ev)).await.is_err() {
                                 break;
                             }
                         }
@@ -1111,81 +414,333 @@ fn handle_sse_events(state: Arc<ManagerState>, query: &HashMap<String, String>) 
         }
     });
 
-    ApiReply::sse(body_rx)
+    sse_response(body_rx)
 }
 
-fn handle_sse_task_events(state: Arc<ManagerState>, task_id: &str) -> ApiReply {
-    let Some((initial, mut rx)) = state.tasks.subscribe(task_id) else {
-        return ApiReply::api_err(
+// =============================================================================
+// Images & Lazy Cache Handlers
+// =============================================================================
+
+async fn images_list(State(state): State<Arc<ManagerState>>) -> impl IntoResponse {
+    Json(state.list_images_detailed())
+}
+
+async fn images_pull(
+    State(state): State<Arc<ManagerState>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let val = parse_optional_json(&body)?;
+    let pull_req: ImagePullRequest = serde_json::from_value(val).map_err(|e| {
+        ApiErr::new(StatusCode::BAD_REQUEST, "bad_request", format!("{e}"))
+    })?;
+    let accepted = state.start_pull_image_task(pull_req);
+    Ok(json_status(StatusCode::ACCEPTED, &accepted))
+}
+
+async fn images_tag(
+    State(state): State<Arc<ManagerState>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let val = parse_optional_json(&body)?;
+    let res = state.dispatch_rpc("tag_image", val).await?;
+    if let Ok(rec) = serde_json::from_value::<nai_protocol::ImageRecord>(res.clone()) {
+        Ok(json_status(StatusCode::OK, &state.image_detail(&rec)))
+    } else {
+        Ok(json_status(StatusCode::OK, &res))
+    }
+}
+
+async fn images_register(
+    State(state): State<Arc<ManagerState>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let val = parse_optional_json(&body)?;
+    let params = if val.get("record").is_some() {
+        val
+    } else {
+        json!({ "record": val })
+    };
+    let res = state.dispatch_rpc("register_image", params).await?;
+    if let Ok(rec) = serde_json::from_value::<nai_protocol::ImageRecord>(res.clone()) {
+        Ok(json_status(StatusCode::CREATED, &state.image_detail(&rec)))
+    } else {
+        Ok(json_status(StatusCode::CREATED, &res))
+    }
+}
+
+async fn images_import_raw(
+    State(state): State<Arc<ManagerState>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let val = parse_optional_json(&body)?;
+    let image_id = val
+        .get("image_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            ApiErr::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "missing string parameter `image_id`",
+            )
+        })?;
+    let raw_path = val
+        .get("raw_path")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            ApiErr::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "missing string parameter `raw_path`",
+            )
+        })?;
+    let compression = val
+        .get("compression")
+        .and_then(|v| v.as_str())
+        .unwrap_or("zstd")
+        .to_string();
+    let accepted = state.start_import_raw_task(
+        image_id.to_string(),
+        std::path::PathBuf::from(raw_path),
+        compression,
+    );
+    Ok(json_status(StatusCode::ACCEPTED, &accepted))
+}
+
+async fn images_import_ipsw() -> ApiErr {
+    ApiErr::new(
+        StatusCode::NOT_IMPLEMENTED,
+        "not_implemented",
+        "IPSW import runs via `nai image import-ipsw` and registers via POST /v1/images/register",
+    )
+}
+
+async fn image_get(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Response> {
+    let detail = state.get_image_detailed(&id)?;
+    Ok(json_status(StatusCode::OK, &detail))
+}
+
+async fn image_delete(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ForceQuery>,
+) -> ApiResult<Json<Value>> {
+    let val = state
+        .dispatch_rpc("delete_image", json!({ "image_id": id, "force": q.force }))
+        .await?;
+    Ok(Json(val))
+}
+
+async fn image_materialize(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Response> {
+    let accepted = state.start_materialize_image_task(id)?;
+    Ok(json_status(StatusCode::ACCEPTED, &accepted))
+}
+
+async fn image_layer_bitmap(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath((id, digest)): AxumPath<(String, String)>,
+    Query(q): Query<BitmapQuery>,
+) -> ApiResult<Response> {
+    let bm = state.get_image_layer_bitmap(&id, &digest, q.buckets.unwrap_or(256))?;
+    Ok(json_status(StatusCode::OK, &bm))
+}
+
+async fn storage_cache_prune(
+    State(state): State<Arc<ManagerState>>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let val = parse_optional_json(&body)?;
+    let max_bytes = val.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    let res = state.prune_lazy_cache(max_bytes)?;
+    Ok(Json(res))
+}
+
+// =============================================================================
+// VMs: Lifecycle, Fork, Snapshots, Metrics, Ports, Mounts, Logs
+// =============================================================================
+
+async fn vms_list(State(state): State<Arc<ManagerState>>) -> ApiResult<Json<Value>> {
+    Ok(Json(state.dispatch_rpc("list_vms", json!({})).await?))
+}
+
+async fn vms_create(
+    State(state): State<Arc<ManagerState>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let val = parse_optional_json(&body)?;
+    let start_after = val.get("start").and_then(|v| v.as_bool()).unwrap_or(false);
+    let config_val = val.get("config").cloned().unwrap_or(val);
+    let created = state
+        .dispatch_rpc("create_vm", json!({ "config": config_val }))
+        .await?;
+    if start_after {
+        let vm_id = created
+            .get("vm_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let started = state
+            .dispatch_rpc("start_vm", json!({ "vm_id": vm_id }))
+            .await?;
+        Ok(json_status(StatusCode::CREATED, &started))
+    } else {
+        Ok(json_status(StatusCode::CREATED, &created))
+    }
+}
+
+async fn vm_get(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        state
+            .dispatch_rpc("inspect_vm", json!({ "vm_id": id }))
+            .await?,
+    ))
+}
+
+async fn vm_delete(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ForceQuery>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        state
+            .dispatch_rpc("delete_vm", json!({ "vm_id": id, "force": q.force }))
+            .await?,
+    ))
+}
+
+async fn vm_start(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        state
+            .dispatch_rpc("start_vm", json!({ "vm_id": id }))
+            .await?,
+    ))
+}
+
+async fn vm_stop(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let val = parse_optional_json(&body)?;
+    let timeout_secs = val
+        .get("timeout_secs")
+        .or_else(|| val.get("timeout"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(15);
+    let force = val.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    Ok(Json(
+        state
+            .dispatch_rpc(
+                "stop_vm",
+                json!({ "vm_id": id, "timeout_secs": timeout_secs, "force": force }),
+            )
+            .await?,
+    ))
+}
+
+async fn vm_pause(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        state
+            .dispatch_rpc("pause_vm", json!({ "vm_id": id }))
+            .await?,
+    ))
+}
+
+async fn vm_resume(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        state
+            .dispatch_rpc("resume_vm", json!({ "vm_id": id }))
+            .await?,
+    ))
+}
+
+async fn vm_fork(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let val = parse_optional_json(&body)?;
+    let res = state.fork_running_vm(&id, val).await?;
+    Ok(json_status(StatusCode::CREATED, &res))
+}
+
+async fn vm_create_snapshot(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let val = parse_optional_json(&body)?;
+    let res = state.create_vm_snapshot(&id, val).await?;
+    Ok(json_status(StatusCode::CREATED, &res))
+}
+
+async fn vm_metrics(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<MetricsQuery>,
+) -> ApiResult<Response> {
+    if !state.vms.lock().contains_key(&id) {
+        return Err(ApiErr::new(
             StatusCode::NOT_FOUND,
             "not_found",
-            format!("unknown task '{task_id}'"),
-        );
-    };
-    let (tx, body_rx) = mpsc::channel::<Bytes>(32);
-    let st = Arc::clone(&state);
-
-    tokio::spawn(async move {
-        let data = serde_json::to_string(&initial).unwrap_or_default();
-        if tx.send(format_sse("task", None, &data)).await.is_err() {
-            return;
-        }
-        if initial.status.is_terminal() {
-            return;
-        }
-        loop {
-            tokio::select! {
-                _ = st.shutdown.notified() => break,
-                recv = rx.recv() => {
-                    match recv {
-                        Ok(info) => {
-                            let terminal = info.status.is_terminal();
-                            let data = serde_json::to_string(&info).unwrap_or_default();
-                            if tx.send(format_sse("task", None, &data)).await.is_err() {
-                                break;
-                            }
-                            if terminal {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            }
-        }
-    });
-
-    ApiReply::sse(body_rx)
+            format!("unknown vm '{id}'"),
+        ));
+    }
+    let samples = state.metrics.history(&id, q.start_ms, q.end_ms);
+    Ok(json_status(StatusCode::OK, &samples))
 }
 
-fn handle_sse_vm_stats(state: Arc<ManagerState>, vm_id: String) -> ApiReply {
-    let (latest, mut rx) = state.metrics.subscribe(&vm_id);
-    let (tx, body_rx) = mpsc::channel::<Bytes>(32);
+async fn vm_stats_sse(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Response> {
+    if !state.vms.lock().contains_key(&id) {
+        return Err(ApiErr::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("unknown vm '{id}'"),
+        ));
+    }
+    let (latest, mut rx) = state.metrics.subscribe(&id);
+    let (tx, body_rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(32);
     let st = Arc::clone(&state);
 
     tokio::spawn(async move {
         if let Some(sample) = latest {
             let data = serde_json::to_string(&sample).unwrap_or_default();
-            if tx.send(format_sse("stats", None, &data)).await.is_err() {
+            if tx
+                .send(Ok(Event::default().event("stats").data(data)))
+                .await
+                .is_err()
+            {
                 return;
             }
         }
-        let mut keepalive = tokio::time::interval(Duration::from_secs(15));
-        keepalive.tick().await;
         loop {
             tokio::select! {
                 _ = st.shutdown.notified() => break,
-                _ = keepalive.tick() => {
-                    if tx.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
-                        break;
-                    }
-                }
                 recv = rx.recv() => {
                     match recv {
                         Ok(sample) => {
                             let data = serde_json::to_string(&sample).unwrap_or_default();
-                            if tx.send(format_sse("stats", None, &data)).await.is_err() {
+                            if tx.send(Ok(Event::default().event("stats").data(data))).await.is_err() {
                                 break;
                             }
                         }
@@ -1197,73 +752,58 @@ fn handle_sse_vm_stats(state: Arc<ManagerState>, vm_id: String) -> ApiReply {
         }
     });
 
-    ApiReply::sse(body_rx)
+    Ok(sse_response(body_rx).into_response())
 }
 
-fn handle_sse_vm_display_events(state: Arc<ManagerState>, vm_id: String) -> ApiReply {
-    let (_, mut rx) = state.events.subscribe(None, Some("vm"));
-    let (tx, body_rx) = mpsc::channel::<Bytes>(32);
-    let st = Arc::clone(&state);
-
-    tokio::spawn(async move {
-        let mut keepalive = tokio::time::interval(Duration::from_secs(15));
-        keepalive.tick().await;
-        loop {
-            tokio::select! {
-                _ = st.shutdown.notified() => break,
-                _ = keepalive.tick() => {
-                    if tx.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
-                        break;
-                    }
-                }
-                recv = rx.recv() => {
-                    match recv {
-                        Ok(env) if env.resource_id == vm_id => {
-                            let data = serde_json::to_string(&env).unwrap_or_default();
-                            if tx.send(format_sse(&env.event_type, Some(env.seq), &data)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            }
-        }
-    });
-
-    ApiReply::sse(body_rx)
+async fn vm_ports(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Response> {
+    let ports = state.vm_ports(&id)?;
+    Ok(json_status(StatusCode::OK, &ports))
 }
 
-fn handle_vm_logs(
-    state: Arc<ManagerState>,
-    vm_id: &str,
-    query: &HashMap<String, String>,
-) -> ApiReply {
-    let log_path = match state.vm_serial_log_path(vm_id) {
-        Ok(p) => p,
-        Err(e) => return ApiReply::from_anyhow(e),
-    };
-    let tail = query.get("tail").and_then(|s| s.parse::<usize>().ok());
-    let follow = query_bool(query, "follow", false);
+async fn vm_mounts(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        state
+            .dispatch_rpc("list_mounts", json!({ "vm_id": id }))
+            .await?,
+    ))
+}
 
-    if !follow {
+async fn vm_mounts_sync(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        state
+            .dispatch_rpc("sync_mounts", json!({ "vm_id": id }))
+            .await?,
+    ))
+}
+
+async fn vm_logs(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<LogsQuery>,
+) -> ApiResult<Response> {
+    let log_path = state.vm_serial_log_path(&id)?;
+    if !q.follow {
         if !log_path.exists() {
-            return ApiReply::api_err(
+            return Err(ApiErr::new(
                 StatusCode::NOT_FOUND,
                 "not_found",
                 format!(
-                    "serial log for VM '{vm_id}' not found at {}",
+                    "serial log for VM '{id}' not found at {}",
                     log_path.display()
                 ),
-            );
+            ));
         }
-        let text = match std::fs::read_to_string(&log_path) {
-            Ok(t) => t,
-            Err(e) => return ApiReply::from_anyhow(e.into()),
-        };
-        let out = if let Some(n) = tail {
+        let text = std::fs::read_to_string(&log_path).map_err(anyhow::Error::from)?;
+        let out = if let Some(n) = q.tail {
             let lines: Vec<&str> = text.lines().collect();
             let start = lines.len().saturating_sub(n);
             let mut joined = lines[start..].join("\n");
@@ -1274,15 +814,17 @@ fn handle_vm_logs(
         } else {
             text
         };
-        return ApiReply::Fixed {
-            status: StatusCode::OK,
-            content_type: "text/plain; charset=utf-8",
-            body: out.into_bytes(),
-        };
+        return Ok((
+            StatusCode::OK,
+            [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+            out,
+        )
+            .into_response());
     }
 
-    let (tx, body_rx) = mpsc::channel::<Bytes>(64);
+    let (tx, body_rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
     let st = Arc::clone(&state);
+    let tail = q.tail;
     tokio::spawn(async move {
         let mut offset: u64 = 0;
         if let Ok(mut f) = std::fs::File::open(&log_path) {
@@ -1295,7 +837,11 @@ fn handle_vm_logs(
                     None => 0,
                 };
                 for line in &lines[start..] {
-                    if tx.send(format_sse("log", None, line)).await.is_err() {
+                    if tx
+                        .send(Ok(Event::default().event("log").data(*line)))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -1316,7 +862,7 @@ fn handle_vm_logs(
                             if f.read_to_string(&mut chunk).is_ok() && !chunk.is_empty() {
                                 offset += chunk.len() as u64;
                                 for line in chunk.lines() {
-                                    if tx.send(format_sse("log", None, line)).await.is_err() {
+                                    if tx.send(Ok(Event::default().event("log").data(line))).await.is_err() {
                                         return;
                                     }
                                 }
@@ -1328,76 +874,161 @@ fn handle_vm_logs(
         }
     });
 
-    ApiReply::sse(body_rx)
+    Ok(sse_response(body_rx).into_response())
 }
 
 // =============================================================================
-// WebSocket Upgrade Handlers (`/v1/vms/{id}/exec` and `/v1/vms/{id}/console`)
+// VMs: GUI / Display / Screenshot / HID Input / Recording / Virtual Camera
 // =============================================================================
 
-fn extract_ws_key(head: &ParsedHead) -> Result<String, ApiReply> {
-    let is_upgrade = head
-        .headers
-        .get("upgrade")
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-    let Some(key) = head.headers.get("sec-websocket-key").cloned() else {
-        return Err(ApiReply::api_err(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "missing Sec-WebSocket-Key header (WebSocket upgrade required)",
-        ));
-    };
-    if !is_upgrade {
-        return Err(ApiReply::api_err(
-            StatusCode::UPGRADE_REQUIRED,
-            "upgrade_required",
-            "Upgrade: websocket header required",
-        ));
-    }
-    Ok(key)
+async fn vm_display_get(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.proxy_vmm_rpc(&id, "display_info", json!({})).await?))
 }
 
-async fn write_ws_101<W: AsyncWrite + Unpin>(w: &mut W, client_key: &str) -> Result<()> {
-    let accept = compute_ws_accept_key(client_key);
-    let resp = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-    );
-    w.write_all(resp.as_bytes()).await?;
-    w.flush().await?;
-    Ok(())
+async fn vm_display_resize(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let val = parse_optional_json(&body)?;
+    let res = state.proxy_vmm_rpc(&id, "display_resize", val).await?;
+    state.events.emit("display.resized", "vm", &id, res.clone());
+    Ok(Json(res))
 }
 
-async fn handle_ws_exec_upgrade(
-    state: Arc<ManagerState>,
-    vm_id: String,
-    head: &ParsedHead,
-    mut io: BufReader<UnixStream>,
-) -> Result<()> {
-    let dial_sock = match state.running_vm_dial_sock(&vm_id) {
-        Ok(p) => p,
-        Err(e) => {
-            write_reply(&mut io, ApiReply::from_anyhow(e), false).await?;
-            return Ok(());
+async fn vm_display_events_sse(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let (_, mut rx) = state.events.subscribe(None, Some("vm"));
+    let (tx, body_rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(32);
+    let st = Arc::clone(&state);
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = st.shutdown.notified() => break,
+                recv = rx.recv() => {
+                    match recv {
+                        Ok(env) if env.resource_id == id => {
+                            let data = serde_json::to_string(&env).unwrap_or_default();
+                            let ev = Event::default()
+                                .event(env.event_type)
+                                .id(env.seq.to_string())
+                                .data(data);
+                            if tx.send(Ok(ev)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
         }
-    };
-    let key = match extract_ws_key(head) {
-        Ok(k) => k,
-        Err(reply) => {
-            write_reply(&mut io, reply, false).await?;
-            return Ok(());
-        }
-    };
-    write_ws_101(&mut io, &key).await?;
-    let mut ws = WsConn::server(io);
-    if let Err(e) = bridge_ws_exec(&mut ws, &dial_sock).await {
-        tracing::debug!(vm_id = %vm_id, error = %e, "ws /exec ended with error");
-        let mut err_frame = vec![AgentStreamTag::Error as u8];
-        err_frame.extend_from_slice(format!("{e:#}").as_bytes());
-        let _ = ws.write_binary(&err_frame).await;
-        let _ = ws.write_close(1011, "exec error").await;
-    }
-    Ok(())
+    });
+
+    sse_response(body_rx)
 }
+
+async fn vm_screenshot(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Response> {
+    let png = state.screenshot_png(&id).await?;
+    Ok((StatusCode::OK, [(CONTENT_TYPE, "image/png")], png).into_response())
+}
+
+async fn vm_input(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let mut val = parse_optional_json(&body)?;
+    let rpc_method = if let Some(m) = val
+        .as_object_mut()
+        .and_then(|o| o.remove("method"))
+        .and_then(|v| v.as_str().map(str::to_string))
+    {
+        if let Some(inner) = val.get("params").cloned() {
+            val = inner;
+        }
+        m
+    } else if let Some(k) = val
+        .as_object_mut()
+        .and_then(|o| o.remove("kind"))
+        .and_then(|v| v.as_str().map(str::to_string))
+    {
+        if k.starts_with("input_") {
+            k
+        } else {
+            format!("input_{k}")
+        }
+    } else {
+        "input".to_string()
+    };
+    let res = state.proxy_vmm_rpc(&id, &rpc_method, val).await?;
+    Ok(Json(res))
+}
+
+async fn vm_recording_status(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.proxy_vmm_rpc(&id, "record_status", json!({})).await?))
+}
+
+async fn vm_recording_start(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let val = parse_optional_json(&body)?;
+    Ok(Json(state.proxy_vmm_rpc(&id, "record_start", val).await?))
+}
+
+async fn vm_recording_stop(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.proxy_vmm_rpc(&id, "record_stop", json!({})).await?))
+}
+
+async fn vm_camera_status(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.proxy_vmm_rpc(&id, "camera_status", json!({})).await?))
+}
+
+async fn vm_camera_update(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let val = parse_optional_json(&body)?;
+    let rpc_method = if val.get("source").is_some() {
+        "camera_attach"
+    } else {
+        "camera_set_label"
+    };
+    Ok(Json(state.proxy_vmm_rpc(&id, rpc_method, val).await?))
+}
+
+async fn vm_camera_detach(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.proxy_vmm_rpc(&id, "camera_detach", json!({})).await?))
+}
+
+// =============================================================================
+// VMs: WebSocket Handlers (`/exec`, `/console`, `/tunnel`)
+// =============================================================================
 
 async fn dial_agent_with_retry(dial_sock: &Path) -> Result<UnixStream> {
     let mut last_err = None;
@@ -1415,21 +1046,46 @@ async fn dial_agent_with_retry(dial_sock: &Path) -> Result<UnixStream> {
     Err(last_err.unwrap_or_else(|| anyhow!("failed to dial nai-agent")))
 }
 
-async fn bridge_ws_exec<S>(ws: &mut WsConn<S>, dial_sock: &Path) -> Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+async fn vm_ws_exec(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    ws: WebSocketUpgrade,
+) -> ApiResult<Response> {
+    let dial_sock = state.running_vm_dial_sock(&id)?;
+    Ok(ws
+        .on_upgrade(move |mut socket| async move {
+            if let Err(e) = bridge_ws_exec(&mut socket, &dial_sock).await {
+                tracing::debug!(vm_id = %id, error = %e, "ws /exec ended with error");
+                let mut err_frame = vec![AgentStreamTag::Error as u8];
+                err_frame.extend_from_slice(format!("{e:#}").as_bytes());
+                let _ = socket.send(Message::Binary(err_frame.into())).await;
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: 1011,
+                        reason: "exec error".into(),
+                    })))
+                    .await;
+            }
+        })
+        .into_response())
+}
+
+async fn bridge_ws_exec(ws: &mut WebSocket, dial_sock: &Path) -> Result<()> {
     let params: AgentExecStreamParams = loop {
-        match ws.read_message().await? {
-            Some(WsMessage::Text(text)) => {
-                break serde_json::from_str(&text)
+        match ws.recv().await {
+            Some(Ok(Message::Text(text))) => {
+                break serde_json::from_str(text.as_str())
                     .context("invalid initial AgentExecStreamParams JSON frame")?;
             }
-            Some(WsMessage::Ping(p)) => {
-                ws.write_message(&WsMessage::Pong(p)).await?;
+            Some(Ok(Message::Ping(p))) => {
+                ws.send(Message::Pong(p)).await?;
             }
-            Some(WsMessage::Close(_)) | None => return Ok(()),
-            Some(other) => bail!("expected initial JSON text frame for /exec, got {other:?}"),
+            Some(Ok(Message::Pong(_))) => {}
+            Some(Ok(Message::Close(_))) | None => return Ok(()),
+            Some(Ok(other)) => {
+                bail!("expected initial JSON text frame for /exec, got {other:?}")
+            }
+            Some(Err(e)) => return Err(anyhow!("ws read error: {e}")),
         }
     };
 
@@ -1470,8 +1126,14 @@ where
     }
 
     if params.detach {
-        ws.write_text(&serde_json::to_string(&ack)?).await?;
-        let _ = ws.write_close(1000, "detached").await;
+        ws.send(Message::Text(serde_json::to_string(&ack)?.into()))
+            .await?;
+        let _ = ws
+            .send(Message::Close(Some(CloseFrame {
+                code: 1000,
+                reason: "detached".into(),
+            })))
+            .await;
         return Ok(());
     }
 
@@ -1488,7 +1150,9 @@ where
                 }
             }
             let Some((tag, len)) = decode_agent_frame_header(hdr) else {
-                let _ = agent_tx.send(Err(anyhow!("invalid agent stream frame tag"))).await;
+                let _ = agent_tx
+                    .send(Err(anyhow!("invalid agent stream frame tag")))
+                    .await;
                 break;
             };
             let mut frame = vec![0u8; 1 + len];
@@ -1517,9 +1181,12 @@ where
                             frame.first().copied().and_then(AgentStreamTag::from_u8),
                             Some(AgentStreamTag::Exit | AgentStreamTag::Error)
                         );
-                        ws.write_binary(&frame).await?;
+                        ws.send(Message::Binary(frame.into())).await?;
                         if is_terminal {
-                            let _ = ws.write_close(1000, "exec finished").await;
+                            let _ = ws.send(Message::Close(Some(CloseFrame {
+                                code: 1000,
+                                reason: "exec finished".into(),
+                            }))).await;
                             break;
                         }
                     }
@@ -1528,14 +1195,17 @@ where
                         return Err(e);
                     }
                     None => {
-                        let _ = ws.write_close(1000, "eof").await;
+                        let _ = ws.send(Message::Close(Some(CloseFrame {
+                            code: 1000,
+                            reason: "eof".into(),
+                        }))).await;
                         break;
                     }
                 }
             }
-            ws_msg = ws.read_message(), if !client_closed => {
+            ws_msg = ws.recv(), if !client_closed => {
                 match ws_msg {
-                    Ok(Some(WsMessage::Binary(buf))) if !buf.is_empty() => {
+                    Some(Ok(Message::Binary(buf))) if !buf.is_empty() => {
                         let Some(tag) = AgentStreamTag::from_u8(buf[0]) else {
                             continue;
                         };
@@ -1549,16 +1219,16 @@ where
                         }
                         let _ = agent_w.flush().await;
                     }
-                    Ok(Some(WsMessage::Ping(p))) => {
-                        let _ = ws.write_message(&WsMessage::Pong(p)).await;
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = ws.send(Message::Pong(p)).await;
                     }
-                    Ok(Some(WsMessage::Close(_))) | Ok(None) | Err(_) => {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
                         client_closed = true;
                         let hdr = encode_agent_frame_header(AgentStreamTag::StdinEof, 0);
                         let _ = agent_w.write_all(&hdr).await;
                         let _ = agent_w.flush().await;
                     }
-                    Ok(Some(_)) => {}
+                    Some(Ok(_)) => {}
                 }
             }
         }
@@ -1568,114 +1238,155 @@ where
     Ok(())
 }
 
-async fn handle_ws_console_upgrade(
-    state: Arc<ManagerState>,
-    vm_id: String,
-    head: &ParsedHead,
-    mut io: BufReader<UnixStream>,
-) -> Result<()> {
-    let log_path = match state.vm_serial_log_path(&vm_id) {
-        Ok(p) => p,
-        Err(e) => {
-            write_reply(&mut io, ApiReply::from_anyhow(e), false).await?;
-            return Ok(());
-        }
-    };
-    let key = match extract_ws_key(head) {
-        Ok(k) => k,
-        Err(reply) => {
-            write_reply(&mut io, reply, false).await?;
-            return Ok(());
-        }
-    };
-    let tail_bytes = head
-        .query
-        .get("tail_bytes")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(64 * 1024);
+async fn vm_ws_console(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ConsoleQuery>,
+    ws: WebSocketUpgrade,
+) -> ApiResult<Response> {
+    let log_path = state.vm_serial_log_path(&id)?;
+    let tail_bytes = q.tail_bytes.unwrap_or(64 * 1024);
+    let st = Arc::clone(&state);
 
-    write_ws_101(&mut io, &key).await?;
-    let mut ws = WsConn::server(io);
-
-    let mut offset = 0u64;
-    if let Ok(mut f) = std::fs::File::open(&log_path) {
-        if let Ok(len) = f.metadata().map(|m| m.len()) {
-            let start = len.saturating_sub(tail_bytes);
-            if f.seek(SeekFrom::Start(start)).is_ok() {
-                let mut buf = Vec::new();
-                if f.read_to_end(&mut buf).is_ok() {
-                    offset = start + buf.len() as u64;
-                    if !buf.is_empty() && ws.write_binary(&buf).await.is_err() {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-    }
-
-    let mut tick = tokio::time::interval(Duration::from_millis(120));
-    loop {
-        tokio::select! {
-            _ = state.shutdown.notified() => break,
-            _ = tick.tick() => {
-                if let Ok(mut f) = std::fs::File::open(&log_path) {
-                    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                    if len < offset {
-                        offset = 0;
-                    }
-                    if len > offset && f.seek(SeekFrom::Start(offset)).is_ok() {
+    Ok(ws
+        .on_upgrade(move |mut socket| async move {
+            let mut offset = 0u64;
+            if let Ok(mut f) = std::fs::File::open(&log_path) {
+                if let Ok(len) = f.metadata().map(|m| m.len()) {
+                    let start = len.saturating_sub(tail_bytes);
+                    if f.seek(SeekFrom::Start(start)).is_ok() {
                         let mut buf = Vec::new();
-                        if f.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-                            offset += buf.len() as u64;
-                            if ws.write_binary(&buf).await.is_err() {
-                                break;
+                        if f.read_to_end(&mut buf).is_ok() {
+                            offset = start + buf.len() as u64;
+                            if !buf.is_empty()
+                                && socket.send(Message::Binary(buf.into())).await.is_err()
+                            {
+                                return;
                             }
                         }
                     }
                 }
             }
-            msg = ws.read_message() => {
-                match msg {
-                    Ok(Some(WsMessage::Ping(p))) => {
-                        if ws.write_message(&WsMessage::Pong(p)).await.is_err() {
-                            break;
+
+            let mut tick = tokio::time::interval(Duration::from_millis(120));
+            loop {
+                tokio::select! {
+                    _ = st.shutdown.notified() => break,
+                    _ = tick.tick() => {
+                        if let Ok(mut f) = std::fs::File::open(&log_path) {
+                            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                            if len < offset {
+                                offset = 0;
+                            }
+                            if len > offset && f.seek(SeekFrom::Start(offset)).is_ok() {
+                                let mut buf = Vec::new();
+                                if f.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                                    offset += buf.len() as u64;
+                                    if socket.send(Message::Binary(buf.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
-                    Ok(Some(WsMessage::Close(_))) | Ok(None) | Err(_) => break,
-                    Ok(Some(_)) => {}
+                    msg = socket.recv() => {
+                        match msg {
+                            Some(Ok(Message::Ping(p))) => {
+                                if socket.send(Message::Pong(p)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                            Some(Ok(_)) => {}
+                        }
+                    }
                 }
             }
-        }
-    }
-    Ok(())
+        })
+        .into_response())
 }
 
-// =============================================================================
-// Streaming `/v1/vms/{id}/cp` & `/cp/stat`
-// =============================================================================
-
-async fn handle_cp_stat(
-    state: Arc<ManagerState>,
-    vm_id: &str,
-    query: &HashMap<String, String>,
-) -> ApiReply {
-    let dial_sock = match state.running_vm_dial_sock(vm_id) {
-        Ok(p) => p,
-        Err(e) => return ApiReply::from_anyhow(e),
-    };
-    let Some(path) = query.get("path") else {
-        return ApiReply::api_err(
+async fn vm_ws_tunnel(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<TunnelQuery>,
+    ws: WebSocketUpgrade,
+) -> ApiResult<Response> {
+    let dial_sock = state.running_vm_dial_sock(&id)?;
+    let port = q.port.ok_or_else(|| {
+        ApiErr::new(
             StatusCode::BAD_REQUEST,
             "bad_request",
-            "missing query parameter `path`",
-        );
-    };
-    let follow_link = query_bool(query, "follow_link", false);
-    match agent_stat_path(&dial_sock, path, follow_link).await {
-        Ok(val) => ApiReply::json(StatusCode::OK, &val),
-        Err(e) => ApiReply::from_anyhow(e),
-    }
+            "missing or invalid query parameter `port`",
+        )
+    })?;
+    let guest_stream = dial_guest_tcp(&dial_sock, port).await?;
+
+    Ok(ws
+        .on_upgrade(move |mut socket| async move {
+            let (mut guest_r, mut guest_w) = guest_stream.into_split();
+            let (tx, mut rx) = mpsc::channel::<Bytes>(32);
+            let read_task = tokio::spawn(async move {
+                let mut buf = vec![0u8; 32 * 1024];
+                loop {
+                    match guest_r.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            loop {
+                tokio::select! {
+                    chunk = rx.recv() => {
+                        match chunk {
+                            Some(data) => {
+                                if socket.send(Message::Binary(data)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => {
+                                let _ = socket.send(Message::Close(Some(CloseFrame {
+                                    code: 1000,
+                                    reason: "guest eof".into(),
+                                }))).await;
+                                break;
+                            }
+                        }
+                    }
+                    msg = socket.recv() => {
+                        match msg {
+                            Some(Ok(Message::Binary(data))) => {
+                                if guest_w.write_all(&data).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Ping(p))) => {
+                                if socket.send(Message::Pong(p)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                                let _ = guest_w.shutdown().await;
+                                break;
+                            }
+                            Some(Ok(_)) => {}
+                        }
+                    }
+                }
+            }
+            read_task.abort();
+        })
+        .into_response())
 }
+
+// =============================================================================
+// VMs: Streaming `/cp` & `/cp/stat`
+// =============================================================================
 
 async fn agent_stat_path(dial_sock: &Path, path: &str, follow_link: bool) -> Result<Value> {
     let stream = dial_agent_with_retry(dial_sock).await?;
@@ -1705,347 +1416,369 @@ async fn agent_stat_path(dial_sock: &Path, path: &str, follow_link: bool) -> Res
     Ok(val.get("stat").cloned().unwrap_or(val))
 }
 
-async fn handle_cp_download(
-    state: Arc<ManagerState>,
-    vm_id: &str,
-    query: &HashMap<String, String>,
-) -> ApiReply {
-    let dial_sock = match state.running_vm_dial_sock(vm_id) {
-        Ok(p) => p,
-        Err(e) => return ApiReply::from_anyhow(e),
-    };
-    let Some(path) = query.get("path").cloned() else {
-        return ApiReply::api_err(
+async fn vm_cp_stat(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<CpStatQuery>,
+) -> ApiResult<Json<Value>> {
+    let dial_sock = state.running_vm_dial_sock(&id)?;
+    let path = q.path.as_deref().ok_or_else(|| {
+        ApiErr::new(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "missing query parameter `path`",
-        );
-    };
-    let archive = query_bool(query, "archive", false);
-    let follow_link = query_bool(query, "follow_link", false);
-    let user = query.get("user").cloned();
+        )
+    })?;
+    let val = agent_stat_path(&dial_sock, path, q.follow_link).await?;
+    Ok(Json(val))
+}
 
-    let stream = match dial_agent_with_retry(&dial_sock).await {
-        Ok(s) => s,
-        Err(e) => return ApiReply::from_anyhow(e),
-    };
+async fn vm_cp_download(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<CpDownloadQuery>,
+) -> ApiResult<Response> {
+    let dial_sock = state.running_vm_dial_sock(&id)?;
+    let path = q.path.ok_or_else(|| {
+        ApiErr::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "missing query parameter `path`",
+        )
+    })?;
+
+    let stream = dial_agent_with_retry(&dial_sock).await?;
     let (r, mut w) = stream.into_split();
-    let mut req = match serde_json::to_vec(&json!({
+    let mut req = serde_json::to_vec(&json!({
         "op": "cp_download",
         "path": path,
-        "archive": archive,
-        "follow_link": follow_link,
-        "user": user,
-    })) {
-        Ok(v) => v,
-        Err(e) => return ApiReply::from_anyhow(e.into()),
-    };
+        "archive": q.archive,
+        "follow_link": q.follow_link,
+        "user": q.user,
+    }))
+    .map_err(anyhow::Error::from)?;
     req.push(b'\n');
-    if let Err(e) = w.write_all(&req).await {
-        return ApiReply::from_anyhow(e.into());
-    }
+    w.write_all(&req).await.map_err(anyhow::Error::from)?;
     let _ = w.flush().await;
 
     let mut br = BufReader::new(r);
     let mut ack_line = String::new();
-    match br.read_line(&mut ack_line).await {
-        Ok(0) => {
-            return ApiReply::api_err(
-                StatusCode::BAD_GATEWAY,
-                "agent_eof",
-                "nai-agent closed connection before cp_download ack",
-            );
-        }
-        Err(e) => return ApiReply::from_anyhow(e.into()),
-        Ok(_) => {}
+    let n = br.read_line(&mut ack_line).await.map_err(anyhow::Error::from)?;
+    if n == 0 {
+        return Err(ApiErr::new(
+            StatusCode::BAD_GATEWAY,
+            "agent_eof",
+            "nai-agent closed connection before cp_download ack",
+        ));
     }
-    let ack: Value = match serde_json::from_str(ack_line.trim()) {
-        Ok(v) => v,
-        Err(e) => return ApiReply::from_anyhow(e.into()),
-    };
+    let ack: Value = serde_json::from_str(ack_line.trim()).map_err(anyhow::Error::from)?;
     if !ack.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
         let msg = ack
             .get("error")
             .and_then(|v| v.as_str())
             .unwrap_or("cp_download failed");
-        return ApiReply::from_anyhow(anyhow!("{msg}"));
+        return Err(ApiErr::from_anyhow(anyhow!("{msg}")));
     }
 
-    let (tx, body_rx) = mpsc::channel::<Bytes>(32);
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match br.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    let mut extra_headers = Vec::new();
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/x-tar");
     if let Some(stat) = ack.get("stat") {
         if let Ok(stat_json) = serde_json::to_string(stat) {
-            extra_headers.push(("X-Nai-Path-Stat".to_string(), stat_json));
+            if let Ok(hv) = HeaderValue::from_str(&stat_json) {
+                builder = builder.header(HeaderName::from_static("x-nai-path-stat"), hv);
+            }
         }
     }
 
-    ApiReply::Stream {
-        status: StatusCode::OK,
-        content_type: "application/x-tar",
-        extra_headers,
-        rx: body_rx,
-    }
+    // Stream tar bytes directly out of `nai-agent` using `tokio_util::io::ReaderStream`.
+    let body = Body::from_stream(ReaderStream::with_capacity(br, 64 * 1024));
+    builder
+        .body(body)
+        .map_err(|e| ApiErr::from_anyhow(anyhow!("{e}")))
 }
 
-async fn handle_ws_tunnel_upgrade(
-    state: Arc<ManagerState>,
-    vm_id: String,
-    head: &ParsedHead,
-    mut io: BufReader<UnixStream>,
-) -> Result<()> {
-    let dial_sock = match state.running_vm_dial_sock(&vm_id) {
-        Ok(p) => p,
-        Err(e) => {
-            write_reply(&mut io, ApiReply::from_anyhow(e), false).await?;
-            return Ok(());
-        }
-    };
-    let Some(port) = head.query.get("port").and_then(|s| s.parse::<u16>().ok()) else {
-        write_reply(
-            &mut io,
-            ApiReply::api_err(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                "missing or invalid query parameter `port`",
-            ),
-            false,
-        )
-        .await?;
-        return Ok(());
-    };
-    let key = match extract_ws_key(head) {
-        Ok(k) => k,
-        Err(reply) => {
-            write_reply(&mut io, reply, false).await?;
-            return Ok(());
-        }
-    };
-    let guest_stream = match dial_guest_tcp(&dial_sock, port).await {
-        Ok(s) => s,
-        Err(e) => {
-            write_reply(&mut io, ApiReply::from_anyhow(e), false).await?;
-            return Ok(());
-        }
-    };
-
-    write_ws_101(&mut io, &key).await?;
-    let mut ws = WsConn::server(io);
-    let (mut guest_r, mut guest_w) = guest_stream.into_split();
-
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
-    let read_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            match guest_r.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if tx.send(buf[..n].to_vec()).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    loop {
-        tokio::select! {
-            chunk = rx.recv() => {
-                match chunk {
-                    Some(data) => {
-                        if ws.write_binary(&data).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => {
-                        let _ = ws.write_close(1000, "guest eof").await;
-                        break;
-                    }
-                }
-            }
-            msg = ws.read_message() => {
-                match msg {
-                    Ok(Some(WsMessage::Binary(data))) => {
-                        if guest_w.write_all(&data).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Some(WsMessage::Ping(p))) => {
-                        if ws.write_message(&WsMessage::Pong(p)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Some(WsMessage::Close(_))) | Ok(None) | Err(_) => {
-                        let _ = guest_w.shutdown().await;
-                        break;
-                    }
-                    Ok(Some(_)) => {}
-                }
-            }
-        }
-    }
-    read_task.abort();
-    Ok(())
-}
-
-async fn handle_cp_upload_streaming<R: AsyncRead + Unpin>(
-    state: Arc<ManagerState>,
-    vm_id: &str,
-    head: &ParsedHead,
-    io: &mut BufReader<R>,
-) -> ApiReply {
-    let dial_sock = match state.running_vm_dial_sock(vm_id) {
-        Ok(p) => p,
-        Err(e) => return ApiReply::from_anyhow(e),
-    };
-    let Some(path) = head.query.get("path").cloned() else {
-        return ApiReply::api_err(
+async fn vm_cp_upload(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<CpUploadQuery>,
+    body: Body,
+) -> ApiResult<Json<Value>> {
+    let dial_sock = state.running_vm_dial_sock(&id)?;
+    let path = q.path.ok_or_else(|| {
+        ApiErr::new(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "missing query parameter `path`",
-        );
-    };
-    let archive = query_bool(&head.query, "archive", false);
-    let user = head.query.get("user").cloned();
+        )
+    })?;
 
-    let stream = match dial_agent_with_retry(&dial_sock).await {
-        Ok(s) => s,
-        Err(e) => return ApiReply::from_anyhow(e),
-    };
+    let stream = dial_agent_with_retry(&dial_sock).await?;
     let (r, mut w) = stream.into_split();
-    let mut req = match serde_json::to_vec(&json!({
+    let mut req = serde_json::to_vec(&json!({
         "op": "cp_upload",
         "dest_dir": path,
-        "archive": archive,
-        "user": user,
-    })) {
-        Ok(v) => v,
-        Err(e) => return ApiReply::from_anyhow(e.into()),
-    };
+        "archive": q.archive,
+        "user": q.user,
+    }))
+    .map_err(anyhow::Error::from)?;
     req.push(b'\n');
-    if let Err(e) = w.write_all(&req).await {
-        return ApiReply::from_anyhow(e.into());
-    }
+    w.write_all(&req).await.map_err(anyhow::Error::from)?;
     let _ = w.flush().await;
 
     let mut br = BufReader::new(r);
     let mut ready_line = String::new();
-    match br.read_line(&mut ready_line).await {
-        Ok(0) => {
-            return ApiReply::api_err(
-                StatusCode::BAD_GATEWAY,
-                "agent_eof",
-                "nai-agent closed connection before cp_upload ready",
-            );
-        }
-        Err(e) => return ApiReply::from_anyhow(e.into()),
-        Ok(_) => {}
+    let n = br
+        .read_line(&mut ready_line)
+        .await
+        .map_err(anyhow::Error::from)?;
+    if n == 0 {
+        return Err(ApiErr::new(
+            StatusCode::BAD_GATEWAY,
+            "agent_eof",
+            "nai-agent closed connection before cp_upload ready",
+        ));
     }
-    let ready: Value = match serde_json::from_str(ready_line.trim()) {
-        Ok(v) => v,
-        Err(e) => return ApiReply::from_anyhow(e.into()),
-    };
+    let ready: Value = serde_json::from_str(ready_line.trim()).map_err(anyhow::Error::from)?;
     if !ready.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
         let msg = ready
             .get("error")
             .and_then(|v| v.as_str())
             .unwrap_or("cp_upload not ready");
-        return ApiReply::from_anyhow(anyhow!("{msg}"));
+        return Err(ApiErr::from_anyhow(anyhow!("{msg}")));
     }
 
-    // Stream incoming tar body (chunked or Content-Length) directly into `nai-agent`.
+    // Stream incoming HTTP body chunks (chunked or Content-Length) straight into `nai-agent`.
     let mut bytes_written = 0u64;
-    if head.chunked {
-        let mut size_line = String::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            size_line.clear();
-            match io.read_line(&mut size_line).await {
-                Ok(0) => return ApiReply::from_anyhow(anyhow!("unexpected EOF in chunked tar")),
-                Err(e) => return ApiReply::from_anyhow(e.into()),
-                Ok(_) => {}
-            }
-            let hex_part = size_line.trim().split(';').next().unwrap_or("");
-            let chunk_size = match usize::from_str_radix(hex_part, 16) {
-                Ok(n) => n,
-                Err(e) => return ApiReply::from_anyhow(anyhow!("bad chunk size '{hex_part}': {e}")),
-            };
-            if chunk_size == 0 {
-                loop {
-                    size_line.clear();
-                    let n = io.read_line(&mut size_line).await.unwrap_or(0);
-                    if n == 0 || size_line == "\r\n" || size_line == "\n" {
-                        break;
-                    }
-                }
-                break;
-            }
-            let mut rem = chunk_size;
-            while rem > 0 {
-                let to_read = rem.min(buf.len());
-                if let Err(e) = io.read_exact(&mut buf[..to_read]).await {
-                    return ApiReply::from_anyhow(e.into());
-                }
-                if let Err(e) = w.write_all(&buf[..to_read]).await {
-                    return ApiReply::from_anyhow(anyhow!("stream tar to nai-agent: {e}"));
-                }
-                bytes_written = bytes_written.saturating_add(to_read as u64);
-                rem -= to_read;
-            }
-            let mut crlf = [0u8; 2];
-            if let Err(e) = io.read_exact(&mut crlf).await {
-                return ApiReply::from_anyhow(e.into());
-            }
-        }
-    } else if let Some(mut rem) = head.content_length {
-        let mut buf = vec![0u8; 64 * 1024];
-        while rem > 0 {
-            let to_read = rem.min(buf.len());
-            if let Err(e) = io.read_exact(&mut buf[..to_read]).await {
-                return ApiReply::from_anyhow(e.into());
-            }
-            if let Err(e) = w.write_all(&buf[..to_read]).await {
-                return ApiReply::from_anyhow(anyhow!("stream tar to nai-agent: {e}"));
-            }
-            bytes_written = bytes_written.saturating_add(to_read as u64);
-            rem -= to_read;
+    let mut data_stream = body.into_data_stream();
+    while let Some(chunk_res) = data_stream.next().await {
+        let chunk = chunk_res.map_err(|e| ApiErr::from_anyhow(anyhow!("read tar upload body: {e}")))?;
+        if !chunk.is_empty() {
+            w.write_all(&chunk)
+                .await
+                .map_err(|e| ApiErr::from_anyhow(anyhow!("stream tar to nai-agent: {e}")))?;
+            bytes_written = bytes_written.saturating_add(chunk.len() as u64);
         }
     }
-
-    if let Err(e) = w.shutdown().await {
-        return ApiReply::from_anyhow(anyhow!("finish tar stream: {e}"));
-    }
+    w.shutdown()
+        .await
+        .map_err(|e| ApiErr::from_anyhow(anyhow!("finish tar stream: {e}")))?;
 
     let mut done_line = String::new();
-    if let Err(e) = br.read_line(&mut done_line).await {
-        return ApiReply::from_anyhow(anyhow!("read cp_upload completion: {e}"));
-    }
-    let done: Value = match serde_json::from_str(done_line.trim()) {
-        Ok(v) => v,
-        Err(e) => return ApiReply::from_anyhow(anyhow!("invalid cp_upload completion: {e}")),
-    };
+    br.read_line(&mut done_line)
+        .await
+        .map_err(|e| ApiErr::from_anyhow(anyhow!("read cp_upload completion: {e}")))?;
+    let done: Value = serde_json::from_str(done_line.trim())
+        .map_err(|e| ApiErr::from_anyhow(anyhow!("invalid cp_upload completion: {e}")))?;
     if !done.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
         let msg = done
             .get("error")
             .and_then(|v| v.as_str())
             .unwrap_or("cp_upload extract failed");
-        return ApiReply::from_anyhow(anyhow!("{msg}"));
+        return Err(ApiErr::from_anyhow(anyhow!("{msg}")));
     }
-    ApiReply::json(
-        StatusCode::OK,
-        &json!({ "ok": true, "bytes_written": bytes_written }),
-    )
+
+    Ok(Json(json!({ "ok": true, "bytes_written": bytes_written })))
+}
+
+// =============================================================================
+// Snapshots Handlers
+// =============================================================================
+
+async fn snapshots_list(State(state): State<Arc<ManagerState>>) -> ApiResult<Response> {
+    let list = state.list_snapshots_detailed()?;
+    Ok(json_status(StatusCode::OK, &list))
+}
+
+async fn snapshots_tree(State(state): State<Arc<ManagerState>>) -> ApiResult<Response> {
+    let tree = state.get_snapshot_tree()?;
+    Ok(json_status(StatusCode::OK, &tree))
+}
+
+async fn snapshots_prune(
+    State(state): State<Arc<ManagerState>>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let val = parse_optional_json(&body)?;
+    let dry_run = val.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+    Ok(Json(
+        state
+            .dispatch_rpc("gc_snapshots", json!({ "dry_run": dry_run }))
+            .await?,
+    ))
+}
+
+async fn snapshot_get(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        state
+            .dispatch_rpc("inspect_snapshot", json!({ "snapshot_id": id }))
+            .await?,
+    ))
+}
+
+async fn snapshot_delete(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ForceQuery>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        state
+            .dispatch_rpc(
+                "delete_snapshot",
+                json!({ "snapshot_id": id, "force": q.force }),
+            )
+            .await?,
+    ))
+}
+
+async fn snapshot_promote(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Response> {
+    let accepted = state.start_promote_snapshot_task(id)?;
+    Ok(json_status(StatusCode::ACCEPTED, &accepted))
+}
+
+async fn snapshot_fork(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let val = parse_optional_json(&body)?;
+    let res = state.fork_from_snapshot(&id, val).await?;
+    Ok(json_status(StatusCode::CREATED, &res))
+}
+
+// =============================================================================
+// Volumes & Host Disks Handlers
+// =============================================================================
+
+async fn volumes_list(State(state): State<Arc<ManagerState>>) -> ApiResult<Json<Value>> {
+    Ok(Json(state.dispatch_rpc("list_volumes", json!({})).await?))
+}
+
+async fn volumes_create(
+    State(state): State<Arc<ManagerState>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let val = parse_optional_json(&body)?;
+    let res = state.dispatch_rpc("create_volume", val).await?;
+    Ok(json_status(StatusCode::CREATED, &res))
+}
+
+async fn volume_get(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        state
+            .dispatch_rpc("inspect_volume", json!({ "name": id }))
+            .await?,
+    ))
+}
+
+async fn volume_delete(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ForceQuery>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        state
+            .dispatch_rpc("delete_volume", json!({ "name": id, "force": q.force }))
+            .await?,
+    ))
+}
+
+async fn disks_create(
+    State(state): State<Arc<ManagerState>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let val = parse_optional_json(&body)?;
+    let res = state.dispatch_rpc("create_disk", val).await?;
+    Ok(json_status(StatusCode::CREATED, &res))
+}
+
+// =============================================================================
+// Async Managed Tasks Handlers
+// =============================================================================
+
+async fn tasks_list(State(state): State<Arc<ManagerState>>) -> impl IntoResponse {
+    Json(state.tasks.list_tasks())
+}
+
+async fn task_get(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Response> {
+    let info = state.tasks.get_task(&id).ok_or_else(|| {
+        ApiErr::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("unknown task '{id}'"),
+        )
+    })?;
+    Ok(json_status(StatusCode::OK, &info))
+}
+
+async fn task_cancel(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Response> {
+    let info = state.tasks.cancel_task(&id)?;
+    Ok(json_status(StatusCode::OK, &info))
+}
+
+async fn task_events_sse(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Response> {
+    let (initial, mut rx) = state.tasks.subscribe(&id).ok_or_else(|| {
+        ApiErr::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("unknown task '{id}'"),
+        )
+    })?;
+    let (tx, body_rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(32);
+    let st = Arc::clone(&state);
+
+    tokio::spawn(async move {
+        let data = serde_json::to_string(&initial).unwrap_or_default();
+        if tx
+            .send(Ok(Event::default().event("task").data(data)))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if initial.status.is_terminal() {
+            return;
+        }
+        loop {
+            tokio::select! {
+                _ = st.shutdown.notified() => break,
+                recv = rx.recv() => {
+                    match recv {
+                        Ok(info) => {
+                            let terminal = info.status.is_terminal();
+                            let data = serde_json::to_string(&info).unwrap_or_default();
+                            if tx.send(Ok(Event::default().event("task").data(data))).await.is_err() {
+                                break;
+                            }
+                            if terminal {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(sse_response(body_rx).into_response())
 }
