@@ -168,7 +168,9 @@ pub(crate) async fn handle_cp_upload(
     if archive {
         cmd.arg("-xp");
     } else {
-        cmd.arg("-x").arg("--no-same-owner");
+        // Preserve file mode bits (`-p`) while NOT restoring host uid/gid (`--no-same-owner`),
+        // matching Docker COPY semantics (files belong to root:wheel / active user by default).
+        cmd.arg("-xp").arg("--no-same-owner");
     }
     cmd.arg("-f")
         .arg("-")
@@ -235,9 +237,110 @@ pub(crate) async fn handle_cp_upload(
     }
 }
 
+/// Walk a source tree and return destination paths of every entry that will be copied into `dst`
+/// (`files`, `dirs`, `all`), excluding `dst` itself so pre-existing sibling files inside `dst`
+/// are NEVER modified by `--chown` / `--chmod` / quarantine stripping.
+fn collect_copied_dest_paths(
+    src_root: &Path,
+    dst_root: &Path,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    let mut all = Vec::new();
+    fn walk(
+        src_dir: &Path,
+        dst_dir: &Path,
+        files: &mut Vec<PathBuf>,
+        dirs: &mut Vec<PathBuf>,
+        all: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        for entry in std::fs::read_dir(src_dir)
+            .with_context(|| format!("read source dir '{}'", src_dir.display()))?
+        {
+            let entry = entry?;
+            let src_p = entry.path();
+            let dst_p = dst_dir.join(entry.file_name());
+            let meta = std::fs::symlink_metadata(&src_p)
+                .with_context(|| format!("stat '{}'", src_p.display()))?;
+            let ft = meta.file_type();
+            all.push(dst_p.clone());
+            if ft.is_symlink() {
+                // Symlinks get chown -h / xattr, never chmod (chmod follows symlinks on macOS).
+            } else if ft.is_dir() {
+                dirs.push(dst_p.clone());
+                walk(&src_p, &dst_p, files, dirs, all)?;
+            } else {
+                files.push(dst_p);
+            }
+        }
+        Ok(())
+    }
+    walk(src_root, dst_root, &mut files, &mut dirs, &mut all)?;
+    Ok((files, dirs, all))
+}
+
+/// If `mode` is an octal numeric mode (e.g. `0644` or `600`) lacking execute bits for any class
+/// that has read permission, return a traversable directory mode (`r -> r+x`), mirroring `chmod a+X`.
+fn effective_dir_mode(mode: &str) -> String {
+    let trimmed = mode.trim();
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        if let Ok(val) = u32::from_str_radix(trimmed, 8) {
+            let exec_from_read = (val & 0o444) >> 2;
+            return format!("{:04o}", val | exec_from_read);
+        }
+    }
+    trimmed.to_string()
+}
+
+/// List archive member paths cleanly via `tar -tf` (rejecting absolute or `..` traversal paths).
+fn list_archive_dest_paths(
+    archive: &Path,
+    dst_root: &Path,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> {
+    let out = Command::new("/usr/bin/tar")
+        .arg("-tf")
+        .arg(archive)
+        .output()
+        .with_context(|| format!("list archive '{}'", archive.display()))?;
+    if !out.status.success() {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    let mut all = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let rel = line.trim().trim_start_matches("./");
+        if rel.is_empty() || rel == "." || rel.starts_with('/') {
+            continue;
+        }
+        let p = Path::new(rel);
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        {
+            continue;
+        }
+        let dst_p = dst_root.join(rel.trim_end_matches('/'));
+        if dst_p == dst_root {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&dst_p) {
+            all.push(dst_p.clone());
+            if meta.file_type().is_symlink() {
+                // Skip chmod on symlinks
+            } else if meta.is_dir() {
+                dirs.push(dst_p);
+            } else {
+                files.push(dst_p);
+            }
+        }
+    }
+    Ok((files, dirs, all))
+}
+
 /// Copy a file or directory (or unpack a tar/zip archive) from an already-accessible guest path
 /// (such as a mounted `virtio-fs` build context or multi-stage root) into `params.dst`, preserving
-/// symlinks, permissions, and xattrs, and optionally applying `chown` / `chmod`.
+/// symlinks, permissions, and xattrs, and optionally applying `chown` / `chmod` strictly to the
+/// copied entries (never recursively clobbering pre-existing files in `params.dst`).
 pub(crate) fn copy_from_path(params: &AgentCopyFromPathParams) -> Result<String> {
     let src = Path::new(&params.src);
     let src_meta = std::fs::symlink_metadata(src)
@@ -247,13 +350,20 @@ pub(crate) fn copy_from_path(params: &AgentCopyFromPathParams) -> Result<String>
     let dst_ends_with_slash = dst_raw.ends_with('/');
     let dst = Path::new(dst_raw);
 
-    let target_for_attrs: PathBuf = if params.unpack_archive && src_meta.is_file() {
+    let (target_label, attr_files, attr_dirs, attr_all): (
+        PathBuf,
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+    ) = if params.unpack_archive && src_meta.is_file() {
         std::fs::create_dir_all(dst)
             .with_context(|| format!("create archive unpack dir '{}'", dst.display()))?;
         let out = Command::new("/usr/bin/tar")
             .arg("-C")
             .arg(dst)
-            .arg("-xpf")
+            .arg("-xp")
+            .arg("--no-same-owner")
+            .arg("-f")
             .arg(src)
             .output()
             .with_context(|| format!("spawn tar unpack '{}'", src.display()))?;
@@ -265,16 +375,14 @@ pub(crate) fn copy_from_path(params: &AgentCopyFromPathParams) -> Result<String>
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        dst.to_path_buf()
+        let (files, dirs, all) = list_archive_dest_paths(src, dst)?;
+        (dst.to_path_buf(), files, dirs, all)
     } else if src_meta.is_dir() {
         // Docker COPY directory semantics: copy contents of `src` into `dst` (creating `dst`).
         std::fs::create_dir_all(dst)
             .with_context(|| format!("create dest dir '{}'", dst.display()))?;
-        let has_entries = std::fs::read_dir(src)
-            .with_context(|| format!("read source dir '{}'", src.display()))?
-            .next()
-            .is_some();
-        if has_entries {
+        let (files, dirs, all) = collect_copied_dest_paths(src, dst)?;
+        if !all.is_empty() {
             let src_dot = src.join(".");
             let out = Command::new("/bin/cp")
                 .arg("-pPR")
@@ -291,7 +399,7 @@ pub(crate) fn copy_from_path(params: &AgentCopyFromPathParams) -> Result<String>
                 );
             }
         }
-        dst.to_path_buf()
+        (dst.to_path_buf(), files, dirs, all)
     } else {
         // Single file or symlink.
         let final_dst = if dst_ends_with_slash || dst.is_dir() {
@@ -328,55 +436,80 @@ pub(crate) fn copy_from_path(params: &AgentCopyFromPathParams) -> Result<String>
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        final_dst
+        let files = if src_meta.file_type().is_symlink() {
+            Vec::new()
+        } else {
+            vec![final_dst.clone()]
+        };
+        let all = vec![final_dst.clone()];
+        (final_dst, files, Vec::new(), all)
     };
+
+    const BATCH: usize = 200;
 
     if let Some(ref spec) = params.chown {
         let resolved = resolve_user_spec(spec)?;
         let owner_arg = format!("{}:{}", resolved.uid, resolved.gid);
-        let out = Command::new("/usr/sbin/chown")
-            .arg("-Rh")
-            .arg(&owner_arg)
-            .arg(&target_for_attrs)
-            .output()
-            .with_context(|| format!("spawn chown -Rh {owner_arg}"))?;
-        if !out.status.success() {
-            bail!(
-                "chown -Rh {owner_arg} '{}' failed: {}",
-                target_for_attrs.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+        for chunk in attr_all.chunks(BATCH) {
+            let out = Command::new("/usr/sbin/chown")
+                .arg("-h")
+                .arg("--")
+                .arg(&owner_arg)
+                .args(chunk)
+                .output()
+                .with_context(|| format!("spawn chown -h {owner_arg}"))?;
+            if !out.status.success() {
+                bail!(
+                    "chown -h {owner_arg} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
         }
     }
 
     if let Some(ref mode) = params.chmod {
-        let mut cmd = Command::new("/bin/chmod");
-        if target_for_attrs.is_dir() {
-            cmd.arg("-R");
+        for chunk in attr_files.chunks(BATCH) {
+            let out = Command::new("/bin/chmod")
+                .arg("--")
+                .arg(mode)
+                .args(chunk)
+                .output()
+                .with_context(|| format!("spawn chmod {mode}"))?;
+            if !out.status.success() {
+                bail!(
+                    "chmod {mode} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
         }
-        let out = cmd
-            .arg(mode)
-            .arg(&target_for_attrs)
-            .output()
-            .with_context(|| format!("spawn chmod {mode}"))?;
-        if !out.status.success() {
-            bail!(
-                "chmod {mode} '{}' failed: {}",
-                target_for_attrs.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+        let dir_mode = effective_dir_mode(mode);
+        for chunk in attr_dirs.chunks(BATCH) {
+            let out = Command::new("/bin/chmod")
+                .arg("--")
+                .arg(&dir_mode)
+                .args(chunk)
+                .output()
+                .with_context(|| format!("spawn chmod {dir_mode} on dirs"))?;
+            if !out.status.success() {
+                bail!(
+                    "chmod {dir_mode} on dirs failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
         }
     }
 
     if params.strip_quarantine {
         #[cfg(target_os = "macos")]
         {
-            let _ = Command::new("/usr/bin/xattr")
-                .args(["-dr", "com.apple.quarantine"])
-                .arg(&target_for_attrs)
-                .status();
+            for chunk in attr_all.chunks(BATCH) {
+                let _ = Command::new("/usr/bin/xattr")
+                    .args(["-d", "--", "com.apple.quarantine"])
+                    .args(chunk)
+                    .status();
+            }
         }
     }
 
-    Ok(format!("copied to {}", target_for_attrs.display()))
+    Ok(format!("copied to {}", target_label.display()))
 }

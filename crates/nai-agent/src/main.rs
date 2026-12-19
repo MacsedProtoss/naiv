@@ -381,14 +381,30 @@ fn trigger_poweroff() {
         return;
     }
 
-    tracing::info!("flushing guest page cache before shutdown -h now");
+    tracing::info!("unmounting non-root cache volumes and flushing guest page cache before halt");
+    // Best-effort unmount of any attached build cache volumes so their APFS superblocks are clean
+    // before kernel shutdown.
+    if let Ok(entries) = std::fs::read_dir("/Volumes") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("nai-cache-") {
+                let _ = Command::new("/sbin/umount").arg(entry.path()).status();
+            }
+        }
+    }
     unsafe {
         nix::libc::sync();
         nix::libc::sync();
     }
-    let status = Command::new("/sbin/shutdown").args(["-h", "now"]).status();
+    // Prefer `/sbin/halt` (WITHOUT `-q`) over `/sbin/shutdown -h now`:
+    // - `/sbin/shutdown -h now` waits for `launchd` to stop every background daemon (often 10-30s).
+    // - `/sbin/halt -q` skips filesystem unmounting (leaves dirty APFS superblocks!).
+    // - `/sbin/halt` (no `-q`) goes directly into XNU `reboot(RB_HALT)` which terminates processes
+    //   quickly, cleanly flushes & unmounts all APFS volumes (`vfs_unmountall`), and triggers
+    //   `PSCI_SYSTEM_OFF` in ~0.5-2s!
+    let status = Command::new("/sbin/halt").status();
     if !matches!(status, Ok(st) if st.success()) {
-        let _ = Command::new("/sbin/halt").arg("-q").status();
+        let _ = Command::new("/sbin/shutdown").args(["-h", "now"]).status();
     }
 }
 
