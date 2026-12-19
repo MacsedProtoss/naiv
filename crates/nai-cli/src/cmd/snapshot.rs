@@ -1,12 +1,42 @@
 use crate::client::{percent_encode, NaiClient};
-use crate::output::{render_gc_report, render_snapshot_tree, render_snapshots, OutputCtx};
+use crate::output::{
+    format_bytes, render_gc_report, render_snapshot_tree, render_snapshots, OutputCtx,
+};
 use crate::parse::generate_id;
 use anyhow::{bail, Result};
 use clap::Subcommand;
 use nai_protocol::api::{SnapshotSummary, SnapshotTree, TaskAccepted};
 use nai_protocol::GcReport;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use tabled::Tabled;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ClusterSnapshotSummary {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    node_id: String,
+    #[serde(default)]
+    size_bytes: u64,
+    #[serde(default)]
+    committed: bool,
+}
+
+#[derive(Tabled)]
+struct ClusterSnapshotRow {
+    #[tabled(rename = "ID")]
+    id: String,
+    #[tabled(rename = "NODE")]
+    node: String,
+    #[tabled(rename = "MODE")]
+    mode: String,
+    #[tabled(rename = "SIZE")]
+    size: String,
+}
 
 #[derive(Subcommand, Debug)]
 pub enum SnapshotCmd {
@@ -73,7 +103,52 @@ pub async fn handle(client: &NaiClient, sub: SnapshotCmd, out: OutputCtx) -> Res
             Ok(())
         }
         SnapshotCmd::Ls { vm } => {
-            let mut snaps: Vec<SnapshotSummary> = client.get_typed("/v1/snapshots").await?;
+            let raw = client.get_json("/v1/snapshots").await?;
+            if let Some(arr) = raw.get("snapshots").and_then(|v| v.as_array()) {
+                let mut filtered_raw = Vec::new();
+                let mut rows_data = Vec::new();
+                for item in arr {
+                    let s: ClusterSnapshotSummary =
+                        serde_json::from_value(item.clone()).unwrap_or_default();
+                    if let Some(ref vm_filter) = vm {
+                        if !s.id.contains(vm_filter) && !s.name.contains(vm_filter) {
+                            continue;
+                        }
+                    }
+                    filtered_raw.push(item.clone());
+                    rows_data.push(s);
+                }
+                if out.quiet {
+                    for s in &rows_data {
+                        out.print_id(&s.id);
+                    }
+                    return Ok(());
+                }
+                if out.is_json() {
+                    return out.print_value(&Value::Array(filtered_raw));
+                }
+                let rows: Vec<ClusterSnapshotRow> = rows_data
+                    .iter()
+                    .map(|s| ClusterSnapshotRow {
+                        id: s.id.clone(),
+                        node: if s.node_id.is_empty() {
+                            "-".to_string()
+                        } else {
+                            s.node_id.clone()
+                        },
+                        mode: if s.committed {
+                            "committed".to_string()
+                        } else {
+                            "sealed".to_string()
+                        },
+                        size: format_bytes(s.size_bytes),
+                    })
+                    .collect();
+                out.print_table(&rows);
+                return Ok(());
+            }
+
+            let mut snaps: Vec<SnapshotSummary> = serde_json::from_value(raw)?;
             if let Some(ref vm_filter) = vm {
                 snaps.retain(|s| s.snapshot_id.contains(vm_filter) || s.name.contains(vm_filter));
             }

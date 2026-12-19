@@ -374,6 +374,201 @@ func TestExternalHTTPSchedulerClientRoundTrip(t *testing.T) {
 	}
 }
 
+func TestGatewayMilestone3ANestedConfigAndSnapshotFork(t *testing.T) {
+	nodeSnap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/vms":
+			writeJSON(w, http.StatusCreated, map[string]any{"vm_id": "vm-gui-1", "state": "created"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/snapshots/snap-golden/fork":
+			writeJSON(w, http.StatusCreated, []map[string]any{
+				{"vm_id": "fork-a", "state": "running"},
+				{"vm_id": "fork-b", "state": "running"},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/vms/"):
+			writeJSON(w, http.StatusOK, map[string]any{"vm_id": strings.TrimPrefix(r.URL.Path, "/v1/vms/"), "node": "mac-snap"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer nodeSnap.Close()
+
+	nodeNoGui := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusCreated, map[string]any{"vm_id": "wrong-node"})
+	}))
+	defer nodeNoGui.Close()
+
+	reg := sched.NewNodeRegistry(sched.RegistryConfig{}, nil)
+	schedSvc := sched.NewService(reg, sched.NewEngine(reg, sched.NewCacheAffinityStrategy()))
+	gw := NewServer(NewDirectSchedulerClient(schedSvc), ServerConfig{})
+	defer gw.Close()
+	gwHTTP := httptest.NewServer(gw)
+	defer gwHTTP.Close()
+
+	// Node 1 has GUI slots + local snapshot `snap-golden`.
+	mustPostJSON[model.RegisterNodeResponse](t, gwHTTP.URL+"/v1/nodes/register", model.RegisterNodeRequest{
+		NodeID:    "mac-snap",
+		Endpoint:  nodeSnap.URL,
+		Transport: model.TransportDirect,
+		Capacity: model.NodeCapacity{
+			TotalVcpus: 16, TotalMemoryMB: 65536, FreeMemoryMB: 48000, MaxVms: 20, GuiMaxSlots: 4,
+		},
+		LocalSnapshots: []model.SnapshotSummary{{ID: "snap-golden", Committed: true}},
+	})
+	// Node 2 has more free RAM, NO GUI slots, NO snapshot.
+	mustPostJSON[model.RegisterNodeResponse](t, gwHTTP.URL+"/v1/nodes/register", model.RegisterNodeRequest{
+		NodeID:    "mac-headless",
+		Endpoint:  nodeNoGui.URL,
+		Transport: model.TransportDirect,
+		Capacity: model.NodeCapacity{
+			TotalVcpus: 32, TotalMemoryMB: 131072, FreeMemoryMB: 120000, MaxVms: 40, GuiMaxSlots: 0,
+		},
+	})
+
+	// 1. Nested Milestone 3A `config` with `profile: macos-gui` must land on mac-snap (only GUI node).
+	resp, body := mustDo(t, http.MethodPost, gwHTTP.URL+"/v1/vms", map[string]any{
+		"config": map[string]any{
+			"vm_id":      "vm-gui-1",
+			"image_id":   "macos-26.5",
+			"cpus":       4,
+			"memory_mib": 8192,
+			"profile":    "macos-gui",
+		},
+	}, nil)
+	if resp.StatusCode != http.StatusCreated || resp.Header.Get(HeaderNodeID) != "mac-snap" {
+		t.Fatalf("nested config GUI schedule failed: status=%d node=%s body=%s",
+			resp.StatusCode, resp.Header.Get(HeaderNodeID), string(body))
+	}
+
+	// 2. POST /v1/snapshots/snap-golden/fork returns array of 2 VMs -> both placements recorded!
+	forkResp, forkBody := mustDo(t, http.MethodPost, gwHTTP.URL+"/v1/snapshots/snap-golden/fork", map[string]any{
+		"count": 2,
+	}, nil)
+	if forkResp.StatusCode != http.StatusCreated || forkResp.Header.Get(HeaderNodeID) != "mac-snap" {
+		t.Fatalf("snapshot fork failed: status=%d node=%s body=%s",
+			forkResp.StatusCode, forkResp.Header.Get(HeaderNodeID), string(forkBody))
+	}
+	for _, id := range []string{"fork-a", "fork-b"} {
+		r, b := mustDo(t, http.MethodGet, gwHTTP.URL+"/v1/vms/"+id, nil, nil)
+		if r.StatusCode != http.StatusOK || !strings.Contains(string(b), "mac-snap") {
+			t.Fatalf("expected forked VM %s routed to mac-snap, got %d %s", id, r.StatusCode, string(b))
+		}
+	}
+
+	// 3. GET /v1/system/info returns cluster totals.
+	infoResp, infoBody := mustDo(t, http.MethodGet, gwHTTP.URL+"/v1/system/info", nil, nil)
+	if infoResp.StatusCode != http.StatusOK || !strings.Contains(string(infoBody), `"nodes_total":2`) {
+		t.Fatalf("GET /v1/system/info unexpected: %d %s", infoResp.StatusCode, string(infoBody))
+	}
+
+	// 4. GET /v1/vms carries vcpus/memory_mb/gui_enabled from nested config create.
+	listResp, listBody := mustDo(t, http.MethodGet, gwHTTP.URL+"/v1/vms", nil, nil)
+	if listResp.StatusCode != http.StatusOK ||
+		!strings.Contains(string(listBody), `"vcpus":4`) ||
+		!strings.Contains(string(listBody), `"memory_mb":8192`) ||
+		!strings.Contains(string(listBody), `"gui_enabled":true`) {
+		t.Fatalf("GET /v1/vms missing enriched fields: %d %s", listResp.StatusCode, string(listBody))
+	}
+}
+
+func TestGatewayWebSocketUpgradeOverReverseTunnel(t *testing.T) {
+	// Mock node that speaks HTTP 101 Switching Protocols on GET /v1/vms/{id}/exec and echoes bytes.
+	nodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/vms" {
+			writeJSON(w, http.StatusCreated, map[string]any{"vm_id": "vm-ws-1", "state": "running"})
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/vms/vm-ws-1/exec" &&
+			strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n")
+			_ = rw.Flush()
+			buf := make([]byte, 64)
+			n, _ := rw.Read(buf)
+			if n > 0 {
+				_, _ = conn.Write(append([]byte("echo:"), buf[:n]...))
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer nodeSrv.Close()
+
+	reg := sched.NewNodeRegistry(sched.RegistryConfig{JoinToken: "ws-secret"}, nil)
+	schedSvc := sched.NewService(reg, sched.NewEngine(reg, sched.NewCacheAffinityStrategy()))
+	gw := NewServer(NewDirectSchedulerClient(schedSvc), ServerConfig{})
+	defer gw.Close()
+	gwHTTP := httptest.NewServer(gw)
+	defer gwHTTP.Close()
+	gwAddr := strings.TrimPrefix(gwHTTP.URL, "http://")
+
+	regResp := mustPostJSON[model.RegisterNodeResponse](t, gwHTTP.URL+"/v1/nodes/register", model.RegisterNodeRequest{
+		NodeID:    "mac-ws",
+		JoinToken: "ws-secret",
+		Transport: model.TransportReverseTunnel,
+		Capacity:  model.NodeCapacity{TotalVcpus: 8, TotalMemoryMB: 32768, FreeMemoryMB: 24000, MaxVms: 10},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = tunnel.RunAgent(ctx, tunnel.AgentConfig{
+			GatewayAddr:     gwAddr,
+			NodeID:          "mac-ws",
+			Token:           regResp.NodeToken,
+			LocalTargetAddr: strings.TrimPrefix(nodeSrv.URL, "http://"),
+		})
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for !gw.TunnelHub().Connected("mac-ws") {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for reverse tunnel")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	mustDo(t, http.MethodPost, gwHTTP.URL+"/v1/vms", map[string]any{"vm_id": "vm-ws-1"}, nil)
+
+	// Dial gateway directly with raw HTTP/1.1 Upgrade: websocket and verify full-duplex echo across yamux!
+	conn, err := net.DialTimeout("tcp", gwAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial gateway: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	reqRaw := "GET /v1/vms/vm-ws-1/exec HTTP/1.1\r\nHost: " + gwAddr + "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := io.WriteString(conn, reqRaw); err != nil {
+		t.Fatalf("write ws upgrade: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read ws upgrade response: %v", err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101 Switching Protocols over yamux, got %d", resp.StatusCode)
+	}
+	if _, err := io.WriteString(conn, "hello-pty"); err != nil {
+		t.Fatalf("write upgraded payload: %v", err)
+	}
+	got := make([]byte, len("echo:hello-pty"))
+	if _, err := io.ReadFull(br, got); err != nil {
+		t.Fatalf("read echoed upgraded payload: %v", err)
+	}
+	if string(got) != "echo:hello-pty" {
+		t.Fatalf("unexpected upgraded echo: %q", string(got))
+	}
+}
+
 func mustPostJSON[T any](t *testing.T, url string, payload any) T {
 	t.Helper()
 	resp, body := mustDo(t, http.MethodPost, url, payload, nil)

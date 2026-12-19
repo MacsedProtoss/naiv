@@ -38,6 +38,8 @@ pub async fn handle(client: &NaiClient, sub: SystemCmd, out: OutputCtx) -> Resul
                 "arch": std::env::consts::ARCH,
                 "os": std::env::consts::OS,
                 "page_size": 16384,
+                "mode": if client.is_remote() { "cluster" } else { "local" },
+                "endpoint": client.endpoint_url(),
                 "data_dir": client.data_dir(),
                 "api_sock": client.api_sock(),
                 "manager_running": manager.is_some(),
@@ -52,17 +54,34 @@ pub async fn handle(client: &NaiClient, sub: SystemCmd, out: OutputCtx) -> Resul
                 std::env::consts::ARCH,
                 std::env::consts::OS
             );
-            println!("Data Dir     : {}", client.data_dir().display());
-            println!("API Socket   : {}", client.api_sock().display());
-            if let Some(m) = payload["manager"].as_object() {
-                println!(
-                    "Manager      : RUNNING (v{}, pid={}, proxy={})",
-                    m.get("version").and_then(|v| v.as_str()).unwrap_or("?"),
-                    m.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
-                    m.get("proxy_addr").and_then(|v| v.as_str()).unwrap_or("?"),
-                );
+            if let Some(ep) = client.endpoint_url() {
+                println!("Endpoint     : {ep}");
+                if let Some(m) = payload["manager"].as_object() {
+                    println!(
+                        "Cluster      : CONNECTED (mode={}, nodes={}/{} ready, tunnels={}, vms={}, snapshots={})",
+                        m.get("mode").and_then(|v| v.as_str()).unwrap_or("cluster"),
+                        m.get("nodes_ready").and_then(|v| v.as_u64()).unwrap_or(0),
+                        m.get("nodes_total").and_then(|v| v.as_u64()).unwrap_or(0),
+                        m.get("active_tunnels").and_then(|v| v.as_u64()).unwrap_or(0),
+                        m.get("vms_total").and_then(|v| v.as_u64()).unwrap_or(0),
+                        m.get("snapshots_total").and_then(|v| v.as_u64()).unwrap_or(0),
+                    );
+                } else {
+                    println!("Cluster      : UNREACHABLE");
+                }
             } else {
-                println!("Manager      : STOPPED");
+                println!("Data Dir     : {}", client.data_dir().display());
+                println!("API Socket   : {}", client.api_sock().display());
+                if let Some(m) = payload["manager"].as_object() {
+                    println!(
+                        "Manager      : RUNNING (v{}, pid={}, proxy={})",
+                        m.get("version").and_then(|v| v.as_str()).unwrap_or("?"),
+                        m.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
+                        m.get("proxy_addr").and_then(|v| v.as_str()).unwrap_or("?"),
+                    );
+                } else {
+                    println!("Manager      : STOPPED");
+                }
             }
             Ok(())
         }

@@ -6,6 +6,7 @@
 //! - Manages base images (OverlayBD / raw APFS), VM lifecycles, COW snapshot forks,
 //!   ancestor `flock(LOCK_SH)` lease inheritance into `nai-vmm`, async tasks, events, metrics, and GC.
 
+mod cluster;
 mod events;
 mod http_api;
 mod metrics;
@@ -13,9 +14,11 @@ mod mounts;
 mod services;
 mod state;
 mod tasks;
+mod yamux_mux;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use cluster::ClusterJoinConfig;
 use nai_net::DynamicProxyServer;
 use nai_protocol::{RpcRequest, RpcResponse};
 use serde_json::Value;
@@ -25,7 +28,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 
 #[derive(Parser, Debug)]
 #[command(name = "nai-manager", about = "Control-plane daemon and dynamic proxy for nai")]
@@ -34,6 +37,14 @@ struct Args {
     #[arg(long, env = "NAI_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
+    /// Control-plane HTTP/SSE/WS UNIX socket path (defaults to `<data_dir>/nai.sock`).
+    #[arg(long, env = "NAI_SOCKET")]
+    api_sock: Option<PathBuf>,
+
+    /// Optional TCP bind address for direct LAN cluster mode (e.g. `0.0.0.0:9090`).
+    #[arg(long, env = "NAI_LISTEN")]
+    listen: Option<SocketAddr>,
+
     /// Bind address for the dynamic reverse proxy (`Mode A`, default `127.0.0.1:8000`).
     #[arg(long, default_value = "127.0.0.1:8000")]
     proxy_bind: SocketAddr,
@@ -41,6 +52,60 @@ struct Args {
     /// Path to the signed `nai-vmm` binary (defaults to sibling of `nai-manager`).
     #[arg(long)]
     vmm_bin: Option<PathBuf>,
+
+    /// Path to node-level `nai-storaged` UNIX socket (defaults to `<data_dir>/storaged.sock`).
+    #[arg(long, env = "NAI_STORAGED_SOCK")]
+    storaged_sock: Option<PathBuf>,
+
+    /// Path to `nai-storaged` binary when `--manage-storaged` is enabled.
+    #[arg(long)]
+    storaged_bin: Option<PathBuf>,
+
+    /// Automatically start and supervise `nai-storaged` on `--storaged-sock` if not already running.
+    #[arg(long, env = "NAI_MANAGE_STORAGED")]
+    manage_storaged: bool,
+
+    // --- Multi-Mac Cluster Join Options ---
+    /// Control-plane gateway URL to join as a Mac worker node (e.g. `http://10.0.0.1:8080`).
+    #[arg(long, env = "NAI_CLUSTER_JOIN")]
+    join: Option<String>,
+
+    /// Bootstrap cluster join token (sent as `join_token` and `Authorization: Bearer`).
+    #[arg(long, env = "NAI_JOIN_TOKEN", default_value = "")]
+    join_token: String,
+
+    /// Stable node identifier within the cluster (defaults to host hostname).
+    #[arg(long, env = "NAI_NODE_ID")]
+    node_id: Option<String>,
+
+    /// Cluster region label (e.g. `us-west`, `cn-sh`).
+    #[arg(long, env = "NAI_REGION", default_value = "")]
+    region: String,
+
+    /// Cluster datacenter / rack / room label (e.g. `rack-a`, `office-mac-lab`).
+    #[arg(long, env = "NAI_DC", default_value = "")]
+    dc: String,
+
+    /// Reachable direct HTTP endpoint advertised to `nai-gateway` (e.g. `http://10.0.1.12:9090`).
+    /// When omitted (or when `--reverse-tunnel` is set), connects via outbound `yamux` reverse tunnel.
+    #[arg(long, env = "NAI_ADVERTISE_ENDPOINT")]
+    advertise_endpoint: Option<String>,
+
+    /// Force outbound `yamux` reverse tunnel (`GET /internal/v1/tunnel/connect`) for NAT / cross-DC Macs.
+    #[arg(long, env = "NAI_REVERSE_TUNNEL")]
+    reverse_tunnel: bool,
+
+    /// Custom node scheduling labels (`key=value`, repeatable, e.g. `--label chip=m4max`).
+    #[arg(long = "label")]
+    labels: Vec<String>,
+
+    /// Maximum concurrent VMs schedulable on this Mac node.
+    #[arg(long, env = "NAI_MAX_VMS", default_value_t = 32)]
+    max_vms: usize,
+
+    /// Maximum concurrent macOS GUI (`macos-gui`) VM slots on this Mac node.
+    #[arg(long, env = "NAI_GUI_MAX_SLOTS", default_value_t = 2)]
+    gui_max_slots: usize,
 }
 
 #[tokio::main]
@@ -55,7 +120,33 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     let vmm_bin = args.vmm_bin.unwrap_or_else(default_vmm_bin);
-    let state = ManagerState::new(data_dir.clone(), vmm_bin, args.proxy_bind)?;
+    let storaged_sock = args
+        .storaged_sock
+        .clone()
+        .unwrap_or_else(|| data_dir.join("storaged.sock"));
+    let configured_storaged = if args.manage_storaged || args.storaged_sock.is_some() {
+        Some(storaged_sock.clone())
+    } else {
+        None
+    };
+
+    let state = ManagerState::new(
+        data_dir.clone(),
+        vmm_bin,
+        args.proxy_bind,
+        configured_storaged,
+    )?;
+
+    // Optionally spawn & supervise sibling node-level `nai-storaged` daemon
+    let _storaged_guard = if args.manage_storaged {
+        let storaged_bin = args
+            .storaged_bin
+            .clone()
+            .unwrap_or_else(|| default_sibling_bin("nai-storaged"));
+        Some(cluster::ensure_storaged_running(&data_dir, &storaged_sock, &storaged_bin).await?)
+    } else {
+        None
+    };
 
     // Start Mode A dynamic reverse proxy (agentenv-compatible)
     let proxy = DynamicProxyServer::new(args.proxy_bind, state.dial_registry.clone());
@@ -66,14 +157,67 @@ async fn main() -> Result<()> {
     let _reaper = state.spawn_child_reaper();
     let _sampler = state.spawn_metrics_sampler();
 
-    // Start unified HTTP/1.1 + SSE + WebSocket API server on `<data_dir>/nai.sock` (mode 0600)
-    let api_sock = data_dir.join("nai.sock");
+    // Start unified HTTP/1.1 + SSE + WebSocket + CONNECT API server on `<data_dir>/nai.sock` (mode 0600)
+    let api_sock = args.api_sock.unwrap_or_else(|| data_dir.join("nai.sock"));
     let api_listener = http_api::bind_api_socket(&api_sock)?;
     tracing::info!(socket = %api_sock.display(), "nai-manager HTTP/SSE/WS API v1 ready");
     let api_state = Arc::clone(&state);
     let api_task = tokio::spawn(async move {
         http_api::serve_http_listener(api_listener, api_state).await;
     });
+
+    // Optional TCP listener for same-DC LAN direct cluster mode
+    let mut tcp_task = None;
+    let mut bound_tcp_addr = None;
+    if let Some(listen_addr) = args.listen {
+        let tcp_listener = TcpListener::bind(listen_addr)
+            .await
+            .with_context(|| format!("bind TCP API listener at {listen_addr}"))?;
+        let local_addr = tcp_listener.local_addr()?;
+        bound_tcp_addr = Some(local_addr);
+        tracing::info!(addr = %local_addr, "nai-manager TCP HTTP/SSE/WS/CONNECT API ready");
+        let tcp_state = Arc::clone(&state);
+        tcp_task = Some(tokio::spawn(async move {
+            http_api::serve_tcp_listener(tcp_listener, tcp_state).await;
+        }));
+    }
+
+    // Optional cluster join agent (registration + UMA/storaged heartbeat + outbound yamux tunnel)
+    let cluster_task = if let Some(gateway_url) = args.join.clone() {
+        let mut labels = HashMap::new();
+        for raw in &args.labels {
+            let Some((k, v)) = raw.split_once('=') else {
+                bail!("invalid --label '{raw}' (expected key=value)");
+            };
+            labels.insert(k.trim().to_string(), v.trim().to_string());
+        }
+        let advertise_endpoint = args.advertise_endpoint.clone().or_else(|| {
+            if !args.reverse_tunnel {
+                bound_tcp_addr.map(|a| format!("http://{a}"))
+            } else {
+                None
+            }
+        });
+        let node_id = args
+            .node_id
+            .clone()
+            .unwrap_or_else(cluster::host_hostname);
+        let cfg = ClusterJoinConfig {
+            gateway_url,
+            join_token: args.join_token.clone(),
+            node_id,
+            region: args.region.clone(),
+            dc: args.dc.clone(),
+            advertise_endpoint,
+            reverse_tunnel: args.reverse_tunnel,
+            labels,
+            max_vms: args.max_vms,
+            gui_max_slots: args.gui_max_slots,
+        };
+        Some(cluster::spawn_cluster_agent(Arc::clone(&state), cfg)?)
+    } else {
+        None
+    };
 
     // Keep legacy JSON-line RPC server on `<data_dir>/manager.sock` during transition
     let rpc_sock = data_dir.join("manager.sock");
@@ -122,6 +266,12 @@ async fn main() -> Result<()> {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         let _ = api_task.await;
         let _ = rpc_task.await;
+        if let Some(t) = tcp_task {
+            let _ = t.await;
+        }
+        if let Some(c) = cluster_task {
+            let _ = c.await;
+        }
     })
     .await;
     let _ = std::fs::remove_file(&api_sock);
@@ -177,21 +327,25 @@ fn default_data_dir() -> PathBuf {
 }
 
 fn default_vmm_bin() -> PathBuf {
+    default_sibling_bin("nai-vmm")
+}
+
+fn default_sibling_bin(name: &str) -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("nai-vmm");
+            let sibling = dir.join(name);
             if sibling.is_file() {
                 return sibling;
             }
             if let Some(prefix) = dir.parent() {
-                let libexec = prefix.join("libexec").join("nai").join("nai-vmm");
+                let libexec = prefix.join("libexec").join("nai").join(name);
                 if libexec.is_file() {
                     return libexec;
                 }
             }
         }
     }
-    PathBuf::from("nai-vmm")
+    PathBuf::from(name)
 }
 
 pub(crate) fn load_json_map<T: serde::de::DeserializeOwned>(

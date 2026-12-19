@@ -381,10 +381,26 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
 /// Start a VM via `nai run`, returning the started `VmRecord` (so `main.rs` can optionally
 /// launch the native Metal desktop viewer on the OS main thread when `--view` was set).
 pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Result<VmRecord> {
-    let snaps: Vec<SnapshotSummary> = client.get_typed("/v1/snapshots").await?;
-    let imgs: Vec<ImageDetail> = client.get_typed("/v1/images").await?;
-    let snap_ids: Vec<String> = snaps.iter().map(|s| s.snapshot_id.clone()).collect();
-    let img_names: Vec<String> = imgs.iter().map(|i| i.image_id.clone()).collect();
+    let raw_snaps = client.get_json("/v1/snapshots").await?;
+    let snap_ids: Vec<String> = if let Some(arr) = raw_snaps.get("snapshots").and_then(|v| v.as_array()) {
+        arr.iter()
+            .filter_map(|v| v.get("id").and_then(|s| s.as_str()).map(ToString::to_string))
+            .collect()
+    } else {
+        let snaps: Vec<SnapshotSummary> = serde_json::from_value(raw_snaps)?;
+        snaps.into_iter().map(|s| s.snapshot_id).collect()
+    };
+
+    let mut img_names: Vec<String> = match client.get_typed::<Vec<ImageDetail>>("/v1/images").await {
+        Ok(imgs) => imgs.into_iter().map(|i| i.image_id).collect(),
+        Err(_) if client.is_remote() => vec![args.target.clone()],
+        Err(e) => return Err(e),
+    };
+    if client.is_remote() && !args.from_snapshot && !snap_ids.iter().any(|s| s == &args.target) {
+        if !img_names.iter().any(|i| i == &args.target) {
+            img_names.push(args.target.clone());
+        }
+    }
 
     let resolved = resolve_run_target(
         &args.target,

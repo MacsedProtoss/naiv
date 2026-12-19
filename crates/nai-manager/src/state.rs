@@ -44,6 +44,7 @@ pub(crate) struct ManagerState {
     pub(crate) data_dir: PathBuf,
     vmm_bin: PathBuf,
     pub(crate) proxy_bind: SocketAddr,
+    pub(crate) storaged_sock: Option<PathBuf>,
     pub(crate) snapshots: SnapshotStore,
     pub(crate) dial_registry: Arc<VmDialRegistry>,
     pub(crate) images: Mutex<HashMap<String, ImageRecord>>,
@@ -61,6 +62,7 @@ impl ManagerState {
         data_dir: PathBuf,
         vmm_bin: PathBuf,
         proxy_bind: SocketAddr,
+        storaged_sock: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir.join("images"))?;
         std::fs::create_dir_all(data_dir.join("run"))?;
@@ -76,6 +78,7 @@ impl ManagerState {
             data_dir,
             vmm_bin,
             proxy_bind,
+            storaged_sock,
             snapshots,
             dial_registry: VmDialRegistry::new(),
             images: Mutex::new(images),
@@ -957,6 +960,16 @@ impl ManagerState {
             }
         }
 
+        // Propagate node-level `nai-storaged` socket path into `nai-vmm` when present so
+        // remote OverlayBD / chunked layers share the host-wide cache pool & QoS gate.
+        let effective_storaged_sock = self.storaged_sock.clone().or_else(|| {
+            let candidate = self.data_dir.join("storaged.sock");
+            candidate.exists().then_some(candidate)
+        });
+        if let Some(ref sock) = effective_storaged_sock {
+            cmd.env("NAI_STORAGED_SOCK", sock);
+        }
+
         let child = cmd
             .spawn()
             .with_context(|| format!("spawn nai-vmm ({})", self.vmm_bin.display()))?;
@@ -974,10 +987,12 @@ impl ManagerState {
         drop(vms);
         self.persist_vms()?;
 
-        // Asynchronously push mounts / ResumeContext to in-guest `nai-agent` once reachable.
+        // Asynchronously push mounts / ResumeContext to in-guest `nai-agent` once reachable,
+        // and notify `nai-storaged` when the guest agent comes up so QoS background prefetch resumes.
         if let Some(ctx) = resume_ctx {
             let dial_sock = out.dial_sock.clone();
             let vm_id_owned = vm_id.to_string();
+            let storaged = effective_storaged_sock.clone();
             tokio::spawn(async move {
                 let payload = json!({ "op": "apply_resume", "ctx": ctx });
                 if let Err(e) =
@@ -993,12 +1008,16 @@ impl ManagerState {
                         vm_id = %vm_id_owned,
                         "post-fork ResumeContext & mounts applied via nai-agent"
                     );
+                    if let Some(sock) = storaged {
+                        crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
+                    }
                 }
             });
         } else if !persisted.config.mounts.is_empty() {
             let dial_sock = out.dial_sock.clone();
             let vm_id_owned = vm_id.to_string();
             let directives = build_agent_directives(&persisted.config.mounts);
+            let storaged = effective_storaged_sock.clone();
             tokio::spawn(async move {
                 let payload = json!({
                     "op": "apply_mounts",
@@ -1018,6 +1037,21 @@ impl ManagerState {
                         vm_id = %vm_id_owned,
                         "auto-mounted configured volumes via nai-agent"
                     );
+                    if let Some(sock) = storaged {
+                        crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
+                    }
+                }
+            });
+        } else if let Some(sock) = effective_storaged_sock {
+            let dial_sock = out.dial_sock.clone();
+            let vm_id_owned = vm_id.to_string();
+            tokio::spawn(async move {
+                let payload = json!({ "op": "ping" });
+                if push_agent_with_retry(&dial_sock, payload, Duration::from_secs(90))
+                    .await
+                    .is_ok()
+                {
+                    crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
                 }
             });
         }
@@ -1283,6 +1317,7 @@ mod tests {
             tmp.path().to_path_buf(),
             PathBuf::from("/usr/bin/true"),
             "127.0.0.1:0".parse().unwrap(),
+            None,
         )
         .unwrap()
     }

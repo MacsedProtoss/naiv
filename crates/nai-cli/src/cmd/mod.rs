@@ -8,6 +8,7 @@ pub mod gui;
 pub mod image;
 pub mod lifecycle;
 pub mod mount;
+pub mod node;
 pub mod run;
 pub mod snapshot;
 pub mod system;

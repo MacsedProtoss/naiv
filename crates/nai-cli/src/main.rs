@@ -21,6 +21,7 @@ use crate::cmd::{
         TunnelArgs,
     },
     mount::MountCmd,
+    node::NodeCmd,
     run::{CreateArgs, ForkArgs, RunArgs},
     snapshot::SnapshotCmd,
     system::SystemCmd,
@@ -50,6 +51,14 @@ struct Cli {
     /// Control-plane UNIX socket path (defaults to `<data-dir>/nai.sock` or `$NAI_SOCKET`).
     #[arg(long, env = "NAI_SOCKET", global = true, help_heading = "Global Options")]
     socket: Option<PathBuf>,
+
+    /// Remote cluster `nai-gateway` HTTP endpoint (e.g. `http://127.0.0.1:8080` or `$NAI_ENDPOINT`).
+    #[arg(long, env = "NAI_ENDPOINT", global = true, help_heading = "Global Options")]
+    endpoint: Option<String>,
+
+    /// Optional Bearer authentication token for remote cluster endpoints (`$NAI_TOKEN`).
+    #[arg(long, env = "NAI_TOKEN", global = true, help_heading = "Global Options")]
+    token: Option<String>,
 
     /// Output format (`auto`: table on TTY / JSON when piped; `table`; `json`).
     #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputMode::Auto, global = true, help_heading = "Global Options")]
@@ -150,6 +159,12 @@ enum Cmd {
     },
 
     // --- System & Tooling ---
+    /// Manage Mac nodes in a multi-node cluster (`ls`, `inspect`, `drain`, `undrain`).
+    #[command(visible_alias = "nodes")]
+    Node {
+        #[command(subcommand)]
+        sub: NodeCmd,
+    },
     /// Manage runtime system information, disk usage, and garbage collection.
     System {
         #[command(subcommand)]
@@ -243,9 +258,13 @@ fn run_cli() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let client = match cli.socket {
-        Some(sock) => NaiClient::with_socket(data_dir.clone(), sock),
-        None => NaiClient::new(data_dir.clone()),
+    let client = if let Some(ref ep) = cli.endpoint {
+        NaiClient::with_endpoint(data_dir.clone(), ep, cli.token.clone())?
+    } else {
+        match cli.socket {
+            Some(sock) => NaiClient::with_socket(data_dir.clone(), sock),
+            None => NaiClient::new(data_dir.clone()),
+        }
     };
 
     // Handle `nai run --view` and `nai fork --view`: start VM via Tokio, then run AppKit viewer on OS main thread.
@@ -319,6 +338,7 @@ async fn async_dispatch(client: &NaiClient, cmd: Cmd, out: OutputCtx) -> Result<
         Cmd::Volume { sub } => cmd::volume::handle(client, sub, out).await,
         Cmd::Mount { sub } => cmd::mount::handle(client, sub, out).await,
         Cmd::Gui { sub } => cmd::gui::handle(client, sub, out).await,
+        Cmd::Node { sub } => cmd::node::handle(client, sub, out).await,
         Cmd::System { sub } => cmd::system::handle(client, sub, out).await,
         Cmd::Daemon { sub } => cmd::daemon::handle(client, sub, out).await,
         Cmd::Task { sub } => cmd::tasks::handle(client, sub, out).await,
@@ -663,6 +683,45 @@ mod tests {
                     resource_type: Some(ref rt),
                 }
             } if rt == "vm"
+        ));
+
+        // `--endpoint` & `--token` global flags + `nai node ls|inspect|drain|undrain`
+        let c = Cli::try_parse_from([
+            "nai",
+            "--endpoint",
+            "http://127.0.0.1:8080",
+            "--token",
+            "tok",
+            "nodes",
+            "ls",
+            "--region",
+            "us-west",
+        ])
+        .unwrap();
+        assert_eq!(c.endpoint.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(c.token.as_deref(), Some("tok"));
+        assert!(matches!(
+            c.cmd,
+            Cmd::Node {
+                sub: NodeCmd::Ls {
+                    region: Some(ref r),
+                    state: None
+                }
+            } if r == "us-west"
+        ));
+        let c = Cli::try_parse_from(["nai", "node", "drain", "mac-01"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Node {
+                sub: NodeCmd::Drain { ref node_id }
+            } if node_id == "mac-01"
+        ));
+        let c = Cli::try_parse_from(["nai", "node", "undrain", "mac-01"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Node {
+                sub: NodeCmd::Undrain { ref node_id }
+            } if node_id == "mac-01"
         ));
     }
 }

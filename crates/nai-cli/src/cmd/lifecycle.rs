@@ -1,11 +1,13 @@
 use crate::client::{percent_encode, NaiClient};
-use crate::output::{format_profile, format_vm_state, render_vms, OutputCtx};
+use crate::output::{format_mib, format_profile, format_vm_state, render_vms, OutputCtx};
 use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
 use nai_protocol::{VmRecord, VmState};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
+use tabled::Tabled;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -110,9 +112,47 @@ pub struct TunnelArgs {
     pub listen: SocketAddr,
 }
 
-pub async fn handle_ps(client: &NaiClient, args: PsArgs, out: OutputCtx) -> Result<()> {
-    let mut vms: Vec<VmRecord> = client.get_typed("/v1/vms").await?;
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ClusterVmPlacement {
+    #[serde(default)]
+    vm_id: String,
+    #[serde(default)]
+    node_id: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    image: String,
+    #[serde(default)]
+    vcpus: u32,
+    #[serde(default)]
+    memory_mb: u64,
+    #[serde(default)]
+    gui_enabled: bool,
+    #[serde(default)]
+    workload_kind: String,
+}
 
+#[derive(Tabled)]
+struct ClusterVmTableRow {
+    #[tabled(rename = "ID")]
+    id: String,
+    #[tabled(rename = "NODE")]
+    node: String,
+    #[tabled(rename = "STATE")]
+    state: String,
+    #[tabled(rename = "PROFILE")]
+    profile: String,
+    #[tabled(rename = "IMAGE")]
+    image: String,
+    #[tabled(rename = "CPUS")]
+    cpus: String,
+    #[tabled(rename = "MEMORY")]
+    memory: String,
+    #[tabled(rename = "WORKLOAD")]
+    workload: String,
+}
+
+pub async fn handle_ps(client: &NaiClient, args: PsArgs, out: OutputCtx) -> Result<()> {
     let mut has_status_filter = false;
     let mut parsed_filters = Vec::new();
     for raw in &args.filters {
@@ -126,6 +166,88 @@ pub async fn handle_ps(client: &NaiClient, args: PsArgs, out: OutputCtx) -> Resu
         }
         parsed_filters.push((k, v));
     }
+
+    let raw = client.get_json("/v1/vms").await?;
+
+    // Cluster gateway returns `{ "vms": [VmPlacement, ...] }` with node placement metadata.
+    if let Some(arr) = raw.get("vms").and_then(|v| v.as_array()) {
+        let mut filtered_raw = Vec::new();
+        let mut placements = Vec::new();
+        for item in arr {
+            let p: ClusterVmPlacement = serde_json::from_value(item.clone()).unwrap_or_default();
+            let st = p.state.to_ascii_lowercase();
+            if !args.all && !has_status_filter && st != "running" && st != "paused" {
+                continue;
+            }
+            let profile = if p.gui_enabled { "gui" } else { "headless" };
+            let mut matched = true;
+            for (k, v) in &parsed_filters {
+                match k.as_str() {
+                    "status" | "state" => matched &= st == *v,
+                    "node" => matched &= p.node_id.eq_ignore_ascii_case(v),
+                    "profile" => matched &= profile == v || format!("macos-{profile}") == *v,
+                    "image" => matched &= p.image.eq_ignore_ascii_case(v),
+                    other => bail!(
+                        "unknown --filter key '{other}' (supported: status, node, profile, image)"
+                    ),
+                }
+            }
+            if matched {
+                filtered_raw.push(item.clone());
+                placements.push(p);
+            }
+        }
+        if out.quiet {
+            for p in &placements {
+                out.print_id(&p.vm_id);
+            }
+            return Ok(());
+        }
+        if out.is_json() {
+            return out.print_value(&Value::Array(filtered_raw));
+        }
+        let rows: Vec<ClusterVmTableRow> = placements
+            .iter()
+            .map(|p| ClusterVmTableRow {
+                id: p.vm_id.clone(),
+                node: if p.node_id.is_empty() {
+                    "-".to_string()
+                } else {
+                    p.node_id.clone()
+                },
+                state: if p.state.is_empty() {
+                    "-".to_string()
+                } else {
+                    p.state.clone()
+                },
+                profile: if p.gui_enabled { "gui" } else { "headless" }.to_string(),
+                image: if p.image.is_empty() {
+                    "-".to_string()
+                } else {
+                    p.image.clone()
+                },
+                cpus: if p.vcpus > 0 {
+                    p.vcpus.to_string()
+                } else {
+                    "-".to_string()
+                },
+                memory: if p.memory_mb > 0 {
+                    format_mib(p.memory_mb)
+                } else {
+                    "-".to_string()
+                },
+                workload: if p.workload_kind.is_empty() {
+                    "-".to_string()
+                } else {
+                    p.workload_kind.clone()
+                },
+            })
+            .collect();
+        out.print_table(&rows);
+        return Ok(());
+    }
+
+    let mut vms: Vec<VmRecord> = serde_json::from_value(raw)?;
 
     if !args.all && !has_status_filter {
         vms.retain(|vm| matches!(vm.state, VmState::Running | VmState::Paused));

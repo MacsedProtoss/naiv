@@ -225,6 +225,9 @@ type VmPlacement struct {
 	Transport    TransportMode `json:"transport"`
 	State        string        `json:"state,omitempty"`
 	Image        string        `json:"image,omitempty"`
+	Vcpus        int           `json:"vcpus,omitempty"`
+	MemoryMB     int           `json:"memory_mb,omitempty"`
+	GuiEnabled   bool          `json:"gui_enabled,omitempty"`
 	WorkloadKind WorkloadKind  `json:"workload_kind,omitempty"`
 	UpdatedAt    time.Time     `json:"updated_at"`
 }

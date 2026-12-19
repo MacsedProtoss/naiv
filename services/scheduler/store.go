@@ -101,6 +101,9 @@ func (s *MemoryPlacementStore) ReconcileNodeVms(
 			Transport:    transport,
 			State:        vm.State,
 			Image:        vm.Image,
+			Vcpus:        vm.Vcpus,
+			MemoryMB:     vm.MemoryMB,
+			GuiEnabled:   vm.GuiEnabled,
 			WorkloadKind: vm.WorkloadKind,
 			UpdatedAt:    now,
 		}

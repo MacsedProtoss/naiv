@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
 use eventsource_stream::{EventStream, Eventsource};
 use futures_util::{StreamExt, TryStreamExt};
-use http::header::{ACCEPT, CONNECTION, CONTENT_TYPE, HOST};
+use http::header::{ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST};
 use http::{HeaderMap, Method, Request};
 use http_body_util::{BodyDataStream, BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -17,11 +17,14 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Command, Stdio};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpStream, UnixStream};
 use tokio_tungstenite::tungstenite;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::io::ReaderStream;
 
@@ -32,12 +35,149 @@ const RFC3986_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
+/// Parsed HTTP remote gateway endpoint (`--endpoint http://host:port[/prefix]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteEndpoint {
+    pub raw: String,
+    pub host: String,
+    pub port: u16,
+    pub host_header: String,
+    pub base_path: String,
+    pub token: Option<String>,
+}
+
+impl RemoteEndpoint {
+    pub fn parse(raw: &str, token: Option<String>) -> Result<Self> {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.starts_with("https://") {
+            bail!(
+                "https:// endpoints are not supported directly by `nai` yet; use an http:// endpoint or local TLS proxy (got '{raw}')"
+            );
+        }
+        let rest = trimmed
+            .strip_prefix("http://")
+            .ok_or_else(|| anyhow!("endpoint URL must start with http:// (got '{raw}')"))?;
+
+        let (authority, base_path) = match rest.split_once('/') {
+            Some((a, p)) => (a, format!("/{}", p.trim_end_matches('/'))),
+            None => (rest, String::new()),
+        };
+        if authority.is_empty() {
+            bail!("empty host in endpoint URL '{raw}'");
+        }
+
+        let (host, port) = if let Some(after_lbracket) = authority.strip_prefix('[') {
+            let (ipv6, tail) = after_lbracket
+                .split_once(']')
+                .ok_or_else(|| anyhow!("invalid IPv6 host in '{raw}'"))?;
+            let port = if let Some(p) = tail.strip_prefix(':') {
+                p.parse::<u16>()
+                    .with_context(|| format!("invalid port in '{raw}'"))?
+            } else if tail.is_empty() {
+                80
+            } else {
+                bail!("invalid authority '{authority}' in '{raw}'");
+            };
+            (ipv6.to_string(), port)
+        } else if let Some((h, p)) = authority.rsplit_once(':') {
+            let port = p
+                .parse::<u16>()
+                .with_context(|| format!("invalid port in '{raw}'"))?;
+            (h.to_string(), port)
+        } else {
+            (authority.to_string(), 80)
+        };
+
+        let host_header = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else if port == 80 {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
+
+        let cleaned_token = token.filter(|t| !t.trim().is_empty());
+        Ok(Self {
+            raw: trimmed.to_string(),
+            host,
+            port,
+            host_header,
+            base_path,
+            token: cleaned_token,
+        })
+    }
+
+    pub fn connect_addr(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    pub fn resolve_uri(&self, path_and_query: &str) -> String {
+        if self.base_path.is_empty() {
+            path_and_query.to_string()
+        } else {
+            format!("{}{}", self.base_path, path_and_query)
+        }
+    }
+}
+
+/// Transport stream supporting either local UNIX domain socket (`nai.sock`) or remote TCP
+/// (`nai-gateway` HTTP/SSE/WebSocket endpoint).
+pub enum ClientStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl AsyncRead for ClientStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ClientStream::Unix(s) => Pin::new(s).poll_read(cx, buf),
+            ClientStream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ClientStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            ClientStream::Unix(s) => Pin::new(s).poll_write(cx, buf),
+            ClientStream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ClientStream::Unix(s) => Pin::new(s).poll_flush(cx),
+            ClientStream::Tcp(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ClientStream::Unix(s) => Pin::new(s).poll_shutdown(cx),
+            ClientStream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
 /// Unified control-plane client speaking OpenAPI v1 (HTTP/1.1, SSE, RFC 6455 WebSocket,
-/// and streaming chunked tar) over `~/.nai/nai.sock`.
+/// and streaming chunked tar) over `~/.nai/nai.sock` or a remote `nai-gateway` HTTP endpoint.
 #[derive(Clone, Debug)]
 pub struct NaiClient {
     data_dir: PathBuf,
     api_sock: PathBuf,
+    endpoint: Option<RemoteEndpoint>,
 }
 
 #[derive(Debug)]
@@ -131,11 +271,33 @@ impl NaiClient {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("nai.sock"));
-        Self { data_dir, api_sock }
+        Self {
+            data_dir,
+            api_sock,
+            endpoint: None,
+        }
     }
 
     pub fn with_socket(data_dir: PathBuf, api_sock: PathBuf) -> Self {
-        Self { data_dir, api_sock }
+        Self {
+            data_dir,
+            api_sock,
+            endpoint: None,
+        }
+    }
+
+    pub fn with_endpoint(
+        data_dir: PathBuf,
+        endpoint: &str,
+        token: Option<String>,
+    ) -> Result<Self> {
+        let parsed = RemoteEndpoint::parse(endpoint, token)?;
+        let api_sock = data_dir.join("nai.sock");
+        Ok(Self {
+            data_dir,
+            api_sock,
+            endpoint: Some(parsed),
+        })
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -146,33 +308,92 @@ impl NaiClient {
         &self.api_sock
     }
 
-    /// Connect to `nai.sock`, auto-starting `nai-manager` unless `NAI_NO_AUTOSTART=1`.
-    async fn connect(&self) -> Result<UnixStream> {
+    pub fn is_remote(&self) -> bool {
+        self.endpoint.is_some()
+    }
+
+    pub fn endpoint_url(&self) -> Option<&str> {
+        self.endpoint.as_ref().map(|e| e.raw.as_str())
+    }
+
+    fn resolve_uri(&self, path_and_query: &str) -> String {
+        match &self.endpoint {
+            Some(ep) => ep.resolve_uri(path_and_query),
+            None => path_and_query.to_string(),
+        }
+    }
+
+    fn host_header(&self) -> &str {
+        match &self.endpoint {
+            Some(ep) => &ep.host_header,
+            None => "localhost",
+        }
+    }
+
+    fn auth_header(&self) -> Option<String> {
+        self.endpoint
+            .as_ref()
+            .and_then(|ep| ep.token.as_deref())
+            .map(|tok| format!("Bearer {tok}"))
+    }
+
+    /// Connect to `nai.sock` (auto-starting local `nai-manager` unless `NAI_NO_AUTOSTART=1`),
+    /// or open a TCP connection to the configured remote cluster `nai-gateway`.
+    async fn connect(&self) -> Result<ClientStream> {
+        if let Some(ep) = &self.endpoint {
+            let addr = ep.connect_addr();
+            let stream = TcpStream::connect(&addr)
+                .await
+                .with_context(|| format!("connect to cluster gateway {} ({addr})", ep.raw))?;
+            let _ = stream.set_nodelay(true);
+            return Ok(ClientStream::Tcp(stream));
+        }
+
         let autostart_disabled = std::env::var("NAI_NO_AUTOSTART").as_deref() == Ok("1");
         if !autostart_disabled && UnixStream::connect(&self.api_sock).await.is_err() {
             self.ensure_manager_running().await?;
         }
-        UnixStream::connect(&self.api_sock).await.with_context(|| {
-            format!(
-                "connect to {} (is `nai-manager` running?)",
-                self.api_sock.display()
-            )
-        })
-    }
-
-    /// Probe `GET /v1/system/info` directly without auto-starting `nai-manager`.
-    pub async fn ping_direct(&self) -> Result<Value> {
         let stream = UnixStream::connect(&self.api_sock).await.with_context(|| {
             format!(
                 "connect to {} (is `nai-manager` running?)",
                 self.api_sock.display()
             )
         })?;
-        let resp = send_http_request(stream, "GET", "/v1/system/info", None).await?;
+        Ok(ClientStream::Unix(stream))
+    }
+
+    /// Probe `GET /v1/system/info` directly without auto-starting `nai-manager`.
+    pub async fn ping_direct(&self) -> Result<Value> {
+        let stream = if let Some(ep) = &self.endpoint {
+            let addr = ep.connect_addr();
+            let s = TcpStream::connect(&addr)
+                .await
+                .with_context(|| format!("connect to cluster gateway {} ({addr})", ep.raw))?;
+            let _ = s.set_nodelay(true);
+            ClientStream::Tcp(s)
+        } else {
+            let s = UnixStream::connect(&self.api_sock).await.with_context(|| {
+                format!(
+                    "connect to {} (is `nai-manager` running?)",
+                    self.api_sock.display()
+                )
+            })?;
+            ClientStream::Unix(s)
+        };
+        let uri = self.resolve_uri("/v1/system/info");
+        let resp = send_http_request(
+            stream,
+            self.host_header(),
+            self.auth_header().as_deref(),
+            "GET",
+            &uri,
+            None,
+        )
+        .await?;
         decode_json_response(resp)
     }
 
-    /// Send a buffered HTTP/1.1 request over `nai.sock`.
+    /// Send a buffered HTTP/1.1 request over `nai.sock` or the configured cluster endpoint.
     pub async fn request_raw(
         &self,
         method: &str,
@@ -180,7 +401,16 @@ impl NaiClient {
         body: Option<(&str, &[u8])>,
     ) -> Result<HttpResponse> {
         let stream = self.connect().await?;
-        send_http_request(stream, method, path_and_query, body).await
+        let uri = self.resolve_uri(path_and_query);
+        send_http_request(
+            stream,
+            self.host_header(),
+            self.auth_header().as_deref(),
+            method,
+            &uri,
+            body,
+        )
+        .await
     }
 
     pub async fn request_json(
@@ -252,12 +482,16 @@ impl NaiClient {
         path_and_query: &str,
     ) -> Result<(HashMap<String, String>, HttpBodyReader)> {
         let stream = self.connect().await?;
-        let req = Request::builder()
+        let uri = self.resolve_uri(path_and_query);
+        let mut builder = Request::builder()
             .method(Method::GET)
-            .uri(path_and_query)
-            .header(HOST, "localhost")
-            .header(CONNECTION, "close")
-            .body(Full::new(Bytes::new()))?;
+            .uri(&uri)
+            .header(HOST, self.host_header())
+            .header(CONNECTION, "close");
+        if let Some(auth) = self.auth_header() {
+            builder = builder.header(AUTHORIZATION, auth);
+        }
+        let req = builder.body(Full::new(Bytes::new()))?;
         let resp = send_hyper_request(stream, req).await?;
         let status = resp.status().as_u16();
         let headers = headers_to_map(resp.headers());
@@ -279,14 +513,18 @@ impl NaiClient {
         reader: R,
     ) -> Result<Value> {
         let stream = self.connect().await?;
+        let uri = self.resolve_uri(path_and_query);
         let body_stream = ReaderStream::with_capacity(reader, 64 * 1024).map_ok(Frame::data);
-        let req = Request::builder()
+        let mut builder = Request::builder()
             .method(Method::PUT)
-            .uri(path_and_query)
-            .header(HOST, "localhost")
+            .uri(&uri)
+            .header(HOST, self.host_header())
             .header(CONTENT_TYPE, content_type)
-            .header(CONNECTION, "close")
-            .body(StreamBody::new(body_stream))?;
+            .header(CONNECTION, "close");
+        if let Some(auth) = self.auth_header() {
+            builder = builder.header(AUTHORIZATION, auth);
+        }
+        let req = builder.body(StreamBody::new(body_stream))?;
 
         let resp = send_hyper_request(stream, req).await?;
         let status = resp.status().as_u16();
@@ -308,13 +546,17 @@ impl NaiClient {
     /// Open a Server-Sent Events stream (`GET <path>` with `Accept: text/event-stream`).
     pub async fn open_sse(&self, path_and_query: &str) -> Result<SseReader> {
         let stream = self.connect().await?;
-        let req = Request::builder()
+        let uri = self.resolve_uri(path_and_query);
+        let mut builder = Request::builder()
             .method(Method::GET)
-            .uri(path_and_query)
-            .header(HOST, "localhost")
+            .uri(&uri)
+            .header(HOST, self.host_header())
             .header(ACCEPT, "text/event-stream")
-            .header(CONNECTION, "close")
-            .body(Full::new(Bytes::new()))?;
+            .header(CONNECTION, "close");
+        if let Some(auth) = self.auth_header() {
+            builder = builder.header(AUTHORIZATION, auth);
+        }
+        let req = builder.body(Full::new(Bytes::new()))?;
 
         let resp = send_hyper_request(stream, req).await?;
         let status = resp.status().as_u16();
@@ -330,11 +572,17 @@ impl NaiClient {
         Ok(SseReader::new(resp.into_body()))
     }
 
-    /// Perform an RFC 6455 WebSocket upgrade over `nai.sock` using `tokio-tungstenite`.
-    pub async fn open_ws(&self, path_and_query: &str) -> Result<WebSocketStream<UnixStream>> {
+    /// Perform an RFC 6455 WebSocket upgrade over `nai.sock` or a remote cluster gateway using `tokio-tungstenite`.
+    pub async fn open_ws(&self, path_and_query: &str) -> Result<WebSocketStream<ClientStream>> {
         let stream = self.connect().await?;
-        let url = format!("ws://localhost{path_and_query}");
-        match tokio_tungstenite::client_async(url, stream).await {
+        let url = format!("ws://{}{}", self.host_header(), self.resolve_uri(path_and_query));
+        let mut ws_req = url
+            .into_client_request()
+            .with_context(|| format!("build WebSocket request for {path_and_query}"))?;
+        if let Some(auth) = self.auth_header() {
+            ws_req.headers_mut().insert(AUTHORIZATION, auth.parse()?);
+        }
+        match tokio_tungstenite::client_async(ws_req, stream).await {
             Ok((ws, _resp)) => Ok(ws),
             Err(tungstenite::Error::Http(resp)) => Err(format_http_error(
                 resp.status().as_u16(),
@@ -438,7 +686,7 @@ impl NaiClient {
 }
 
 async fn send_hyper_request<B>(
-    stream: UnixStream,
+    stream: ClientStream,
     req: Request<B>,
 ) -> Result<http::Response<Incoming>>
 where
@@ -449,18 +697,20 @@ where
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
-        .context("HTTP/1.1 handshake over nai.sock")?;
+        .context("HTTP/1.1 handshake")?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
     sender
         .send_request(req)
         .await
-        .context("send HTTP/1.1 request over nai.sock")
+        .context("send HTTP/1.1 request")
 }
 
 async fn send_http_request(
-    stream: UnixStream,
+    stream: ClientStream,
+    host_header: &str,
+    auth_header: Option<&str>,
     method: &str,
     path_and_query: &str,
     body: Option<(&str, &[u8])>,
@@ -471,8 +721,11 @@ async fn send_http_request(
     let mut builder = Request::builder()
         .method(method)
         .uri(path_and_query)
-        .header(HOST, "localhost")
+        .header(HOST, host_header)
         .header(CONNECTION, "close");
+    if let Some(auth) = auth_header {
+        builder = builder.header(AUTHORIZATION, auth);
+    }
     let body_bytes = match body {
         Some((ct, bytes)) => {
             builder = builder.header(CONTENT_TYPE, ct);
@@ -532,6 +785,9 @@ fn format_http_error(status: u16, body: &[u8]) -> anyhow::Error {
     if let Ok(val) = serde_json::from_slice::<Value>(body) {
         if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
             return anyhow!("{msg}");
+        }
+        if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+            return anyhow!("{err}");
         }
     }
     let text = String::from_utf8_lossy(body).trim().to_string();
@@ -623,5 +879,31 @@ mod tests {
         .unwrap();
         let err = format_http_error(404, &body);
         assert_eq!(err.to_string(), "unknown vm 'ghost'");
+    }
+
+    #[test]
+    fn format_http_error_extracts_gateway_error_field() {
+        let body = br#"{"error":"no schedulable Mac node found"}"#;
+        let err = format_http_error(503, body);
+        assert_eq!(err.to_string(), "no schedulable Mac node found");
+    }
+
+    #[test]
+    fn remote_endpoint_parses_host_port_and_base_path() {
+        let ep = RemoteEndpoint::parse("http://127.0.0.1:8080/", Some("tok-1".into())).unwrap();
+        assert_eq!(ep.connect_addr(), "127.0.0.1:8080");
+        assert_eq!(ep.host_header, "127.0.0.1:8080");
+        assert_eq!(ep.resolve_uri("/v1/nodes"), "/v1/nodes");
+        assert_eq!(ep.token.as_deref(), Some("tok-1"));
+
+        let ep2 = RemoteEndpoint::parse("http://gw.example.com/cluster", None).unwrap();
+        assert_eq!(ep2.port, 80);
+        assert_eq!(ep2.host_header, "gw.example.com");
+        assert_eq!(ep2.resolve_uri("/v1/vms"), "/cluster/v1/vms");
+
+        let ep3 = RemoteEndpoint::parse("http://[::1]:9090", None).unwrap();
+        assert_eq!(ep3.connect_addr(), "[::1]:9090");
+
+        assert!(RemoteEndpoint::parse("https://gw.example.com", None).is_err());
     }
 }

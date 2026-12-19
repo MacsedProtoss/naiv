@@ -2,18 +2,20 @@
 //! listening on `<data_dir>/nai.sock` (mode `0600`), powered by `axum` / `hyper` / `tokio-tungstenite`.
 
 use crate::state::ManagerState;
+use crate::yamux_mux::{YamuxServer, YamuxStream};
 use anyhow::{anyhow, bail, Context, Result};
 use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
-use axum::http::{StatusCode, Uri};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::http::header::{HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, UPGRADE};
+use axum::http::{Method, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::StreamExt;
+use hyper_util::rt::TokioIo;
 use nai_net::dial_guest_tcp;
 use nai_protocol::{
     decode_agent_frame_header, encode_agent_frame_header, AgentExecStreamParams, AgentStreamTag,
@@ -23,12 +25,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::io::{Read as _, Seek as _, SeekFrom};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::ReaderStream;
@@ -143,7 +146,7 @@ pub(crate) fn bind_api_socket(sock_path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// Serve HTTP/1.1 + SSE + WebSocket connections over an already-bound `UnixListener`
+/// Serve HTTP/1.1 + SSE + WebSocket + CONNECT connections over an already-bound `UnixListener`
 /// until `state.shutdown` fires.
 pub(crate) async fn serve_http_listener(listener: UnixListener, state: Arc<ManagerState>) {
     let shutdown = Arc::clone(&state.shutdown);
@@ -158,13 +161,80 @@ pub(crate) async fn serve_http_listener(listener: UnixListener, state: Arc<Manag
     }
 }
 
+/// Serve HTTP/1.1 + SSE + WebSocket + CONNECT connections over a TCP listener (same-DC LAN direct
+/// cluster mode) until `state.shutdown` fires.
+pub(crate) async fn serve_tcp_listener(listener: TcpListener, state: Arc<ManagerState>) {
+    let shutdown = Arc::clone(&state.shutdown);
+    let app = build_router(state);
+    if let Err(e) = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown.notified().await;
+        })
+        .await
+    {
+        tracing::error!(error = %e, "TCP axum server exited with error");
+    }
+}
+
+/// Adapter turning a `YamuxServer` reverse-tunnel session into an `axum::serve::Listener`.
+struct YamuxListener {
+    server: YamuxServer,
+    closed: Arc<tokio::sync::Notify>,
+}
+
+impl axum::serve::Listener for YamuxListener {
+    type Io = YamuxStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.server.accept().await {
+            Some(stream) => (stream, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            None => {
+                // Signal `with_graceful_shutdown` so `axum::serve` exits cleanly without spinning.
+                self.closed.notify_waiters();
+                std::future::pending().await
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+    }
+}
+
+/// Serve HTTP/1.1 + SSE + WebSocket + CONNECT requests arriving over an outbound `YamuxServer`
+/// reverse tunnel session (cross-DC / NAT Mac mode) until either the tunnel closes or daemon
+/// shutdown fires.
+pub(crate) async fn serve_yamux_server(server: YamuxServer, state: Arc<ManagerState>) {
+    let closed = Arc::new(tokio::sync::Notify::new());
+    let shutdown = Arc::clone(&state.shutdown);
+    let closed_wait = Arc::clone(&closed);
+    let app = build_router(state);
+    let listener = YamuxListener { server, closed };
+    if let Err(e) = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = shutdown.notified() => {}
+                _ = closed_wait.notified() => {}
+            }
+        })
+        .await
+    {
+        tracing::debug!(error = %e, "yamux axum server exited");
+    }
+}
+
 fn build_router(state: Arc<ManagerState>) -> Router {
-    // Separate streaming `/cp` route so tar uploads aren't bounded by the JSON body cap.
-    let cp_routes = Router::new()
+    // Separate streaming `/cp` and `/proxy` routes so uploads & guest proxies aren't capped at 16 MiB.
+    let streaming_routes = Router::new()
         .route("/v1/vms/{id}/cp", get(vm_cp_download).put(vm_cp_upload))
+        .route("/v1/vms/{id}/proxy/{port}", any(vm_guest_proxy_root))
+        .route("/v1/vms/{id}/proxy/{port}/{*rest}", any(vm_guest_proxy_path))
         .layer(DefaultBodyLimit::disable());
 
     Router::new()
+        // Health probe (used by nai-gateway / load balancers)
+        .route("/healthz", get(healthz))
         // System & Daemon
         .route("/v1/system/info", get(system_info))
         .route("/v1/system/doctor", get(system_doctor))
@@ -249,17 +319,25 @@ fn build_router(state: Arc<ManagerState>) -> Router {
         .route("/v1/tasks/{id}", get(task_get).delete(task_cancel))
         .route("/v1/tasks/{id}/events", get(task_events_sse))
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
-        .merge(cp_routes)
-        .fallback(fallback_not_found)
+        .merge(streaming_routes)
+        .fallback(fallback_handler)
         .with_state(state)
 }
 
-async fn fallback_not_found(method: axum::http::Method, uri: Uri) -> ApiErr {
+async fn healthz() -> impl IntoResponse {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn fallback_handler(State(state): State<Arc<ManagerState>>, req: Request) -> Response {
+    if req.method() == Method::CONNECT {
+        return handle_guest_connect(state, req).await;
+    }
     ApiErr::new(
         StatusCode::NOT_FOUND,
         "not_found",
-        format!("no route for {method} {}", uri.path()),
+        format!("no route for {} {}", req.method(), req.uri().path()),
     )
+    .into_response()
 }
 
 // =============================================================================
@@ -1781,4 +1859,385 @@ async fn task_events_sse(
     });
 
     Ok(sse_response(body_rx).into_response())
+}
+
+// =============================================================================
+// Mode A Data-Plane Proxy & Raw TCP CONNECT (used by nai-gateway)
+// =============================================================================
+
+fn resolve_guest_dial_sock(state: &ManagerState, vm_id: &str) -> Result<PathBuf, ApiErr> {
+    if let Some(sock) = state.dial_registry.lookup(vm_id) {
+        return Ok(sock);
+    }
+    state
+        .running_vm_dial_sock(vm_id)
+        .map_err(ApiErr::from_anyhow)
+}
+
+async fn handle_guest_connect(state: Arc<ManagerState>, mut req: Request) -> Response {
+    let target = req
+        .uri()
+        .authority()
+        .map(|a| a.as_str().to_string())
+        .unwrap_or_else(|| req.uri().path().trim_start_matches('/').to_string());
+
+    let Some((vm_id, port_str)) = target.rsplit_once(':') else {
+        return ApiErr::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            format!("CONNECT target must be <vm_id>:<port>, got '{target}'"),
+        )
+        .into_response();
+    };
+    let Ok(port) = port_str.parse::<u16>() else {
+        return ApiErr::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            format!("invalid CONNECT port '{port_str}'"),
+        )
+        .into_response();
+    };
+
+    let dial_sock = match resolve_guest_dial_sock(&state, vm_id) {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    let mut guest_stream = match dial_guest_tcp(&dial_sock, port).await {
+        Ok(s) => s,
+        Err(e) => {
+            return ApiErr::new(
+                StatusCode::BAD_GATEWAY,
+                "bad_gateway",
+                format!("dial guest {vm_id}:{port}: {e}"),
+            )
+            .into_response();
+        }
+    };
+
+    let Some(on_upgrade) = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>() else {
+        return ApiErr::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "CONNECT upgrade handle unavailable on connection",
+        )
+        .into_response();
+    };
+
+    tokio::spawn(async move {
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                let mut client_io = TokioIo::new(upgraded);
+                let _ = tokio::io::copy_bidirectional(&mut client_io, &mut guest_stream).await;
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "CONNECT upgrade failed");
+            }
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::OK.into_response())
+}
+
+async fn vm_guest_proxy_root(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath((id, port)): AxumPath<(String, u16)>,
+    req: Request,
+) -> Response {
+    proxy_to_guest_http(state, &id, port, "", req).await
+}
+
+async fn vm_guest_proxy_path(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath((id, port, rest)): AxumPath<(String, u16, String)>,
+    req: Request,
+) -> Response {
+    proxy_to_guest_http(state, &id, port, &rest, req).await
+}
+
+async fn proxy_to_guest_http(
+    state: Arc<ManagerState>,
+    vm_id: &str,
+    port: u16,
+    rest: &str,
+    req: Request,
+) -> Response {
+    let dial_sock = match resolve_guest_dial_sock(&state, vm_id) {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    let guest_stream = match dial_guest_tcp(&dial_sock, port).await {
+        Ok(s) => s,
+        Err(e) => {
+            return ApiErr::new(
+                StatusCode::BAD_GATEWAY,
+                "bad_gateway",
+                format!("dial guest {vm_id}:{port}: {e}"),
+            )
+            .into_response();
+        }
+    };
+
+    let (mut parts, body) = req.into_parts();
+    let client_upgrade = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
+    let wants_upgrade = parts.headers.contains_key(UPGRADE);
+
+    // Reconstruct raw suffix from original request URI so percent-encoding and query parameters
+    // are preserved verbatim when forwarded into the guest service.
+    let prefix = format!("/v1/vms/{vm_id}/proxy/{port}");
+    let raw_path = parts
+        .uri
+        .path()
+        .strip_prefix(&prefix)
+        .map(|s| if s.is_empty() { "/".to_string() } else { s.to_string() })
+        .unwrap_or_else(|| {
+            if rest.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{rest}")
+            }
+        });
+    let upstream_pq = match parts.uri.query() {
+        Some(q) if !q.is_empty() => format!("{raw_path}?{q}"),
+        _ => raw_path,
+    };
+    let upstream_uri: Uri = match upstream_pq.parse() {
+        Ok(u) => u,
+        Err(e) => {
+            return ApiErr::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                format!("invalid proxy URI '{upstream_pq}': {e}"),
+            )
+            .into_response();
+        }
+    };
+
+    let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(guest_stream)).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            return ApiErr::new(
+                StatusCode::BAD_GATEWAY,
+                "bad_gateway",
+                format!("guest HTTP/1.1 handshake failed for {vm_id}:{port}: {e}"),
+            )
+            .into_response();
+        }
+    };
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+
+    let mut out_builder = axum::http::Request::builder()
+        .method(parts.method)
+        .uri(upstream_uri);
+
+    if let Some(hdrs) = out_builder.headers_mut() {
+        for (name, val) in &parts.headers {
+            let lname = name.as_str();
+            if lname.eq_ignore_ascii_case("keep-alive")
+                || lname.eq_ignore_ascii_case("proxy-connection")
+                || lname.eq_ignore_ascii_case("proxy-authenticate")
+                || lname.eq_ignore_ascii_case("proxy-authorization")
+                || lname.eq_ignore_ascii_case("te")
+                || lname.eq_ignore_ascii_case("trailers")
+            {
+                continue;
+            }
+            if !wants_upgrade && lname.eq_ignore_ascii_case("connection") {
+                continue;
+            }
+            hdrs.append(name.clone(), val.clone());
+        }
+        if wants_upgrade && !hdrs.contains_key(CONNECTION) {
+            hdrs.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        }
+    }
+
+    let out_req = match out_builder.body(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return ApiErr::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("build upstream proxy request: {e}"),
+            )
+            .into_response();
+        }
+    };
+
+    let mut upstream_resp = match sender.send_request(out_req).await {
+        Ok(r) => r,
+        Err(e) => {
+            return ApiErr::new(
+                StatusCode::BAD_GATEWAY,
+                "bad_gateway",
+                format!("guest proxy request failed for {vm_id}:{port}: {e}"),
+            )
+            .into_response();
+        }
+    };
+
+    if upstream_resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
+        if let Some(client_on_upgrade) = client_upgrade {
+            tokio::spawn(async move {
+                match tokio::try_join!(client_on_upgrade, upstream_upgrade) {
+                    Ok((c_io, u_io)) => {
+                        let mut c = TokioIo::new(c_io);
+                        let mut u = TokioIo::new(u_io);
+                        let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "guest proxy 101 upgrade bridge failed");
+                    }
+                }
+            });
+        }
+    }
+
+    let (resp_parts, resp_body) = upstream_resp.into_parts();
+    Response::from_parts(resp_parts, Body::new(resp_body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
+
+    fn test_state(tmp: &tempfile::TempDir) -> Arc<ManagerState> {
+        ManagerState::new(
+            tmp.path().to_path_buf(),
+            PathBuf::from("/usr/bin/true"),
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Spawn a minimal mock guest dial UDS (`DIAL <port>\n` -> `OK\n` -> handler).
+    fn spawn_mock_guest_dial_sock(
+        sock_path: PathBuf,
+        mode: &'static str,
+    ) -> tokio::task::JoinHandle<()> {
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut br = BufReader::new(stream);
+                    let mut line = String::new();
+                    if br.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut inner = br.into_inner();
+                    let _ = inner.write_all(b"OK\n").await;
+                    let _ = inner.flush().await;
+                    if mode == "http" {
+                        let mut req_buf = vec![0u8; 2048];
+                        let n = inner.read(&mut req_buf).await.unwrap_or(0);
+                        let first_line = String::from_utf8_lossy(&req_buf[..n])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        let body = format!("guest-saw:{first_line}");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = inner.write_all(resp.as_bytes()).await;
+                        let _ = inner.flush().await;
+                    } else {
+                        // Raw TCP echo for CONNECT verification
+                        let mut buf = [0u8; 64];
+                        if let Ok(n) = inner.read(&mut buf).await {
+                            if n > 0 {
+                                let mut out = b"tcp-echo:".to_vec();
+                                out.extend_from_slice(&buf[..n]);
+                                let _ = inner.write_all(&out).await;
+                                let _ = inner.flush().await;
+                            }
+                        }
+                    }
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn tcp_healthz_guest_proxy_and_connect_tunnel_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(&tmp);
+
+        let http_dial = tmp.path().join("vm-http.dial.sock");
+        let _h1 = spawn_mock_guest_dial_sock(http_dial.clone(), "http");
+        state.dial_registry.register("vm-http".to_string(), http_dial);
+
+        let tcp_dial = tmp.path().join("vm-tcp.dial.sock");
+        let _h2 = spawn_mock_guest_dial_sock(tcp_dial.clone(), "echo");
+        state.dial_registry.register("vm-tcp".to_string(), tcp_dial);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            serve_tcp_listener(listener, srv_state).await;
+        });
+
+        // 1. GET /healthz
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+        assert!(resp.contains("\"status\":\"ok\""), "resp={resp}");
+
+        // 2. GET /v1/vms/vm-http/proxy/8080/api/ping?k=v
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            b"GET /v1/vms/vm-http/proxy/8080/api/ping?k=v HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+        assert!(
+            resp.contains("guest-saw:GET /api/ping?k=v HTTP/1.1"),
+            "resp={resp}"
+        );
+
+        // 3. CONNECT vm-tcp:2222 HTTP/1.1 -> 200 -> raw bidirectional echo
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"CONNECT vm-tcp:2222 HTTP/1.1\r\nHost: vm-tcp:2222\r\n\r\n")
+            .await
+            .unwrap();
+        let mut br = BufReader::new(s);
+        let mut status_line = String::new();
+        br.read_line(&mut status_line).await.unwrap();
+        assert!(status_line.starts_with("HTTP/1.1 200"), "status={status_line}");
+        // Drain response headers until blank line
+        loop {
+            let mut hdr = String::new();
+            br.read_line(&mut hdr).await.unwrap();
+            if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+                break;
+            }
+        }
+        let mut raw = br.into_inner();
+        raw.write_all(b"hello-ssh").await.unwrap();
+        raw.flush().await.unwrap();
+        let mut echoed = [0u8; 18];
+        raw.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"tcp-echo:hello-ssh");
+
+        state.shutdown.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+    }
 }

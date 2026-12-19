@@ -99,6 +99,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 3b. Cluster system info (`/v1/system/info`).
+	if r.URL.Path == "/v1/system/info" && r.Method == http.MethodGet {
+		s.handleSystemInfo(w, r)
+		return
+	}
+
 	// 4. Node cluster lifecycle APIs (`/v1/nodes*`).
 	if r.URL.Path == "/v1/nodes" || strings.HasPrefix(r.URL.Path, "/v1/nodes/") {
 		s.handleNodes(w, r)
@@ -134,6 +140,43 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"status":         "ok",
 		"nodes":          len(nodes),
 		"active_tunnels": len(s.hub.ListSessions()),
+	})
+}
+
+func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
+	nodes, err := s.sched.ListNodes(r.Context())
+	if err != nil {
+		writeSchedulerError(w, err)
+		return
+	}
+	placements, _ := s.sched.ListPlacements(r.Context())
+	snaps, _ := s.sched.ListSnapshots(r.Context())
+
+	readyNodes := 0
+	totalVcpus := 0
+	usedVcpus := 0
+	totalMemMB := 0
+	freeMemMB := 0
+	for _, n := range nodes {
+		if n.State == model.NodeStateReady {
+			readyNodes++
+		}
+		totalVcpus += n.Capacity.TotalVcpus
+		usedVcpus += n.Capacity.UsedVcpus
+		totalMemMB += n.Capacity.TotalMemoryMB
+		freeMemMB += n.Capacity.FreeMemoryMB
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"mode":            "cluster",
+		"nodes_total":     len(nodes),
+		"nodes_ready":     readyNodes,
+		"active_tunnels":  len(s.hub.ListSessions()),
+		"vms_total":       len(placements),
+		"snapshots_total": len(snaps),
+		"total_vcpus":     totalVcpus,
+		"used_vcpus":      usedVcpus,
+		"total_memory_mb": totalMemMB,
+		"free_memory_mb":  freeMemMB,
 	})
 }
 
@@ -237,7 +280,73 @@ func (s *Server) handleSnapshots(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"snapshots": snaps})
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, "/v1/snapshots/") {
+		tail := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/snapshots/"), "/")
+		parts := strings.Split(tail, "/")
+		if len(parts) == 2 && parts[1] == "fork" && r.Method == http.MethodPost {
+			s.handleForkSnapshot(w, r, parts[0])
+			return
+		}
+	}
 	writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+}
+
+func (s *Server) handleForkSnapshot(w http.ResponseWriter, r *http.Request, snapshotID string) {
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxCreateBodyInspect))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "read snapshot fork body: "+err.Error())
+		return
+	}
+	_ = r.Body.Close()
+
+	schedReq := parseCreateScheduleHint(r, bodyBytes)
+	schedReq.SnapshotID = snapshotID
+
+	decision, err := s.sched.Schedule(r.Context(), schedReq)
+	if err != nil {
+		writeSchedulerError(w, err)
+		return
+	}
+
+	targetBase, err := s.nodeBaseURL(decision.NodeID, decision.Endpoint, decision.Transport)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	respStatus, respHeader, respBody, err := s.roundTripToNode(
+		r.Context(),
+		http.MethodPost,
+		targetBase,
+		"/v1/snapshots/"+snapshotID+"/fork",
+		r.URL.RawQuery,
+		r.Header,
+		bodyBytes,
+	)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "upstream node snapshot fork failed: "+err.Error())
+		return
+	}
+
+	if respStatus >= 200 && respStatus < 300 {
+		for _, childID := range extractVmIDsFromJSON(respBody) {
+			_ = s.sched.PutPlacement(r.Context(), model.VmPlacement{
+				VmID:         childID,
+				NodeID:       decision.NodeID,
+				Endpoint:     decision.Endpoint,
+				Transport:    decision.Transport,
+				State:        "running",
+				Image:        schedReq.Image,
+				WorkloadKind: schedReq.WorkloadKind,
+				UpdatedAt:    time.Now().UTC(),
+			})
+		}
+	}
+
+	copyHeaders(w.Header(), respHeader)
+	w.Header().Set(HeaderNodeID, decision.NodeID)
+	w.WriteHeader(respStatus)
+	_, _ = w.Write(respBody)
 }
 
 func (s *Server) handleVms(w http.ResponseWriter, r *http.Request, prefix string) {
@@ -350,18 +459,22 @@ func (s *Server) handleCreateVm(w http.ResponseWriter, r *http.Request, prefix s
 	}
 
 	if respStatus >= 200 && respStatus < 300 {
-		vmID := extractVmIDFromJSON(respBody)
-		if vmID == "" {
-			vmID = schedReq.VmID
+		ids := extractVmIDsFromJSON(respBody)
+		if len(ids) == 0 && schedReq.VmID != "" {
+			ids = []string{schedReq.VmID}
 		}
-		if vmID != "" {
+		state := extractVmStateFromJSON(respBody, "running")
+		for _, vmID := range ids {
 			_ = s.sched.PutPlacement(r.Context(), model.VmPlacement{
 				VmID:         vmID,
 				NodeID:       decision.NodeID,
 				Endpoint:     decision.Endpoint,
 				Transport:    decision.Transport,
-				State:        "running",
+				State:        state,
 				Image:        schedReq.Image,
+				Vcpus:        schedReq.Vcpus,
+				MemoryMB:     schedReq.MemoryMB,
+				GuiEnabled:   schedReq.GuiEnabled,
 				WorkloadKind: schedReq.WorkloadKind,
 				UpdatedAt:    time.Now().UTC(),
 			})
@@ -404,8 +517,7 @@ func (s *Server) handleForkVm(w http.ResponseWriter, r *http.Request, sourceVmID
 	}
 
 	if respStatus >= 200 && respStatus < 300 {
-		childID := extractVmIDFromJSON(respBody)
-		if childID != "" {
+		for _, childID := range extractVmIDsFromJSON(respBody) {
 			_ = s.sched.PutPlacement(r.Context(), model.VmPlacement{
 				VmID:         childID,
 				NodeID:       decision.NodeID,
@@ -633,50 +745,89 @@ func parseCreateScheduleHint(r *http.Request, body []byte) model.ScheduleRequest
 		VmID          string            `json:"vm_id"`
 		Name          string            `json:"name"`
 		Image         string            `json:"image"`
+		ImageID       string            `json:"image_id"`
 		LayerDigests  []string          `json:"layer_digests"`
 		SnapshotID    string            `json:"snapshot_id"`
 		Snapshot      string            `json:"snapshot"`
 		Vcpus         int               `json:"vcpus"`
 		CPU           int               `json:"cpu"`
+		CPUs          int               `json:"cpus"`
 		MemoryMB      int               `json:"memory_mb"`
 		MemoryMiB     int               `json:"memory_mib"`
 		DiskGB        int               `json:"disk_gb"`
 		Gui           bool              `json:"gui"`
 		GuiEnabled    bool              `json:"gui_enabled"`
+		Profile       string            `json:"profile"`
 		WorkloadKind  string            `json:"workload_kind"`
 		PreferRegion  string            `json:"prefer_region"`
 		PreferDC      string            `json:"prefer_dc"`
 		PreferNodeID  string            `json:"prefer_node_id"`
 		RequireLabels map[string]string `json:"require_labels"`
+		Config        *struct {
+			VmID             string `json:"vm_id"`
+			ImageID          string `json:"image_id"`
+			SnapshotParentID string `json:"snapshot_parent_id"`
+			CPUs             int    `json:"cpus"`
+			Vcpus            int    `json:"vcpus"`
+			MemoryMiB        int    `json:"memory_mib"`
+			MemoryMB         int    `json:"memory_mb"`
+			Profile          string `json:"profile"`
+		} `json:"config"`
 	}
 	_ = json.Unmarshal(body, &payload)
 
-	vmID := payload.VmID
-	if vmID == "" {
-		vmID = payload.ID
-	}
-	snapID := payload.SnapshotID
-	if snapID == "" {
-		snapID = payload.Snapshot
-	}
+	vmID := firstNonEmpty(payload.VmID, payload.ID)
+	image := firstNonEmpty(payload.Image, payload.ImageID)
+	snapID := firstNonEmpty(payload.SnapshotID, payload.Snapshot)
 	vcpus := payload.Vcpus
 	if vcpus == 0 {
 		vcpus = payload.CPU
+	}
+	if vcpus == 0 {
+		vcpus = payload.CPUs
 	}
 	memMB := payload.MemoryMB
 	if memMB == 0 {
 		memMB = payload.MemoryMiB
 	}
+	guiEnabled := payload.Gui || payload.GuiEnabled || strings.EqualFold(payload.Profile, "macos-gui")
+
+	if payload.Config != nil {
+		if vmID == "" {
+			vmID = payload.Config.VmID
+		}
+		if image == "" {
+			image = payload.Config.ImageID
+		}
+		if snapID == "" {
+			snapID = payload.Config.SnapshotParentID
+		}
+		if vcpus == 0 {
+			vcpus = payload.Config.CPUs
+			if vcpus == 0 {
+				vcpus = payload.Config.Vcpus
+			}
+		}
+		if memMB == 0 {
+			memMB = payload.Config.MemoryMiB
+			if memMB == 0 {
+				memMB = payload.Config.MemoryMB
+			}
+		}
+		if strings.EqualFold(payload.Config.Profile, "macos-gui") {
+			guiEnabled = true
+		}
+	}
 
 	req := model.ScheduleRequest{
 		VmID:          vmID,
-		Image:         payload.Image,
+		Image:         image,
 		LayerDigests:  payload.LayerDigests,
 		SnapshotID:    snapID,
 		Vcpus:         vcpus,
 		MemoryMB:      memMB,
 		DiskGB:        payload.DiskGB,
-		GuiEnabled:    payload.Gui || payload.GuiEnabled,
+		GuiEnabled:    guiEnabled,
 		WorkloadKind:  model.WorkloadKind(payload.WorkloadKind),
 		PreferRegion:  firstNonEmpty(payload.PreferRegion, r.Header.Get(HeaderPreferRegion)),
 		PreferDC:      firstNonEmpty(payload.PreferDC, r.Header.Get(HeaderPreferDC)),
@@ -695,21 +846,70 @@ func parseCreateScheduleHint(r *http.Request, body []byte) model.ScheduleRequest
 	return req
 }
 
-func extractVmIDFromJSON(body []byte) string {
-	var top map[string]any
-	if err := json.Unmarshal(body, &top); err != nil {
-		return ""
+func extractVmStateFromJSON(body []byte, fallback string) string {
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return fallback
 	}
-	for _, key := range []string{"id", "vm_id", "sandbox_id"} {
-		if v, ok := top[key].(string); ok && v != "" {
-			return v
+	if s, ok := raw["state"].(string); ok && strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s)
+	}
+	if data, ok := raw["data"].(map[string]any); ok {
+		if s, ok := data["state"].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
 		}
 	}
-	if data, ok := top["data"].(map[string]any); ok {
-		for _, key := range []string{"id", "vm_id", "sandbox_id"} {
-			if v, ok := data[key].(string); ok && v != "" {
-				return v
+	return fallback
+}
+
+func extractVmIDFromJSON(body []byte) string {
+	ids := extractVmIDsFromJSON(body)
+	if len(ids) > 0 {
+		return ids[0]
+	}
+	return ""
+}
+
+func extractVmIDsFromJSON(body []byte) []string {
+	var raw any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case map[string]any:
+		if id := vmIDFromObject(v); id != "" {
+			return []string{id}
+		}
+		if data, ok := v["data"].(map[string]any); ok {
+			if id := vmIDFromObject(data); id != "" {
+				return []string{id}
 			}
+		}
+		if list, ok := v["vms"].([]any); ok {
+			return vmIDsFromSlice(list)
+		}
+	case []any:
+		return vmIDsFromSlice(v)
+	}
+	return nil
+}
+
+func vmIDsFromSlice(items []any) []string {
+	var out []string
+	for _, item := range items {
+		if obj, ok := item.(map[string]any); ok {
+			if id := vmIDFromObject(obj); id != "" {
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+func vmIDFromObject(obj map[string]any) string {
+	for _, key := range []string{"id", "vm_id", "sandbox_id"} {
+		if s, ok := obj[key].(string); ok && s != "" {
+			return s
 		}
 	}
 	return ""
