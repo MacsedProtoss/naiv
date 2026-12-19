@@ -12,14 +12,6 @@ const (
 	NodeStateDead     NodeState = "dead"
 )
 
-// TransportMode describes how nai-gateway reaches a node's nai-manager API.
-type TransportMode string
-
-const (
-	TransportDirect        TransportMode = "direct"
-	TransportReverseTunnel TransportMode = "reverse-tunnel"
-)
-
 // MemoryPressure mirrors macOS Apple Silicon UMA memory pressure telemetry.
 type MemoryPressure string
 
@@ -126,8 +118,7 @@ type RegisterNodeRequest struct {
 	MacOSVersion   string            `json:"macos_version,omitempty"`
 	Region         string            `json:"region,omitempty"`
 	DC             string            `json:"dc,omitempty"`
-	Endpoint       string            `json:"endpoint,omitempty"`
-	Transport      TransportMode     `json:"transport,omitempty"`
+	Endpoint       string            `json:"endpoint"`
 	Labels         map[string]string `json:"labels,omitempty"`
 	Capacity       NodeCapacity      `json:"capacity"`
 	CachedLayers   []CachedLayer     `json:"cached_layers,omitempty"`
@@ -137,25 +128,22 @@ type RegisterNodeRequest struct {
 
 // RegisterNodeResponse returns the minted per-node lease token and heartbeat cadence.
 type RegisterNodeResponse struct {
-	NodeID             string        `json:"node_id"`
-	NodeToken          string        `json:"node_token"`
-	HeartbeatIntervalS int           `json:"heartbeat_interval_sec"`
-	LeaseTTLS          int           `json:"lease_ttl_sec"`
-	Transport          TransportMode `json:"transport"`
+	NodeID             string `json:"node_id"`
+	NodeToken          string `json:"node_token"`
+	HeartbeatIntervalS int    `json:"heartbeat_interval_sec"`
+	LeaseTTLS          int    `json:"lease_ttl_sec"`
 }
 
 // HeartbeatRequest refreshes a Mac node's lease, resource pressure, cache inventory, and VM list.
 type HeartbeatRequest struct {
-	NodeID          string            `json:"node_id"`
-	NodeToken       string            `json:"node_token,omitempty"`
-	Endpoint        string            `json:"endpoint,omitempty"`
-	Transport       TransportMode     `json:"transport,omitempty"`
-	Labels          map[string]string `json:"labels,omitempty"`
-	Capacity        NodeCapacity      `json:"capacity"`
-	CachedLayers    []CachedLayer     `json:"cached_layers,omitempty"`
-	LocalSnapshots  []SnapshotSummary `json:"local_snapshots,omitempty"`
-	Vms             []VmSummary       `json:"vms,omitempty"`
-	TunnelConnected bool              `json:"tunnel_connected,omitempty"`
+	NodeID         string            `json:"node_id"`
+	NodeToken      string            `json:"node_token,omitempty"`
+	Endpoint       string            `json:"endpoint,omitempty"`
+	Labels         map[string]string `json:"labels,omitempty"`
+	Capacity       NodeCapacity      `json:"capacity"`
+	CachedLayers   []CachedLayer     `json:"cached_layers,omitempty"`
+	LocalSnapshots []SnapshotSummary `json:"local_snapshots,omitempty"`
+	Vms            []VmSummary       `json:"vms,omitempty"`
 }
 
 // HeartbeatResponse acknowledges the heartbeat and echoes the node's current cluster state.
@@ -167,23 +155,21 @@ type HeartbeatResponse struct {
 
 // NodeInfo is the live cluster view of a registered Mac node.
 type NodeInfo struct {
-	NodeID          string            `json:"node_id"`
-	Hostname        string            `json:"hostname,omitempty"`
-	Arch            string            `json:"arch,omitempty"`
-	MacOSVersion    string            `json:"macos_version,omitempty"`
-	Region          string            `json:"region,omitempty"`
-	DC              string            `json:"dc,omitempty"`
-	Endpoint        string            `json:"endpoint,omitempty"`
-	Transport       TransportMode     `json:"transport"`
-	State           NodeState         `json:"state"`
-	Labels          map[string]string `json:"labels,omitempty"`
-	Capacity        NodeCapacity      `json:"capacity"`
-	CachedLayers    []CachedLayer     `json:"cached_layers,omitempty"`
-	LocalSnapshots  []SnapshotSummary `json:"local_snapshots,omitempty"`
-	Vms             []VmSummary       `json:"vms,omitempty"`
-	TunnelConnected bool              `json:"tunnel_connected"`
-	RegisteredAt    time.Time         `json:"registered_at"`
-	LastHeartbeat   time.Time         `json:"last_heartbeat"`
+	NodeID         string            `json:"node_id"`
+	Hostname       string            `json:"hostname,omitempty"`
+	Arch           string            `json:"arch,omitempty"`
+	MacOSVersion   string            `json:"macos_version,omitempty"`
+	Region         string            `json:"region,omitempty"`
+	DC             string            `json:"dc,omitempty"`
+	Endpoint       string            `json:"endpoint"`
+	State          NodeState         `json:"state"`
+	Labels         map[string]string `json:"labels,omitempty"`
+	Capacity       NodeCapacity      `json:"capacity"`
+	CachedLayers   []CachedLayer     `json:"cached_layers,omitempty"`
+	LocalSnapshots []SnapshotSummary `json:"local_snapshots,omitempty"`
+	Vms            []VmSummary       `json:"vms,omitempty"`
+	RegisteredAt   time.Time         `json:"registered_at"`
+	LastHeartbeat  time.Time         `json:"last_heartbeat"`
 }
 
 // ScheduleRequest describes placement constraints and cache/locality hints for a new VM or fork.
@@ -205,31 +191,29 @@ type ScheduleRequest struct {
 	ExcludeNodeIDs []string          `json:"exclude_node_ids,omitempty"`
 }
 
-// ScheduleResponse names the winning Mac node, its transport, and score breakdown.
+// ScheduleResponse names the winning Mac node, its direct endpoint, and score breakdown.
 type ScheduleResponse struct {
-	NodeID     string        `json:"node_id"`
-	Endpoint   string        `json:"endpoint,omitempty"`
-	Transport  TransportMode `json:"transport"`
-	Region     string        `json:"region,omitempty"`
-	DC         string        `json:"dc,omitempty"`
-	Score      float64       `json:"score"`
-	Reason     string        `json:"reason,omitempty"`
-	Candidates int           `json:"candidates"`
+	NodeID     string  `json:"node_id"`
+	Endpoint   string  `json:"endpoint"`
+	Region     string  `json:"region,omitempty"`
+	DC         string  `json:"dc,omitempty"`
+	Score      float64 `json:"score"`
+	Reason     string  `json:"reason,omitempty"`
+	Candidates int     `json:"candidates"`
 }
 
 // VmPlacement records which Mac node currently owns a VM ID.
 type VmPlacement struct {
-	VmID         string        `json:"vm_id"`
-	NodeID       string        `json:"node_id"`
-	Endpoint     string        `json:"endpoint,omitempty"`
-	Transport    TransportMode `json:"transport"`
-	State        string        `json:"state,omitempty"`
-	Image        string        `json:"image,omitempty"`
-	Vcpus        int           `json:"vcpus,omitempty"`
-	MemoryMB     int           `json:"memory_mb,omitempty"`
-	GuiEnabled   bool          `json:"gui_enabled,omitempty"`
-	WorkloadKind WorkloadKind  `json:"workload_kind,omitempty"`
-	UpdatedAt    time.Time     `json:"updated_at"`
+	VmID         string       `json:"vm_id"`
+	NodeID       string       `json:"node_id"`
+	Endpoint     string       `json:"endpoint"`
+	State        string       `json:"state,omitempty"`
+	Image        string       `json:"image,omitempty"`
+	Vcpus        int          `json:"vcpus,omitempty"`
+	MemoryMB     int          `json:"memory_mb,omitempty"`
+	GuiEnabled   bool         `json:"gui_enabled,omitempty"`
+	WorkloadKind WorkloadKind `json:"workload_kind,omitempty"`
+	UpdatedAt    time.Time    `json:"updated_at"`
 }
 
 // DrainNodeRequest toggles draining state for maintenance or graceful eviction.

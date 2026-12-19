@@ -15,7 +15,7 @@ type PlacementStore interface {
 	Delete(vmID string)
 	List() []model.VmPlacement
 	ListByNode(nodeID string) []model.VmPlacement
-	ReconcileNodeVms(nodeID string, endpoint string, transport model.TransportMode, vms []model.VmSummary, graceWindow time.Duration, now time.Time)
+	ReconcileNodeVms(nodeID string, endpoint string, vms []model.VmSummary, graceWindow time.Duration, now time.Time)
 }
 
 // MemoryPlacementStore is a fast, concurrency-safe in-memory PlacementStore.
@@ -80,7 +80,6 @@ func (s *MemoryPlacementStore) ListByNode(nodeID string) []model.VmPlacement {
 func (s *MemoryPlacementStore) ReconcileNodeVms(
 	nodeID string,
 	endpoint string,
-	transport model.TransportMode,
 	vms []model.VmSummary,
 	graceWindow time.Duration,
 	now time.Time,
@@ -98,7 +97,6 @@ func (s *MemoryPlacementStore) ReconcileNodeVms(
 			VmID:         vm.ID,
 			NodeID:       nodeID,
 			Endpoint:     endpoint,
-			Transport:    transport,
 			State:        vm.State,
 			Image:        vm.Image,
 			Vcpus:        vm.Vcpus,

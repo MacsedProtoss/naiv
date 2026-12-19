@@ -8,7 +8,7 @@ use tabled::Tabled;
 
 #[derive(Subcommand, Debug)]
 pub enum NodeCmd {
-    /// List registered Mac nodes in the cluster with capacity, UMA pressure, and tunnel status.
+    /// List registered Mac nodes in the cluster with capacity, UMA pressure, and direct endpoints.
     #[command(visible_alias = "list")]
     Ls {
         /// Filter by region (case-insensitive exact match).
@@ -68,9 +68,7 @@ struct ClusterNodeView {
     #[serde(default)]
     dc: String,
     #[serde(default)]
-    transport: String,
-    #[serde(default)]
-    tunnel_connected: bool,
+    endpoint: String,
     #[serde(default)]
     capacity: NodeCapacityView,
 }
@@ -83,8 +81,8 @@ struct NodeTableRow {
     state: String,
     #[tabled(rename = "LOCATION")]
     location: String,
-    #[tabled(rename = "TRANSPORT")]
-    transport: String,
+    #[tabled(rename = "ENDPOINT")]
+    endpoint: String,
     #[tabled(rename = "VMS")]
     vms: String,
     #[tabled(rename = "CPU")]
@@ -148,16 +146,10 @@ pub async fn handle(client: &NaiClient, sub: NodeCmd, out: OutputCtx) -> Result<
                         (true, false) => n.dc.clone(),
                         (false, false) => format!("{}/{}", n.region, n.dc),
                     };
-                    let transport = if n.transport == "reverse-tunnel" {
-                        if n.tunnel_connected {
-                            "tunnel(up)".to_string()
-                        } else {
-                            "tunnel(down)".to_string()
-                        }
-                    } else if n.transport.is_empty() {
+                    let endpoint = if n.endpoint.is_empty() {
                         "-".to_string()
                     } else {
-                        n.transport.clone()
+                        n.endpoint.clone()
                     };
                     let vms = if n.capacity.max_vms > 0 {
                         format!("{}/{}", n.capacity.running_vms, n.capacity.max_vms)
@@ -186,7 +178,7 @@ pub async fn handle(client: &NaiClient, sub: NodeCmd, out: OutputCtx) -> Result<
                         node: n.id.clone(),
                         state: n.state.clone(),
                         location,
-                        transport,
+                        endpoint,
                         vms,
                         cpu,
                         ram_free,

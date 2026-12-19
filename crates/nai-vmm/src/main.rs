@@ -324,13 +324,14 @@ async fn async_main(args: Args) -> Result<()> {
                             remote_layers = ?remote_layers,
                             "connecting remote OverlayBD root disk stack to node-level nai-storaged"
                         );
-                        match OverlayBdBackend::open_remote_via_daemon(
+                        match OverlayBdBackend::open_remote_via_daemon_with_device(
                             sock,
                             &remote_layers,
                             Some(&upper),
                             false,
                             512,
                             None,
+                            Some(&config.vm_id),
                         ) {
                             Ok(backend) => Some(Arc::new(backend)),
                             Err(err) if require_daemon => {

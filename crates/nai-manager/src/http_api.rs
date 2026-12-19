@@ -2,13 +2,13 @@
 //! listening on `<data_dir>/nai.sock` (mode `0600`), powered by `axum` / `hyper` / `tokio-tungstenite`.
 
 use crate::state::ManagerState;
-use crate::yamux_mux::{YamuxServer, YamuxStream};
 use anyhow::{anyhow, bail, Context, Result};
 use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
-use axum::http::header::{HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, UPGRADE};
+use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION, CONNECTION, CONTENT_TYPE, UPGRADE};
 use axum::http::{Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -25,7 +25,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::io::{Read as _, Seek as _, SeekFrom};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -161,11 +160,19 @@ pub(crate) async fn serve_http_listener(listener: UnixListener, state: Arc<Manag
     }
 }
 
-/// Serve HTTP/1.1 + SSE + WebSocket + CONNECT connections over a TCP listener (same-DC LAN direct
+/// Serve HTTP/1.1 + SSE + WebSocket + CONNECT connections over a TCP listener (direct LAN / VPN
 /// cluster mode) until `state.shutdown` fires.
+///
+/// When `state.api_token` is configured, all control-plane endpoints require a matching `X-API-Key`
+/// or `Authorization: Bearer <token>` header (constant-time comparison). `/healthz` and Mode A
+/// data-plane routes (`CONNECT` and `/v1/vms/{id}/proxy/*`) are exempt, matching AgentENV.
 pub(crate) async fn serve_tcp_listener(listener: TcpListener, state: Arc<ManagerState>) {
     let shutdown = Arc::clone(&state.shutdown);
-    let app = build_router(state);
+    let auth_state = Arc::clone(&state);
+    let app = build_router(state).layer(middleware::from_fn_with_state(
+        auth_state,
+        tcp_api_auth_middleware,
+    ));
     if let Err(e) = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown.notified().await;
@@ -176,51 +183,77 @@ pub(crate) async fn serve_tcp_listener(listener: TcpListener, state: Arc<Manager
     }
 }
 
-/// Adapter turning a `YamuxServer` reverse-tunnel session into an `axum::serve::Listener`.
-struct YamuxListener {
-    server: YamuxServer,
-    closed: Arc<tokio::sync::Notify>,
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
-impl axum::serve::Listener for YamuxListener {
-    type Io = YamuxStream;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.server.accept().await {
-            Some(stream) => (stream, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-            None => {
-                // Signal `with_graceful_shutdown` so `axum::serve` exits cleanly without spinning.
-                self.closed.notify_waiters();
-                std::future::pending().await
-            }
+fn is_tcp_auth_exempt(method: &Method, path: &str) -> bool {
+    if path == "/healthz" || *method == Method::CONNECT {
+        return true;
+    }
+    // Mode A guest data-plane HTTP/WS proxy: `/v1/vms/{id}/proxy/{port}[/...]`
+    if let Some(rest) = path.strip_prefix("/v1/vms/") {
+        let mut segs = rest.split('/');
+        let _id = segs.next();
+        if segs.next() == Some("proxy") && segs.next().is_some() {
+            return true;
         }
     }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-    }
+    false
 }
 
-/// Serve HTTP/1.1 + SSE + WebSocket + CONNECT requests arriving over an outbound `YamuxServer`
-/// reverse tunnel session (cross-DC / NAT Mac mode) until either the tunnel closes or daemon
-/// shutdown fires.
-pub(crate) async fn serve_yamux_server(server: YamuxServer, state: Arc<ManagerState>) {
-    let closed = Arc::new(tokio::sync::Notify::new());
-    let shutdown = Arc::clone(&state.shutdown);
-    let closed_wait = Arc::clone(&closed);
-    let app = build_router(state);
-    let listener = YamuxListener { server, closed };
-    if let Err(e) = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = shutdown.notified() => {}
-                _ = closed_wait.notified() => {}
+async fn tcp_api_auth_middleware(
+    State(state): State<Arc<ManagerState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(expected) = state.api_token.as_deref() else {
+        return next.run(req).await;
+    };
+    if is_tcp_auth_exempt(req.method(), req.uri().path()) {
+        return next.run(req).await;
+    }
+
+    let expected_bytes = expected.as_bytes();
+    let api_key_ok = req
+        .headers()
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|k| constant_time_eq(k.as_bytes(), expected_bytes));
+
+    let bearer_ok = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            let mut parts = v.split_whitespace();
+            let scheme = parts.next()?;
+            let token = parts.next()?;
+            if parts.next().is_none() && scheme.eq_ignore_ascii_case("bearer") {
+                Some(token)
+            } else {
+                None
             }
         })
-        .await
-    {
-        tracing::debug!(error = %e, "yamux axum server exited");
+        .is_some_and(|t| constant_time_eq(t.as_bytes(), expected_bytes));
+
+    if api_key_ok || bearer_ok {
+        next.run(req).await
+    } else {
+        ApiErr::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "valid X-API-Key or Authorization: Bearer token required",
+        )
+        .into_response()
     }
 }
 
@@ -1984,21 +2017,15 @@ async fn proxy_to_guest_http(
     let client_upgrade = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
     let wants_upgrade = parts.headers.contains_key(UPGRADE);
 
-    // Reconstruct raw suffix from original request URI so percent-encoding and query parameters
-    // are preserved verbatim when forwarded into the guest service.
-    let prefix = format!("/v1/vms/{vm_id}/proxy/{port}");
-    let raw_path = parts
-        .uri
-        .path()
-        .strip_prefix(&prefix)
-        .map(|s| if s.is_empty() { "/".to_string() } else { s.to_string() })
-        .unwrap_or_else(|| {
-            if rest.is_empty() {
-                "/".to_string()
-            } else {
-                format!("/{rest}")
-            }
-        });
+    // Strip the 5 leading route segments (`/v1/vms/{id}/proxy/{port}`) from the raw URI path so
+    // percent-encoding in `{id}` or in the forwarded suffix and query string is preserved verbatim.
+    let raw_path = strip_n_path_segments(parts.uri.path(), 5).unwrap_or_else(|| {
+        if rest.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{rest}")
+        }
+    });
     let upstream_pq = match parts.uri.query() {
         Some(q) if !q.is_empty() => format!("{raw_path}?{q}"),
         _ => raw_path,
@@ -2035,6 +2062,7 @@ async fn proxy_to_guest_http(
         .uri(upstream_uri);
 
     if let Some(hdrs) = out_builder.headers_mut() {
+        let mgmt_token = state.api_token.as_deref();
         for (name, val) in &parts.headers {
             let lname = name.as_str();
             if lname.eq_ignore_ascii_case("keep-alive")
@@ -2048,6 +2076,26 @@ async fn proxy_to_guest_http(
             }
             if !wants_upgrade && lname.eq_ignore_ascii_case("connection") {
                 continue;
+            }
+            // Never leak the node management API token into guest applications.
+            if let Some(tok) = mgmt_token {
+                if lname.eq_ignore_ascii_case("x-api-key")
+                    && val
+                        .to_str()
+                        .ok()
+                        .is_some_and(|v| constant_time_eq(v.trim().as_bytes(), tok.as_bytes()))
+                {
+                    continue;
+                }
+                if lname.eq_ignore_ascii_case("authorization")
+                    && val
+                        .to_str()
+                        .ok()
+                        .and_then(|v| v.split_whitespace().nth(1))
+                        .is_some_and(|t| constant_time_eq(t.as_bytes(), tok.as_bytes()))
+                {
+                    continue;
+                }
             }
             hdrs.append(name.clone(), val.clone());
         }
@@ -2102,6 +2150,24 @@ async fn proxy_to_guest_http(
     Response::from_parts(resp_parts, Body::new(resp_body))
 }
 
+fn strip_n_path_segments(raw_path: &str, count: usize) -> Option<String> {
+    let mut rest = raw_path.strip_prefix('/')?;
+    for _ in 0..count {
+        match rest.split_once('/') {
+            Some((_, tail)) => rest = tail,
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    if rest.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(format!("/{rest}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2109,11 +2175,16 @@ mod tests {
     use tokio::net::TcpStream;
 
     fn test_state(tmp: &tempfile::TempDir) -> Arc<ManagerState> {
+        test_state_with_token(tmp, None)
+    }
+
+    fn test_state_with_token(tmp: &tempfile::TempDir, token: Option<&str>) -> Arc<ManagerState> {
         ManagerState::new(
             tmp.path().to_path_buf(),
             PathBuf::from("/usr/bin/true"),
             "127.0.0.1:0".parse().unwrap(),
             None,
+            token.map(str::to_string),
         )
         .unwrap()
     }
@@ -2236,6 +2307,75 @@ mod tests {
         let mut echoed = [0u8; 18];
         raw.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"tcp-echo:hello-ssh");
+
+        state.shutdown.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+    }
+
+    #[tokio::test]
+    async fn tcp_api_token_protects_control_plane_and_preserves_encoded_proxy_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state_with_token(&tmp, Some("node-secret-xyz"));
+
+        let http_dial = tmp.path().join("vm-enc.dial.sock");
+        let _h = spawn_mock_guest_dial_sock(http_dial.clone(), "http");
+        state
+            .dial_registry
+            .register("vm-enc".to_string(), http_dial);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            serve_tcp_listener(listener, srv_state).await;
+        });
+
+        // 1. Control-plane GET /v1/vms without API key -> 401 Unauthorized.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /v1/vms HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 401"), "resp={resp}");
+
+        // 2. Control-plane GET /v1/vms with X-API-Key -> 200 OK.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            b"GET /v1/vms HTTP/1.1\r\nHost: localhost\r\nX-API-Key: node-secret-xyz\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+
+        // 3. Control-plane GET /v1/vms with Bearer token -> 200 OK.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            b"GET /v1/vms HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer node-secret-xyz\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+
+        // 4. Data-plane Mode A guest proxy is exempt from API key auth AND preserves percent-encoding
+        //    even when the VM id segment itself is percent-encoded (`vm%2Denc`).
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            b"GET /v1/vms/vm%2Denc/proxy/8080/files/hello%20world%2F1?a=b HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+        assert!(
+            resp.contains("guest-saw:GET /files/hello%20world%2F1?a=b HTTP/1.1"),
+            "percent-encoding should be preserved verbatim: resp={resp}"
+        );
 
         state.shutdown.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;

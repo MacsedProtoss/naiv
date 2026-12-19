@@ -58,11 +58,10 @@ pub async fn handle(client: &NaiClient, sub: SystemCmd, out: OutputCtx) -> Resul
                 println!("Endpoint     : {ep}");
                 if let Some(m) = payload["manager"].as_object() {
                     println!(
-                        "Cluster      : CONNECTED (mode={}, nodes={}/{} ready, tunnels={}, vms={}, snapshots={})",
+                        "Cluster      : CONNECTED (mode={}, nodes={}/{} ready, vms={}, snapshots={})",
                         m.get("mode").and_then(|v| v.as_str()).unwrap_or("cluster"),
                         m.get("nodes_ready").and_then(|v| v.as_u64()).unwrap_or(0),
                         m.get("nodes_total").and_then(|v| v.as_u64()).unwrap_or(0),
-                        m.get("active_tunnels").and_then(|v| v.as_u64()).unwrap_or(0),
                         m.get("vms_total").and_then(|v| v.as_u64()).unwrap_or(0),
                         m.get("snapshots_total").and_then(|v| v.as_u64()).unwrap_or(0),
                     );

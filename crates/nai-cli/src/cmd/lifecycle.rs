@@ -120,16 +120,44 @@ struct ClusterVmPlacement {
     node_id: String,
     #[serde(default)]
     state: String,
-    #[serde(default)]
-    image: String,
-    #[serde(default)]
+    #[serde(default, alias = "image_id")]
+    image: Option<String>,
+    #[serde(default, alias = "cpus")]
     vcpus: u32,
-    #[serde(default)]
+    #[serde(default, alias = "memory_mib")]
     memory_mb: u64,
+    #[serde(default)]
+    profile: Option<String>,
     #[serde(default)]
     gui_enabled: bool,
     #[serde(default)]
     workload_kind: String,
+}
+
+impl ClusterVmPlacement {
+    fn resolved_profile(&self) -> String {
+        if let Some(ref p) = self.profile {
+            let low = p.to_ascii_lowercase();
+            if low.contains("gui") {
+                return "gui".to_string();
+            }
+            if low.contains("headless") {
+                return "headless".to_string();
+            }
+            if !low.is_empty() {
+                return low;
+            }
+        }
+        if self.gui_enabled {
+            "gui".to_string()
+        } else {
+            "headless".to_string()
+        }
+    }
+
+    fn resolved_image(&self) -> &str {
+        self.image.as_deref().unwrap_or("")
+    }
 }
 
 #[derive(Tabled)]
@@ -169,8 +197,18 @@ pub async fn handle_ps(client: &NaiClient, args: PsArgs, out: OutputCtx) -> Resu
 
     let raw = client.get_json("/v1/vms").await?;
 
-    // Cluster gateway returns `{ "vms": [VmPlacement, ...] }` with node placement metadata.
-    if let Some(arr) = raw.get("vms").and_then(|v| v.as_array()) {
+    // Cluster gateway returns either a scatter-gather JSON array of live `VmRecord` objects with
+    // `node_id` injected, or `{ "vms": [VmPlacement, ...] }`.
+    let cluster_arr: Option<&Vec<Value>> = raw
+        .get("vms")
+        .and_then(|v| v.as_array())
+        .or_else(|| {
+            raw.as_array().filter(|arr| {
+                client.is_remote()
+                    || arr.iter().any(|item| item.get("node_id").is_some())
+            })
+        });
+    if let Some(arr) = cluster_arr {
         let mut filtered_raw = Vec::new();
         let mut placements = Vec::new();
         for item in arr {
@@ -179,14 +217,14 @@ pub async fn handle_ps(client: &NaiClient, args: PsArgs, out: OutputCtx) -> Resu
             if !args.all && !has_status_filter && st != "running" && st != "paused" {
                 continue;
             }
-            let profile = if p.gui_enabled { "gui" } else { "headless" };
+            let profile = p.resolved_profile();
             let mut matched = true;
             for (k, v) in &parsed_filters {
                 match k.as_str() {
                     "status" | "state" => matched &= st == *v,
                     "node" => matched &= p.node_id.eq_ignore_ascii_case(v),
-                    "profile" => matched &= profile == v || format!("macos-{profile}") == *v,
-                    "image" => matched &= p.image.eq_ignore_ascii_case(v),
+                    "profile" => matched &= profile == *v || format!("macos-{profile}") == *v,
+                    "image" => matched &= p.resolved_image().eq_ignore_ascii_case(v),
                     other => bail!(
                         "unknown --filter key '{other}' (supported: status, node, profile, image)"
                     ),
@@ -208,39 +246,42 @@ pub async fn handle_ps(client: &NaiClient, args: PsArgs, out: OutputCtx) -> Resu
         }
         let rows: Vec<ClusterVmTableRow> = placements
             .iter()
-            .map(|p| ClusterVmTableRow {
-                id: p.vm_id.clone(),
-                node: if p.node_id.is_empty() {
-                    "-".to_string()
-                } else {
-                    p.node_id.clone()
-                },
-                state: if p.state.is_empty() {
-                    "-".to_string()
-                } else {
-                    p.state.clone()
-                },
-                profile: if p.gui_enabled { "gui" } else { "headless" }.to_string(),
-                image: if p.image.is_empty() {
-                    "-".to_string()
-                } else {
-                    p.image.clone()
-                },
-                cpus: if p.vcpus > 0 {
-                    p.vcpus.to_string()
-                } else {
-                    "-".to_string()
-                },
-                memory: if p.memory_mb > 0 {
-                    format_mib(p.memory_mb)
-                } else {
-                    "-".to_string()
-                },
-                workload: if p.workload_kind.is_empty() {
-                    "-".to_string()
-                } else {
-                    p.workload_kind.clone()
-                },
+            .map(|p| {
+                let img = p.resolved_image();
+                ClusterVmTableRow {
+                    id: p.vm_id.clone(),
+                    node: if p.node_id.is_empty() {
+                        "-".to_string()
+                    } else {
+                        p.node_id.clone()
+                    },
+                    state: if p.state.is_empty() {
+                        "-".to_string()
+                    } else {
+                        p.state.clone()
+                    },
+                    profile: p.resolved_profile(),
+                    image: if img.is_empty() {
+                        "-".to_string()
+                    } else {
+                        img.to_string()
+                    },
+                    cpus: if p.vcpus > 0 {
+                        p.vcpus.to_string()
+                    } else {
+                        "-".to_string()
+                    },
+                    memory: if p.memory_mb > 0 {
+                        format_mib(p.memory_mb)
+                    } else {
+                        "-".to_string()
+                    },
+                    workload: if p.workload_kind.is_empty() {
+                        "-".to_string()
+                    } else {
+                        p.workload_kind.clone()
+                    },
+                }
             })
             .collect();
         out.print_table(&rows);

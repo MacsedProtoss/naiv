@@ -56,7 +56,7 @@ struct Cli {
     #[arg(long, env = "NAI_ENDPOINT", global = true, help_heading = "Global Options")]
     endpoint: Option<String>,
 
-    /// Optional Bearer authentication token for remote cluster endpoints (`$NAI_TOKEN`).
+    /// Optional API/Bearer authentication token for remote cluster endpoints (`$NAI_API_TOKEN` or `$NAI_TOKEN`).
     #[arg(long, env = "NAI_TOKEN", global = true, help_heading = "Global Options")]
     token: Option<String>,
 
@@ -258,8 +258,14 @@ fn run_cli() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let resolved_token = cli
+        .token
+        .clone()
+        .or_else(|| std::env::var("NAI_API_TOKEN").ok())
+        .or_else(|| std::env::var("NAI_API_KEY").ok())
+        .filter(|s| !s.trim().is_empty());
     let client = if let Some(ref ep) = cli.endpoint {
-        NaiClient::with_endpoint(data_dir.clone(), ep, cli.token.clone())?
+        NaiClient::with_endpoint(data_dir.clone(), ep, resolved_token)?
     } else {
         match cli.socket {
             Some(sock) => NaiClient::with_socket(data_dir.clone(), sock),

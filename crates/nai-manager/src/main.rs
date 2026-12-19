@@ -14,7 +14,6 @@ mod mounts;
 mod services;
 mod state;
 mod tasks;
-mod yamux_mux;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -41,9 +40,14 @@ struct Args {
     #[arg(long, env = "NAI_SOCKET")]
     api_sock: Option<PathBuf>,
 
-    /// Optional TCP bind address for direct LAN cluster mode (e.g. `0.0.0.0:9090`).
+    /// Optional TCP bind address for direct LAN / VPN cluster mode (e.g. `0.0.0.0:9090`).
     #[arg(long, env = "NAI_LISTEN")]
     listen: Option<SocketAddr>,
+
+    /// Optional shared API key enforced on TCP control-plane requests (`X-API-Key` or `Authorization: Bearer`).
+    /// Local UNIX socket `<data_dir>/nai.sock` (mode `0600`) and Mode A guest data-plane proxy requests are exempt.
+    #[arg(long, env = "NAI_API_TOKEN")]
+    api_token: Option<String>,
 
     /// Bind address for the dynamic reverse proxy (`Mode A`, default `127.0.0.1:8000`).
     #[arg(long, default_value = "127.0.0.1:8000")]
@@ -57,13 +61,18 @@ struct Args {
     #[arg(long, env = "NAI_STORAGED_SOCK")]
     storaged_sock: Option<PathBuf>,
 
-    /// Path to `nai-storaged` binary when `--manage-storaged` is enabled.
+    /// Path to `nai-storaged` binary when automatic supervision is enabled (defaults to sibling of `nai-manager`).
     #[arg(long)]
     storaged_bin: Option<PathBuf>,
 
-    /// Automatically start and supervise `nai-storaged` on `--storaged-sock` if not already running.
-    #[arg(long, env = "NAI_MANAGE_STORAGED")]
+    /// Automatically start and supervise `nai-storaged` on `--storaged-sock` (enabled by default,
+    /// matching AgentENV's `uvm-ublk-daemon`; pass `--no-manage-storaged` or `NAI_MANAGE_STORAGED=0` to disable).
+    #[arg(long, conflicts_with = "no_manage_storaged")]
     manage_storaged: bool,
+
+    /// Disable automatic startup and supervision of `nai-storaged` (env: `NAI_MANAGE_STORAGED=0`).
+    #[arg(long, conflicts_with = "manage_storaged")]
+    no_manage_storaged: bool,
 
     // --- Multi-Mac Cluster Join Options ---
     /// Control-plane gateway URL to join as a Mac worker node (e.g. `http://10.0.0.1:8080`).
@@ -86,14 +95,10 @@ struct Args {
     #[arg(long, env = "NAI_DC", default_value = "")]
     dc: String,
 
-    /// Reachable direct HTTP endpoint advertised to `nai-gateway` (e.g. `http://10.0.1.12:9090`).
-    /// When omitted (or when `--reverse-tunnel` is set), connects via outbound `yamux` reverse tunnel.
+    /// Reachable direct HTTP endpoint advertised to `nai-gateway` (e.g. `http://10.0.1.12:9090` over LAN/VPC/WireGuard/Tailscale).
+    /// When omitted, inferred from `--listen` if bound to a concrete non-wildcard address.
     #[arg(long, env = "NAI_ADVERTISE_ENDPOINT")]
     advertise_endpoint: Option<String>,
-
-    /// Force outbound `yamux` reverse tunnel (`GET /internal/v1/tunnel/connect`) for NAT / cross-DC Macs.
-    #[arg(long, env = "NAI_REVERSE_TUNNEL")]
-    reverse_tunnel: bool,
 
     /// Custom node scheduling labels (`key=value`, repeatable, e.g. `--label chip=m4max`).
     #[arg(long = "label")]
@@ -124,29 +129,78 @@ async fn main() -> Result<()> {
         .storaged_sock
         .clone()
         .unwrap_or_else(|| data_dir.join("storaged.sock"));
-    let configured_storaged = if args.manage_storaged || args.storaged_sock.is_some() {
-        Some(storaged_sock.clone())
+    let env_manage = std::env::var("NAI_MANAGE_STORAGED").ok().map(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    });
+    let require_storaged = std::env::var("NAI_STORAGED_REQUIRED")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    // Align with AgentENV (`uvm-ublk-daemon`): supervise `nai-storaged` by default unless
+    // explicitly disabled via `--no-manage-storaged` or `NAI_MANAGE_STORAGED=0`.
+    let manage_storaged = if args.no_manage_storaged {
+        false
+    } else if args.manage_storaged {
+        true
     } else {
-        None
+        env_manage.unwrap_or(true)
     };
+    let explicit_manage = args.manage_storaged
+        || args.storaged_bin.is_some()
+        || env_manage == Some(true)
+        || require_storaged;
+
+    std::fs::create_dir_all(&data_dir)?;
+    let (configured_storaged, _storaged_guard) = if manage_storaged {
+        let storaged_bin = args
+            .storaged_bin
+            .clone()
+            .unwrap_or_else(|| default_sibling_bin("nai-storaged"));
+        if storaged_bin.exists() || explicit_manage {
+            let guard =
+                cluster::ensure_storaged_running(&data_dir, &storaged_sock, &storaged_bin).await?;
+            (Some(storaged_sock.clone()), Some(guard))
+        } else if storaged_sock.exists() {
+            match cluster::ensure_storaged_running(&data_dir, &storaged_sock, &storaged_bin).await {
+                Ok(guard) => (Some(storaged_sock.clone()), Some(guard)),
+                Err(err) => {
+                    tracing::warn!(
+                        socket = %storaged_sock.display(),
+                        storaged_bin = %storaged_bin.display(),
+                        error = %err,
+                        "stale storaged.sock found and sibling nai-storaged binary is missing; falling back to in-process cache"
+                    );
+                    (args.storaged_sock.clone(), None)
+                }
+            }
+        } else {
+            tracing::warn!(
+                storaged_bin = %storaged_bin.display(),
+                "sibling nai-storaged binary not found; remote layers will fall back to in-process cache (build `nai-storaged` or pass `--no-manage-storaged`)"
+            );
+            (args.storaged_sock.clone(), None)
+        }
+    } else {
+        (args.storaged_sock.clone(), None)
+    };
+
+    let api_token = args
+        .api_token
+        .clone()
+        .or_else(|| std::env::var("NAI_API_KEY").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let state = ManagerState::new(
         data_dir.clone(),
         vmm_bin,
         args.proxy_bind,
         configured_storaged,
+        api_token,
     )?;
-
-    // Optionally spawn & supervise sibling node-level `nai-storaged` daemon
-    let _storaged_guard = if args.manage_storaged {
-        let storaged_bin = args
-            .storaged_bin
-            .clone()
-            .unwrap_or_else(|| default_sibling_bin("nai-storaged"));
-        Some(cluster::ensure_storaged_running(&data_dir, &storaged_sock, &storaged_bin).await?)
-    } else {
-        None
-    };
 
     // Start Mode A dynamic reverse proxy (agentenv-compatible)
     let proxy = DynamicProxyServer::new(args.proxy_bind, state.dial_registry.clone());
@@ -182,7 +236,7 @@ async fn main() -> Result<()> {
         }));
     }
 
-    // Optional cluster join agent (registration + UMA/storaged heartbeat + outbound yamux tunnel)
+    // Optional cluster join agent (direct LAN / VPN registration + UMA/storaged heartbeat)
     let cluster_task = if let Some(gateway_url) = args.join.clone() {
         let mut labels = HashMap::new();
         for raw in &args.labels {
@@ -191,13 +245,19 @@ async fn main() -> Result<()> {
             };
             labels.insert(k.trim().to_string(), v.trim().to_string());
         }
-        let advertise_endpoint = args.advertise_endpoint.clone().or_else(|| {
-            if !args.reverse_tunnel {
-                bound_tcp_addr.map(|a| format!("http://{a}"))
-            } else {
-                None
-            }
-        });
+        let advertise_endpoint = match args.advertise_endpoint.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            Some(ep) => ep,
+            None => match bound_tcp_addr {
+                Some(addr) if !addr.ip().is_unspecified() => format!("http://{addr}"),
+                Some(addr) => bail!(
+                    "--join requires a reachable direct endpoint when --listen binds wildcard {addr}; pass --advertise-endpoint http://<lan-or-vpn-ip>:{}",
+                    addr.port()
+                ),
+                None => bail!(
+                    "--join requires direct HTTP connectivity: pass --listen <ip:port> (and --advertise-endpoint http://<lan-or-vpn-ip>:<port> when binding 0.0.0.0)"
+                ),
+            },
+        };
         let node_id = args
             .node_id
             .clone()
@@ -209,7 +269,6 @@ async fn main() -> Result<()> {
             region: args.region.clone(),
             dc: args.dc.clone(),
             advertise_endpoint,
-            reverse_tunnel: args.reverse_tunnel,
             labels,
             max_vms: args.max_vms,
             gui_max_slots: args.gui_max_slots,

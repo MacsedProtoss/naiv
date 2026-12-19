@@ -1,32 +1,20 @@
 //! Multi-Mac cluster agent for `nai-manager`:
 //! - Apple Silicon host & UMA memory-pressure telemetry (`sysctl`, `statvfs`).
 //! - Node-level `nai-storaged` integration (`ListCached`, `Stats`, `NotifyVmReady`, optional supervision).
-//! - Dynamic cluster registration (`POST /v1/nodes/register`) and lease heartbeats (`POST /v1/nodes/heartbeat`).
-//! - Outbound `yamux` reverse tunnel (`GET /internal/v1/tunnel/connect`, `Upgrade: nai-yamux/1`) for
-//!   NAT / cross-DC Mac nodes, feeding multiplexed streams directly into `http_api::serve_yamux_server`.
+//! - Dynamic cluster registration (`POST /v1/nodes/register`) and lease heartbeats (`POST /v1/nodes/heartbeat`)
+//!   over direct HTTP (LAN / VPC / WireGuard / Tailscale).
 
-use crate::http_api;
 use crate::state::ManagerState;
-use crate::yamux_mux::YamuxServer;
 use anyhow::{anyhow, bail, Context, Result};
-use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONNECTION, HOST, UPGRADE};
-use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper_util::rt::TokioIo;
 use nai_protocol::{MachineProfile, VmState};
 use nai_storage::StorageDaemonClient;
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpStream;
-
-const TUNNEL_UPGRADE_PROTO: &str = "nai-yamux/1";
 
 #[derive(Clone, Debug)]
 pub(crate) struct ClusterJoinConfig {
@@ -35,21 +23,10 @@ pub(crate) struct ClusterJoinConfig {
     pub node_id: String,
     pub region: String,
     pub dc: String,
-    pub advertise_endpoint: Option<String>,
-    pub reverse_tunnel: bool,
+    pub advertise_endpoint: String,
     pub labels: HashMap<String, String>,
     pub max_vms: usize,
     pub gui_max_slots: usize,
-}
-
-impl ClusterJoinConfig {
-    pub(crate) fn transport(&self) -> &'static str {
-        if self.reverse_tunnel || self.advertise_endpoint.is_none() {
-            "reverse-tunnel"
-        } else {
-            "direct"
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -130,9 +107,7 @@ struct RegisterNodeReq {
     region: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     dc: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
     endpoint: String,
-    transport: String,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     labels: HashMap<String, String>,
     capacity: NodeCapacityWire,
@@ -152,8 +127,6 @@ struct RegisterNodeResp {
     heartbeat_interval_sec: u64,
     #[serde(default)]
     lease_ttl_sec: u64,
-    #[serde(default)]
-    transport: String,
 }
 
 fn default_hb_interval() -> u64 {
@@ -165,16 +138,13 @@ struct HeartbeatReq {
     node_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     node_token: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
     endpoint: String,
-    transport: String,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     labels: HashMap<String, String>,
     capacity: NodeCapacityWire,
     cached_layers: Vec<CachedLayerWire>,
     local_snapshots: Vec<SnapshotSummaryWire>,
     vms: Vec<VmSummaryWire>,
-    tunnel_connected: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -256,22 +226,6 @@ impl ParsedGatewayUrl {
             base_path: path_part,
             base_url: trimmed.to_string(),
         })
-    }
-
-    pub(crate) fn connect_addr(&self) -> String {
-        if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.port)
-        } else {
-            format!("{}:{}", self.host, self.port)
-        }
-    }
-
-    pub(crate) fn path(&self, suffix: &str) -> String {
-        if self.base_path.is_empty() {
-            suffix.to_string()
-        } else {
-            format!("{}{}", self.base_path, suffix)
-        }
     }
 
     pub(crate) fn url(&self, suffix: &str) -> String {
@@ -506,6 +460,9 @@ pub(crate) async fn ensure_storaged_running(
         .stderr(Stdio::from(log_err))
         .spawn()
         .with_context(|| format!("spawn nai-storaged ({})", storaged_bin.display()))?;
+    let pid = child.id();
+    // Wrap immediately so any timeout/cancellation terminates and reaps the spawned daemon.
+    let guard = StoragedGuard { child: Some(child) };
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
@@ -519,10 +476,10 @@ pub(crate) async fn ensure_storaged_running(
                 if client.ping().await.is_ok() {
                     tracing::info!(
                         socket = %sock_path.display(),
-                        pid = child.id(),
+                        pid,
                         "supervised node-level nai-storaged ready"
                     );
-                    return Ok(StoragedGuard { child: Some(child) });
+                    return Ok(guard);
                 }
             }
         }
@@ -711,7 +668,7 @@ async fn build_node_snapshot(
         disk_free_gb: free_disk,
         max_vms: cfg.max_vms,
         running_vms,
-        vm_starting_count: 0,
+        vm_starting_count: state.vm_starting_count.load(Ordering::Relaxed),
         gui_max_slots: cfg.gui_max_slots,
         gui_used_slots,
         storaged_used_gb,
@@ -723,21 +680,18 @@ async fn build_node_snapshot(
 }
 
 // ---------------------------------------------------------------------------
-// Cluster Join + Heartbeat + Outbound Reverse Tunnel Agent
+// Cluster Join + Heartbeat Agent (Direct LAN / VPN HTTP)
 // ---------------------------------------------------------------------------
 
-/// Spawn the background cluster agent that registers this Mac node with `nai-gateway`,
-/// maintains an outbound `yamux` reverse tunnel (when configured), and streams periodic heartbeats.
+/// Spawn the background cluster agent that registers this Mac node with `nai-gateway`
+/// and streams periodic capacity/cache/VM lease heartbeats.
 pub(crate) fn spawn_cluster_agent(
     state: Arc<ManagerState>,
     cfg: ClusterJoinConfig,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let gw_url = ParsedGatewayUrl::parse(&cfg.gateway_url)?;
-    if cfg.transport() == "reverse-tunnel" && gw_url.scheme == "https" {
-        bail!(
-            "outbound yamux reverse tunnel requires an http:// gateway URL or local TLS proxy (got '{}')",
-            cfg.gateway_url
-        );
+    if cfg.advertise_endpoint.trim().is_empty() {
+        bail!("cluster join requires a non-empty direct advertise_endpoint");
     }
     let http_client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -756,29 +710,7 @@ async fn run_cluster_agent_loop(
     gw_url: ParsedGatewayUrl,
     http_client: reqwest::Client,
 ) {
-    let transport = cfg.transport().to_string();
-    let shared_token: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-    let tunnel_connected = Arc::new(AtomicBool::new(false));
-    let token_ready = Arc::new(tokio::sync::Notify::new());
-    let tunnel_reauth = Arc::new(tokio::sync::Notify::new());
-
-    // Spawn outbound reverse-tunnel worker if this node uses `reverse-tunnel`.
-    let tunnel_handle = if transport == "reverse-tunnel" {
-        let st = Arc::clone(&state);
-        let url = gw_url.clone();
-        let node_id = cfg.node_id.clone();
-        let tok = Arc::clone(&shared_token);
-        let conn_flag = Arc::clone(&tunnel_connected);
-        let ready = Arc::clone(&token_ready);
-        let reauth = Arc::clone(&tunnel_reauth);
-        Some(tokio::spawn(async move {
-            run_reverse_tunnel_loop(st, url, node_id, tok, conn_flag, ready, reauth).await;
-        }))
-    } else {
-        None
-    };
-
-    // Registration + Heartbeat loop (automatically re-registers on 401/restart).
+    // Registration + Heartbeat loop (automatically re-registers on 401/404 after scheduler restart).
     let mut backoff_secs = 1u64;
     loop {
         let reg = match register_once(&http_client, &state, &cfg, &gw_url).await {
@@ -803,16 +735,11 @@ async fn run_cluster_agent_loop(
             }
         };
 
-        {
-            *shared_token.lock() = reg.node_token.clone();
-        }
-        token_ready.notify_waiters();
-        tunnel_reauth.notify_waiters();
-
+        let node_token = reg.node_token;
         let interval_secs = reg.heartbeat_interval_sec.clamp(1, 60);
         tracing::info!(
             node_id = %reg.node_id,
-            transport = %reg.transport,
+            endpoint = %cfg.advertise_endpoint,
             heartbeat_interval_sec = interval_secs,
             lease_ttl_sec = reg.lease_ttl_sec,
             gateway = %cfg.gateway_url,
@@ -832,14 +759,11 @@ async fn run_cluster_agent_loop(
                     break;
                 }
                 _ = ticker.tick() => {
-                    let token = shared_token.lock().clone();
-                    let is_tun = tunnel_connected.load(Ordering::Relaxed);
-                    match send_heartbeat(&http_client, &state, &cfg, &gw_url, &token, is_tun).await {
+                    match send_heartbeat(&http_client, &state, &cfg, &gw_url, &node_token).await {
                         Ok(hb) => {
                             tracing::debug!(
                                 node_id = %hb.node_id,
                                 state = %hb.state,
-                                tunnel_connected = is_tun,
                                 "cluster heartbeat ok"
                             );
                         }
@@ -868,10 +792,6 @@ async fn run_cluster_agent_loop(
             break;
         }
     }
-
-    if let Some(h) = tunnel_handle {
-        h.abort();
-    }
 }
 
 async fn register_once(
@@ -889,8 +809,7 @@ async fn register_once(
         macos_version: host_macos_version(),
         region: cfg.region.clone(),
         dc: cfg.dc.clone(),
-        endpoint: cfg.advertise_endpoint.clone().unwrap_or_default(),
-        transport: cfg.transport().to_string(),
+        endpoint: cfg.advertise_endpoint.clone(),
         labels: cfg.labels.clone(),
         capacity,
         cached_layers,
@@ -924,20 +843,17 @@ async fn send_heartbeat(
     cfg: &ClusterJoinConfig,
     gw_url: &ParsedGatewayUrl,
     node_token: &str,
-    tunnel_connected: bool,
 ) -> std::result::Result<HeartbeatResp, HeartbeatError> {
     let (capacity, cached_layers, local_snapshots, vms) = build_node_snapshot(state, cfg).await;
     let req = HeartbeatReq {
         node_id: cfg.node_id.clone(),
         node_token: node_token.to_string(),
-        endpoint: cfg.advertise_endpoint.clone().unwrap_or_default(),
-        transport: cfg.transport().to_string(),
+        endpoint: cfg.advertise_endpoint.clone(),
         labels: cfg.labels.clone(),
         capacity,
         cached_layers,
         local_snapshots,
         vms,
-        tunnel_connected,
     };
 
     let bearer = (!node_token.is_empty()).then_some(node_token);
@@ -961,137 +877,6 @@ async fn send_heartbeat(
         .map_err(|e| HeartbeatError::Transient(format!("parse HeartbeatResponse: {e}")))
 }
 
-async fn run_reverse_tunnel_loop(
-    state: Arc<ManagerState>,
-    gw_url: ParsedGatewayUrl,
-    node_id: String,
-    shared_token: Arc<Mutex<String>>,
-    tunnel_connected: Arc<AtomicBool>,
-    token_ready: Arc<tokio::sync::Notify>,
-    tunnel_reauth: Arc<tokio::sync::Notify>,
-) {
-    // Wait until initial registration mints a node_token.
-    loop {
-        if !shared_token.lock().is_empty() {
-            break;
-        }
-        tokio::select! {
-            _ = state.shutdown.notified() => return,
-            _ = token_ready.notified() => {}
-        }
-    }
-
-    let mut backoff_secs = 1u64;
-    loop {
-        let token = shared_token.lock().clone();
-        match connect_reverse_tunnel(&gw_url, &node_id, &token).await {
-            Ok(server) => {
-                backoff_secs = 1;
-                tunnel_connected.store(true, Ordering::Relaxed);
-                tracing::info!(
-                    node_id = %node_id,
-                    gateway = %gw_url.host_header,
-                    "outbound yamux reverse tunnel established"
-                );
-
-                // Serve all multiplexed HTTP/1.1, SSE, WebSocket, and CONNECT streams via axum.
-                let mut exited_by_shutdown = false;
-                tokio::select! {
-                    _ = http_api::serve_yamux_server(server, Arc::clone(&state)) => {}
-                    _ = state.shutdown.notified() => {
-                        exited_by_shutdown = true;
-                    }
-                }
-                tunnel_connected.store(false, Ordering::Relaxed);
-                if exited_by_shutdown {
-                    return;
-                }
-                tracing::warn!(
-                    node_id = %node_id,
-                    "outbound yamux reverse tunnel closed; reconnecting"
-                );
-            }
-            Err(e) => {
-                tunnel_connected.store(false, Ordering::Relaxed);
-                tracing::warn!(
-                    node_id = %node_id,
-                    gateway = %gw_url.host_header,
-                    retry_in_secs = backoff_secs,
-                    error = %e,
-                    "reverse tunnel connect failed; retrying"
-                );
-                tokio::select! {
-                    _ = state.shutdown.notified() => return,
-                    _ = tunnel_reauth.notified() => {
-                        backoff_secs = 1;
-                        continue;
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-                }
-                backoff_secs = (backoff_secs * 2).min(15);
-            }
-        }
-    }
-}
-
-async fn connect_reverse_tunnel(
-    gw_url: &ParsedGatewayUrl,
-    node_id: &str,
-    node_token: &str,
-) -> Result<YamuxServer> {
-    let addr = gw_url.connect_addr();
-    let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr))
-        .await
-        .with_context(|| format!("connect timeout to tunnel gateway {addr}"))?
-        .with_context(|| format!("connect to tunnel gateway {addr}"))?;
-    let _ = stream.set_nodelay(true);
-
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .context("HTTP/1.1 handshake for reverse tunnel")?;
-    tokio::spawn(async move {
-        let _ = conn.with_upgrades().await;
-    });
-
-    let req_path = gw_url.path("/internal/v1/tunnel/connect");
-    let mut builder = Request::builder()
-        .method(Method::GET)
-        .uri(&req_path)
-        .header(HOST, &gw_url.host_header)
-        .header(CONNECTION, "Upgrade")
-        .header(UPGRADE, TUNNEL_UPGRADE_PROTO)
-        .header("X-Nai-Node-Id", node_id);
-    if !node_token.is_empty() {
-        builder = builder.header(AUTHORIZATION, format!("Bearer {node_token}"));
-    }
-    let req = builder.body(Full::new(Bytes::new()))?;
-
-    let resp = tokio::time::timeout(Duration::from_secs(10), sender.send_request(req))
-        .await
-        .context("timeout waiting for reverse tunnel 101 Switching Protocols")?
-        .context("send reverse tunnel upgrade request")?;
-
-    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-        let status = resp.status();
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .map(|c| c.to_bytes())
-            .unwrap_or_default();
-        bail!(
-            "gateway rejected reverse tunnel upgrade with HTTP {}: {}",
-            status.as_u16(),
-            String::from_utf8_lossy(&body).trim()
-        );
-    }
-
-    let upgraded = hyper::upgrade::on(resp)
-        .await
-        .context("complete HTTP 101 upgrade for yamux reverse tunnel")?;
-    Ok(YamuxServer::new(TokioIo::new(upgraded)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,20 +888,22 @@ mod tests {
         assert_eq!(u.host, "127.0.0.1");
         assert_eq!(u.port, 8080);
         assert_eq!(u.host_header, "127.0.0.1:8080");
-        assert_eq!(u.path("/v1/nodes/register"), "/v1/nodes/register");
+        assert_eq!(u.url("/v1/nodes/register"), "http://127.0.0.1:8080/v1/nodes/register");
 
         let u2 = ParsedGatewayUrl::parse("https://gw.example.com/api").unwrap();
         assert_eq!(u2.scheme, "https");
         assert_eq!(u2.port, 443);
         assert_eq!(u2.host_header, "gw.example.com");
-        assert_eq!(u2.path("/v1/nodes/register"), "/api/v1/nodes/register");
+        assert_eq!(u2.base_path, "/api");
         assert_eq!(
             u2.url("/v1/nodes/register"),
             "https://gw.example.com/api/v1/nodes/register"
         );
 
         let u3 = ParsedGatewayUrl::parse("http://[::1]:9090").unwrap();
-        assert_eq!(u3.connect_addr(), "[::1]:9090");
+        assert_eq!(u3.host, "::1");
+        assert_eq!(u3.port, 9090);
+        assert_eq!(u3.url("/v1/nodes/heartbeat"), "http://[::1]:9090/v1/nodes/heartbeat");
 
         assert!(ParsedGatewayUrl::parse("ftp://gw.example.com").is_err());
     }

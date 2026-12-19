@@ -21,8 +21,24 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+struct StartingVmGuard(Arc<AtomicUsize>);
+
+impl StartingVmGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for StartingVmGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PersistedVm {
@@ -45,6 +61,8 @@ pub(crate) struct ManagerState {
     vmm_bin: PathBuf,
     pub(crate) proxy_bind: SocketAddr,
     pub(crate) storaged_sock: Option<PathBuf>,
+    pub(crate) api_token: Option<String>,
+    pub(crate) vm_starting_count: Arc<AtomicUsize>,
     pub(crate) snapshots: SnapshotStore,
     pub(crate) dial_registry: Arc<VmDialRegistry>,
     pub(crate) images: Mutex<HashMap<String, ImageRecord>>,
@@ -63,6 +81,7 @@ impl ManagerState {
         vmm_bin: PathBuf,
         proxy_bind: SocketAddr,
         storaged_sock: Option<PathBuf>,
+        api_token: Option<String>,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir.join("images"))?;
         std::fs::create_dir_all(data_dir.join("run"))?;
@@ -79,6 +98,8 @@ impl ManagerState {
             vmm_bin,
             proxy_bind,
             storaged_sock,
+            api_token: api_token.filter(|t| !t.trim().is_empty()),
+            vm_starting_count: Arc::new(AtomicUsize::new(0)),
             snapshots,
             dial_registry: VmDialRegistry::new(),
             images: Mutex::new(images),
@@ -988,12 +1009,15 @@ impl ManagerState {
         self.persist_vms()?;
 
         // Asynchronously push mounts / ResumeContext to in-guest `nai-agent` once reachable,
-        // and notify `nai-storaged` when the guest agent comes up so QoS background prefetch resumes.
+        // track `vm_starting_count` for cluster boot-storm throttling, and notify `nai-storaged`
+        // when the guest agent comes up so QoS background prefetch resumes.
         if let Some(ctx) = resume_ctx {
             let dial_sock = out.dial_sock.clone();
             let vm_id_owned = vm_id.to_string();
             let storaged = effective_storaged_sock.clone();
+            let starting_guard = StartingVmGuard::enter(&self.vm_starting_count);
             tokio::spawn(async move {
+                let _guard = starting_guard;
                 let payload = json!({ "op": "apply_resume", "ctx": ctx });
                 if let Err(e) =
                     push_agent_with_retry(&dial_sock, payload, Duration::from_secs(20)).await
@@ -1018,7 +1042,9 @@ impl ManagerState {
             let vm_id_owned = vm_id.to_string();
             let directives = build_agent_directives(&persisted.config.mounts);
             let storaged = effective_storaged_sock.clone();
+            let starting_guard = StartingVmGuard::enter(&self.vm_starting_count);
             tokio::spawn(async move {
+                let _guard = starting_guard;
                 let payload = json!({
                     "op": "apply_mounts",
                     "mounts": directives,
@@ -1042,16 +1068,26 @@ impl ManagerState {
                     }
                 }
             });
-        } else if let Some(sock) = effective_storaged_sock {
+        } else {
             let dial_sock = out.dial_sock.clone();
             let vm_id_owned = vm_id.to_string();
+            let storaged = effective_storaged_sock.clone();
+            let starting_guard = StartingVmGuard::enter(&self.vm_starting_count);
             tokio::spawn(async move {
+                let _guard = starting_guard;
                 let payload = json!({ "op": "ping" });
-                if push_agent_with_retry(&dial_sock, payload, Duration::from_secs(90))
+                let timeout = if storaged.is_some() {
+                    Duration::from_secs(90)
+                } else {
+                    Duration::from_secs(30)
+                };
+                if push_agent_with_retry(&dial_sock, payload, timeout)
                     .await
                     .is_ok()
                 {
-                    crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
+                    if let Some(sock) = storaged {
+                        crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
+                    }
                 }
             });
         }
@@ -1317,6 +1353,7 @@ mod tests {
             tmp.path().to_path_buf(),
             PathBuf::from("/usr/bin/true"),
             "127.0.0.1:0".parse().unwrap(),
+            None,
             None,
         )
         .unwrap()

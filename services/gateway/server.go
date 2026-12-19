@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,75 +13,96 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/naios/nai/services/pkg/model"
-	"github.com/naios/nai/services/pkg/tunnel"
 	sched "github.com/naios/nai/services/scheduler"
 )
 
 const (
-	HeaderNodeID         = "X-Nai-Node-Id"
-	HeaderPreferRegion   = "X-Nai-Prefer-Region"
-	HeaderPreferDC       = "X-Nai-Prefer-DC"
-	HeaderPreferNode     = "X-Nai-Prefer-Node"
-	HeaderLayerDigests   = "X-Nai-Layer-Digests"
-	HeaderTargetPort     = "X-Nai-Target-Port"
-	maxCreateBodyInspect = 4 * 1024 * 1024
+	HeaderNodeID                 = "X-Nai-Node-Id"
+	HeaderPreferRegion           = "X-Nai-Prefer-Region"
+	HeaderPreferDC               = "X-Nai-Prefer-DC"
+	HeaderPreferNode             = "X-Nai-Prefer-Node"
+	HeaderLayerDigests           = "X-Nai-Layer-Digests"
+	HeaderTargetPort             = "X-Nai-Target-Port"
+	HeaderAPIKey                 = "X-API-Key"
+	HeaderAllowPartial           = "X-Nai-Allow-Partial"
+	HeaderUnreachableNodeCount   = "X-Nai-Unreachable-Node-Count"
+	HeaderUnreachableNodes       = "X-Nai-Unreachable-Nodes"
+	maxHintBodyBytes             = 64 * 1024
+	maxAssignmentResponseBytes   = 4 * 1024 * 1024
+	defaultClusterListTimeout    = 5 * time.Second
+	defaultConnectSetupTimeout   = 10 * time.Second
 )
 
 // ServerConfig configures nai-gateway.
+// Like AgentENV, nai-gateway authenticates control-plane API requests with a shared API key and
+// intentionally leaves transport encryption and cross-site mesh routing to the network layer
+// (VPC, WireGuard, Tailscale, or a TLS-terminating ingress proxy).
 type ServerConfig struct {
-	ProxyDomains []string
+	ProxyDomains           []string
+	APIKey                 string        // Required on control-plane routes when non-empty (X-API-Key or Bearer).
+	NodeAPIKey             string        // Forwarded to nai-manager nodes on control-plane requests; defaults to APIKey.
+	ClusterListNodeTimeout time.Duration // Per-node timeout for scatter-gather GET /v1/vms (default 5s).
 }
 
-// Server implements nai-gateway: unified control-plane router, AgentENV-compatible sandbox gateway,
-// outbound yamux reverse-tunnel hub, and Mode A `<port>-<vm_id>.<domain>` data-plane proxy.
+// Server implements nai-gateway: stateless control-plane router, AgentENV-compatible sandbox
+// gateway, real-time scatter-gather VM lister, and Mode A `<port>-<vm_id>.<domain>` data-plane proxy.
 type Server struct {
-	sched        SchedulerClient
-	hub          *tunnel.Hub
-	transport    *http.Transport
-	proxyDomains []string
+	sched                  SchedulerClient
+	transport              *http.Transport
+	proxyDomains           []string
+	apiKey                 string
+	nodeAPIKey             string
+	clusterListNodeTimeout time.Duration
 }
 
 func NewServer(schedClient SchedulerClient, cfg ServerConfig) *Server {
-	var srv *Server
-	hub := tunnel.NewHub(
-		func(nodeID, token string) bool {
-			return schedClient.ValidateNodeToken(nodeID, token)
-		},
-		func(nodeID string, connected bool) {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = schedClient.SetTunnelConnected(ctx, nodeID, connected)
-		},
-	)
-	srv = &Server{
-		sched:        schedClient,
-		hub:          hub,
-		transport:    hub.NewHTTPTransport(),
-		proxyDomains: NormalizeProxyDomains(cfg.ProxyDomains),
+	apiKey := strings.TrimSpace(cfg.APIKey)
+	nodeAPIKey := strings.TrimSpace(cfg.NodeAPIKey)
+	if nodeAPIKey == "" {
+		nodeAPIKey = apiKey
 	}
-	return srv
+	listTimeout := cfg.ClusterListNodeTimeout
+	if listTimeout <= 0 {
+		listTimeout = defaultClusterListTimeout
+	}
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          512,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	return &Server{
+		sched:                  schedClient,
+		transport:              transport,
+		proxyDomains:           NormalizeProxyDomains(cfg.ProxyDomains),
+		apiKey:                 apiKey,
+		nodeAPIKey:             nodeAPIKey,
+		clusterListNodeTimeout: listTimeout,
+	}
 }
 
-func (s *Server) TunnelHub() *tunnel.Hub { return s.hub }
-
 func (s *Server) Close() {
-	s.hub.Close()
 	s.transport.CloseIdleConnections()
 }
 
-// ServeHTTP dispatches Mode A subdomain traffic, reverse-tunnel upgrades, and cluster API routes.
+// ServeHTTP dispatches Mode A subdomain traffic and authenticated cluster control-plane routes.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// 1. Reverse tunnel upgrade endpoint (cross-DC / NAT Mac nodes dial outbound here).
-	if r.URL.Path == "/internal/v1/tunnel/connect" {
-		s.hub.HandleUpgrade(w, r)
-		return
-	}
-
-	// 2. Mode A subdomain data-plane proxy: `<port>-<vm_id>.<domain>` (HTTP/WS/SSE/CONNECT).
+	// 1. Mode A subdomain data-plane proxy: `<port>-<vm_id>.<domain>` (HTTP/WS/SSE/CONNECT).
+	// Aligned with AgentENV: data-plane requests bypass gateway API-key auth and are authenticated
+	// (if enabled) by the owning node; gateway never injects its management API key here.
 	if route, err := ParseRequestHostRoute(r, s.proxyDomains); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -89,35 +111,43 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. Health & tunnel observability.
-	switch r.URL.Path {
-	case "/healthz":
+	// 2. Public health check.
+	if r.URL.Path == "/healthz" {
 		s.handleHealthz(w, r)
-		return
-	case "/internal/v1/tunnels":
-		writeJSON(w, http.StatusOK, map[string]any{"tunnels": s.hub.ListSessions()})
 		return
 	}
 
-	// 3b. Cluster system info (`/v1/system/info`).
+	// 3. Node bootstrap/lease routes authenticate with JoinToken / minted NodeToken directly.
+	if r.URL.Path == "/v1/nodes/register" || r.URL.Path == "/v1/nodes/heartbeat" {
+		s.handleNodes(w, r)
+		return
+	}
+
+	// 4. Control-plane API authentication (X-API-Key or Authorization: Bearer <token>).
+	if s.apiKey != "" && !s.validControlPlaneKey(r) {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized: valid X-API-Key or Bearer token required")
+		return
+	}
+
+	// 5. Cluster system info (`/v1/system/info`).
 	if r.URL.Path == "/v1/system/info" && r.Method == http.MethodGet {
 		s.handleSystemInfo(w, r)
 		return
 	}
 
-	// 4. Node cluster lifecycle APIs (`/v1/nodes*`).
+	// 6. Node cluster lifecycle APIs (`/v1/nodes*`).
 	if r.URL.Path == "/v1/nodes" || strings.HasPrefix(r.URL.Path, "/v1/nodes/") {
 		s.handleNodes(w, r)
 		return
 	}
 
-	// 5. Snapshots cluster catalog (`/v1/snapshots*`).
+	// 7. Snapshots cluster catalog (`/v1/snapshots*`).
 	if r.URL.Path == "/v1/snapshots" || strings.HasPrefix(r.URL.Path, "/v1/snapshots/") {
 		s.handleSnapshots(w, r)
 		return
 	}
 
-	// 6. Native VM API (`/v1/vms*`) + AgentENV compatibility aliases (`/sandboxes*`).
+	// 8. Native VM API (`/v1/vms*`) + AgentENV compatibility aliases (`/sandboxes*`).
 	if r.URL.Path == "/v1/vms" || strings.HasPrefix(r.URL.Path, "/v1/vms/") {
 		s.handleVms(w, r, "/v1/vms")
 		return
@@ -130,6 +160,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	writeJSONError(w, http.StatusNotFound, "unknown gateway route: "+r.URL.Path)
 }
 
+func (s *Server) validControlPlaneKey(r *http.Request) bool {
+	if keys := r.Header.Values(HeaderAPIKey); len(keys) == 1 {
+		if subtle.ConstantTimeCompare([]byte(s.apiKey), []byte(strings.TrimSpace(keys[0]))) == 1 {
+			return true
+		}
+	}
+	if tok := extractBearer(r.Header.Get("Authorization")); tok != "" {
+		if subtle.ConstantTimeCompare([]byte(s.apiKey), []byte(tok)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	nodes, err := s.sched.ListNodes(r.Context())
 	if err != nil {
@@ -137,9 +181,8 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":         "ok",
-		"nodes":          len(nodes),
-		"active_tunnels": len(s.hub.ListSessions()),
+		"status": "ok",
+		"nodes":  len(nodes),
 	})
 }
 
@@ -170,7 +213,6 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"mode":            "cluster",
 		"nodes_total":     len(nodes),
 		"nodes_ready":     readyNodes,
-		"active_tunnels":  len(s.hub.ListSessions()),
 		"vms_total":       len(placements),
 		"snapshots_total": len(snaps),
 		"total_vcpus":     totalVcpus,
@@ -207,9 +249,6 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 		if req.NodeToken == "" {
 			req.NodeToken = extractBearer(r.Header.Get("Authorization"))
 		}
-		if s.hub.Connected(req.NodeID) {
-			req.TunnelConnected = true
-		}
 		resp, err := s.sched.Heartbeat(r.Context(), req)
 		if err != nil {
 			writeSchedulerError(w, err)
@@ -222,11 +261,6 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeSchedulerError(w, err)
 			return
-		}
-		for i := range nodes {
-			if s.hub.Connected(nodes[i].NodeID) {
-				nodes[i].TunnelConnected = true
-			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
 
@@ -243,9 +277,6 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				writeJSONError(w, http.StatusNotFound, "node not found")
 				return
-			}
-			if s.hub.Connected(nodeID) {
-				node.TunnelConnected = true
 			}
 			writeJSON(w, http.StatusOK, node)
 			return
@@ -292,14 +323,13 @@ func (s *Server) handleSnapshots(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleForkSnapshot(w http.ResponseWriter, r *http.Request, snapshotID string) {
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxCreateBodyInspect))
+	hintBody, err := captureRequestBody(r)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "read snapshot fork body: "+err.Error())
 		return
 	}
-	_ = r.Body.Close()
 
-	schedReq := parseCreateScheduleHint(r, bodyBytes)
+	schedReq := parseCreateScheduleHint(r, hintBody)
 	schedReq.SnapshotID = snapshotID
 
 	decision, err := s.sched.Schedule(r.Context(), schedReq)
@@ -308,45 +338,19 @@ func (s *Server) handleForkSnapshot(w http.ResponseWriter, r *http.Request, snap
 		return
 	}
 
-	targetBase, err := s.nodeBaseURL(decision.NodeID, decision.Endpoint, decision.Transport)
+	targetBase, err := s.nodeBaseURL(decision.NodeID, decision.Endpoint)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 
-	respStatus, respHeader, respBody, err := s.roundTripToNode(
-		r.Context(),
-		http.MethodPost,
-		targetBase,
-		"/v1/snapshots/"+snapshotID+"/fork",
-		r.URL.RawQuery,
-		r.Header,
-		bodyBytes,
-	)
-	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "upstream node snapshot fork failed: "+err.Error())
-		return
-	}
-
-	if respStatus >= 200 && respStatus < 300 {
-		for _, childID := range extractVmIDsFromJSON(respBody) {
-			_ = s.sched.PutPlacement(r.Context(), model.VmPlacement{
-				VmID:         childID,
-				NodeID:       decision.NodeID,
-				Endpoint:     decision.Endpoint,
-				Transport:    decision.Transport,
-				State:        "running",
-				Image:        schedReq.Image,
-				WorkloadKind: schedReq.WorkloadKind,
-				UpdatedAt:    time.Now().UTC(),
-			})
-		}
-	}
-
-	copyHeaders(w.Header(), respHeader)
-	w.Header().Set(HeaderNodeID, decision.NodeID)
-	w.WriteHeader(respStatus)
-	_, _ = w.Write(respBody)
+	s.proxyToNode(w, r, targetBase, "/v1/snapshots/"+snapshotID+"/fork", decision.NodeID, proxyOpts{
+		injectNodeAuth: true,
+		recordCreation: &creationRecordHint{
+			decision: decision,
+			schedReq: schedReq,
+		},
+	})
 }
 
 func (s *Server) handleVms(w http.ResponseWriter, r *http.Request, prefix string) {
@@ -376,14 +380,14 @@ func (s *Server) handleVms(w http.ResponseWriter, r *http.Request, prefix string
 	}
 
 	// Single-VM targeted operations (`GET/DELETE /v1/vms/{id}`, `POST /v1/vms/{id}/exec`,
-	// `/exec/stream`, `/stop`, `/start`, `/snapshot`, `/files/*`, `/gui/*`, `/proxy/*`, etc.).
+	// `/exec/stream`, `/stop`, `/start`, `/pause`, `/resume`, `/snapshot`, `/files/*`, `/gui/*`, `/proxy/*`, etc.).
 	placement, err := s.sched.GetPlacement(r.Context(), vmID)
 	if err != nil {
 		writeSchedulerError(w, err)
 		return
 	}
 
-	targetBase, err := s.nodeBaseURL(placement.NodeID, placement.Endpoint, placement.Transport)
+	targetBase, err := s.nodeBaseURL(placement.NodeID, placement.Endpoint)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
@@ -395,53 +399,198 @@ func (s *Server) handleVms(w http.ResponseWriter, r *http.Request, prefix string
 		upstreamPath = "/v1/vms/" + tail
 	}
 
-	var deleteAfterSuccess bool
-	if len(parts) == 1 && r.Method == http.MethodDelete {
-		deleteAfterSuccess = true
+	deleteAfterSuccess := len(parts) == 1 && r.Method == http.MethodDelete
+	var nextState string
+	if len(parts) == 2 && r.Method == http.MethodPost {
+		switch parts[1] {
+		case "start", "resume":
+			nextState = "running"
+		case "stop":
+			nextState = "stopped"
+		case "pause":
+			nextState = "paused"
+		}
 	}
 
-	s.proxyToNode(w, r, targetBase, upstreamPath, placement.NodeID, func(status int) {
-		if deleteAfterSuccess && (status < 300 || status == http.StatusNotFound) {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = s.sched.DeletePlacement(ctx, vmID)
-		}
+	s.proxyToNode(w, r, targetBase, upstreamPath, placement.NodeID, proxyOpts{
+		injectNodeAuth: true,
+		onStatus: func(status int) {
+			if deleteAfterSuccess && (status < 300 || status == http.StatusNotFound) {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = s.sched.DeletePlacement(ctx, vmID)
+				return
+			}
+			if nextState != "" && status >= 200 && status < 300 {
+				updated := placement
+				updated.State = nextState
+				updated.UpdatedAt = time.Now().UTC()
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = s.sched.PutPlacement(ctx, updated)
+			}
+		},
 	})
 }
 
+// handleListVms performs real-time scatter-gather fan-out across live nodes (aligned with AgentENV's
+// cluster_list.go) so callers always see up-to-date VM lifecycle state rather than stale scheduler caches.
 func (s *Server) handleListVms(w http.ResponseWriter, r *http.Request) {
-	placements, err := s.sched.ListPlacements(r.Context())
+	nodes, err := s.sched.ListNodes(r.Context())
 	if err != nil {
 		writeSchedulerError(w, err)
 		return
 	}
+
 	filterNode := strings.TrimSpace(r.URL.Query().Get("node_id"))
-	filtered := make([]model.VmPlacement, 0, len(placements))
-	for _, p := range placements {
-		if filterNode != "" && p.NodeID != filterNode {
+	allowPartial := true
+	if raw := strings.TrimSpace(r.Header.Get(HeaderAllowPartial)); raw != "" {
+		if parsed, parseErr := strconv.ParseBool(raw); parseErr == nil {
+			allowPartial = parsed
+		}
+	}
+
+	targets := make([]model.NodeInfo, 0, len(nodes))
+	for _, n := range nodes {
+		if n.State == model.NodeStateDead || strings.TrimSpace(n.Endpoint) == "" {
 			continue
 		}
-		filtered = append(filtered, p)
+		if filterNode != "" && n.NodeID != filterNode {
+			continue
+		}
+		targets = append(targets, n)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"vms": filtered})
+
+	if len(targets) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"vms": []any{}})
+		return
+	}
+
+	type nodeListResult struct {
+		nodeID string
+		vms    []map[string]any
+		err    error
+	}
+
+	results := make([]nodeListResult, len(targets))
+	var wg sync.WaitGroup
+	for i, n := range targets {
+		wg.Add(1)
+		go func(idx int, node model.NodeInfo) {
+			defer wg.Done()
+			vms, fetchErr := s.fetchNodeVmList(r.Context(), node)
+			results[idx] = nodeListResult{nodeID: node.NodeID, vms: vms, err: fetchErr}
+		}(i, n)
+	}
+	wg.Wait()
+
+	var unreachable []string
+	byID := make(map[string]map[string]any)
+	var anonymous []map[string]any
+	for _, res := range results {
+		if res.err != nil {
+			unreachable = append(unreachable, res.nodeID)
+			continue
+		}
+		for _, vm := range res.vms {
+			if _, ok := vm["node_id"]; !ok {
+				vm["node_id"] = res.nodeID
+			}
+			id := vmIDFromMap(vm)
+			if id == "" {
+				anonymous = append(anonymous, vm)
+				continue
+			}
+			byID[id] = vm
+		}
+	}
+
+	sort.Strings(unreachable)
+	if len(unreachable) > 0 && !allowPartial {
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("unreachable nodes during cluster list: %s", strings.Join(unreachable, ", ")))
+		return
+	}
+	if len(unreachable) == len(targets) {
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("all nodes unreachable during cluster list: %s", strings.Join(unreachable, ", ")))
+		return
+	}
+
+	merged := make([]map[string]any, 0, len(byID)+len(anonymous))
+	for _, vm := range byID {
+		merged = append(merged, vm)
+	}
+	sort.Slice(merged, func(i, j int) bool {
+		return vmIDFromMap(merged[i]) < vmIDFromMap(merged[j])
+	})
+	merged = append(merged, anonymous...)
+
+	if len(unreachable) > 0 {
+		w.Header().Set(HeaderUnreachableNodeCount, strconv.Itoa(len(unreachable)))
+		w.Header().Set(HeaderUnreachableNodes, strings.Join(unreachable, ","))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"vms": merged})
+}
+
+func (s *Server) fetchNodeVmList(ctx context.Context, node model.NodeInfo) ([]map[string]any, error) {
+	nodeCtx, cancel := context.WithTimeout(ctx, s.clusterListNodeTimeout)
+	defer cancel()
+
+	targetBase, err := s.nodeBaseURL(node.NodeID, node.Endpoint)
+	if err != nil {
+		return nil, err
+	}
+	targetURL := *targetBase
+	targetURL.Path = "/v1/vms"
+
+	req, err := http.NewRequestWithContext(nodeCtx, http.MethodGet, targetURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	s.applyNodeAuth(req)
+
+	resp, err := s.transport.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("node %s returned HTTP %d", node.NodeID, resp.StatusCode)
+	}
+
+	body, err := readBodyWithLimit(resp.Body, maxAssignmentResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read node %s VM list: %w", node.NodeID, err)
+	}
+
+	// Accept either `{"vms": [...]}` or a bare JSON array `[...]`.
+	var arr []map[string]any
+	if err := json.Unmarshal(body, &arr); err == nil {
+		return arr, nil
+	}
+	var wrap struct {
+		Vms []map[string]any `json:"vms"`
+	}
+	if err := json.Unmarshal(body, &wrap); err == nil && wrap.Vms != nil {
+		return wrap.Vms, nil
+	}
+	return nil, fmt.Errorf("unexpected VM list payload from node %s", node.NodeID)
 }
 
 func (s *Server) handleCreateVm(w http.ResponseWriter, r *http.Request, prefix string) {
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxCreateBodyInspect))
+	hintBody, err := captureRequestBody(r)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "read request body: "+err.Error())
 		return
 	}
-	_ = r.Body.Close()
 
-	schedReq := parseCreateScheduleHint(r, bodyBytes)
+	schedReq := parseCreateScheduleHint(r, hintBody)
 	decision, err := s.sched.Schedule(r.Context(), schedReq)
 	if err != nil {
 		writeSchedulerError(w, err)
 		return
 	}
 
-	targetBase, err := s.nodeBaseURL(decision.NodeID, decision.Endpoint, decision.Transport)
+	targetBase, err := s.nodeBaseURL(decision.NodeID, decision.Endpoint)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
@@ -452,50 +601,23 @@ func (s *Server) handleCreateVm(w http.ResponseWriter, r *http.Request, prefix s
 		upstreamPath = r.URL.Path
 	}
 
-	respStatus, respHeader, respBody, err := s.roundTripToNode(r.Context(), r.Method, targetBase, upstreamPath, r.URL.RawQuery, r.Header, bodyBytes)
-	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "upstream node create failed: "+err.Error())
-		return
-	}
-
-	if respStatus >= 200 && respStatus < 300 {
-		ids := extractVmIDsFromJSON(respBody)
-		if len(ids) == 0 && schedReq.VmID != "" {
-			ids = []string{schedReq.VmID}
-		}
-		state := extractVmStateFromJSON(respBody, "running")
-		for _, vmID := range ids {
-			_ = s.sched.PutPlacement(r.Context(), model.VmPlacement{
-				VmID:         vmID,
-				NodeID:       decision.NodeID,
-				Endpoint:     decision.Endpoint,
-				Transport:    decision.Transport,
-				State:        state,
-				Image:        schedReq.Image,
-				Vcpus:        schedReq.Vcpus,
-				MemoryMB:     schedReq.MemoryMB,
-				GuiEnabled:   schedReq.GuiEnabled,
-				WorkloadKind: schedReq.WorkloadKind,
-				UpdatedAt:    time.Now().UTC(),
-			})
-		}
-	}
-
-	copyHeaders(w.Header(), respHeader)
-	w.Header().Set(HeaderNodeID, decision.NodeID)
-	w.WriteHeader(respStatus)
-	_, _ = w.Write(respBody)
+	s.proxyToNode(w, r, targetBase, upstreamPath, decision.NodeID, proxyOpts{
+		injectNodeAuth: true,
+		recordCreation: &creationRecordHint{
+			decision: decision,
+			schedReq: schedReq,
+		},
+	})
 }
 
 func (s *Server) handleForkVm(w http.ResponseWriter, r *http.Request, sourceVmID string) {
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxCreateBodyInspect))
+	hintBody, err := captureRequestBody(r)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "read fork request body: "+err.Error())
 		return
 	}
-	_ = r.Body.Close()
 
-	schedReq := parseCreateScheduleHint(r, bodyBytes)
+	schedReq := parseCreateScheduleHint(r, hintBody)
 	schedReq.SourceVmID = sourceVmID
 
 	decision, err := s.sched.Schedule(r.Context(), schedReq)
@@ -504,37 +626,19 @@ func (s *Server) handleForkVm(w http.ResponseWriter, r *http.Request, sourceVmID
 		return
 	}
 
-	targetBase, err := s.nodeBaseURL(decision.NodeID, decision.Endpoint, decision.Transport)
+	targetBase, err := s.nodeBaseURL(decision.NodeID, decision.Endpoint)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 
-	respStatus, respHeader, respBody, err := s.roundTripToNode(r.Context(), http.MethodPost, targetBase, "/v1/vms/"+sourceVmID+"/fork", r.URL.RawQuery, r.Header, bodyBytes)
-	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "upstream node fork failed: "+err.Error())
-		return
-	}
-
-	if respStatus >= 200 && respStatus < 300 {
-		for _, childID := range extractVmIDsFromJSON(respBody) {
-			_ = s.sched.PutPlacement(r.Context(), model.VmPlacement{
-				VmID:         childID,
-				NodeID:       decision.NodeID,
-				Endpoint:     decision.Endpoint,
-				Transport:    decision.Transport,
-				State:        "running",
-				Image:        schedReq.Image,
-				WorkloadKind: schedReq.WorkloadKind,
-				UpdatedAt:    time.Now().UTC(),
-			})
-		}
-	}
-
-	copyHeaders(w.Header(), respHeader)
-	w.Header().Set(HeaderNodeID, decision.NodeID)
-	w.WriteHeader(respStatus)
-	_, _ = w.Write(respBody)
+	s.proxyToNode(w, r, targetBase, "/v1/vms/"+sourceVmID+"/fork", decision.NodeID, proxyOpts{
+		injectNodeAuth: true,
+		recordCreation: &creationRecordHint{
+			decision: decision,
+			schedReq: schedReq,
+		},
+	})
 }
 
 func (s *Server) handleDataPlaneProxy(w http.ResponseWriter, r *http.Request, route *HostRoute) {
@@ -549,7 +653,7 @@ func (s *Server) handleDataPlaneProxy(w http.ResponseWriter, r *http.Request, ro
 		return
 	}
 
-	targetBase, err := s.nodeBaseURL(placement.NodeID, placement.Endpoint, placement.Transport)
+	targetBase, err := s.nodeBaseURL(placement.NodeID, placement.Endpoint)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
@@ -560,14 +664,22 @@ func (s *Server) handleDataPlaneProxy(w http.ResponseWriter, r *http.Request, ro
 	if r.Header.Get("X-Forwarded-Host") == "" {
 		r.Header.Set("X-Forwarded-Host", r.Host)
 	}
-	s.proxyToNode(w, r, targetBase, upstreamPath, placement.NodeID, nil)
+	s.proxyToNode(w, r, targetBase, upstreamPath, placement.NodeID, proxyOpts{
+		injectNodeAuth: false, // Data-plane requests never receive gateway management credentials.
+	})
 }
 
 func (s *Server) handleDataPlaneConnect(w http.ResponseWriter, r *http.Request, placement model.VmPlacement, route *HostRoute) {
-	nodeConn, err := s.dialNodeRaw(r.Context(), placement)
+	setupCtx, cancel := context.WithTimeout(r.Context(), defaultConnectSetupTimeout)
+	defer cancel()
+
+	nodeConn, err := s.dialNodeRaw(setupCtx, placement)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "dial node for CONNECT: "+err.Error())
 		return
+	}
+	if deadline, ok := setupCtx.Deadline(); ok {
+		_ = nodeConn.SetDeadline(deadline)
 	}
 
 	// Send an HTTP CONNECT request to the node's nai-manager for `<vm_id>:<port>`.
@@ -581,7 +693,7 @@ func (s *Server) handleDataPlaneConnect(w http.ResponseWriter, r *http.Request, 
 
 	br := bufio.NewReader(nodeConn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
-	if err != nil || resp.StatusCode != http.StatusOK {
+	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_ = nodeConn.Close()
 		msg := "upstream CONNECT rejected"
 		if err != nil {
@@ -592,6 +704,9 @@ func (s *Server) handleDataPlaneConnect(w http.ResponseWriter, r *http.Request, 
 		writeJSONError(w, http.StatusBadGateway, msg)
 		return
 	}
+
+	// Lift setup deadline now that the tunnel is established (aligned with AgentENV connect.go).
+	_ = nodeConn.SetDeadline(time.Time{})
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -608,6 +723,12 @@ func (s *Server) handleDataPlaneConnect(w http.ResponseWriter, r *http.Request, 
 		_ = clientConn.Close()
 		_ = nodeConn.Close()
 	}()
+	_ = clientConn.SetDeadline(time.Time{})
+
+	// Strip hop-by-hop / framing headers per RFC 9110 §9.3.6 before confirming establishment.
+	resp.Header.Del("Content-Length")
+	resp.Header.Del("Transfer-Encoding")
+	resp.Header.Del("Connection")
 
 	_, _ = clientRW.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
 	if err := clientRW.Flush(); err != nil {
@@ -643,9 +764,6 @@ func (s *Server) handleDataPlaneConnect(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) dialNodeRaw(ctx context.Context, p model.VmPlacement) (net.Conn, error) {
-	if p.Transport == model.TransportReverseTunnel || s.hub.Connected(p.NodeID) {
-		return s.hub.DialNodeContext(ctx, p.NodeID)
-	}
 	u, err := url.Parse(p.Endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("invalid node endpoint %q: %w", p.Endpoint, err)
@@ -658,53 +776,34 @@ func (s *Server) dialNodeRaw(ctx context.Context, p model.VmPlacement) (net.Conn
 			host += ":80"
 		}
 	}
-	d := net.Dialer{Timeout: 10 * time.Second}
+	d := net.Dialer{Timeout: defaultConnectSetupTimeout}
 	return d.DialContext(ctx, "tcp", host)
 }
 
-func (s *Server) nodeBaseURL(nodeID, endpoint string, transport model.TransportMode) (*url.URL, error) {
-	if transport == model.TransportReverseTunnel || s.hub.Connected(nodeID) {
-		if !s.hub.Connected(nodeID) {
-			return nil, fmt.Errorf("node %s reverse tunnel is disconnected", nodeID)
-		}
-		return url.Parse(tunnel.TunnelURL(nodeID))
-	}
+func (s *Server) nodeBaseURL(nodeID, endpoint string) (*url.URL, error) {
 	if strings.TrimSpace(endpoint) == "" {
-		return nil, fmt.Errorf("node %s has no direct endpoint and no active tunnel", nodeID)
+		return nil, fmt.Errorf("node %s has no direct endpoint configured", nodeID)
 	}
 	return url.Parse(endpoint)
 }
 
-func (s *Server) roundTripToNode(
-	ctx context.Context,
-	method string,
-	targetBase *url.URL,
-	upstreamPath string,
-	rawQuery string,
-	reqHeaders http.Header,
-	body []byte,
-) (int, http.Header, []byte, error) {
-	targetURL := *targetBase
-	targetURL.Path = upstreamPath
-	targetURL.RawQuery = rawQuery
+func (s *Server) applyNodeAuth(req *http.Request) {
+	if s.nodeAPIKey == "" {
+		return
+	}
+	req.Header.Set(HeaderAPIKey, s.nodeAPIKey)
+	req.Header.Set("Authorization", "Bearer "+s.nodeAPIKey)
+}
 
-	outReq, err := http.NewRequestWithContext(ctx, method, targetURL.String(), bytes.NewReader(body))
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	copyHeaders(outReq.Header, reqHeaders)
-	outReq.Header.Del("Host")
+type creationRecordHint struct {
+	decision model.ScheduleResponse
+	schedReq model.ScheduleRequest
+}
 
-	resp, err := s.transport.RoundTrip(outReq)
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	defer resp.Body.Close()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	return resp.StatusCode, resp.Header, respBody, nil
+type proxyOpts struct {
+	injectNodeAuth bool
+	recordCreation *creationRecordHint
+	onStatus       func(status int)
 }
 
 func (s *Server) proxyToNode(
@@ -713,7 +812,7 @@ func (s *Server) proxyToNode(
 	targetBase *url.URL,
 	upstreamPath string,
 	nodeID string,
-	onStatus func(status int),
+	opts proxyOpts,
 ) {
 	rp := &httputil.ReverseProxy{
 		Transport:     s.transport,
@@ -724,11 +823,19 @@ func (s *Server) proxyToNode(
 			out.URL.Path = upstreamPath
 			out.URL.RawQuery = r.URL.RawQuery
 			out.Host = targetBase.Host
+			if opts.injectNodeAuth {
+				s.applyNodeAuth(out)
+			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			resp.Header.Set(HeaderNodeID, nodeID)
-			if onStatus != nil {
-				onStatus(resp.StatusCode)
+			if opts.recordCreation != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				if err := s.recordCreationFromResponse(resp, opts.recordCreation); err != nil {
+					return err
+				}
+			}
+			if opts.onStatus != nil {
+				opts.onStatus(resp.StatusCode)
 			}
 			return nil
 		},
@@ -737,6 +844,85 @@ func (s *Server) proxyToNode(
 		},
 	}
 	rp.ServeHTTP(w, r)
+}
+
+// recordCreationFromResponse reads a bounded create/fork response body, restores it for the client,
+// and records the resulting VM placement(s) in nai-scheduler (aligned with AgentENV's ModifyResponse).
+func (s *Server) recordCreationFromResponse(resp *http.Response, hint *creationRecordHint) error {
+	body, err := readBodyWithLimit(resp.Body, maxAssignmentResponseBytes)
+	_ = resp.Body.Close()
+	if err != nil {
+		return fmt.Errorf("read create/fork response body: %w", err)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.ContentLength = int64(len(body))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+
+	ids := extractVmIDsFromJSON(body)
+	if len(ids) == 0 && hint.schedReq.VmID != "" {
+		ids = []string{hint.schedReq.VmID}
+	}
+	state := extractVmStateFromJSON(body, "running")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, vmID := range ids {
+		_ = s.sched.PutPlacement(ctx, model.VmPlacement{
+			VmID:         vmID,
+			NodeID:       hint.decision.NodeID,
+			Endpoint:     hint.decision.Endpoint,
+			State:        state,
+			Image:        hint.schedReq.Image,
+			Vcpus:        hint.schedReq.Vcpus,
+			MemoryMB:     hint.schedReq.MemoryMB,
+			GuiEnabled:   hint.schedReq.GuiEnabled,
+			WorkloadKind: hint.schedReq.WorkloadKind,
+			UpdatedAt:    time.Now().UTC(),
+		})
+	}
+	return nil
+}
+
+// captureRequestBody buffers up to maxHintBodyBytes to extract scheduling hints without ever
+// truncating larger request bodies (aligned with AgentENV's schedule_hint.go).
+func captureRequestBody(r *http.Request) ([]byte, error) {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil, nil
+	}
+	orig := r.Body
+	buf, err := io.ReadAll(io.LimitReader(orig, maxHintBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(buf)) > maxHintBodyBytes {
+		r.Body = &prefixedBody{
+			Reader: io.MultiReader(bytes.NewReader(buf), orig),
+			closer: orig,
+		}
+		return nil, nil
+	}
+	_ = orig.Close()
+	r.Body = io.NopCloser(bytes.NewReader(buf))
+	r.ContentLength = int64(len(buf))
+	return buf, nil
+}
+
+type prefixedBody struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (b *prefixedBody) Close() error { return b.closer.Close() }
+
+// readBodyWithLimit reads up to limit bytes and returns an error if the body exceeds limit.
+func readBodyWithLimit(src io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(src, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("response body exceeds %d byte limit", limit)
+	}
+	return data, nil
 }
 
 func parseCreateScheduleHint(r *http.Request, body []byte) model.ScheduleRequest {
@@ -774,7 +960,9 @@ func parseCreateScheduleHint(r *http.Request, body []byte) model.ScheduleRequest
 			Profile          string `json:"profile"`
 		} `json:"config"`
 	}
-	_ = json.Unmarshal(body, &payload)
+	if len(body) > 0 {
+		_ = json.Unmarshal(body, &payload)
+	}
 
 	vmID := firstNonEmpty(payload.VmID, payload.ID)
 	image := firstNonEmpty(payload.Image, payload.ImageID)
@@ -834,32 +1022,23 @@ func parseCreateScheduleHint(r *http.Request, body []byte) model.ScheduleRequest
 		PreferNodeID:  firstNonEmpty(payload.PreferNodeID, r.Header.Get(HeaderPreferNode)),
 		RequireLabels: payload.RequireLabels,
 	}
-	if len(req.LayerDigests) == 0 {
-		if hdr := strings.TrimSpace(r.Header.Get(HeaderLayerDigests)); hdr != "" {
-			for _, part := range strings.Split(hdr, ",") {
-				if p := strings.TrimSpace(part); p != "" {
-					req.LayerDigests = append(req.LayerDigests, p)
-				}
+	if hdrDigests := strings.TrimSpace(r.Header.Get(HeaderLayerDigests)); hdrDigests != "" {
+		for _, d := range strings.Split(hdrDigests, ",") {
+			if t := strings.TrimSpace(d); t != "" {
+				req.LayerDigests = append(req.LayerDigests, t)
 			}
 		}
 	}
 	return req
 }
 
-func extractVmStateFromJSON(body []byte, fallback string) string {
-	var raw map[string]any
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return fallback
-	}
-	if s, ok := raw["state"].(string); ok && strings.TrimSpace(s) != "" {
-		return strings.TrimSpace(s)
-	}
-	if data, ok := raw["data"].(map[string]any); ok {
-		if s, ok := data["state"].(string); ok && strings.TrimSpace(s) != "" {
+func vmIDFromMap(m map[string]any) string {
+	for _, k := range []string{"vm_id", "id", "sandboxID", "sandbox_id"} {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
 			return strings.TrimSpace(s)
 		}
 	}
-	return fallback
+	return ""
 }
 
 func extractVmIDFromJSON(body []byte) string {
@@ -875,66 +1054,58 @@ func extractVmIDsFromJSON(body []byte) []string {
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil
 	}
-	switch v := raw.(type) {
-	case map[string]any:
-		if id := vmIDFromObject(v); id != "" {
-			return []string{id}
-		}
-		if data, ok := v["data"].(map[string]any); ok {
-			if id := vmIDFromObject(data); id != "" {
-				return []string{id}
-			}
-		}
-		if list, ok := v["vms"].([]any); ok {
-			return vmIDsFromSlice(list)
-		}
-	case []any:
-		return vmIDsFromSlice(v)
-	}
-	return nil
-}
-
-func vmIDsFromSlice(items []any) []string {
 	var out []string
-	for _, item := range items {
-		if obj, ok := item.(map[string]any); ok {
-			if id := vmIDFromObject(obj); id != "" {
+	var collect func(v any)
+	collect = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			if id := vmIDFromMap(x); id != "" {
 				out = append(out, id)
+				return
+			}
+			for _, k := range []string{"vms", "items", "data"} {
+				if sub, ok := x[k]; ok {
+					collect(sub)
+				}
+			}
+		case []any:
+			for _, item := range x {
+				collect(item)
 			}
 		}
 	}
+	collect(raw)
 	return out
 }
 
-func vmIDFromObject(obj map[string]any) string {
-	for _, key := range []string{"id", "vm_id", "sandbox_id"} {
-		if s, ok := obj[key].(string); ok && s != "" {
-			return s
-		}
+func extractVmStateFromJSON(body []byte, fallback string) string {
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		return fallback
 	}
-	return ""
+	if s, ok := m["state"].(string); ok && strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s)
+	}
+	return fallback
 }
 
 func writeSchedulerError(w http.ResponseWriter, err error) {
+	var httpErr *SchedulerHTTPError
+	if errors.As(err, &httpErr) && httpErr.StatusCode >= 400 && httpErr.StatusCode < 600 {
+		writeJSONError(w, httpErr.StatusCode, httpErr.Message)
+		return
+	}
 	switch {
 	case errors.Is(err, sched.ErrInvalidJoinToken), errors.Is(err, sched.ErrInvalidNodeToken):
 		writeJSONError(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, sched.ErrInvalidNodeID), errors.Is(err, sched.ErrMissingEndpoint):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, sched.ErrNodeNotFound), errors.Is(err, sched.ErrSourceVmNotFound), errors.Is(err, ErrPlacementNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, sched.ErrNoEligibleNode), errors.Is(err, sched.ErrSourceNodeNotReady):
 		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
-	case errors.Is(err, sched.ErrInvalidNodeID):
-		writeJSONError(w, http.StatusBadRequest, err.Error())
 	default:
 		writeJSONError(w, http.StatusBadGateway, err.Error())
-	}
-}
-
-func copyHeaders(dst, src http.Header) {
-	for k, vals := range src {
-		for _, v := range vals {
-			dst.Add(k, v)
-		}
 	}
 }
 

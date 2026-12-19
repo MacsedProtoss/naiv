@@ -549,6 +549,29 @@ impl OverlayBdBackend {
         sector_size: u32,
         rt: Option<Handle>,
     ) -> Result<Self> {
+        Self::open_remote_via_daemon_with_device(
+            storaged_sock,
+            layer_specs,
+            upper_dir,
+            read_only,
+            sector_size,
+            rt,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::open_remote_via_daemon`] that associates the opened read-only stack with
+    /// `device_key` (typically `vm_id`) so `nai-storaged`'s boot-storm `download_gate` defers
+    /// background prefetch until `nai-manager` sends `NotifyVmReady(device_key)`.
+    pub fn open_remote_via_daemon_with_device(
+        storaged_sock: &Path,
+        layer_specs: &[String],
+        upper_dir: Option<&Path>,
+        read_only: bool,
+        sector_size: u32,
+        rt: Option<Handle>,
+        device_key: Option<&str>,
+    ) -> Result<Self> {
         ensure!(
             !layer_specs.is_empty(),
             "open_remote_via_daemon requires at least one layer URI or path"
@@ -556,12 +579,17 @@ impl OverlayBdBackend {
         let rt_owner = Self::make_rt(rt)?;
         let (image, virtual_size) = rt_owner.block_on(async {
             let client = StorageDaemonClient::connect(storaged_sock).await?;
-            let ro_stack = Arc::new(client.open_ro_stack(layer_specs).await?);
+            let ro_stack = Arc::new(
+                client
+                    .open_ro_stack_with_device(layer_specs, device_key)
+                    .await?,
+            );
             let vsize = ro_stack.virtual_size();
             tracing::info!(
                 socket = %storaged_sock.display(),
                 stack_id = ro_stack.stack_id(),
                 stack_key = %ro_stack.stack_key(),
+                device_key = ?device_key,
                 reused = ro_stack.reused(),
                 virtual_size = vsize,
                 "connected OverlayBdBackend to node-level nai-storaged"

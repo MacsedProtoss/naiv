@@ -19,6 +19,7 @@ var (
 	ErrInvalidNodeToken = errors.New("invalid node authentication token")
 	ErrNodeNotFound     = errors.New("node not found")
 	ErrInvalidNodeID    = errors.New("node_id must be non-empty")
+	ErrMissingEndpoint  = errors.New("node endpoint must be non-empty (direct LAN / VPN HTTP URL)")
 )
 
 // RegistryConfig controls heartbeat lease timeouts and cluster join authentication.
@@ -57,8 +58,7 @@ type nodeRecord struct {
 	draining  bool
 }
 
-// NodeRegistry manages dynamic Mac node registration, lease heartbeats, tunnel connectivity,
-// and snapshot/VM reconciliation.
+// NodeRegistry manages dynamic Mac node registration, lease heartbeats, and snapshot/VM reconciliation.
 type NodeRegistry struct {
 	cfg        RegistryConfig
 	placements PlacementStore
@@ -89,25 +89,6 @@ func (r *NodeRegistry) validateJoinToken(candidate string) bool {
 	return subtle.ConstantTimeCompare([]byte(r.cfg.JoinToken), []byte(candidate)) == 1
 }
 
-// ValidateNodeToken authenticates either a node's minted per-node lease token or the cluster join token.
-func (r *NodeRegistry) ValidateNodeToken(nodeID, token string) bool {
-	r.mu.RLock()
-	rec, ok := r.nodes[nodeID]
-	var minted string
-	if ok {
-		minted = rec.nodeToken
-	}
-	r.mu.RUnlock()
-
-	if minted != "" && subtle.ConstantTimeCompare([]byte(minted), []byte(token)) == 1 {
-		return true
-	}
-	if r.cfg.JoinToken == "" {
-		return true
-	}
-	return subtle.ConstantTimeCompare([]byte(r.cfg.JoinToken), []byte(token)) == 1
-}
-
 // RegisterNode dynamically admits or refreshes a Mac node using the cluster join token.
 func (r *NodeRegistry) RegisterNode(req model.RegisterNodeRequest) (model.RegisterNodeResponse, error) {
 	nodeID := strings.TrimSpace(req.NodeID)
@@ -117,14 +98,9 @@ func (r *NodeRegistry) RegisterNode(req model.RegisterNodeRequest) (model.Regist
 	if !r.validateJoinToken(req.JoinToken) {
 		return model.RegisterNodeResponse{}, ErrInvalidJoinToken
 	}
-
-	transport := req.Transport
-	if transport == "" {
-		if strings.TrimSpace(req.Endpoint) == "" {
-			transport = model.TransportReverseTunnel
-		} else {
-			transport = model.TransportDirect
-		}
+	endpoint := strings.TrimRight(strings.TrimSpace(req.Endpoint), "/")
+	if endpoint == "" {
+		return model.RegisterNodeResponse{}, ErrMissingEndpoint
 	}
 
 	now := r.cfg.Now()
@@ -132,11 +108,9 @@ func (r *NodeRegistry) RegisterNode(req model.RegisterNodeRequest) (model.Regist
 
 	r.mu.Lock()
 	var prevDraining bool
-	var prevTunnel bool
 	var regAt time.Time
 	if prev, exists := r.nodes[nodeID]; exists {
 		prevDraining = prev.draining
-		prevTunnel = prev.info.TunnelConnected
 		regAt = prev.info.RegisteredAt
 	} else {
 		regAt = now
@@ -148,23 +122,21 @@ func (r *NodeRegistry) RegisterNode(req model.RegisterNodeRequest) (model.Regist
 	}
 
 	info := model.NodeInfo{
-		NodeID:          nodeID,
-		Hostname:        req.Hostname,
-		Arch:            req.Arch,
-		MacOSVersion:    req.MacOSVersion,
-		Region:          req.Region,
-		DC:              req.DC,
-		Endpoint:        strings.TrimRight(strings.TrimSpace(req.Endpoint), "/"),
-		Transport:       transport,
-		State:           state,
-		Labels:          cloneLabels(req.Labels),
-		Capacity:        normalizeCapacity(req.Capacity),
-		CachedLayers:    append([]model.CachedLayer(nil), req.CachedLayers...),
-		LocalSnapshots:  tagSnapshots(nodeID, req.LocalSnapshots),
-		Vms:             tagVms(nodeID, req.Vms),
-		TunnelConnected: prevTunnel,
-		RegisteredAt:    regAt,
-		LastHeartbeat:   now,
+		NodeID:         nodeID,
+		Hostname:       req.Hostname,
+		Arch:           req.Arch,
+		MacOSVersion:   req.MacOSVersion,
+		Region:         req.Region,
+		DC:             req.DC,
+		Endpoint:       endpoint,
+		State:          state,
+		Labels:         cloneLabels(req.Labels),
+		Capacity:       normalizeCapacity(req.Capacity),
+		CachedLayers:   append([]model.CachedLayer(nil), req.CachedLayers...),
+		LocalSnapshots: tagSnapshots(nodeID, req.LocalSnapshots),
+		Vms:            tagVms(nodeID, req.Vms),
+		RegisteredAt:   regAt,
+		LastHeartbeat:  now,
 	}
 
 	r.nodes[nodeID] = &nodeRecord{
@@ -175,7 +147,7 @@ func (r *NodeRegistry) RegisterNode(req model.RegisterNodeRequest) (model.Regist
 	r.mu.Unlock()
 
 	if req.Vms != nil {
-		r.placements.ReconcileNodeVms(nodeID, info.Endpoint, info.Transport, info.Vms, r.cfg.PlacementGrace, now)
+		r.placements.ReconcileNodeVms(nodeID, info.Endpoint, info.Vms, r.cfg.PlacementGrace, now)
 	}
 
 	return model.RegisterNodeResponse{
@@ -183,7 +155,6 @@ func (r *NodeRegistry) RegisterNode(req model.RegisterNodeRequest) (model.Regist
 		NodeToken:          token,
 		HeartbeatIntervalS: int(r.cfg.HeartbeatInterval.Seconds()),
 		LeaseTTLS:          int(r.cfg.DeadAfter.Seconds()),
-		Transport:          transport,
 	}, nil
 }
 
@@ -216,9 +187,6 @@ func (r *NodeRegistry) Heartbeat(req model.HeartbeatRequest) (model.HeartbeatRes
 	if ep := strings.TrimRight(strings.TrimSpace(req.Endpoint), "/"); ep != "" {
 		rec.info.Endpoint = ep
 	}
-	if req.Transport != "" {
-		rec.info.Transport = req.Transport
-	}
 	if req.Labels != nil {
 		rec.info.Labels = cloneLabels(req.Labels)
 	}
@@ -232,9 +200,6 @@ func (r *NodeRegistry) Heartbeat(req model.HeartbeatRequest) (model.HeartbeatRes
 	if req.Vms != nil {
 		rec.info.Vms = tagVms(nodeID, req.Vms)
 	}
-	if req.TunnelConnected {
-		rec.info.TunnelConnected = true
-	}
 	rec.info.LastHeartbeat = now
 	if rec.draining {
 		rec.info.State = model.NodeStateDraining
@@ -242,14 +207,13 @@ func (r *NodeRegistry) Heartbeat(req model.HeartbeatRequest) (model.HeartbeatRes
 		rec.info.State = model.NodeStateReady
 	}
 	endpoint := rec.info.Endpoint
-	transport := rec.info.Transport
 	state := rec.info.State
 	vms := append([]model.VmSummary(nil), rec.info.Vms...)
 	hasVmList := req.Vms != nil
 	r.mu.Unlock()
 
 	if hasVmList {
-		r.placements.ReconcileNodeVms(nodeID, endpoint, transport, vms, r.cfg.PlacementGrace, now)
+		r.placements.ReconcileNodeVms(nodeID, endpoint, vms, r.cfg.PlacementGrace, now)
 	}
 
 	return model.HeartbeatResponse{
@@ -257,15 +221,6 @@ func (r *NodeRegistry) Heartbeat(req model.HeartbeatRequest) (model.HeartbeatRes
 		State:      state,
 		ServerTime: now,
 	}, nil
-}
-
-// SetTunnelConnected updates a node's live reverse-tunnel state (invoked by tunnel.Hub StateHook).
-func (r *NodeRegistry) SetTunnelConnected(nodeID string, connected bool) {
-	r.mu.Lock()
-	if rec, ok := r.nodes[nodeID]; ok {
-		rec.info.TunnelConnected = connected
-	}
-	r.mu.Unlock()
 }
 
 // SetDraining toggles maintenance drain on a registered node.

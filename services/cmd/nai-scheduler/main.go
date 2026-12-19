@@ -17,6 +17,7 @@ func main() {
 	var (
 		listenAddr   = flag.String("listen", envOr("NAI_SCHEDULER_LISTEN", ":8090"), "HTTP listen address")
 		joinToken    = flag.String("join-token", os.Getenv("NAI_JOIN_TOKEN"), "Cluster join token (empty disables join auth in dev mode)")
+		apiToken     = flag.String("api-token", envFirst("NAI_API_TOKEN", "NAI_API_KEY"), "API key required on internal scheduler routes (empty disables in dev mode)")
 		strategyName = flag.String("strategy", envOr("NAI_SCHEDULER_STRATEGY", "cache-affinity"), "Scheduling strategy: cache-affinity | least-loaded")
 		suspectSec   = flag.Int("suspect-sec", 15, "Heartbeat silence seconds before node becomes suspect")
 		deadSec      = flag.Int("dead-sec", 45, "Heartbeat silence seconds before node becomes dead")
@@ -35,6 +36,9 @@ func main() {
 	}
 	eng := sched.NewEngine(reg, strat)
 	svc := sched.NewService(reg, eng)
+	if *apiToken != "" {
+		svc.SetAPIKey(*apiToken)
+	}
 
 	srv := &http.Server{
 		Addr:              *listenAddr,
@@ -63,4 +67,13 @@ func envOr(k, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envFirst(keys ...string) string {
+	for _, k := range keys {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+	}
+	return ""
 }

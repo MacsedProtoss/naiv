@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -20,13 +19,29 @@ var (
 	ErrSchedulerRejected = errors.New("scheduler rejected request")
 )
 
+// SchedulerHTTPError preserves the exact HTTP status code returned by a standalone nai-scheduler
+// so gateway callers see accurate 400/401/404/503 responses rather than collapsed 502s.
+type SchedulerHTTPError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *SchedulerHTTPError) Error() string {
+	return e.Message
+}
+
+func (e *SchedulerHTTPError) Unwrap() error {
+	if e.StatusCode == http.StatusNotFound {
+		return ErrPlacementNotFound
+	}
+	return ErrSchedulerRejected
+}
+
 // SchedulerClient abstracts nai-scheduler calls so nai-gateway can either embed nai-scheduler
 // in-process (--embedded-scheduler) or talk to an external nai-scheduler over HTTP.
 type SchedulerClient interface {
 	RegisterNode(ctx context.Context, req model.RegisterNodeRequest) (model.RegisterNodeResponse, error)
 	Heartbeat(ctx context.Context, req model.HeartbeatRequest) (model.HeartbeatResponse, error)
-	ValidateNodeToken(nodeID, token string) bool
-	SetTunnelConnected(ctx context.Context, nodeID string, connected bool) error
 	ListNodes(ctx context.Context) ([]model.NodeInfo, error)
 	GetNode(ctx context.Context, nodeID string) (model.NodeInfo, bool, error)
 	SetDraining(ctx context.Context, nodeID string, draining bool) (model.NodeInfo, error)
@@ -53,15 +68,6 @@ func (c *DirectSchedulerClient) RegisterNode(_ context.Context, req model.Regist
 
 func (c *DirectSchedulerClient) Heartbeat(_ context.Context, req model.HeartbeatRequest) (model.HeartbeatResponse, error) {
 	return c.svc.Registry().Heartbeat(req)
-}
-
-func (c *DirectSchedulerClient) ValidateNodeToken(nodeID, token string) bool {
-	return c.svc.Registry().ValidateNodeToken(nodeID, token)
-}
-
-func (c *DirectSchedulerClient) SetTunnelConnected(_ context.Context, nodeID string, connected bool) error {
-	c.svc.Registry().SetTunnelConnected(nodeID, connected)
-	return nil
 }
 
 func (c *DirectSchedulerClient) ListNodes(_ context.Context) ([]model.NodeInfo, error) {
@@ -93,7 +99,6 @@ func (c *DirectSchedulerClient) GetPlacement(_ context.Context, vmID string) (mo
 	}
 	if n, exists := c.svc.Registry().GetNode(p.NodeID); exists {
 		p.Endpoint = n.Endpoint
-		p.Transport = n.Transport
 	}
 	return p, nil
 }
@@ -114,28 +119,18 @@ func (c *DirectSchedulerClient) ListSnapshots(_ context.Context) ([]model.Snapsh
 // HTTPSchedulerClient talks to a standalone nai-scheduler over HTTP/JSON.
 type HTTPSchedulerClient struct {
 	baseURL    string
-	joinToken  string
+	apiKey     string
 	httpClient *http.Client
 }
 
-func NewHTTPSchedulerClient(baseURL, joinToken string) *HTTPSchedulerClient {
+func NewHTTPSchedulerClient(baseURL, apiKey string) *HTTPSchedulerClient {
 	return &HTTPSchedulerClient{
-		baseURL:   strings.TrimRight(baseURL, "/"),
-		joinToken: joinToken,
+		baseURL: strings.TrimRight(baseURL, "/"),
+		apiKey:  strings.TrimSpace(apiKey),
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
 	}
-}
-
-func (c *HTTPSchedulerClient) ValidateNodeToken(nodeID, token string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	var resp struct {
-		Valid bool `json:"valid"`
-	}
-	_, err := c.doJSON(ctx, http.MethodPost, "/internal/v1/nodes/"+nodeID+"/verify-token", map[string]string{"token": token}, &resp)
-	return err == nil && resp.Valid
 }
 
 func (c *HTTPSchedulerClient) doJSON(ctx context.Context, method, path string, in any, out any) (int, error) {
@@ -154,6 +149,9 @@ func (c *HTTPSchedulerClient) doJSON(ctx context.Context, method, path string, i
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if c.apiKey != "" {
+		req.Header.Set("X-API-Key", c.apiKey)
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return 0, err
@@ -166,10 +164,10 @@ func (c *HTTPSchedulerClient) doJSON(ctx context.Context, method, path string, i
 		if msg == "" {
 			msg = resp.Status
 		}
-		if resp.StatusCode == http.StatusNotFound {
-			return resp.StatusCode, fmt.Errorf("%w: %s", ErrPlacementNotFound, msg)
+		return resp.StatusCode, &SchedulerHTTPError{
+			StatusCode: resp.StatusCode,
+			Message:    msg,
 		}
-		return resp.StatusCode, fmt.Errorf("%w (%d): %s", ErrSchedulerRejected, resp.StatusCode, msg)
 	}
 	if out != nil {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
@@ -189,11 +187,6 @@ func (c *HTTPSchedulerClient) Heartbeat(ctx context.Context, req model.Heartbeat
 	var out model.HeartbeatResponse
 	_, err := c.doJSON(ctx, http.MethodPost, "/internal/v1/nodes/heartbeat", req, &out)
 	return out, err
-}
-
-func (c *HTTPSchedulerClient) SetTunnelConnected(ctx context.Context, nodeID string, connected bool) error {
-	_, err := c.doJSON(ctx, http.MethodPost, "/internal/v1/nodes/"+nodeID+"/tunnel", map[string]bool{"connected": connected}, nil)
-	return err
 }
 
 func (c *HTTPSchedulerClient) ListNodes(ctx context.Context) ([]model.NodeInfo, error) {

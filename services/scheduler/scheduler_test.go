@@ -26,6 +26,14 @@ func TestNodeRegistrationHeartbeatAndLeaseStates(t *testing.T) {
 		t.Fatalf("expected ErrInvalidJoinToken, got %v", err)
 	}
 
+	// Missing endpoint rejected (direct LAN / VPN HTTP URL required).
+	if _, err := reg.RegisterNode(model.RegisterNodeRequest{
+		NodeID:    "mac-01",
+		JoinToken: "cluster-secret-42",
+	}); !errors.Is(err, ErrMissingEndpoint) {
+		t.Fatalf("expected ErrMissingEndpoint, got %v", err)
+	}
+
 	// Valid registration mints a node token.
 	resp, err := reg.RegisterNode(model.RegisterNodeRequest{
 		NodeID:    "mac-01",
@@ -38,7 +46,7 @@ func TestNodeRegistrationHeartbeatAndLeaseStates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register failed: %v", err)
 	}
-	if resp.NodeToken == "" || resp.Transport != model.TransportDirect {
+	if resp.NodeToken == "" {
 		t.Fatalf("unexpected register response: %+v", resp)
 	}
 
@@ -106,12 +114,12 @@ func TestCacheAffinityStrategyAndHardFilters(t *testing.T) {
 		},
 	})
 
-	// Node B: warm nai-storaged cache (100% fill on sha256:base-265) + reverse tunnel connected.
+	// Node B: warm nai-storaged cache (100% fill on sha256:base-265) via direct endpoint.
 	_, _ = reg.RegisterNode(model.RegisterNodeRequest{
-		NodeID:    "mac-warm-b",
-		Region:    "us-east",
-		DC:        "dc-b",
-		Transport: model.TransportReverseTunnel,
+		NodeID:   "mac-warm-b",
+		Region:   "us-east",
+		DC:       "dc-b",
+		Endpoint: "http://10.0.2.20:7654",
 		Capacity: model.NodeCapacity{
 			TotalVcpus: 24, TotalMemoryMB: 131072, FreeMemoryMB: 80000,
 			MemoryPressure: model.MemoryPressureNormal, MaxVms: 40, RunningVms: 8,
@@ -121,7 +129,6 @@ func TestCacheAffinityStrategyAndHardFilters(t *testing.T) {
 			{Digest: "sha256:base-265", BytesUsed: 8_000_000_000, TotalBytes: 8_000_000_000, Complete: true},
 		},
 	})
-	reg.SetTunnelConnected("mac-warm-b", true)
 
 	// Node C: has local snapshot `snap-golden` but UMA pressure is CRITICAL -> MUST BE FILTERED OUT.
 	_, _ = reg.RegisterNode(model.RegisterNodeRequest{
@@ -145,20 +152,20 @@ func TestCacheAffinityStrategyAndHardFilters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("schedule failed: %v", err)
 	}
-	if res.NodeID != "mac-warm-b" || res.Transport != model.TransportReverseTunnel {
-		t.Fatalf("expected warm reverse-tunnel mac-warm-b, got %+v", res)
+	if res.NodeID != "mac-warm-b" || res.Endpoint != "http://10.0.2.20:7654" {
+		t.Fatalf("expected warm mac-warm-b, got %+v", res)
 	}
 
-	// 2. Disconnect Node B's reverse tunnel -> hard filter skips B, picks A.
-	reg.SetTunnelConnected("mac-warm-b", false)
+	// 2. Drain Node B -> hard filter skips B, picks A.
+	_, _ = reg.SetDraining("mac-warm-b", true)
 	res2, err := eng.Schedule(model.ScheduleRequest{
 		LayerDigests: []string{"sha256:base-265"},
 		MemoryMB:     4096,
 	})
 	if err != nil || res2.NodeID != "mac-cold-a" {
-		t.Fatalf("expected fallback to mac-cold-a when B tunnel closed, got %+v err=%v", res2, err)
+		t.Fatalf("expected fallback to mac-cold-a when B draining, got %+v err=%v", res2, err)
 	}
-	reg.SetTunnelConnected("mac-warm-b", true)
+	_, _ = reg.SetDraining("mac-warm-b", false)
 
 	// 3. GUI request must select mac-cold-a (GuiMaxSlots=2) and skip mac-warm-b (GuiMaxSlots=0).
 	guiRes, err := eng.Schedule(model.ScheduleRequest{
@@ -188,10 +195,9 @@ func TestCacheAffinityStrategyAndHardFilters(t *testing.T) {
 
 	// 5. Intra-node fork pins strictly to source VM's host node.
 	reg.Placements().Put(model.VmPlacement{
-		VmID:      "vm-src-99",
-		NodeID:    "mac-cold-a",
-		Endpoint:  "http://10.0.1.10:7654",
-		Transport: model.TransportDirect,
+		VmID:     "vm-src-99",
+		NodeID:   "mac-cold-a",
+		Endpoint: "http://10.0.1.10:7654",
 	})
 	forkRes, err := eng.Schedule(model.ScheduleRequest{
 		SourceVmID:   "vm-src-99",
@@ -209,7 +215,6 @@ func TestCacheAffinityStrategyAndHardFilters(t *testing.T) {
 			MemoryPressure: model.MemoryPressureWarn, MaxVms: 40, RunningVms: 12,
 			VmStartingCount: 4, // -25 - 20 = -45 penalty outweighs +35 cache bonus!
 		},
-		TunnelConnected: true,
 	})
 	warnRes, err := eng.Schedule(model.ScheduleRequest{
 		LayerDigests: []string{"sha256:base-265"},

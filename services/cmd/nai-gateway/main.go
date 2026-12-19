@@ -21,6 +21,8 @@ func main() {
 		schedulerURL = flag.String("scheduler-url", os.Getenv("NAI_SCHEDULER_URL"), "External nai-scheduler HTTP URL (empty uses embedded scheduler)")
 		embedded     = flag.Bool("embedded-scheduler", false, "Run an embedded in-process nai-scheduler (auto-enabled when --scheduler-url is empty)")
 		joinToken    = flag.String("join-token", os.Getenv("NAI_JOIN_TOKEN"), "Cluster join token")
+		apiToken     = flag.String("api-token", envFirst("NAI_API_TOKEN", "NAI_API_KEY"), "Shared API key required on control-plane requests (X-API-Key or Bearer; empty disables in dev mode)")
+		nodeAPIToken = flag.String("node-api-token", os.Getenv("NAI_NODE_API_TOKEN"), "API key forwarded to nai-manager nodes (defaults to --api-token when set)")
 		proxyDomains = flag.String("proxy-domains", envOr("NAI_PROXY_DOMAINS", "vm.nai.local"), "Comma-separated Mode A wildcard proxy domains (<port>-<vm_id>.<domain>)")
 		strategyName = flag.String("strategy", envOr("NAI_SCHEDULER_STRATEGY", "cache-affinity"), "Embedded scheduler strategy: cache-affinity | least-loaded")
 	)
@@ -39,7 +41,7 @@ func main() {
 		schedClient = gw.NewDirectSchedulerClient(svc)
 		log.Printf("nai-gateway using embedded scheduler (strategy=%s)", strat.Name())
 	} else {
-		schedClient = gw.NewHTTPSchedulerClient(*schedulerURL, *joinToken)
+		schedClient = gw.NewHTTPSchedulerClient(*schedulerURL, *apiToken)
 		log.Printf("nai-gateway connecting to external scheduler %s", *schedulerURL)
 	}
 
@@ -52,6 +54,8 @@ func main() {
 
 	gatewayServer := gw.NewServer(schedClient, gw.ServerConfig{
 		ProxyDomains: domains,
+		APIKey:       *apiToken,
+		NodeAPIKey:   *nodeAPIToken,
 	})
 	defer gatewayServer.Close()
 
@@ -65,7 +69,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("nai-gateway listening on %s (proxy_domains=%v)", *listenAddr, domains)
+		log.Printf("nai-gateway listening on %s (proxy_domains=%v, api_auth=%v)", *listenAddr, domains, strings.TrimSpace(*apiToken) != "")
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("nai-gateway failed: %v", err)
 		}
@@ -82,4 +86,13 @@ func envOr(k, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envFirst(keys ...string) string {
+	for _, k := range keys {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+	}
+	return ""
 }

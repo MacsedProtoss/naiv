@@ -67,7 +67,6 @@ func (e *Engine) Schedule(req model.ScheduleRequest) (model.ScheduleResponse, er
 		return model.ScheduleResponse{
 			NodeID:     node.NodeID,
 			Endpoint:   node.Endpoint,
-			Transport:  node.Transport,
 			Region:     node.Region,
 			DC:         node.DC,
 			Score:      round2(score),
@@ -124,7 +123,6 @@ func (e *Engine) Schedule(req model.ScheduleRequest) (model.ScheduleResponse, er
 	return model.ScheduleResponse{
 		NodeID:     win.node.NodeID,
 		Endpoint:   win.node.Endpoint,
-		Transport:  win.node.Transport,
 		Region:     win.node.Region,
 		DC:         win.node.DC,
 		Score:      round2(win.score),
@@ -137,15 +135,8 @@ func (e *Engine) rejectReason(n model.NodeInfo, req model.ScheduleRequest) strin
 	if n.State != model.NodeStateReady {
 		return "state=" + string(n.State)
 	}
-	switch n.Transport {
-	case model.TransportReverseTunnel:
-		if !n.TunnelConnected {
-			return "tunnel-disconnected"
-		}
-	default:
-		if strings.TrimSpace(n.Endpoint) == "" {
-			return "missing-endpoint"
-		}
+	if strings.TrimSpace(n.Endpoint) == "" {
+		return "missing-endpoint"
 	}
 	if n.Capacity.MemoryPressure == model.MemoryPressureCritical {
 		return "memory-pressure-critical"

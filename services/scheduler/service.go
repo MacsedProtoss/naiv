@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 type Service struct {
 	registry *NodeRegistry
 	engine   *Engine
+	apiKey   string
 	mux      *http.ServeMux
 }
 
@@ -30,11 +32,45 @@ func NewService(registry *NodeRegistry, engine *Engine) *Service {
 	return s
 }
 
+// SetAPIKey enables constant-time API key auth on internal scheduler control routes.
+func (s *Service) SetAPIKey(key string) {
+	s.apiKey = strings.TrimSpace(key)
+}
+
 func (s *Service) Registry() *NodeRegistry { return s.registry }
 func (s *Service) Engine() *Engine         { return s.engine }
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.apiKey != "" && s.requiresAPIKey(r.URL.Path) {
+		if !s.validAPIKey(r) {
+			writeError(w, http.StatusUnauthorized, "unauthorized: valid X-API-Key or Bearer token required")
+			return
+		}
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Service) requiresAPIKey(path string) bool {
+	switch path {
+	case "/healthz", "/metrics", "/internal/v1/nodes/register", "/internal/v1/nodes/heartbeat":
+		return false
+	default:
+		return true
+	}
+}
+
+func (s *Service) validAPIKey(r *http.Request) bool {
+	if key := strings.TrimSpace(r.Header.Get("X-API-Key")); key != "" {
+		if subtle.ConstantTimeCompare([]byte(s.apiKey), []byte(key)) == 1 {
+			return true
+		}
+	}
+	if tok := bearerFromRequest(r); tok != "" {
+		if subtle.ConstantTimeCompare([]byte(s.apiKey), []byte(tok)) == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) registerRoutes() {
@@ -59,7 +95,7 @@ func (s *Service) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Service) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	nodes := s.registry.ListNodes()
-	var ready, draining, suspect, dead, runningVms, startingVms, tunnels int
+	var ready, draining, suspect, dead, runningVms, startingVms int
 	for _, n := range nodes {
 		switch n.State {
 		case model.NodeStateReady:
@@ -73,9 +109,6 @@ func (s *Service) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		}
 		runningVms += n.Capacity.RunningVms
 		startingVms += n.Capacity.VmStartingCount
-		if n.TunnelConnected {
-			tunnels++
-		}
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	_, _ = fmt.Fprintf(w,
@@ -85,9 +118,6 @@ func (s *Service) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			"nai_cluster_nodes{state=\"draining\"} %d\n"+
 			"nai_cluster_nodes{state=\"suspect\"} %d\n"+
 			"nai_cluster_nodes{state=\"dead\"} %d\n"+
-			"# HELP nai_cluster_tunnels_connected Active reverse tunnels\n"+
-			"# TYPE nai_cluster_tunnels_connected gauge\n"+
-			"nai_cluster_tunnels_connected %d\n"+
 			"# HELP nai_cluster_running_vms Total running VMs reported across fleet\n"+
 			"# TYPE nai_cluster_running_vms gauge\n"+
 			"nai_cluster_running_vms %d\n"+
@@ -97,7 +127,7 @@ func (s *Service) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			"# HELP nai_cluster_placements Tracked VM placements\n"+
 			"# TYPE nai_cluster_placements gauge\n"+
 			"nai_cluster_placements %d\n",
-		ready, draining, suspect, dead, tunnels, runningVms, startingVms, len(s.registry.Placements().List()),
+		ready, draining, suspect, dead, runningVms, startingVms, len(s.registry.Placements().List()),
 	)
 }
 
@@ -119,7 +149,7 @@ func (s *Service) handleRegisterNode(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, ErrInvalidJoinToken):
 			writeError(w, http.StatusUnauthorized, err.Error())
-		case errors.Is(err, ErrInvalidNodeID):
+		case errors.Is(err, ErrInvalidNodeID), errors.Is(err, ErrMissingEndpoint):
 			writeError(w, http.StatusBadRequest, err.Error())
 		default:
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -206,32 +236,6 @@ func (s *Service) handleNodeSubpath(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(parts) == 2 && parts[1] == "tunnel" && r.Method == http.MethodPost {
-		var payload struct {
-			Connected bool `json:"connected"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-			return
-		}
-		s.registry.SetTunnelConnected(nodeID, payload.Connected)
-		writeJSON(w, http.StatusOK, map[string]any{"node_id": nodeID, "tunnel_connected": payload.Connected})
-		return
-	}
-
-	if len(parts) == 2 && parts[1] == "verify-token" && r.Method == http.MethodPost {
-		var payload struct {
-			Token string `json:"token"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-			return
-		}
-		valid := s.registry.ValidateNodeToken(nodeID, payload.Token)
-		writeJSON(w, http.StatusOK, map[string]any{"valid": valid})
-		return
-	}
-
 	writeError(w, http.StatusNotFound, "unknown node endpoint")
 }
 
@@ -296,10 +300,9 @@ func (s *Service) handlePlacementByID(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "vm placement not found")
 			return
 		}
-		// Refresh live endpoint/transport from registry if node re-registered.
+		// Refresh live endpoint from registry if node re-registered.
 		if node, exists := s.registry.GetNode(p.NodeID); exists {
 			p.Endpoint = node.Endpoint
-			p.Transport = node.Transport
 		}
 		writeJSON(w, http.StatusOK, p)
 	case http.MethodDelete:
