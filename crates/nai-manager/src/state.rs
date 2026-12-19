@@ -1778,6 +1778,11 @@ impl ManagerState {
                                     let oci_uri = format!("oci://{src_str}");
                                     d.source_path = PathBuf::from(&oci_uri);
                                     d.overlaybd_lower_layers = vec![PathBuf::from(oci_uri)];
+                                } else {
+                                    bail!(
+                                        "image mount source '{}' not found as a local image, local file, or remote URI (oci://, oci+http://, s3://, oss://, http://, https://)",
+                                        src_str
+                                    );
                                 }
                             }
                         }

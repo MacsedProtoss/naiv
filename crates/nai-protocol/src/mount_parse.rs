@@ -119,6 +119,92 @@ pub fn sanitize_disk_id(raw: &str, seed: &str) -> String {
     sanitize_ascii_id(raw, MAX_VIRTIO_BLK_SERIAL_LEN, seed)
 }
 
+/// Derive a collision-resistant `1..=20` byte ASCII VirtIO-BLK serial by always appending a
+/// deterministic 6-hex FNV-1a suffix of `seed` (preventing collisions when two mounts share the
+/// same leaf directory name, such as `/mnt/a/repo` and `/mnt/b/repo`).
+fn sanitize_unique_disk_id(raw: &str, seed: &str) -> String {
+    let base = sanitize_ascii_id(raw, MAX_VIRTIO_BLK_SERIAL_LEN, seed);
+    let suffix = format!("-{:06x}", fnv1a_32(seed.as_bytes()) & 0x00ff_ffff);
+    let max_prefix = MAX_VIRTIO_BLK_SERIAL_LEN.saturating_sub(suffix.len());
+    let prefix = if base.len() > max_prefix {
+        base[..max_prefix].trim_end_matches('-')
+    } else {
+        base.as_str()
+    };
+    let prefix = if prefix.is_empty() { "m" } else { prefix };
+    format!("{prefix}{suffix}")
+}
+
+/// Parse a single RFC-4180 CSV record into fields (matching Docker CLI `opts/mount.go` and Podman).
+/// Supports double-quoted fields containing commas (e.g. `"src=https://.../a,b.obd"`) and `""`
+/// escaped quotes, trims unquoted whitespace around commas, and rejects unterminated quotes.
+fn split_csv_fields(input: &str) -> Result<Vec<String>, String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut had_quotes = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else {
+            match ch {
+                ',' => {
+                    let item = if had_quotes {
+                        cur.clone()
+                    } else {
+                        cur.trim().to_string()
+                    };
+                    if !item.is_empty() {
+                        fields.push(item);
+                    }
+                    cur.clear();
+                    had_quotes = false;
+                }
+                '"' if cur.trim().is_empty() => {
+                    cur.clear();
+                    in_quotes = true;
+                    had_quotes = true;
+                }
+                _ => cur.push(ch),
+            }
+        }
+    }
+    if in_quotes {
+        return Err(format!("unterminated double quote in --mount {:?}", input));
+    }
+    let last = if had_quotes {
+        cur
+    } else {
+        cur.trim().to_string()
+    };
+    if !last.is_empty() {
+        fields.push(last);
+    }
+    Ok(fields)
+}
+
+fn parse_strict_bool(key: &str, val: &str) -> Result<bool, String> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        other => Err(format!(
+            "invalid boolean value {:?} for option {:?} (expected true|false|1|0)",
+            other, key
+        )),
+    }
+}
+
 /// Validate a VirtIO-FS tag (`1..=36` UTF-8 bytes, safe ASCII subset, no NUL/whitespace).
 pub fn validate_virtiofs_tag(tag: &str) -> Result<(), String> {
     if tag.is_empty() || tag.len() > MAX_VIRTIO_FS_TAG_LEN {
@@ -263,6 +349,12 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
         ));
     }
     if !dst_str.starts_with('/') {
+        if src_str.contains('/') && opts_str.starts_with('/') {
+            return Err(format!(
+                "remote OCI image mounts are not supported in `-v` ({:?}); use `--mount type=image,src=<image>,dst=<path>` or `--image-mount <path>=<image>`",
+                spec
+            ));
+        }
         return Err(format!(
             "invalid -v spec {:?}: guest mount path must be absolute",
             spec
@@ -468,91 +560,176 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
     }
 }
 
-/// Parse Docker-style structured `--mount key=val,...` syntax.
-pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
-    let mut mount_type: Option<String> = None;
-    let mut src: Option<PathBuf> = None;
-    let mut dst: Option<PathBuf> = None;
-    let mut read_only = false;
-    let mut disk_mode: Option<DiskMountMode> = None;
-    let mut snapshot = false;
-    let mut tag: Option<String> = None;
-    let mut id: Option<String> = None;
-    let mut uid: Option<u32> = None;
-    let mut gid: Option<u32> = None;
-    let mut cache: Option<FsCacheMode> = None;
-    let mut xattr = FsXattrMode::On;
-    let mut backend: Option<DiskBackendKind> = None;
-    let mut fs_type: Option<String> = None;
+/// Neutral Stage-1 representation of `--mount` CSV tokens before per-type validation and semantic
+/// mapping (modeled after Docker CLI `opts/mount.go` & Podman's two-phase mount parser).
+#[derive(Default)]
+struct RawMountFields {
+    mount_type: Option<String>,
+    src: Option<String>,
+    dst: Option<String>,
+    /// Neutral read-only preference (`ro`/`readonly`/`rw` flags); never pre-mapped to `Cow`/`Direct`.
+    readonly: Option<bool>,
+    /// Explicit disk mode (`cow`, `direct`, or `mode=...`).
+    explicit_mode: Option<DiskMountMode>,
+    snapshot: Option<bool>,
+    tag: Option<String>,
+    id: Option<String>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    cache: Option<FsCacheMode>,
+    xattr: Option<FsXattrMode>,
+    backend: Option<DiskBackendKind>,
+    fs_type: Option<String>,
+}
 
-    for token in spec.split(',').filter(|t| !t.is_empty()) {
-        match token {
-            "ro" | "readonly" => {
-                read_only = true;
-                disk_mode = Some(DiskMountMode::ReadOnly);
+impl RawMountFields {
+    fn reject_bind_only(&self, kind: &str, spec: &str) -> Result<(), String> {
+        for (present, name) in [
+            (self.tag.is_some(), "tag"),
+            (self.uid.is_some(), "uid"),
+            (self.gid.is_some(), "gid"),
+            (self.cache.is_some(), "cache"),
+            (self.xattr.is_some(), "xattr"),
+        ] {
+            if present {
+                return Err(format!(
+                    "--mount {:?}: option {:?} is not supported for type={}",
+                    spec, name, kind
+                ));
             }
-            "rw" => {
-                read_only = false;
-                disk_mode = Some(DiskMountMode::Direct);
+        }
+        Ok(())
+    }
+
+    fn reject_disk_only(&self, kind: &str, spec: &str) -> Result<(), String> {
+        for (present, name) in [
+            (self.explicit_mode.is_some(), "mode"),
+            (self.snapshot.is_some(), "snapshot"),
+            (self.id.is_some(), "id"),
+            (self.backend.is_some(), "backend"),
+            (self.fs_type.is_some(), "fs"),
+        ] {
+            if present {
+                return Err(format!(
+                    "--mount {:?}: option {:?} is not supported for type={}",
+                    spec, name, kind
+                ));
             }
-            "cow" => disk_mode = Some(DiskMountMode::Cow),
-            "direct" => disk_mode = Some(DiskMountMode::Direct),
-            "snapshot" => snapshot = true,
-            "no-quarantine" => xattr = FsXattrMode::NoQuarantine,
-            kv => {
-                let Some((k, v)) = kv.split_once('=') else {
+        }
+        Ok(())
+    }
+
+    fn check_ro_mode_conflict(&self, spec: &str) -> Result<(), String> {
+        if let (Some(ro), Some(m)) = (self.readonly, self.explicit_mode) {
+            if ro && m != DiskMountMode::ReadOnly {
+                return Err(format!(
+                    "--mount {:?}: conflicting options readonly=true and mode={:?}",
+                    spec, m
+                ));
+            }
+            if !ro && m == DiskMountMode::ReadOnly {
+                return Err(format!(
+                    "--mount {:?}: conflicting options rw/readonly=false and mode=ro",
+                    spec
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parse Docker/Podman-style structured `--mount key=val,...` syntax in two phases:
+/// 1. RFC-4180 CSV field splitting + neutral field collection with strict boolean/empty validation.
+/// 2. Per-type whitelist validation (`image` | `volume` | `bind` | `disk`) and semantic mapping.
+pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
+    let tokens = split_csv_fields(spec)?;
+    let mut raw = RawMountFields::default();
+
+    for token in tokens {
+        let lower_bare = token.to_ascii_lowercase();
+        match lower_bare.as_str() {
+            "ro" | "readonly" => raw.readonly = Some(true),
+            "rw" | "readwrite" => raw.readonly = Some(false),
+            "cow" => raw.explicit_mode = Some(DiskMountMode::Cow),
+            "direct" => raw.explicit_mode = Some(DiskMountMode::Direct),
+            "snapshot" => raw.snapshot = Some(true),
+            "no-quarantine" => raw.xattr = Some(FsXattrMode::NoQuarantine),
+            _ => {
+                let Some((k_raw, v_raw)) = token.split_once('=') else {
                     return Err(format!("invalid --mount token {:?}", token));
                 };
-                match k {
-                    "type" => mount_type = Some(v.to_string()),
-                    "src" | "source" => src = Some(PathBuf::from(v)),
-                    "dst" | "destination" | "target" => dst = Some(PathBuf::from(v)),
-                    "readonly" | "ro" => {
-                        let b = matches!(v, "1" | "true" | "yes");
-                        read_only = b;
-                        if b {
-                            disk_mode = Some(DiskMountMode::ReadOnly);
+                let k = k_raw.trim().to_ascii_lowercase();
+                let v = v_raw.trim();
+                match k.as_str() {
+                    "type" => {
+                        if v.is_empty() {
+                            return Err(format!("--mount {:?}: type must be non-empty", spec));
                         }
+                        raw.mount_type = Some(v.to_ascii_lowercase());
+                    }
+                    "src" | "source" => {
+                        if v.is_empty() {
+                            return Err(format!("--mount {:?}: src must be non-empty", spec));
+                        }
+                        raw.src = Some(v.to_string());
+                    }
+                    "dst" | "destination" | "target" => {
+                        if v.is_empty() {
+                            return Err(format!("--mount {:?}: dst must be non-empty", spec));
+                        }
+                        raw.dst = Some(v.to_string());
+                    }
+                    "readonly" | "ro" => {
+                        raw.readonly = Some(parse_strict_bool(&k, v)?);
                     }
                     "rw" | "readwrite" => {
-                        let b = matches!(v, "1" | "true" | "yes");
-                        read_only = !b;
-                        disk_mode = Some(if b {
-                            DiskMountMode::Cow
-                        } else {
-                            DiskMountMode::ReadOnly
-                        });
+                        raw.readonly = Some(!parse_strict_bool(&k, v)?);
                     }
                     "mode" => {
-                        let m = parse_disk_mode(v)?;
-                        disk_mode = Some(m);
-                        if m == DiskMountMode::ReadOnly {
-                            read_only = true;
-                        }
+                        raw.explicit_mode = Some(parse_disk_mode(&v.to_ascii_lowercase())?);
                     }
-                    "snapshot" => snapshot = matches!(v, "1" | "true" | "yes"),
-                    "tag" => tag = Some(v.to_string()),
-                    "id" | "serial" => id = Some(v.to_string()),
+                    "snapshot" => {
+                        raw.snapshot = Some(parse_strict_bool(&k, v)?);
+                    }
+                    "tag" => {
+                        if v.is_empty() {
+                            return Err(format!("--mount {:?}: tag must be non-empty", spec));
+                        }
+                        raw.tag = Some(v.to_string());
+                    }
+                    "id" | "serial" => {
+                        if v.is_empty() {
+                            return Err(format!("--mount {:?}: id must be non-empty", spec));
+                        }
+                        raw.id = Some(v.to_string());
+                    }
                     "uid" => {
-                        uid = Some(v.parse::<u32>().map_err(|_| format!("invalid uid {:?}", v))?);
+                        raw.uid = Some(v.parse::<u32>().map_err(|_| format!("invalid uid {:?}", v))?);
                     }
                     "gid" => {
-                        gid = Some(v.parse::<u32>().map_err(|_| format!("invalid gid {:?}", v))?);
+                        raw.gid = Some(v.parse::<u32>().map_err(|_| format!("invalid gid {:?}", v))?);
                     }
-                    "cache" => cache = Some(parse_cache_mode(v)?),
-                    "xattr" => xattr = parse_xattr_mode(v)?,
-                    "backend" => backend = Some(parse_backend_kind(v)?),
-                    "fs" | "fstype" => fs_type = Some(v.to_string()),
-                    _ => return Err(format!("unknown --mount key {:?}", k)),
+                    "cache" => raw.cache = Some(parse_cache_mode(&v.to_ascii_lowercase())?),
+                    "xattr" => raw.xattr = Some(parse_xattr_mode(&v.to_ascii_lowercase())?),
+                    "backend" => raw.backend = Some(parse_backend_kind(&v.to_ascii_lowercase())?),
+                    "fs" | "fstype" => {
+                        if v.is_empty() {
+                            return Err(format!("--mount {:?}: fs must be non-empty", spec));
+                        }
+                        raw.fs_type = Some(v.to_string());
+                    }
+                    _ => return Err(format!("unknown --mount key {:?}", k_raw.trim())),
                 }
             }
         }
     }
 
-    let kind = mount_type
+    let kind = raw
+        .mount_type
         .as_deref()
         .ok_or_else(|| format!("--mount {:?} missing required type=bind|disk|volume|image", spec))?;
-    if let Some(ref d) = dst {
+    let dst_path = raw.dst.as_deref().map(PathBuf::from);
+    if let Some(ref d) = dst_path {
         if !d.is_absolute() {
             return Err(format!(
                 "--mount {:?}: dst {} must be an absolute path",
@@ -564,27 +741,46 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
 
     match kind {
         "image" => {
-            let src = src.ok_or_else(|| {
+            raw.reject_bind_only("image", spec)?;
+            raw.check_ro_mode_conflict(spec)?;
+            if raw.backend.is_some() {
+                return Err(format!(
+                    "--mount {:?}: option \"backend\" is not supported for type=image (always OverlayBD)",
+                    spec
+                ));
+            }
+            if raw.fs_type.is_some() {
+                return Err(format!(
+                    "--mount {:?}: option \"fs\" is not supported for type=image",
+                    spec
+                ));
+            }
+            if raw.explicit_mode == Some(DiskMountMode::Direct) {
+                return Err(format!(
+                    "--mount {:?}: type=image cannot use mode=direct; use readonly/ro (default) or rw=true/cow for ephemeral COW",
+                    spec
+                ));
+            }
+            let src_str = raw.src.ok_or_else(|| {
                 format!("--mount {:?} type=image requires src=<image-or-uri>", spec)
             })?;
-            let dst = dst.ok_or_else(|| {
+            let dst = dst_path.ok_or_else(|| {
                 format!("--mount {:?} type=image requires dst=/guest/path", spec)
             })?;
-            // Aligned with Docker 28 & Podman: `type=image` defaults to ReadOnly unless `rw` /
-            // `rw=true` / `cow` / `mode=cow` is requested; writable mode always uses ephemeral COW
-            // (never Direct writes back to an immutable image!).
-            let mode = match disk_mode {
-                Some(DiskMountMode::Direct) | Some(DiskMountMode::Cow) => DiskMountMode::Cow,
-                Some(DiskMountMode::ReadOnly) | None => DiskMountMode::ReadOnly,
+            // Aligned with Docker 28 & Podman: `type=image` defaults to ReadOnly unless
+            // `readonly=false` / `rw=true` / `cow` / `mode=cow` is requested.
+            let mode = match (raw.explicit_mode, raw.readonly) {
+                (Some(DiskMountMode::Cow), _) | (_, Some(false)) => DiskMountMode::Cow,
+                _ => DiskMountMode::ReadOnly,
             };
-            let src_str = src.to_string_lossy();
-            let id = id.unwrap_or_else(|| {
+            let src = PathBuf::from(&src_str);
+            let id = raw.id.unwrap_or_else(|| {
                 let stem = dst
                     .file_name()
                     .and_then(|s| s.to_str())
                     .or_else(|| src.file_stem().and_then(|s| s.to_str()))
                     .unwrap_or("image");
-                sanitize_disk_id(stem, &format!("image:{src_str}:{}", dst.display()))
+                sanitize_unique_disk_id(stem, &format!("image:{src_str}:{}", dst.display()))
             });
             validate_disk_id(&id)?;
             Ok(MountSpec::Disk(DiskMountSpec {
@@ -594,35 +790,36 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
                 guest_path: Some(dst),
                 backend: Some(DiskBackendKind::OverlayBd),
                 mode,
-                snapshot,
+                snapshot: raw.snapshot.unwrap_or(false),
                 fs_type: None,
                 overlaybd_lower_layers: Vec::new(),
                 copy_up: false,
             }))
         }
         "volume" | "vol" => {
-            let dst = dst.ok_or_else(|| {
+            raw.reject_bind_only("volume", spec)?;
+            raw.check_ro_mode_conflict(spec)?;
+            let dst = dst_path.ok_or_else(|| {
                 format!("--mount {:?} type=volume requires target=/guest/path", spec)
             })?;
-            let vol_name = match src {
-                Some(ref p) => {
-                    let s = p.to_string_lossy().into_owned();
-                    if !is_volume_name(&s) {
+            let vol_name = match raw.src {
+                Some(ref s) => {
+                    if !is_volume_name(s) {
                         return Err(format!(
                             "--mount {:?}: invalid volume name {:?} (use [A-Za-z0-9._-] without '/')",
                             spec, s
                         ));
                     }
-                    s
+                    s.clone()
                 }
                 None => String::new(), // Anonymous volume
             };
-            let mode = disk_mode.unwrap_or(if read_only {
-                DiskMountMode::ReadOnly
-            } else {
-                DiskMountMode::Direct
-            });
-            let id = id.unwrap_or_else(|| {
+            let mode = match (raw.explicit_mode, raw.readonly) {
+                (Some(m), _) => m,
+                (None, Some(true)) => DiskMountMode::ReadOnly,
+                (None, Some(false)) | (None, None) => DiskMountMode::Direct,
+            };
+            let id = raw.id.unwrap_or_else(|| {
                 let seed_name = if vol_name.is_empty() {
                     dst.file_name()
                         .and_then(|s| s.to_str())
@@ -638,18 +835,23 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
                 volume_name: Some(vol_name),
                 source_path: PathBuf::new(),
                 guest_path: Some(dst),
-                backend,
+                backend: raw.backend,
                 mode,
-                snapshot,
-                fs_type,
+                snapshot: raw.snapshot.unwrap_or(false),
+                fs_type: raw.fs_type,
                 overlaybd_lower_layers: Vec::new(),
                 copy_up: mode != DiskMountMode::ReadOnly,
             }))
         }
         "bind" | "virtio-fs" | "virtiofs" => {
-            let src = src.ok_or_else(|| format!("--mount {:?} missing required src=...", spec))?;
-            let dst = dst.ok_or_else(|| format!("--mount {:?} type=bind requires dst=...", spec))?;
-            let tag = tag.unwrap_or_else(|| {
+            raw.reject_disk_only("bind", spec)?;
+            let src = raw
+                .src
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("--mount {:?} missing required src=...", spec))?;
+            let dst = dst_path
+                .ok_or_else(|| format!("--mount {:?} type=bind requires dst=...", spec))?;
+            let tag = raw.tag.unwrap_or_else(|| {
                 let name = dst
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -663,28 +865,32 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
                 volume_name: None,
                 host_path: src,
                 guest_path: dst,
-                read_only,
-                uid,
-                gid,
-                cache,
-                xattr,
+                read_only: raw.readonly.unwrap_or(false),
+                uid: raw.uid,
+                gid: raw.gid,
+                cache: raw.cache,
+                xattr: raw.xattr.unwrap_or(FsXattrMode::On),
                 copy_up: false,
             }))
         }
         "disk" | "virtio-blk" | "blk" => {
-            let src = src.ok_or_else(|| format!("--mount {:?} missing required src=...", spec))?;
-            let effective_backend = backend.unwrap_or_else(|| detect_disk_backend(&src));
-            let mode = disk_mode.unwrap_or(match effective_backend {
-                DiskBackendKind::OverlayBd => DiskMountMode::Cow,
-                DiskBackendKind::RawApfs => {
-                    if read_only {
-                        DiskMountMode::ReadOnly
-                    } else {
-                        DiskMountMode::Direct
-                    }
-                }
-            });
-            let id = id.unwrap_or_else(|| {
+            raw.reject_bind_only("disk", spec)?;
+            raw.check_ro_mode_conflict(spec)?;
+            let src = raw
+                .src
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("--mount {:?} missing required src=...", spec))?;
+            let effective_backend = raw.backend.unwrap_or_else(|| detect_disk_backend(&src));
+            let mode = match (raw.explicit_mode, raw.readonly) {
+                (Some(m), _) => m,
+                (None, Some(true)) => DiskMountMode::ReadOnly,
+                (None, Some(false)) => DiskMountMode::Direct,
+                (None, None) => match effective_backend {
+                    DiskBackendKind::OverlayBd => DiskMountMode::Cow,
+                    DiskBackendKind::RawApfs => DiskMountMode::Direct,
+                },
+            };
+            let id = raw.id.unwrap_or_else(|| {
                 let stem = src
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -694,7 +900,10 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
                     &format!(
                         "{}:{}",
                         src.display(),
-                        dst.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+                        dst_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
                     ),
                 )
             });
@@ -703,11 +912,11 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
                 id,
                 volume_name: None,
                 source_path: src,
-                guest_path: dst,
-                backend,
+                guest_path: dst_path,
+                backend: raw.backend,
                 mode,
-                snapshot,
-                fs_type,
+                snapshot: raw.snapshot.unwrap_or(false),
+                fs_type: raw.fs_type,
                 overlaybd_lower_layers: Vec::new(),
                 copy_up: false,
             }))
@@ -723,7 +932,8 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
 /// `--image-mount-ro <MOUNT_PATH>=<IMAGE>` (read-only) syntax.
 ///
 /// Putting the absolute guest mount path on the left of `=` avoids all delimiter ambiguity with
-/// colons inside OCI references (`registry:5000/org/repo:tag`, `@sha256:...`) and S3/HTTP URIs.
+/// colons inside OCI references (`registry:5000/org/repo:tag`, `@sha256:...`), S3 URIs, and HTTP
+/// Range presigned URLs (`https://...?X-Amz-Algorithm=...&X-Amz-Signature=...`).
 pub fn parse_image_mount_flag(spec: &str, read_only: bool) -> Result<MountSpec, String> {
     let Some((dst_raw, img_raw)) = spec.split_once('=') else {
         return Err(format!(
@@ -750,7 +960,7 @@ pub fn parse_image_mount_flag(spec: &str, read_only: bool) -> Result<MountSpec, 
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("image");
-    let id = sanitize_disk_id(stem, &format!("image:{img_str}:{dst_str}"));
+    let id = sanitize_unique_disk_id(stem, &format!("image:{img_str}:{dst_str}"));
     validate_disk_id(&id)?;
     Ok(MountSpec::Disk(DiskMountSpec {
         id,
@@ -1123,5 +1333,79 @@ mod tests {
             }
             other => panic!("expected Disk, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn two_phase_mount_parser_handles_csv_quotes_presigned_http_and_strict_validation() {
+        // 1. Cross-type regression: `rw=true` on `type=disk` and `type=volume` MUST be `Direct`, NOT `Cow`!
+        match parse_mount_flag("type=disk,src=/tmp/a.raw,dst=/Volumes/a,rw=true").unwrap() {
+            MountSpec::Disk(d) => assert_eq!(d.mode, DiskMountMode::Direct),
+            other => panic!("expected Disk, got {other:?}"),
+        }
+        match parse_mount_flag("type=volume,src=myvol,dst=/Volumes/v,rw=true").unwrap() {
+            MountSpec::Disk(d) => assert_eq!(d.mode, DiskMountMode::Direct),
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // 2. `readonly=false` on `type=image` MUST switch from default ReadOnly -> Cow!
+        match parse_mount_flag(
+            "type=image,src=https://cdn.internal/repo.zstd.obd?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef,dst=/Volumes/repo,readonly=false",
+        )
+        .unwrap()
+        {
+            MountSpec::Disk(d) => {
+                assert_eq!(d.mode, DiskMountMode::Cow);
+                assert!(d
+                    .source_path
+                    .to_string_lossy()
+                    .contains("X-Amz-Signature=deadbeef"));
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // 3. RFC-4180 CSV double-quoted field containing commas + spaces around commas
+        match parse_mount_flag(
+            r#"type=image, "src=https://cdn.internal/a,b.zstd.obd?sig=1", dst=/Volumes/quoted, rw=true"#,
+        )
+        .unwrap()
+        {
+            MountSpec::Disk(d) => {
+                assert_eq!(
+                    d.source_path,
+                    PathBuf::from("https://cdn.internal/a,b.zstd.obd?sig=1")
+                );
+                assert_eq!(d.guest_path, Some(PathBuf::from("/Volumes/quoted")));
+                assert_eq!(d.mode, DiskMountMode::Cow);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // 4. Presigned HTTP Range URL in `--image-mount` preserves `=`, `&`, and `,`
+        let presigned = "https://bucket.s3.amazonaws.com/a,b.zstd.obd?X-Amz-Algorithm=AWS4&X-Amz-Sig=xyz";
+        match parse_image_mount_flag(&format!("/Volumes/http={presigned}"), false).unwrap() {
+            MountSpec::Disk(d) => {
+                assert_eq!(d.source_path, PathBuf::from(presigned));
+                assert_eq!(d.mode, DiskMountMode::Cow);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // 5. Same leaf directory name in two `--image-mount`s MUST produce distinct disk IDs!
+        let m1 = parse_image_mount_flag("/mnt/a/repo=oci://hub/org/repo-a:v1", false).unwrap();
+        let m2 = parse_image_mount_flag("/mnt/b/repo=oci://hub/org/repo-b:v1", false).unwrap();
+        validate_mount_specs(MachineProfile::MacosHeadless, true, &[m1, m2], 0).unwrap();
+
+        // 6. Strict negative checks:
+        assert!(parse_mount_flag("type=image,src=oci://h/r:1,dst=/data,readonly=typo").is_err());
+        assert!(parse_mount_flag("type=image,src=oci://h/r:1,dst=/data,mode=direct").is_err());
+        assert!(parse_mount_flag("type=image,src=oci://h/r:1,dst=/data,ro,mode=cow").is_err());
+        assert!(parse_mount_flag("type=image,src=,dst=/data").is_err());
+        assert!(parse_mount_flag("type=image,src=oci://h/r:1,dst=/data,uid=501").is_err());
+        assert!(parse_mount_flag("type=bind,src=/tmp,dst=/data,fs=apfs").is_err());
+        assert!(parse_mount_flag("type=volume,src=v1,dst=/data,cache=none").is_err());
+        assert!(parse_mount_flag(r#"type=image,"src=unterminated,dst=/data"#).is_err());
+        assert!(parse_volume_flag("hub.example.com/org/repo:head:/Volumes/repo")
+            .unwrap_err()
+            .contains("type=image"));
     }
 }
