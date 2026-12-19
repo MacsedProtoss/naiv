@@ -229,13 +229,76 @@ impl SnapshotStore {
         CanonicalMemory::compose_from_layers(guest_base, ram_size, &specs)
     }
 
+    /// Compute total on-disk bytes of a snapshot directory (0 if missing).
+    pub fn snapshot_dir_size(&self, id: &str) -> u64 {
+        dir_size(&self.snapshot_dir(id))
+    }
+
+    /// Return `true` if a live VM currently holds a shared `flock` lease on snapshot `id`.
+    pub fn is_leased(&self, id: &str) -> Result<bool> {
+        let dir = self.snapshot_dir(id);
+        if !dir.is_dir() {
+            return Ok(false);
+        }
+        Ok(GcExclusiveLock::try_acquire(&dir)?.is_none())
+    }
+
+    /// Delete a single snapshot directory safely:
+    /// - Refuses if the snapshot does not exist.
+    /// - Refuses if another published snapshot depends on it as `parent_id`.
+    /// - Acquires `flock(LOCK_EX | LOCK_NB)` before deleting so live leased VMs are never broken.
+    ///
+    /// Returns the number of reclaimed bytes.
+    pub fn delete_snapshot(&self, id: &str) -> Result<u64> {
+        let dir = self.snapshot_dir(id);
+        if !dir.is_dir() {
+            bail!("unknown snapshot '{id}'");
+        }
+
+        // Check if any published snapshot lists `id` as its parent.
+        let mut children = Vec::new();
+        for m in self.list_published()? {
+            if m.parent_id.as_deref() == Some(id) {
+                children.push(m.snapshot_id);
+            }
+        }
+        if !children.is_empty() {
+            children.sort();
+            bail!(
+                "snapshot '{id}' is referenced by child snapshot(s): {}",
+                children.join(", ")
+            );
+        }
+
+        let Some(_lock) = GcExclusiveLock::try_acquire(&dir)? else {
+            bail!("snapshot '{id}' is currently leased by a running VM");
+        };
+
+        let bytes = dir_size(&dir);
+        fs::remove_dir_all(&dir)
+            .with_context(|| format!("remove snapshot directory {}", dir.display()))?;
+        Ok(bytes)
+    }
+
     /// Run crash-safe GC:
     /// 1. Removes incomplete snapshots (no `state.json`) whose `lease.lock` is unlocked.
     /// 2. Removes unpinned snapshots with no live leases (`LOCK_EX | LOCK_NB`) and no children.
     ///
     /// `pinned_ids` contains snapshots explicitly protected (e.g., named/retained snapshots).
     pub fn run_gc(&self, pinned_ids: &HashSet<String>) -> Result<GcReport> {
-        let mut report = GcReport::default();
+        self.run_gc_with_options(pinned_ids, false)
+    }
+
+    /// Run crash-safe GC with optional `dry_run` mode (reports candidates without deleting).
+    pub fn run_gc_with_options(
+        &self,
+        pinned_ids: &HashSet<String>,
+        dry_run: bool,
+    ) -> Result<GcReport> {
+        let mut report = GcReport {
+            dry_run,
+            ..Default::default()
+        };
 
         // Discover all snapshot directories and parent->children relationships
         let mut all_dirs: Vec<(String, PathBuf, bool)> = Vec::new();
@@ -278,7 +341,9 @@ impl SnapshotStore {
                 }
                 Some(_lock) => {
                     let bytes = dir_size(&dir);
-                    fs::remove_dir_all(&dir)?;
+                    if !dry_run {
+                        fs::remove_dir_all(&dir)?;
+                    }
                     report.bytes_reclaimed += bytes;
                     report.reclaimed.push(id);
                 }
@@ -313,4 +378,98 @@ fn full_fsync_file(file: &File) -> Result<()> {
         let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nai_protocol::{DiskBackendKind, DiskSnapshotArtifact, MachineProfile};
+    use std::collections::BTreeMap;
+
+    fn sample_manifest(id: &str, parent_id: Option<&str>) -> SnapshotManifest {
+        SnapshotManifest {
+            schema_version: 1,
+            snapshot_id: id.to_string(),
+            name: id.to_string(),
+            parent_id: parent_id.map(str::to_string),
+            layer_depth: if parent_id.is_some() { 1 } else { 0 },
+            commit_state: SnapshotCommitMode::Sealed,
+            published: true,
+            durable: false,
+            boot_session_uuid: "boot-1".to_string(),
+            created_at_unix_ms: 1_700_000_000_000,
+            profile: MachineProfile::MacosHeadless,
+            cpus: 4,
+            memory_bytes: 4 * 1024 * 1024 * 1024,
+            page_size: 16384,
+            ram_file: "ram.base".to_string(),
+            ranges_file: None,
+            aux_file: None,
+            vmstate_file: "vmstate.bin".to_string(),
+            disk_artifact: DiskSnapshotArtifact {
+                backend: DiskBackendKind::OverlayBd,
+                relative_path: "disk.obd".to_string(),
+                virtual_size: 64 * 1024 * 1024 * 1024,
+                logical_block_size: 4096,
+                sha256: None,
+                base_lower_layers: vec![],
+            },
+            sha256_digests: BTreeMap::new(),
+            data_disks: vec![],
+            mount_slots: vec![],
+        }
+    }
+
+    #[test]
+    fn delete_snapshot_respects_children_and_leases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(tmp.path()).unwrap();
+
+        store
+            .publish_snapshot(&sample_manifest("snap-base", None), SnapshotCommitMode::Sealed)
+            .unwrap();
+        store
+            .publish_snapshot(
+                &sample_manifest("snap-child", Some("snap-base")),
+                SnapshotCommitMode::Sealed,
+            )
+            .unwrap();
+
+        // Parent cannot be deleted while child exists.
+        let err = store.delete_snapshot("snap-base").unwrap_err();
+        assert!(err.to_string().contains("snap-child"), "err={err}");
+
+        // Hold a shared lease on child -> delete must refuse.
+        let (_chain, lease) = store.acquire_chain_leases("snap-child").unwrap();
+        assert!(store.is_leased("snap-child").unwrap());
+        let err = store.delete_snapshot("snap-child").unwrap_err();
+        assert!(err.to_string().contains("leased"), "err={err}");
+        drop(lease);
+
+        // Once released, child then parent delete cleanly.
+        assert!(!store.is_leased("snap-child").unwrap());
+        assert!(store.delete_snapshot("snap-child").unwrap() > 0);
+        assert!(store.delete_snapshot("snap-base").unwrap() > 0);
+        assert!(store.delete_snapshot("missing").is_err());
+    }
+
+    #[test]
+    fn run_gc_dry_run_reports_without_removing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(tmp.path()).unwrap();
+        store
+            .publish_snapshot(&sample_manifest("snap-a", None), SnapshotCommitMode::Sealed)
+            .unwrap();
+
+        let dry = store.run_gc_with_options(&HashSet::new(), true).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.reclaimed, vec!["snap-a".to_string()]);
+        assert!(dry.bytes_reclaimed > 0);
+        assert!(store.snapshot_dir("snap-a").exists());
+
+        let real = store.run_gc_with_options(&HashSet::new(), false).unwrap();
+        assert!(!real.dry_run);
+        assert_eq!(real.reclaimed, vec!["snap-a".to_string()]);
+        assert!(!store.snapshot_dir("snap-a").exists());
+    }
 }

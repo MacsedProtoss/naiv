@@ -1,0 +1,639 @@
+use crate::client::NaiClient;
+use crate::cmd::oci::{self, PullArgs};
+use crate::output::{format_mib, format_ports, format_profile, OutputCtx};
+use crate::parse::{
+    generate_id, looks_like_oci_ref, parse_cli_mounts, parse_cli_ports, parse_disk_backend,
+    parse_display, parse_memory_mib, parse_profile,
+};
+use anyhow::{bail, Result};
+use clap::{Args, ValueEnum};
+use nai_net::default_dial_sock_path;
+use nai_protocol::{
+    validate_mount_specs, BootMode, ImageRecord, NetworkMode, SnapshotManifest, VmConfig, VmRecord,
+};
+use serde_json::json;
+use std::path::PathBuf;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub enum PullPolicy {
+    Missing,
+    Always,
+    Never,
+}
+
+#[derive(Args, Debug)]
+pub struct RunArgs {
+    /// Image name, local snapshot ID, or remote OCI reference.
+    pub target: String,
+    /// Assign a name/ID to the VM (auto-generated if omitted).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Run in background and print VM ID.
+    #[arg(short = 'd', long)]
+    pub detach: bool,
+    /// Automatically remove the VM when stopped (used with `--view`).
+    #[arg(long)]
+    pub rm: bool,
+    /// Open native zero-copy Metal desktop window after starting.
+    #[arg(long)]
+    pub view: bool,
+    /// Treat `<TARGET>` explicitly as a local snapshot ID (COW fork).
+    #[arg(long, conflicts_with = "from_image")]
+    pub from_snapshot: bool,
+    /// Treat `<TARGET>` explicitly as an image name / OCI reference (cold boot).
+    #[arg(long, conflicts_with = "from_snapshot")]
+    pub from_image: bool,
+    /// Policy for pulling remote OCI images (`missing`, `always`, `never`).
+    #[arg(long, value_enum, default_value_t = PullPolicy::Missing)]
+    pub pull: PullPolicy,
+    /// Enable RegistryFS lazy on-demand pulling when auto-pulling an OCI image.
+    #[arg(long)]
+    pub lazy: bool,
+    /// Number of vCPUs (default `4` for cold boot; inherits snapshot CPUs on fork).
+    #[arg(long, alias = "cpu")]
+    pub cpus: Option<u32>,
+    /// Memory size (e.g. `4G`, `4096M`, or plain MiB; default `4G` on cold boot).
+    #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"])]
+    pub memory: Option<String>,
+    /// Machine profile: `headless` (`macos-headless`) or `gui` (`macos-gui`).
+    #[arg(long, default_value = "headless")]
+    pub profile: String,
+    /// Virtual display logical size `WxH` when using `gui` profile (default `1280x800`).
+    #[arg(long, default_value = "1280x800")]
+    pub display: String,
+    /// Enable 2x Retina HiDPI display scaling (`gui` profile).
+    #[arg(long)]
+    pub hidpi: bool,
+    /// Docker-style volume mount: `/host:/guest[:ro|rw|cow|direct]`.
+    #[arg(short = 'v', long = "volume")]
+    pub volumes: Vec<String>,
+    /// Structured mount: `type=bind|disk,source=...,target=...,readonly`.
+    #[arg(long = "mount")]
+    pub mounts: Vec<String>,
+    /// Pre-allocate `N` empty `virtio-fs` slots (`nai-slot-0..N-1`) for dynamic COW fork rebinding.
+    #[arg(long, default_value_t = 0)]
+    pub mount_slots: u8,
+    /// Docker-style port forward: `-p [host_ip:]host_port:guest_port` or `-p guest_port`.
+    #[arg(short = 'p', long = "publish")]
+    pub ports: Vec<String>,
+    /// Virtual USB UVC camera source (`test-pattern[:WxH[@fps]]` or `shm:/path/to/camera.shm`).
+    #[arg(long)]
+    pub camera: Option<String>,
+    /// Optional per-VM text overlay stamped onto virtual camera NV12 frames.
+    #[arg(long)]
+    pub camera_label: Option<String>,
+
+    /// Storage backend: `overlaybd` (default) or `raw`.
+    #[arg(long, default_value = "overlaybd", help_heading = "Advanced Boot Options")]
+    pub disk_backend: String,
+    /// Path to Ambrosia firmware binary.
+    #[arg(long, help_heading = "Advanced Boot Options")]
+    pub firmware: Option<PathBuf>,
+    /// Optional direct kernel path (`DirectKernel` mode).
+    #[arg(long, help_heading = "Advanced Boot Options")]
+    pub kernel: Option<PathBuf>,
+    /// Kernel / firmware boot arguments.
+    #[arg(long, help_heading = "Advanced Boot Options")]
+    pub boot_args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct CreateArgs {
+    /// Registered local image name.
+    pub image: String,
+    /// Assign a name/ID to the VM (auto-generated if omitted).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Number of vCPUs.
+    #[arg(long, alias = "cpu", default_value_t = 4)]
+    pub cpus: u32,
+    /// Memory size (e.g. `4G`, `4096M`, or plain MiB).
+    #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"], default_value = "4G")]
+    pub memory: String,
+    /// Machine profile: `headless` (`macos-headless`) or `gui` (`macos-gui`).
+    #[arg(long, default_value = "headless")]
+    pub profile: String,
+    /// Virtual display logical size `WxH` when using `gui` profile.
+    #[arg(long, default_value = "1280x800")]
+    pub display: String,
+    /// Enable 2x Retina HiDPI display scaling (`gui` profile).
+    #[arg(long)]
+    pub hidpi: bool,
+    /// Docker-style volume mount: `/host:/guest[:ro|rw|cow|direct]`.
+    #[arg(short = 'v', long = "volume")]
+    pub volumes: Vec<String>,
+    /// Structured mount: `type=bind|disk,source=...,target=...,readonly`.
+    #[arg(long = "mount")]
+    pub mounts: Vec<String>,
+    /// Pre-allocate `N` empty `virtio-fs` slots (`nai-slot-0..N-1`) for dynamic COW fork rebinding.
+    #[arg(long, default_value_t = 0)]
+    pub mount_slots: u8,
+    /// Docker-style port forward: `-p [host_ip:]host_port:guest_port` or `-p guest_port`.
+    #[arg(short = 'p', long = "publish")]
+    pub ports: Vec<String>,
+    /// Virtual USB UVC camera source.
+    #[arg(long)]
+    pub camera: Option<String>,
+    /// Optional per-VM text overlay stamped onto virtual camera frames.
+    #[arg(long)]
+    pub camera_label: Option<String>,
+
+    /// Storage backend: `overlaybd` (default) or `raw`.
+    #[arg(long, default_value = "overlaybd", help_heading = "Advanced Boot Options")]
+    pub disk_backend: String,
+    /// Path to Ambrosia firmware binary.
+    #[arg(long, help_heading = "Advanced Boot Options")]
+    pub firmware: Option<PathBuf>,
+    /// Optional direct kernel path (`DirectKernel` mode).
+    #[arg(long, help_heading = "Advanced Boot Options")]
+    pub kernel: Option<PathBuf>,
+    /// Kernel / firmware boot arguments.
+    #[arg(long, help_heading = "Advanced Boot Options")]
+    pub boot_args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ForkArgs {
+    /// Source snapshot ID to COW-fork from.
+    pub snapshot: String,
+    /// Assign a name/ID to the forked VM (prefix when `--count > 1`).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Number of concurrent COW forks to spawn (default `1`).
+    #[arg(long, default_value_t = 1)]
+    pub count: usize,
+    /// Run in background and print VM ID(s).
+    #[arg(short = 'd', long)]
+    pub detach: bool,
+    /// Open native Metal desktop window after forking (only when `--count == 1`).
+    #[arg(long)]
+    pub view: bool,
+    /// Override vCPU count.
+    #[arg(long, alias = "cpu")]
+    pub cpus: Option<u32>,
+    /// Override memory size (e.g. `4G`, `4096M`, or plain MiB).
+    #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"])]
+    pub memory: Option<String>,
+    /// Override or attach volume mounts into pre-allocated fork slots.
+    #[arg(short = 'v', long = "volume")]
+    pub volumes: Vec<String>,
+    /// Override or attach structured mounts on fork.
+    #[arg(long = "mount")]
+    pub mounts: Vec<String>,
+    /// Docker-style port forward on fork.
+    #[arg(short = 'p', long = "publish")]
+    pub ports: Vec<String>,
+    /// Virtual USB UVC camera source.
+    #[arg(long)]
+    pub camera: Option<String>,
+    /// Optional per-VM text overlay stamped onto virtual camera frames.
+    #[arg(long)]
+    pub camera_label: Option<String>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum ResolvedTarget {
+    Snapshot(String),
+    LocalImage(String),
+    PullOciImage(String),
+}
+
+/// Deterministic target resolution for `nai run <target>`:
+/// 1. Explicit `--from-snapshot` -> `Snapshot`
+/// 2. Explicit `--from-image` -> `LocalImage` or `PullOciImage` depending on `pull_policy`
+/// 3. Auto: local snapshot -> local image -> remote OCI ref (subject to `pull_policy`)
+pub fn resolve_run_target(
+    target: &str,
+    from_snapshot: bool,
+    from_image: bool,
+    pull_policy: PullPolicy,
+    local_snapshots: &[String],
+    local_images: &[String],
+) -> Result<ResolvedTarget> {
+    let has_snap = local_snapshots.iter().any(|s| s == target);
+    let has_img = local_images.iter().any(|i| i == target);
+
+    if from_snapshot {
+        if !has_snap {
+            bail!("unknown snapshot '{target}'");
+        }
+        return Ok(ResolvedTarget::Snapshot(target.to_string()));
+    }
+
+    if from_image {
+        return match pull_policy {
+            PullPolicy::Always => Ok(ResolvedTarget::PullOciImage(target.to_string())),
+            PullPolicy::Missing if has_img => Ok(ResolvedTarget::LocalImage(target.to_string())),
+            PullPolicy::Missing => Ok(ResolvedTarget::PullOciImage(target.to_string())),
+            PullPolicy::Never if has_img => Ok(ResolvedTarget::LocalImage(target.to_string())),
+            PullPolicy::Never => bail!("image '{target}' not found locally (--pull=never)"),
+        };
+    }
+
+    if pull_policy == PullPolicy::Always {
+        return Ok(ResolvedTarget::PullOciImage(target.to_string()));
+    }
+    if has_snap {
+        return Ok(ResolvedTarget::Snapshot(target.to_string()));
+    }
+    if has_img {
+        return Ok(ResolvedTarget::LocalImage(target.to_string()));
+    }
+    if pull_policy != PullPolicy::Never && looks_like_oci_ref(target) {
+        return Ok(ResolvedTarget::PullOciImage(target.to_string()));
+    }
+    bail!(
+        "target '{target}' not found in local snapshots or images (pass a full OCI reference or run `nai pull` first)"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_vm_config(
+    data_dir: &std::path::Path,
+    vm_id: String,
+    image: String,
+    profile_str: &str,
+    display_str: &str,
+    hidpi: bool,
+    cpus: u32,
+    memory_str: &str,
+    disk_backend_str: &str,
+    firmware: Option<PathBuf>,
+    kernel: Option<PathBuf>,
+    boot_args: Option<String>,
+    volumes: &[String],
+    mounts: &[String],
+    mount_slots: u8,
+    ports: &[String],
+    camera: Option<String>,
+    camera_label: Option<String>,
+) -> Result<VmConfig> {
+    let profile = parse_profile(profile_str)?;
+    let (display_width, display_height) = parse_display(display_str)?;
+    let memory_mib = parse_memory_mib(memory_str)?;
+    let disk_backend = parse_disk_backend(disk_backend_str)?;
+    let boot_mode = if let Some(k) = kernel {
+        BootMode::DirectKernel {
+            kernel_path: k,
+            dtb_path: None,
+            initrd_path: None,
+            boot_args: boot_args.or_else(|| Some("console=ttyAMA0".into())),
+        }
+    } else {
+        BootMode::Ambrosia {
+            firmware_path: firmware.unwrap_or_else(nai_protocol::default_firmware_path),
+            boot_args,
+            ecid: None,
+        }
+    };
+    let parsed_mounts = parse_cli_mounts(volumes, mounts)?;
+    let parsed_ports = parse_cli_ports(ports)?;
+    validate_mount_specs(profile, false, &parsed_mounts, mount_slots)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let run_dir = data_dir.join("run").join(&vm_id);
+    Ok(VmConfig {
+        vm_id: vm_id.clone(),
+        name: vm_id.clone(),
+        profile,
+        boot_mode,
+        cpus,
+        memory_mib,
+        disk_backend,
+        root_disk: run_dir.join("root.raw"),
+        aux_disk: None,
+        overlaybd_lower_layers: vec![],
+        overlaybd_upper_dir: Some(run_dir.join("root-upper")),
+        image_id: Some(image),
+        snapshot_parent_id: None,
+        restore_from: None,
+        network_mode: NetworkMode::DynamicProxy,
+        serial_log: Some(run_dir.join("serial.log")),
+        control_sock: run_dir.join(format!("vm-{vm_id}.ctrl.sock")),
+        dial_sock: default_dial_sock_path(&run_dir, &vm_id),
+        vsock_sock: None,
+        inherited_lease_fds: vec![],
+        display_width: Some(display_width),
+        display_height: Some(display_height),
+        display_hidpi: hidpi,
+        mounts: parsed_mounts,
+        reserved_fs_slots: mount_slots,
+        ports: parsed_ports,
+        camera,
+        camera_label,
+    })
+}
+
+pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx) -> Result<()> {
+    let vm_id = args.name.unwrap_or_else(|| generate_id("nai"));
+    let cfg = build_vm_config(
+        client.data_dir(),
+        vm_id,
+        args.image,
+        &args.profile,
+        &args.display,
+        args.hidpi,
+        args.cpus,
+        &args.memory,
+        &args.disk_backend,
+        args.firmware,
+        args.kernel,
+        args.boot_args,
+        &args.volumes,
+        &args.mounts,
+        args.mount_slots,
+        &args.ports,
+        args.camera,
+        args.camera_label,
+    )?;
+    let rec: VmRecord = client
+        .call_manager_typed("create_vm", json!({ "config": cfg }))
+        .await?;
+    if out.quiet || !out.is_json() {
+        out.print_id(&rec.vm_id);
+    } else {
+        out.print_json(&rec)?;
+    }
+    Ok(())
+}
+
+/// Start a VM via `nai run`, returning the started `VmRecord` (so `main.rs` can optionally
+/// launch the native Metal desktop viewer on the OS main thread when `--view` was set).
+pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Result<VmRecord> {
+    let snaps: Vec<SnapshotManifest> = client
+        .call_manager_typed("list_snapshots", json!({}))
+        .await?;
+    let imgs: Vec<ImageRecord> = client.call_manager_typed("list_images", json!({})).await?;
+    let snap_ids: Vec<String> = snaps.iter().map(|s| s.snapshot_id.clone()).collect();
+    let img_names: Vec<String> = imgs.iter().map(|i| i.name.clone()).collect();
+
+    let resolved = resolve_run_target(
+        &args.target,
+        args.from_snapshot,
+        args.from_image,
+        args.pull,
+        &snap_ids,
+        &img_names,
+    )?;
+
+    let rec: VmRecord = match resolved {
+        ResolvedTarget::Snapshot(snapshot_id) => {
+            let parsed_mounts = parse_cli_mounts(&args.volumes, &args.mounts)?;
+            let parsed_ports = parse_cli_ports(&args.ports)?;
+            let memory_mib = args
+                .memory
+                .as_deref()
+                .map(parse_memory_mib)
+                .transpose()?;
+            let vm_id = args.name.unwrap_or_else(|| generate_id("fork"));
+            client
+                .call_manager_typed(
+                    "fork_vm",
+                    json!({
+                        "snapshot_id": snapshot_id,
+                        "vm_id": vm_id,
+                        "cpus": args.cpus,
+                        "memory_mib": memory_mib,
+                        "mounts": parsed_mounts,
+                        "ports": parsed_ports,
+                        "camera": args.camera,
+                        "camera_label": args.camera_label,
+                    }),
+                )
+                .await?
+        }
+        ResolvedTarget::LocalImage(image_name) => {
+            create_and_start_from_image(client, &args, image_name).await?
+        }
+        ResolvedTarget::PullOciImage(reference) => {
+            eprintln!("Pulling OCI image {reference}...");
+            let pulled = oci::pull_oci_image(
+                client.data_dir(),
+                PullArgs {
+                    reference,
+                    local_name: None,
+                    username: None,
+                    password: None,
+                    lazy: args.lazy,
+                },
+            )
+            .await?;
+            let _ = client
+                .call_manager("register_image", json!({ "record": &pulled }))
+                .await?;
+            create_and_start_from_image(client, &args, pulled.name).await?
+        }
+    };
+
+    if out.quiet || args.detach {
+        if out.is_json() && !out.quiet {
+            out.print_json(&rec)?;
+        } else {
+            out.print_id(&rec.vm_id);
+        }
+    } else if out.is_json() {
+        out.print_json(&rec)?;
+    } else {
+        print_started_summary(&rec);
+    }
+
+    Ok(rec)
+}
+
+async fn create_and_start_from_image(
+    client: &NaiClient,
+    args: &RunArgs,
+    image_name: String,
+) -> Result<VmRecord> {
+    let vm_id = args.name.clone().unwrap_or_else(|| generate_id("nai"));
+    let cfg = build_vm_config(
+        client.data_dir(),
+        vm_id.clone(),
+        image_name,
+        &args.profile,
+        &args.display,
+        args.hidpi,
+        args.cpus.unwrap_or(4),
+        args.memory.as_deref().unwrap_or("4G"),
+        &args.disk_backend,
+        args.firmware.clone(),
+        args.kernel.clone(),
+        args.boot_args.clone(),
+        &args.volumes,
+        &args.mounts,
+        args.mount_slots,
+        &args.ports,
+        args.camera.clone(),
+        args.camera_label.clone(),
+    )?;
+    let _created: VmRecord = client
+        .call_manager_typed("create_vm", json!({ "config": cfg }))
+        .await?;
+    match client
+        .call_manager_typed::<VmRecord>("start_vm", json!({ "vm_id": vm_id }))
+        .await
+    {
+        Ok(started) => Ok(started),
+        Err(err) => {
+            if args.rm {
+                let _ = client
+                    .call_manager("delete_vm", json!({ "vm_id": vm_id, "force": true }))
+                    .await;
+            }
+            Err(err)
+        }
+    }
+}
+
+pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> Result<Vec<VmRecord>> {
+    if args.count == 0 {
+        bail!("--count must be >= 1");
+    }
+    if args.view && args.count > 1 {
+        bail!("--view is only supported when --count == 1");
+    }
+    let parsed_mounts = parse_cli_mounts(&args.volumes, &args.mounts)?;
+    let parsed_ports = parse_cli_ports(&args.ports)?;
+    let memory_mib = args
+        .memory
+        .as_deref()
+        .map(parse_memory_mib)
+        .transpose()?;
+
+    let mut started = Vec::with_capacity(args.count);
+    for idx in 0..args.count {
+        let vm_id = match (&args.name, args.count) {
+            (Some(base), 1) => base.clone(),
+            (Some(base), _) => format!("{base}-{}", idx + 1),
+            (None, _) => generate_id("fork"),
+        };
+        let rec: VmRecord = client
+            .call_manager_typed(
+                "fork_vm",
+                json!({
+                    "snapshot_id": args.snapshot,
+                    "vm_id": vm_id,
+                    "cpus": args.cpus,
+                    "memory_mib": memory_mib,
+                    "mounts": parsed_mounts,
+                    "ports": parsed_ports,
+                    "camera": args.camera,
+                    "camera_label": args.camera_label,
+                }),
+            )
+            .await?;
+        started.push(rec);
+    }
+
+    if out.quiet || args.detach {
+        if out.is_json() && !out.quiet {
+            if started.len() == 1 {
+                out.print_json(&started[0])?;
+            } else {
+                out.print_json(&started)?;
+            }
+        } else {
+            for r in &started {
+                out.print_id(&r.vm_id);
+            }
+        }
+    } else if out.is_json() {
+        if started.len() == 1 {
+            out.print_json(&started[0])?;
+        } else {
+            out.print_json(&started)?;
+        }
+    } else {
+        for r in &started {
+            print_started_summary(r);
+        }
+    }
+    Ok(started)
+}
+
+fn print_started_summary(rec: &VmRecord) {
+    let source = rec
+        .parent_snapshot
+        .as_ref()
+        .map(|s| format!("snapshot:{s}"))
+        .or_else(|| rec.image_id.clone())
+        .unwrap_or_else(|| "-".to_string());
+    println!(
+        "Started VM {} (profile={}, source={}, cpus={}, mem={}, ports={})",
+        rec.vm_id,
+        format_profile(rec.profile),
+        source,
+        rec.cpus,
+        format_mib(rec.memory_mib),
+        format_ports(&rec.ports),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_run_target_prefers_snapshot_then_image_then_oci() {
+        let snaps = vec!["warm-base".to_string()];
+        let imgs = vec!["naios:26.5-core".to_string(), "warm-base".to_string()];
+
+        // Snapshot takes precedence over image of same name in auto mode
+        assert_eq!(
+            resolve_run_target("warm-base", false, false, PullPolicy::Missing, &snaps, &imgs)
+                .unwrap(),
+            ResolvedTarget::Snapshot("warm-base".to_string())
+        );
+        // Explicit --from-image disambiguates
+        assert_eq!(
+            resolve_run_target("warm-base", false, true, PullPolicy::Missing, &snaps, &imgs)
+                .unwrap(),
+            ResolvedTarget::LocalImage("warm-base".to_string())
+        );
+        // Local image resolves directly
+        assert_eq!(
+            resolve_run_target(
+                "naios:26.5-core",
+                false,
+                false,
+                PullPolicy::Missing,
+                &snaps,
+                &imgs
+            )
+            .unwrap(),
+            ResolvedTarget::LocalImage("naios:26.5-core".to_string())
+        );
+        // Remote OCI ref triggers pull when missing
+        assert_eq!(
+            resolve_run_target(
+                "registry.example.com/nai/naios:26.5-core",
+                false,
+                false,
+                PullPolicy::Missing,
+                &snaps,
+                &imgs
+            )
+            .unwrap(),
+            ResolvedTarget::PullOciImage("registry.example.com/nai/naios:26.5-core".to_string())
+        );
+        // --pull never refuses missing remote ref
+        assert!(resolve_run_target(
+            "registry.example.com/nai/naios:26.5-core",
+            false,
+            false,
+            PullPolicy::Never,
+            &snaps,
+            &imgs
+        )
+        .is_err());
+        // Unknown plain name errors clearly
+        assert!(resolve_run_target(
+            "nonexistent",
+            false,
+            false,
+            PullPolicy::Missing,
+            &snaps,
+            &imgs
+        )
+        .is_err());
+    }
+}

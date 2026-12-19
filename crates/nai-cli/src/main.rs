@@ -1,22 +1,33 @@
 //! `nai`: Command-line interface for lightweight COW-forkable macOS VMs.
 
+mod client;
 mod cmd;
+mod error;
+mod output;
+mod parse;
 
-use crate::cmd::disk::DiskCmd;
-use crate::cmd::image::{ImageCmd, SnapshotCmd};
-use crate::cmd::vm::VmCmd;
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
-use nai_protocol::{RpcRequest, RpcResponse};
-use serde_json::{json, Value};
-use std::ffi::OsStr;
-use std::net::SocketAddr;
-use std::os::unix::process::CommandExt;
+use crate::client::{default_data_dir, NaiClient};
+use crate::cmd::{
+    build::BuildArgs,
+    completion::CompletionArgs,
+    daemon::DaemonCmd,
+    gui::{GuiCmd, ViewArgs},
+    image::{ImageCmd, PullCmdArgs, PushCmdArgs, RmiArgs},
+    lifecycle::{InspectArgs, LogsArgs, PsArgs, RmArgs, StartArgs, StopArgs, TunnelArgs},
+    mount::MountCmd,
+    run::{CreateArgs, ForkArgs, RunArgs},
+    snapshot::SnapshotCmd,
+    system::SystemCmd,
+    volume::VolumeCmd,
+};
+use crate::error::ExitCodeError;
+use crate::output::{OutputCtx, OutputMode};
+use anyhow::{bail, Result};
+use clap::{CommandFactory, Parser, Subcommand};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -26,8 +37,16 @@ use tokio::net::UnixStream;
 )]
 struct Cli {
     /// Persistent nai data directory (defaults to `~/.nai` or `$NAI_DATA_DIR`).
-    #[arg(long, env = "NAI_DATA_DIR")]
+    #[arg(long, env = "NAI_DATA_DIR", global = true, help_heading = "Global Options")]
     data_dir: Option<PathBuf>,
+
+    /// Output format (`auto`: table on TTY / JSON when piped; `table`; `json`).
+    #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputMode::Auto, global = true, help_heading = "Global Options")]
+    output: OutputMode,
+
+    /// Quiet mode: print only resource IDs/names.
+    #[arg(short = 'q', long, global = true, help_heading = "Global Options")]
+    quiet: bool,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -35,425 +54,434 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Check host readiness (Apple Silicon, Hypervisor.framework entitlement, OverlayBD, APFS, manager).
-    Doctor,
+    // --- VM Lifecycle ---
+    /// Run a VM from an image, local snapshot (COW fork), or remote OCI reference.
+    Run(RunArgs),
+    /// Create a VM from a local image without starting it.
+    Create(CreateArgs),
+    /// COW-fork one or more VMs directly from a published snapshot.
+    Fork(ForkArgs),
+    /// List VMs (running/paused by default; use `-a` to show all).
+    #[command(visible_aliases = ["ls", "list"])]
+    Ps(PsArgs),
+    /// Start one or more created/stopped VMs.
+    Start(StartArgs),
+    /// Stop one or more running VMs.
+    Stop(StopArgs),
+    /// Remove one or more VMs.
+    #[command(visible_alias = "delete")]
+    Rm(RmArgs),
+    /// Open a native zero-copy Metal desktop window for a running GUI VM.
+    View(ViewArgs),
+    /// Fetch serial console logs of a VM.
+    Logs(LogsArgs),
+    /// Return low-level JSON metadata for a VM, image, snapshot, or volume.
+    Inspect(InspectArgs),
+    /// Open a local TCP tunnel to a guest port.
+    Tunnel(TunnelArgs),
 
-    /// Manage base OS images (OverlayBD layers & IPSW imports).
+    // --- Build & Images ---
+    /// Build an OverlayBD macOS VM image from a Dockerfile (reserved placeholder).
+    Build(BuildArgs),
+    /// Pull an OCI OverlayBD image from a registry.
+    Pull(PullCmdArgs),
+    /// Push a local image or OverlayBD layers to an OCI registry.
+    Push(PushCmdArgs),
+    /// List locally registered images.
+    Images,
+    /// Remove one or more local images.
+    Rmi(RmiArgs),
+    /// Manage base OS images (ls, pull, push, rm, inspect, import-raw, import-ipsw).
     Image {
         #[command(subcommand)]
         sub: ImageCmd,
     },
 
-    /// Manage VMs (create, start, stop, list, fork from snapshot).
-    Vm {
-        #[command(subcommand)]
-        sub: VmCmd,
-    },
-
-    /// Manage COW memory + disk snapshots.
+    // --- Snapshots & Storage ---
+    /// Manage live COW memory + disk + GPU snapshots.
+    #[command(visible_alias = "snap")]
     Snapshot {
         #[command(subcommand)]
         sub: SnapshotCmd,
     },
-
-    /// Create and manage host data disks (`raw` or OverlayBD `.obd`) for `virtio-blk`.
-    Disk {
+    /// Manage persistent host data volumes (`raw` sparse or OverlayBD `.obd`).
+    Volume {
         #[command(subcommand)]
-        sub: DiskCmd,
+        sub: VolumeCmd,
+    },
+    /// Inspect and re-sync `virtio-fs` and `virtio-blk` mounts inside a VM.
+    Mount {
+        #[command(subcommand)]
+        sub: MountCmd,
     },
 
-    /// Open a local TCP tunnel to a guest port (no `.sock` exposed to client tools).
-    Tunnel {
-        vm_id: String,
-        guest_port: u16,
-        #[arg(short = 'L', long, default_value = "127.0.0.1:0")]
-        listen: SocketAddr,
+    // --- GUI & Virtual Hardware ---
+    /// GUI display, screenshot, video recording, HID input, and virtual UVC camera controls.
+    Gui {
+        #[command(subcommand)]
+        sub: GuiCmd,
     },
 
-    /// Run crash-safe garbage collection across unleased failed/deleted snapshots.
-    Gc {
-        #[arg(long)]
-        dry_run: bool,
+    // --- System & Tooling ---
+    /// Manage runtime system information, disk usage, and garbage collection.
+    System {
+        #[command(subcommand)]
+        sub: SystemCmd,
     },
-
-    /// Manage the background `nai-manager` daemon (start, status, macOS launchd install/uninstall).
+    /// Manage the background `nai-manager` daemon (start, stop, status, launchd install/uninstall).
     Daemon {
         #[command(subcommand)]
         sub: DaemonCmd,
     },
+    /// Check host readiness (Apple Silicon, Hypervisor.framework entitlement, APFS, manager).
+    Doctor,
+    /// Generate shell completion scripts (`bash`, `zsh`, `fish`).
+    Completion(CompletionArgs),
+
+    /// Dispatch unknown subcommands to external `nai-<subcommand>` executables on `$PATH`.
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
 }
 
-#[derive(Subcommand, Debug)]
-enum DaemonCmd {
-    /// Ensure `nai-manager` is running in the background.
-    Start,
-    /// Show whether `nai-manager` is running and whether the launchd agent is installed.
-    Status,
-    /// Install and load a per-user macOS LaunchAgent (`~/Library/LaunchAgents/com.nai.manager.plist`).
-    Install,
-    /// Unload and remove the per-user macOS LaunchAgent plist.
-    Uninstall,
-}
-
-pub(crate) fn resolve_ctrl_sock(data_dir: &Path, vm_id: &str, ctrl_sock: Option<&Path>) -> PathBuf {
-    if let Some(p) = ctrl_sock {
-        return p.to_path_buf();
+fn main() -> ExitCode {
+    match run_cli() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            if let Some(exit_err) = err.downcast_ref::<ExitCodeError>() {
+                eprintln!("error: {}", exit_err.message);
+                if let Some(hint) = &exit_err.hint {
+                    eprintln!("hint: {hint}");
+                }
+                let code = u8::try_from(exit_err.code).unwrap_or(1);
+                return ExitCode::from(code);
+            }
+            eprintln!("error: {err:#}");
+            ExitCode::from(1)
+        }
     }
-    if vm_id.ends_with(".sock") || vm_id.contains('/') {
-        return PathBuf::from(vm_id);
-    }
-    data_dir
-        .join("run")
-        .join(vm_id)
-        .join(format!("vm-{vm_id}.ctrl.sock"))
 }
 
-fn main() -> Result<()> {
+fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
-
-    // Run native AppKit/Metal window directly on the OS main thread before Tokio starts.
-    if let Cmd::Vm {
-        sub:
-            VmCmd::View {
-                ref vm_id,
-                ref ctrl_sock,
-                ref title,
-            },
-    } = cli.cmd
-    {
-        return cmd::vm::run_view(&data_dir, vm_id, ctrl_sock.as_deref(), title.as_deref());
-    }
-
-    // Run foreground zero-copy VideoToolbox recorder directly before Tokio starts (clean SIGINT/SIGTERM handling).
-    if let Cmd::Vm {
-        sub:
-            VmCmd::Record {
-                ref vm_id,
-                ref output,
-                ref codec,
-                fps,
-                bitrate,
-                width,
-                height,
-                duration,
-                ref ctrl_sock,
-            },
-    } = cli.cmd
-    {
-        return cmd::vm::run_record(
-            &data_dir,
-            vm_id,
-            output,
-            codec,
-            fps,
-            bitrate,
-            width,
-            height,
-            duration,
-            ctrl_sock.as_deref(),
-        );
-    }
-
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(async_main(cli, data_dir))
-}
-
-async fn async_main(cli: Cli, data_dir: PathBuf) -> Result<()> {
-    let sock = data_dir.join("manager.sock");
-
-    match cli.cmd {
-        Cmd::Doctor => run_doctor(&data_dir, &sock).await,
-        Cmd::Image { sub } => cmd::image::handle(sub, &data_dir, &sock).await,
-        Cmd::Vm { sub } => cmd::vm::handle(sub, &data_dir, &sock).await,
-        Cmd::Snapshot { sub } => cmd::image::handle_snapshot(sub, &sock).await,
-        Cmd::Disk { sub } => cmd::disk::handle(sub),
-        Cmd::Tunnel {
-            vm_id,
-            guest_port,
-            listen,
-        } => cmd::net::run_tunnel(&data_dir, vm_id, guest_port, listen).await,
-        Cmd::Gc { dry_run } => cmd::image::run_gc(&sock, dry_run).await,
-        Cmd::Daemon { sub } => handle_daemon(sub, &data_dir, &sock).await,
-    }
-}
-
-async fn run_doctor(data_dir: &Path, sock: &Path) -> Result<()> {
-    println!("=== nai doctor ===");
-    println!("Architecture     : {}", std::env::consts::ARCH);
-    println!("OS               : {}", std::env::consts::OS);
-    println!("Data directory   : {}", data_dir.display());
-    println!("Page size        : 16384 bytes (Apple Silicon 16 KiB)");
-
-    if let Ok(out) = Command::new("sw_vers").output() {
-        let ver = String::from_utf8_lossy(&out.stdout).replace('\n', "  ");
-        println!("macOS version    : {ver}");
-    }
-    if let Ok(out) = Command::new("sysctl").args(["-n", "kern.hv_support"]).output() {
-        let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        println!(
-            "Hypervisor (HVF) : {}",
-            if v == "1" { "supported (kern.hv_support=1)" } else { &v }
-        );
-    }
-    if let Ok(out) = Command::new("csrutil").arg("status").output() {
-        let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        println!("Host SIP         : {v} (host SIP stays ON)");
-    }
-
-    // Check signed sibling nai-vmm
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let vmm = dir.join("nai-vmm");
-            if vmm.exists() {
-                let ent = Command::new("codesign")
-                    .args(["-d", "--entitlements", ":-"])
-                    .arg(&vmm)
-                    .output();
-                let has_hv = ent
-                    .map(|o| {
-                        String::from_utf8_lossy(&o.stdout)
-                            .contains("com.apple.security.hypervisor")
-                    })
-                    .unwrap_or(false);
-                println!(
-                    "nai-vmm binary   : {} (hypervisor entitlement: {})",
-                    vmm.display(),
-                    if has_hv { "OK" } else { "MISSING — run scripts/sign-vmm.sh" }
-                );
-            } else {
-                println!("nai-vmm binary   : not found beside nai CLI");
-            }
-        }
-    }
-
-    match send_rpc_direct(sock, "ping", json!({})).await {
-        Ok(resp) if resp.error.is_none() => {
-            if let Some(res) = resp.result {
-                println!(
-                    "nai-manager      : RUNNING (v{}, proxy={})",
-                    res["version"].as_str().unwrap_or("?"),
-                    res["proxy_addr"].as_str().unwrap_or("?"),
-                );
-            }
-        }
-        _ => {
-            println!(
-                "nai-manager      : NOT RUNNING (auto-starts on next `nai` command, or run `nai daemon install`)"
-            );
-        }
-    }
-    Ok(())
-}
-
-fn find_manager_bin() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("nai-manager");
-            if sibling.is_file() {
-                return sibling;
-            }
-        }
-    }
-    PathBuf::from("nai-manager")
-}
-
-fn launch_agent_plist_path() -> PathBuf {
-    let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
-    PathBuf::from(home)
-        .join("Library/LaunchAgents")
-        .join("com.nai.manager.plist")
-}
-
-async fn ensure_manager_running(data_dir: &Path, sock: &Path) -> Result<()> {
-    if UnixStream::connect(sock).await.is_ok() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(data_dir)
-        .with_context(|| format!("create data dir {}", data_dir.display()))?;
-    let manager_bin = find_manager_bin();
-    let log_path = data_dir.join("manager.log");
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .with_context(|| format!("open {}", log_path.display()))?;
-    let log_err = log_file.try_clone()?;
-
-    let mut cmd = Command::new(&manager_bin);
-    cmd.arg("--data-dir")
-        .arg(data_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err));
-    // Detach into its own session so Ctrl+C in the CLI never kills the daemon.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    cmd.spawn().with_context(|| {
-        format!(
-            "auto-start `nai-manager` ({})",
-            manager_bin.display()
-        )
-    })?;
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if UnixStream::connect(sock).await.is_ok() {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    anyhow::bail!(
-        "auto-started `nai-manager` but {} did not become ready within 3s (check {})",
-        sock.display(),
-        log_path.display()
-    );
-}
-
-async fn handle_daemon(sub: DaemonCmd, data_dir: &Path, sock: &Path) -> Result<()> {
-    let plist = launch_agent_plist_path();
-    match sub {
-        DaemonCmd::Start => {
-            ensure_manager_running(data_dir, sock).await?;
-            println!("nai-manager is running at {}", sock.display());
-            Ok(())
-        }
-        DaemonCmd::Status => {
-            let running = send_rpc_direct(sock, "ping", json!({}))
-                .await
-                .ok()
-                .and_then(|r| if r.error.is_none() { r.result } else { None });
-            match running {
-                Some(res) => println!(
-                    "nai-manager : RUNNING (v{}, proxy={}, sock={})",
-                    res["version"].as_str().unwrap_or("?"),
-                    res["proxy_addr"].as_str().unwrap_or("?"),
-                    sock.display()
-                ),
-                None => println!("nai-manager : STOPPED (sock={})", sock.display()),
-            }
-            println!(
-                "LaunchAgent : {} ({})",
-                if plist.exists() { "INSTALLED" } else { "NOT INSTALLED" },
-                plist.display()
-            );
-            Ok(())
-        }
-        DaemonCmd::Install => {
-            let manager_bin = find_manager_bin();
-            let manager_bin = std::fs::canonicalize(&manager_bin).unwrap_or(manager_bin);
-            std::fs::create_dir_all(data_dir)?;
-            if let Some(parent) = plist.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let log_path = data_dir.join("manager.log");
-            let content = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.nai.manager</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{bin}</string>
-        <string>--data-dir</string>
-        <string>{data_dir}</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>{log}</string>
-    <key>StandardErrorPath</key>
-    <string>{log}</string>
-</dict>
-</plist>
-"#,
-                bin = manager_bin.display(),
-                data_dir = data_dir.display(),
-                log = log_path.display(),
-            );
-            std::fs::write(&plist, content)
-                .with_context(|| format!("write {}", plist.display()))?;
-            let _ = Command::new("launchctl")
-                .args(["unload", "-w"])
-                .arg(&plist)
-                .output();
-            let out = Command::new("launchctl")
-                .args(["load", "-w"])
-                .arg(&plist)
-                .output()
-                .context("run launchctl load")?;
-            if !out.status.success() {
-                anyhow::bail!(
-                    "launchctl load failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            println!("Installed and started LaunchAgent at {}", plist.display());
-            Ok(())
-        }
-        DaemonCmd::Uninstall => {
-            if plist.exists() {
-                let _ = Command::new("launchctl")
-                    .args(["unload", "-w"])
-                    .arg(&plist)
-                    .output();
-                std::fs::remove_file(&plist)
-                    .with_context(|| format!("remove {}", plist.display()))?;
-                println!("Unloaded and removed LaunchAgent at {}", plist.display());
-            } else {
-                println!("LaunchAgent not installed ({})", plist.display());
-            }
-            Ok(())
-        }
-    }
-}
-
-async fn send_rpc_direct(sock: &Path, method: &str, params: Value) -> Result<RpcResponse> {
-    let mut stream = UnixStream::connect(sock).await.with_context(|| {
-        format!(
-            "connect to {} (is `nai-manager` or `nai-vmm` running?)",
-            sock.display()
-        )
-    })?;
-    let req = RpcRequest {
-        id: 1,
-        method: method.to_string(),
-        params,
+    let out = OutputCtx {
+        mode: cli.output,
+        quiet: cli.quiet,
     };
-    let mut bytes = serde_json::to_vec(&req)?;
-    bytes.push(b'\n');
-    stream.write_all(&bytes).await?;
-    stream.flush().await?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line).await?;
-    let resp: RpcResponse = serde_json::from_str(line.trim())?;
-    Ok(resp)
-}
+    // Completion needs no Tokio runtime.
+    if let Cmd::Completion(args) = cli.cmd {
+        let mut command = Cli::command();
+        return cmd::completion::handle(args, &mut command);
+    }
 
-pub(crate) async fn send_rpc(sock: &Path, method: &str, params: Value) -> Result<RpcResponse> {
-    let is_manager_sock = sock.file_name() == Some(OsStr::new("manager.sock"));
-    let autostart_disabled = std::env::var("NAI_NO_AUTOSTART").as_deref() == Ok("1");
-    if is_manager_sock && !autostart_disabled && UnixStream::connect(sock).await.is_err() {
-        if let Some(data_dir) = sock.parent() {
-            ensure_manager_running(data_dir, sock).await?;
+    // `nai build` placeholder exits with code 2 immediately without starting a daemon.
+    if let Cmd::Build(args) = cli.cmd {
+        return cmd::build::handle(args);
+    }
+
+    // External plugin dispatch: `nai <plugin> ...` -> `nai-<plugin> ...`.
+    if let Cmd::External(args) = cli.cmd {
+        return dispatch_external_plugin(&args);
+    }
+
+    // Native AppKit/Metal window MUST run on the OS main thread before Tokio starts.
+    if let Cmd::View(args) = cli.cmd {
+        return cmd::gui::run_view(
+            &data_dir,
+            &args.vm_id,
+            args.ctrl_sock.as_deref(),
+            args.title.as_deref(),
+        );
+    }
+
+    // Foreground VideoToolbox recorder runs before Tokio starts for clean SIGINT/SIGTERM handling.
+    if let Cmd::Gui {
+        sub: GuiCmd::Record(ref args),
+    } = cli.cmd
+    {
+        if args.action.is_none() && !args.detach {
+            return cmd::gui::run_record_foreground(&data_dir, args, out);
         }
     }
-    send_rpc_direct(sock, method, params).await
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let client = NaiClient::new(data_dir.clone());
+
+    // Handle `nai run --view` and `nai fork --view`: start VM via Tokio, then run AppKit viewer on OS main thread.
+    match cli.cmd {
+        Cmd::Run(args) => {
+            let open_view = args.view;
+            let auto_rm = args.rm;
+            let rec = rt.block_on(cmd::run::handle_run(&client, args, out))?;
+            if open_view {
+                wait_for_sock(&rec.control_sock, Duration::from_secs(5));
+                let view_res = cmd::gui::run_view(
+                    &data_dir,
+                    &rec.vm_id,
+                    Some(&rec.control_sock),
+                    None,
+                );
+                if auto_rm {
+                    let _ = rt.block_on(client.call_manager(
+                        "delete_vm",
+                        serde_json::json!({ "vm_id": rec.vm_id, "force": true }),
+                    ));
+                }
+                return view_res;
+            }
+            Ok(())
+        }
+        Cmd::Fork(args) => {
+            let open_view = args.view;
+            let recs = rt.block_on(cmd::run::handle_fork(&client, args, out))?;
+            if open_view {
+                if let Some(rec) = recs.first() {
+                    wait_for_sock(&rec.control_sock, Duration::from_secs(5));
+                    return cmd::gui::run_view(
+                        &data_dir,
+                        &rec.vm_id,
+                        Some(&rec.control_sock),
+                        None,
+                    );
+                }
+            }
+            Ok(())
+        }
+        other => rt.block_on(async_dispatch(&client, other, out)),
+    }
 }
 
-fn default_data_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
-    PathBuf::from(home).join(".nai")
+async fn async_dispatch(client: &NaiClient, cmd: Cmd, out: OutputCtx) -> Result<()> {
+    match cmd {
+        Cmd::Create(args) => cmd::run::handle_create(client, args, out).await,
+        Cmd::Ps(args) => cmd::lifecycle::handle_ps(client, args, out).await,
+        Cmd::Start(args) => cmd::lifecycle::handle_start(client, args, out).await,
+        Cmd::Stop(args) => cmd::lifecycle::handle_stop(client, args, out).await,
+        Cmd::Rm(args) => cmd::lifecycle::handle_rm(client, args, out).await,
+        Cmd::Logs(args) => cmd::lifecycle::handle_logs(client, args).await,
+        Cmd::Inspect(args) => cmd::lifecycle::handle_inspect(client, args, out).await,
+        Cmd::Tunnel(args) => cmd::lifecycle::handle_tunnel(client, args).await,
+        Cmd::Pull(args) => cmd::image::handle_pull(client, args, out).await,
+        Cmd::Push(args) => cmd::image::handle_push(client, args, out).await,
+        Cmd::Images => cmd::image::handle_images(client, out).await,
+        Cmd::Rmi(args) => cmd::image::handle_rmi(client, args, out).await,
+        Cmd::Image { sub } => cmd::image::handle(client, sub, out).await,
+        Cmd::Snapshot { sub } => cmd::snapshot::handle(client, sub, out).await,
+        Cmd::Volume { sub } => cmd::volume::handle(client, sub, out).await,
+        Cmd::Mount { sub } => cmd::mount::handle(client, sub, out).await,
+        Cmd::Gui { sub } => cmd::gui::handle(client, sub, out).await,
+        Cmd::System { sub } => cmd::system::handle(client, sub, out).await,
+        Cmd::Daemon { sub } => cmd::daemon::handle(client, sub, out).await,
+        Cmd::Doctor => cmd::system::run_doctor(client, out).await,
+        Cmd::Run(_)
+        | Cmd::Fork(_)
+        | Cmd::View(_)
+        | Cmd::Build(_)
+        | Cmd::Completion(_)
+        | Cmd::External(_) => unreachable!("handled prior to async_dispatch"),
+    }
+}
+
+fn wait_for_sock(sock: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if sock.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn dispatch_external_plugin(args: &[OsString]) -> Result<()> {
+    let Some(first) = args.first() else {
+        bail!("missing subcommand (run `nai --help`)");
+    };
+    let sub = first.to_string_lossy();
+    let plugin_name = format!("nai-{sub}");
+    match Command::new(&plugin_name).args(&args[1..]).status() {
+        Ok(status) => {
+            if status.success() {
+                Ok(())
+            } else {
+                let code = status.code().unwrap_or(1);
+                Err(ExitCodeError::new(
+                    code,
+                    format!("plugin `{plugin_name}` exited with status {code}"),
+                )
+                .into())
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(ExitCodeError::new(
+                2,
+                format!("unknown command '{sub}' (no built-in command and `{plugin_name}` not found in $PATH)"),
+            )
+            .with_hint("run `nai --help` to see available commands.")
+            .into())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::gui::RecordSubCmd;
+
+    #[test]
+    fn clap_command_tree_invariants_hold() {
+        // Catches duplicate short/long flags, conflicting defaults, and broken subcommands.
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parse_top_level_and_aliases() {
+        // Global flags before or after subcommands
+        let c = Cli::try_parse_from(["nai", "ps", "-a", "-o", "json", "-q"]).unwrap();
+        assert_eq!(c.output, OutputMode::Json);
+        assert!(c.quiet);
+        assert!(matches!(c.cmd, Cmd::Ps(PsArgs { all: true, .. })));
+
+        // Alias `ls` -> `ps`
+        let c = Cli::try_parse_from(["nai", "ls"]).unwrap();
+        assert!(matches!(c.cmd, Cmd::Ps(_)));
+
+        // Alias `delete` -> `rm`
+        let c = Cli::try_parse_from(["nai", "delete", "-f", "vm-1", "vm-2"]).unwrap();
+        assert!(matches!(c.cmd, Cmd::Rm(RmArgs { force: true, .. })));
+
+        // Alias `snap` -> `snapshot`
+        let c = Cli::try_parse_from(["nai", "snap", "prune", "--dry-run"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Snapshot {
+                sub: SnapshotCmd::Prune { dry_run: true }
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_build_placeholder_flags_and_exit_code() {
+        let c = Cli::try_parse_from([
+            "nai",
+            "build",
+            ".",
+            "-f",
+            "Dockerfile.gui",
+            "-t",
+            "my-img:v1",
+            "--build-arg",
+            "FOO=bar",
+            "--squash",
+            "--profile",
+            "gui",
+            "--cpus",
+            "8",
+            "-m",
+            "8G",
+            "--keep-failed-vm",
+            "--capture-aux",
+        ])
+        .unwrap();
+        let Cmd::Build(args) = c.cmd else {
+            panic!("expected Build");
+        };
+        assert_eq!(args.tags, vec!["my-img:v1"]);
+        assert!(args.squash);
+        let err = cmd::build::handle(args).unwrap_err();
+        let exit = err.downcast_ref::<ExitCodeError>().expect("ExitCodeError");
+        assert_eq!(exit.code, 2);
+    }
+
+    #[test]
+    fn parse_gui_record_all_modes() {
+        // Foreground record
+        let c = Cli::try_parse_from(["nai", "gui", "record", "dev1", "out.mp4", "--fps", "60"])
+            .unwrap();
+        let Cmd::Gui {
+            sub: GuiCmd::Record(r),
+        } = c.cmd
+        else {
+            panic!("expected Gui::Record");
+        };
+        assert!(r.action.is_none());
+        assert!(!r.detach);
+        assert_eq!(r.vm_id.as_deref(), Some("dev1"));
+        assert_eq!(r.path, Some(PathBuf::from("out.mp4")));
+        assert_eq!(r.fps, 60);
+
+        // Detached record + global -o json
+        let c = Cli::try_parse_from([
+            "nai", "gui", "record", "-d", "dev1", "out.mp4", "-o", "json",
+        ])
+        .unwrap();
+        assert_eq!(c.output, OutputMode::Json);
+        let Cmd::Gui {
+            sub: GuiCmd::Record(r),
+        } = c.cmd
+        else {
+            panic!("expected Gui::Record");
+        };
+        assert!(r.detach);
+        assert_eq!(r.vm_id.as_deref(), Some("dev1"));
+
+        // Stop subcommand
+        let c = Cli::try_parse_from(["nai", "gui", "record", "stop", "dev1"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Gui {
+                sub: GuiCmd::Record(cmd::gui::RecordArgs {
+                    action: Some(RecordSubCmd::Stop { .. }),
+                    ..
+                })
+            }
+        ));
+
+        // Status subcommand
+        let c = Cli::try_parse_from(["nai", "gui", "record", "status", "dev1"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Gui {
+                sub: GuiCmd::Record(cmd::gui::RecordArgs {
+                    action: Some(RecordSubCmd::Status { .. }),
+                    ..
+                })
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_run_and_external_plugin() {
+        let c = Cli::try_parse_from([
+            "nai",
+            "run",
+            "-d",
+            "--name",
+            "dev1",
+            "--profile",
+            "gui",
+            "--display",
+            "1920x1080",
+            "-m",
+            "8G",
+            "-p",
+            "19222:9222",
+            "naios:26.5-core",
+        ])
+        .unwrap();
+        let Cmd::Run(r) = c.cmd else {
+            panic!("expected Run");
+        };
+        assert!(r.detach);
+        assert_eq!(r.name.as_deref(), Some("dev1"));
+        assert_eq!(r.memory.as_deref(), Some("8G"));
+        assert_eq!(r.target, "naios:26.5-core");
+
+        // Legacy `nai vm` is no longer a built-in command (falls through to External).
+        let c = Cli::try_parse_from(["nai", "vm", "list"]).unwrap();
+        assert!(matches!(c.cmd, Cmd::External(_)));
+    }
 }

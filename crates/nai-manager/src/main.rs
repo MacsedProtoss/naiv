@@ -125,8 +125,14 @@ fn default_vmm_bin() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join("nai-vmm");
-            if sibling.exists() {
+            if sibling.is_file() {
                 return sibling;
+            }
+            if let Some(prefix) = dir.parent() {
+                let libexec = prefix.join("libexec").join("nai").join("nai-vmm");
+                if libexec.is_file() {
+                    return libexec;
+                }
             }
         }
     }

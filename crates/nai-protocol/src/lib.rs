@@ -415,7 +415,11 @@ pub struct VmRecord {
     pub control_sock: PathBuf,
     pub network_mode: NetworkMode,
     #[serde(default)]
+    pub image_id: Option<String>,
+    #[serde(default)]
     pub parent_snapshot: Option<String>,
+    #[serde(default)]
+    pub ports: Vec<PortMapping>,
     pub created_at_unix_ms: u64,
 }
 
