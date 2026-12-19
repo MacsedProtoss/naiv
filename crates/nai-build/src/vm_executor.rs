@@ -75,7 +75,7 @@ impl AgentV2Client {
                     .await
                     .with_context(|| format!("connect dial_sock '{}'", dial_sock.display()))?;
                 stream
-                    .write_all(format!("DIAL {guest_port}\n").as_bytes())
+                    .write_all(format!("DIAL tcp {guest_port}\n").as_bytes())
                     .await?;
                 stream.flush().await?;
                 let mut br = BufReader::new(stream);
@@ -116,22 +116,27 @@ impl AgentV2Client {
         Ok(parsed)
     }
 
-    /// Ping `nai-agent` and verify it speaks protocol v2+.
-    pub async fn ping_v2(&self) -> Result<AgentRespLine> {
+    /// Ping `nai-agent` and verify protocol version & build capabilities (`quiesce_fs`).
+    pub async fn ping(&self) -> Result<AgentRespLine> {
         let resp = self.rpc_json(&serde_json::json!({ "op": "ping" })).await?;
         if !resp.ok {
             bail!("nai-agent ping failed: {:?}", resp.error);
         }
-        let ver = resp.protocol_version.unwrap_or(1);
-        if ver < NAI_AGENT_PROTOCOL_VERSION {
+        let ver = resp.protocol_version.unwrap_or(0);
+        let has_quiesce = resp
+            .capabilities
+            .as_deref()
+            .map(|caps| caps.iter().any(|c| c == "quiesce_fs"))
+            .unwrap_or(false);
+        if ver < NAI_AGENT_PROTOCOL_VERSION || !has_quiesce {
             bail!(
-                "nai-agent protocol version {ver} is below required v{NAI_AGENT_PROTOCOL_VERSION}; rebuild base image with nai-agent v2"
+                "nai-agent inside guest lacks required build capabilities (protocol_version={ver}, expected {NAI_AGENT_PROTOCOL_VERSION} with quiesce_fs); rebuild base image with current nai-agent"
             );
         }
         Ok(resp)
     }
 
-    /// Poll `ping_v2` until ready or deadline expires.
+    /// Poll `ping` until ready or deadline expires.
     pub async fn wait_ready(&self, timeout: Duration, cancel: &CancellationToken) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut last_err = None;
@@ -139,7 +144,7 @@ impl AgentV2Client {
             if cancel.is_cancelled() {
                 bail!("build cancelled while waiting for nai-agent readiness");
             }
-            match self.ping_v2().await {
+            match self.ping().await {
                 Ok(_) => return Ok(()),
                 Err(e) => {
                     last_err = Some(e);
@@ -150,7 +155,7 @@ impl AgentV2Client {
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow!("timed out waiting for nai-agent v2 readiness")))
+        Err(last_err.unwrap_or_else(|| anyhow!("timed out waiting for nai-agent readiness")))
     }
 
     pub async fn apply_resume(&self, ctx: &ResumeContext) -> Result<()> {
