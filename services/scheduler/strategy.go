@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -52,7 +53,8 @@ func (e *Engine) SetVcpuOvercommit(factor float64) {
 	}
 }
 
-// Schedule evaluates all registered nodes and returns the best eligible Mac node for req.
+// Schedule evaluates all registered nodes under the distributed schedule lock, deducts active
+// tentative reservations, and returns the best eligible Mac node for req.
 func (e *Engine) Schedule(req model.ScheduleRequest) (resp model.ScheduleResponse, err error) {
 	start := time.Now()
 	defer func() {
@@ -60,94 +62,156 @@ func (e *Engine) Schedule(req model.ScheduleRequest) (resp model.ScheduleRespons
 			e.metrics.observeSchedule(e.strategy.Name(), start, err)
 		}
 	}()
-	nodes := e.registry.ListNodes()
 
-	// Fork path: bind strictly to the node hosting SourceVmID for local APFS/Mach COW.
-	if srcID := strings.TrimSpace(req.SourceVmID); srcID != "" {
-		placement, ok := e.registry.Placements().Get(srcID)
-		if !ok {
-			return model.ScheduleResponse{}, fmt.Errorf("%w: %s", ErrSourceVmNotFound, srcID)
+	err = e.registry.Store().WithScheduleLock(context.Background(), 3*time.Second, func() error {
+		now := e.registry.cfg.Now()
+		nodes, listErr := e.registry.ListNodesErr()
+		if listErr != nil {
+			return listErr
 		}
-		node, exists := e.registry.GetNode(placement.NodeID)
-		if !exists || node.State != model.NodeStateReady {
-			return model.ScheduleResponse{}, fmt.Errorf("%w: vm=%s node=%s", ErrSourceNodeNotReady, srcID, placement.NodeID)
+		pendingByNode, _ := e.registry.Store().ListPendingReservations(now)
+		applyPending := func(n model.NodeInfo) model.NodeInfo {
+			resList := pendingByNode[n.NodeID]
+			if len(resList) == 0 {
+				return n
+			}
+			for _, res := range resList {
+				n.Capacity.VmStartingCount++
+				n.Capacity.UsedVcpus += res.Vcpus
+				n.Capacity.FreeMemoryMB -= res.MemoryMB
+				if n.Capacity.FreeMemoryMB < 0 {
+					n.Capacity.FreeMemoryMB = 0
+				}
+				if res.GuiSlot {
+					n.Capacity.GuiUsedSlots++
+				}
+			}
+			return n
 		}
-		if reason := e.rejectReason(node, req); reason != "" {
-			return model.ScheduleResponse{}, fmt.Errorf("%w: vm=%s node=%s (%s)", ErrSourceNodeNotReady, srcID, placement.NodeID, reason)
-		}
-		score, breakdown := e.strategy.Score(node, req)
-		return model.ScheduleResponse{
-			NodeID:     node.NodeID,
-			Endpoint:   node.Endpoint,
-			Region:     node.Region,
-			DC:         node.DC,
-			Score:      round2(score),
-			Reason:     "fork-pinned(" + breakdown + ")",
-			Candidates: 1,
-		}, nil
-	}
 
-	excluded := make(map[string]struct{}, len(req.ExcludeNodeIDs))
-	for _, id := range req.ExcludeNodeIDs {
-		excluded[id] = struct{}{}
-	}
+		// Fork path: bind strictly to the node hosting SourceVmID for local APFS/Mach COW.
+		if srcID := strings.TrimSpace(req.SourceVmID); srcID != "" {
+			placement, ok, pErr := e.registry.Store().GetPlacementErr(srcID)
+			if pErr != nil {
+				return pErr
+			}
+			if !ok {
+				return fmt.Errorf("%w: %s", ErrSourceVmNotFound, srcID)
+			}
+			node, exists, nErr := e.registry.GetNodeErr(placement.NodeID)
+			if nErr != nil {
+				return nErr
+			}
+			if !exists || node.State != model.NodeStateReady {
+				return fmt.Errorf("%w: vm=%s node=%s", ErrSourceNodeNotReady, srcID, placement.NodeID)
+			}
+			eff := applyPending(node)
+			if reason := e.rejectReason(eff, req); reason != "" {
+				return fmt.Errorf("%w: vm=%s node=%s (%s)", ErrSourceNodeNotReady, srcID, placement.NodeID, reason)
+			}
+			score, breakdown := e.strategy.Score(eff, req)
+			e.recordReservation(node.NodeID, req, now)
+			resp = model.ScheduleResponse{
+				NodeID:        node.NodeID,
+				Endpoint:      node.Endpoint,
+				Connectivity:  node.EffectiveConnectivity(),
+				RelayEndpoint: node.RelayEndpoint,
+				Region:        node.Region,
+				DC:            node.DC,
+				Score:         round2(score),
+				Reason:        "fork-pinned(" + breakdown + ")",
+				Candidates:    1,
+			}
+			return nil
+		}
 
-	type scoredCandidate struct {
-		node   model.NodeInfo
-		score  float64
-		reason string
-	}
+		excluded := make(map[string]struct{}, len(req.ExcludeNodeIDs))
+		for _, id := range req.ExcludeNodeIDs {
+			excluded[id] = struct{}{}
+		}
 
-	eligible := make([]scoredCandidate, 0, len(nodes))
-	reasons := make([]string, 0, len(nodes))
-	for _, n := range nodes {
-		if _, skip := excluded[n.NodeID]; skip {
-			reasons = append(reasons, n.NodeID+":excluded")
-			continue
+		type scoredCandidate struct {
+			node   model.NodeInfo
+			score  float64
+			reason string
 		}
-		if rej := e.rejectReason(n, req); rej != "" {
-			reasons = append(reasons, n.NodeID+":"+rej)
-			continue
-		}
-		sc, detail := e.strategy.Score(n, req)
-		eligible = append(eligible, scoredCandidate{node: n, score: sc, reason: detail})
-	}
 
-	if len(eligible) == 0 {
-		detail := "cluster has 0 registered nodes"
-		if len(reasons) > 0 {
-			detail = strings.Join(reasons, ", ")
+		eligible := make([]scoredCandidate, 0, len(nodes))
+		reasons := make([]string, 0, len(nodes))
+		for _, rawNode := range nodes {
+			n := applyPending(rawNode)
+			if _, skip := excluded[n.NodeID]; skip {
+				reasons = append(reasons, n.NodeID+":excluded")
+				continue
+			}
+			if rej := e.rejectReason(n, req); rej != "" {
+				reasons = append(reasons, n.NodeID+":"+rej)
+				continue
+			}
+			sc, detail := e.strategy.Score(n, req)
+			eligible = append(eligible, scoredCandidate{node: n, score: sc, reason: detail})
 		}
-		return model.ScheduleResponse{}, fmt.Errorf("%w (%s)", ErrNoEligibleNode, detail)
-	}
 
-	sort.Slice(eligible, func(i, j int) bool {
-		if math.Abs(eligible[i].score-eligible[j].score) > 1e-6 {
-			return eligible[i].score > eligible[j].score
+		if len(eligible) == 0 {
+			detail := "cluster has 0 registered nodes"
+			if len(reasons) > 0 {
+				detail = strings.Join(reasons, ", ")
+			}
+			return fmt.Errorf("%w (%s)", ErrNoEligibleNode, detail)
 		}
-		if eligible[i].node.Capacity.RunningVms != eligible[j].node.Capacity.RunningVms {
-			return eligible[i].node.Capacity.RunningVms < eligible[j].node.Capacity.RunningVms
+
+		sort.Slice(eligible, func(i, j int) bool {
+			if math.Abs(eligible[i].score-eligible[j].score) > 1e-6 {
+				return eligible[i].score > eligible[j].score
+			}
+			if eligible[i].node.Capacity.RunningVms != eligible[j].node.Capacity.RunningVms {
+				return eligible[i].node.Capacity.RunningVms < eligible[j].node.Capacity.RunningVms
+			}
+			return eligible[i].node.NodeID < eligible[j].node.NodeID
+		})
+
+		win := eligible[0]
+		e.recordReservation(win.node.NodeID, req, now)
+		resp = model.ScheduleResponse{
+			NodeID:        win.node.NodeID,
+			Endpoint:      win.node.Endpoint,
+			Connectivity:  win.node.EffectiveConnectivity(),
+			RelayEndpoint: win.node.RelayEndpoint,
+			Region:        win.node.Region,
+			DC:            win.node.DC,
+			Score:         round2(win.score),
+			Reason:        win.reason,
+			Candidates:    len(eligible),
 		}
-		return eligible[i].node.NodeID < eligible[j].node.NodeID
+		return nil
 	})
+	return resp, err
+}
 
-	win := eligible[0]
-	return model.ScheduleResponse{
-		NodeID:     win.node.NodeID,
-		Endpoint:   win.node.Endpoint,
-		Region:     win.node.Region,
-		DC:         win.node.DC,
-		Score:      round2(win.score),
-		Reason:     win.reason,
-		Candidates: len(eligible),
-	}, nil
+func (e *Engine) recordReservation(nodeID string, req model.ScheduleRequest, now time.Time) {
+	if req.Vcpus <= 0 && req.MemoryMB <= 0 && !req.GuiEnabled {
+		return
+	}
+	_ = e.registry.Store().AddPendingReservation(model.PendingReservation{
+		ID:        randomHex(8),
+		NodeID:    nodeID,
+		VmID:      strings.TrimSpace(req.VmID),
+		Vcpus:     req.Vcpus,
+		MemoryMB:  req.MemoryMB,
+		GuiSlot:   req.GuiEnabled,
+		ExpiresAt: now.Add(e.registry.cfg.PlacementGrace),
+	}, now)
 }
 
 func (e *Engine) rejectReason(n model.NodeInfo, req model.ScheduleRequest) string {
 	if n.State != model.NodeStateReady {
 		return "state=" + string(n.State)
 	}
-	if strings.TrimSpace(n.Endpoint) == "" {
+	if n.Connectivity == model.ConnectivityReverse {
+		if strings.TrimSpace(n.RelayEndpoint) == "" {
+			return "relay-pending"
+		}
+	} else if strings.TrimSpace(n.Endpoint) == "" {
 		return "missing-endpoint"
 	}
 	if n.Capacity.MemoryPressure == model.MemoryPressureCritical {

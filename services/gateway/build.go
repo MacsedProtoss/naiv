@@ -22,65 +22,24 @@ const (
 	buildAffinityTTL = 30 * time.Minute
 )
 
-type buildAffinityEntry struct {
-	NodeID    string
-	Endpoint  string
-	ExpiresAt time.Time
+type buildNodeChoice struct {
+	nodeID        string
+	endpoint      string
+	connectivity  model.ConnectivityMode
+	relayEndpoint string
 }
 
-type buildAffinityStore struct {
-	mu      sync.Mutex
-	entries map[string]buildAffinityEntry
-}
-
-func newBuildAffinityStore() *buildAffinityStore {
-	return &buildAffinityStore{
-		entries: make(map[string]buildAffinityEntry),
-	}
-}
-
-func (a *buildAffinityStore) Set(key, nodeID, endpoint string) {
-	if key == "" || nodeID == "" || endpoint == "" {
-		return
-	}
-	now := time.Now()
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	// Opportunistic expiry cleanup
-	for k, v := range a.entries {
-		if now.After(v.ExpiresAt) {
-			delete(a.entries, k)
+func (s *Server) selectBuildNode(r *http.Request, cpus, memMB int, pinnedKey string) (buildNodeChoice, error) {
+	// 1. Shared scheduler affinity key (context_id or build_id) always wins across stateless TLB replicas.
+	if pinnedKey != "" {
+		if entry, ok, err := s.sched.GetAffinity(r.Context(), pinnedKey); err == nil && ok {
+			return buildNodeChoice{
+				nodeID:        entry.NodeID,
+				endpoint:      entry.Endpoint,
+				connectivity:  entry.Connectivity,
+				relayEndpoint: entry.RelayEndpoint,
+			}, nil
 		}
-	}
-	a.entries[key] = buildAffinityEntry{
-		NodeID:    nodeID,
-		Endpoint:  endpoint,
-		ExpiresAt: now.Add(buildAffinityTTL),
-	}
-}
-
-func (a *buildAffinityStore) Get(key string) (buildAffinityEntry, bool) {
-	if key == "" {
-		return buildAffinityEntry{}, false
-	}
-	now := time.Now()
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	entry, ok := a.entries[key]
-	if !ok {
-		return buildAffinityEntry{}, false
-	}
-	if now.After(entry.ExpiresAt) {
-		delete(a.entries, key)
-		return buildAffinityEntry{}, false
-	}
-	return entry, true
-}
-
-func (s *Server) selectBuildNode(r *http.Request, cpus, memMB int, pinnedKey string) (string, string, error) {
-	// 1. Affinity key (context_id or build_id) always wins so multi-step build ops hit the exact node.
-	if entry, ok := s.buildAffinity.Get(pinnedKey); ok {
-		return entry.NodeID, entry.Endpoint, nil
 	}
 
 	// 2. Explicit target node header (`X-Nai-Target-Node` or `X-Nai-Node-Id`).
@@ -94,12 +53,17 @@ func (s *Server) selectBuildNode(r *http.Request, cpus, memMB int, pinnedKey str
 	if explicitNode != "" {
 		node, ok, err := s.sched.GetNode(r.Context(), explicitNode)
 		if err != nil {
-			return "", "", err
+			return buildNodeChoice{}, err
 		}
 		if !ok {
-			return "", "", fmt.Errorf("target build node %q not found", explicitNode)
+			return buildNodeChoice{}, fmt.Errorf("target build node %q not found", explicitNode)
 		}
-		return node.NodeID, node.Endpoint, nil
+		return buildNodeChoice{
+			nodeID:        node.NodeID,
+			endpoint:      node.Endpoint,
+			connectivity:  node.EffectiveConnectivity(),
+			relayEndpoint: node.RelayEndpoint,
+		}, nil
 	}
 
 	// 3. Scheduler cache-affinity placement honoring X-Nai-Layer-Digests / X-Nai-Prefer-*.
@@ -127,9 +91,14 @@ func (s *Server) selectBuildNode(r *http.Request, cpus, memMB int, pinnedKey str
 
 	decision, err := s.sched.Schedule(r.Context(), req)
 	if err != nil {
-		return "", "", err
+		return buildNodeChoice{}, err
 	}
-	return decision.NodeID, decision.Endpoint, nil
+	return buildNodeChoice{
+		nodeID:        decision.NodeID,
+		endpoint:      decision.Endpoint,
+		connectivity:  decision.Connectivity,
+		relayEndpoint: decision.RelayEndpoint,
+	}, nil
 }
 
 // handleBuild routes `/v1/build/contexts`, `/v1/build`, `/v1/builds/{id}`, and `/v1/builder/prune`.
@@ -149,18 +118,21 @@ func (s *Server) handleBuild(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBuildContextUpload(w http.ResponseWriter, r *http.Request) {
-	nodeID, endpoint, err := s.selectBuildNode(r, 4, 4096, "")
+	choice, err := s.selectBuildNode(r, 4, 4096, "")
 	if err != nil {
 		writeSchedulerError(w, err)
 		return
 	}
-	targetBase, err := s.nodeBaseURL(nodeID, endpoint)
+	targetBase, relayAddr, err := s.nodeTargetURL(choice.nodeID, choice.endpoint, choice.connectivity, choice.relayEndpoint)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	if relayAddr != "" {
+		r = r.WithContext(withRelayAddr(r.Context(), relayAddr))
+	}
 
-	// Stream tar body directly to builder node; inspect only the tiny 201 JSON response to pin context_id!
+	// Stream tar body directly to builder node; inspect only the tiny 201 JSON response to pin context_id in scheduler!
 	proxyStart := time.Now()
 	proxyStatus := http.StatusCreated
 	rp := &httputil.ReverseProxy{
@@ -176,7 +148,7 @@ func (s *Server) handleBuildContextUpload(w http.ResponseWriter, r *http.Request
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			proxyStatus = resp.StatusCode
-			resp.Header.Set(HeaderNodeID, nodeID)
+			resp.Header.Set(HeaderNodeID, choice.nodeID)
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				body, readErr := readBodyWithLimit(resp.Body, maxAssignmentResponseBytes)
 				_ = resp.Body.Close()
@@ -190,14 +162,21 @@ func (s *Server) handleBuildContextUpload(w http.ResponseWriter, r *http.Request
 					ContextID string `json:"context_id"`
 				}
 				if json.Unmarshal(body, &parsed) == nil && parsed.ContextID != "" {
-					s.buildAffinity.Set("ctx:"+parsed.ContextID, nodeID, endpoint)
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					_ = s.sched.PutAffinity(ctx, "ctx:"+parsed.ContextID, model.BuildAffinity{
+						NodeID:        choice.nodeID,
+						Endpoint:      choice.endpoint,
+						Connectivity:  choice.connectivity,
+						RelayEndpoint: choice.relayEndpoint,
+					}, buildAffinityTTL)
 				}
 			}
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, proxyErr error) {
 			proxyStatus = http.StatusBadGateway
-			writeJSONError(rw, http.StatusBadGateway, fmt.Sprintf("proxy build context to node %s failed: %v", nodeID, proxyErr))
+			writeJSONError(rw, http.StatusBadGateway, fmt.Sprintf("proxy build context to node %s failed: %v", choice.nodeID, proxyErr))
 		},
 	}
 	rp.ServeHTTP(w, r)
@@ -221,15 +200,18 @@ func (s *Server) handleBuildStart(w http.ResponseWriter, r *http.Request) {
 	if hint.ContextID != "" {
 		pinnedKey = "ctx:" + hint.ContextID
 	}
-	nodeID, endpoint, err := s.selectBuildNode(r, hint.Cpus, hint.MemoryMiB, pinnedKey)
+	choice, err := s.selectBuildNode(r, hint.Cpus, hint.MemoryMiB, pinnedKey)
 	if err != nil {
 		writeSchedulerError(w, err)
 		return
 	}
-	targetBase, err := s.nodeBaseURL(nodeID, endpoint)
+	targetBase, relayAddr, err := s.nodeTargetURL(choice.nodeID, choice.endpoint, choice.connectivity, choice.relayEndpoint)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
+	}
+	if relayAddr != "" {
+		r = r.WithContext(withRelayAddr(r.Context(), relayAddr))
 	}
 
 	proxyStart := time.Now()
@@ -247,15 +229,22 @@ func (s *Server) handleBuildStart(w http.ResponseWriter, r *http.Request) {
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			proxyStatus = resp.StatusCode
-			resp.Header.Set(HeaderNodeID, nodeID)
+			resp.Header.Set(HeaderNodeID, choice.nodeID)
 			if buildID := strings.TrimSpace(resp.Header.Get(HeaderBuildID)); buildID != "" {
-				s.buildAffinity.Set("bld:"+buildID, nodeID, endpoint)
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = s.sched.PutAffinity(ctx, "bld:"+buildID, model.BuildAffinity{
+					NodeID:        choice.nodeID,
+					Endpoint:      choice.endpoint,
+					Connectivity:  choice.connectivity,
+					RelayEndpoint: choice.relayEndpoint,
+				}, buildAffinityTTL)
 			}
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, proxyErr error) {
 			proxyStatus = http.StatusBadGateway
-			writeJSONError(rw, http.StatusBadGateway, fmt.Sprintf("proxy build to node %s failed: %v", nodeID, proxyErr))
+			writeJSONError(rw, http.StatusBadGateway, fmt.Sprintf("proxy build to node %s failed: %v", choice.nodeID, proxyErr))
 		},
 	}
 	rp.ServeHTTP(w, r)
@@ -268,18 +257,19 @@ func (s *Server) handleBuildCancel(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid build_id")
 		return
 	}
-	nodeID, endpoint, err := s.selectBuildNode(r, 1, 512, "bld:"+buildID)
+	choice, err := s.selectBuildNode(r, 1, 512, "bld:"+buildID)
 	if err != nil {
 		writeSchedulerError(w, err)
 		return
 	}
-	targetBase, err := s.nodeBaseURL(nodeID, endpoint)
+	targetBase, relayAddr, err := s.nodeTargetURL(choice.nodeID, choice.endpoint, choice.connectivity, choice.relayEndpoint)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	s.proxyToNode(w, r, targetBase, "/v1/builds/"+buildID, nodeID, proxyOpts{
+	s.proxyToNode(w, r, targetBase, "/v1/builds/"+buildID, choice.nodeID, proxyOpts{
 		injectNodeAuth: true,
+		relayAddr:      relayAddr,
 	})
 }
 
@@ -295,13 +285,14 @@ func (s *Server) handleBuilderPrune(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusNotFound, "node not found")
 			return
 		}
-		targetBase, err := s.nodeBaseURL(node.NodeID, node.Endpoint)
+		targetBase, relayAddr, err := s.nodeTargetURL(node.NodeID, node.Endpoint, node.EffectiveConnectivity(), node.RelayEndpoint)
 		if err != nil {
 			writeJSONError(w, http.StatusBadGateway, err.Error())
 			return
 		}
 		s.proxyToNode(w, r, targetBase, "/v1/builder/prune", node.NodeID, proxyOpts{
 			injectNodeAuth: true,
+			relayAddr:      relayAddr,
 		})
 		return
 	}
@@ -333,14 +324,14 @@ func (s *Server) handleBuilderPrune(w http.ResponseWriter, r *http.Request) {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, n := range nodes {
-		if n.State == model.NodeStateDead || strings.TrimSpace(n.Endpoint) == "" {
+		if !nodeReachableForRouting(n) {
 			continue
 		}
 		node := n
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			base, uErr := s.nodeBaseURL(node.NodeID, node.Endpoint)
+			base, relayAddr, uErr := s.nodeTargetURL(node.NodeID, node.Endpoint, node.EffectiveConnectivity(), node.RelayEndpoint)
 			if uErr != nil {
 				return
 			}
@@ -348,7 +339,7 @@ func (s *Server) handleBuilderPrune(w http.ResponseWriter, r *http.Request) {
 			u.Path = "/v1/builder/prune"
 			ctx, cancel := context.WithTimeout(r.Context(), s.clusterListNodeTimeout)
 			defer cancel()
-			outReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(bodyBytes))
+			outReq, reqErr := http.NewRequestWithContext(withRelayAddr(ctx, relayAddr), http.MethodPost, u.String(), bytes.NewReader(bodyBytes))
 			if reqErr != nil {
 				return
 			}

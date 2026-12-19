@@ -65,9 +65,11 @@ func (s *Server) handleBatchVmMetrics(w http.ResponseWriter, r *http.Request, pr
 	}
 
 	type nodeGroup struct {
-		nodeID   string
-		endpoint string
-		vmIDs    []string
+		nodeID        string
+		endpoint      string
+		connectivity  model.ConnectivityMode
+		relayEndpoint string
+		vmIDs         []string
 	}
 	groups := make(map[string]*nodeGroup)
 	var groupMu sync.Mutex
@@ -99,8 +101,10 @@ func (s *Server) handleBatchVmMetrics(w http.ResponseWriter, r *http.Request, pr
 			g, ok := groups[placement.NodeID]
 			if !ok {
 				g = &nodeGroup{
-					nodeID:   placement.NodeID,
-					endpoint: placement.Endpoint,
+					nodeID:        placement.NodeID,
+					endpoint:      placement.Endpoint,
+					connectivity:  placement.Connectivity,
+					relayEndpoint: placement.RelayEndpoint,
 				}
 				groups[placement.NodeID] = g
 			}
@@ -137,7 +141,7 @@ func (s *Server) handleBatchVmMetrics(w http.ResponseWriter, r *http.Request, pr
 		fetchWG.Add(1)
 		go func(grp *nodeGroup) {
 			defer fetchWG.Done()
-			nodeMetrics, fErr := s.fetchNodeBatchVmMetrics(r.Context(), grp.nodeID, grp.endpoint, grp.vmIDs, forwardQuery)
+			nodeMetrics, fErr := s.fetchNodeBatchVmMetrics(r.Context(), grp.nodeID, grp.endpoint, grp.connectivity, grp.relayEndpoint, grp.vmIDs, forwardQuery)
 			resMu.Lock()
 			defer resMu.Unlock()
 			if fErr != nil {
@@ -185,16 +189,19 @@ func (s *Server) handleBatchVmMetrics(w http.ResponseWriter, r *http.Request, pr
 func (s *Server) fetchNodeBatchVmMetrics(
 	ctx context.Context,
 	nodeID, endpoint string,
+	conn model.ConnectivityMode,
+	relayEndpoint string,
 	vmIDs []string,
 	extraQuery url.Values,
 ) (map[string]json.RawMessage, error) {
 	nodeCtx, cancel := context.WithTimeout(ctx, s.clusterListNodeTimeout)
 	defer cancel()
 
-	targetBase, err := s.nodeBaseURL(nodeID, endpoint)
+	targetBase, relayAddr, err := s.nodeTargetURL(nodeID, endpoint, conn, relayEndpoint)
 	if err != nil {
 		return nil, err
 	}
+	nodeCtx = withRelayAddr(nodeCtx, relayAddr)
 
 	// Prefer the node's single-round-trip batch endpoint `GET /v1/vms/metrics?vm_ids=...`.
 	q := url.Values{}
@@ -294,12 +301,13 @@ func (s *Server) proxyNodeStorageCached(w http.ResponseWriter, r *http.Request, 
 		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("node %s is dead", nodeID))
 		return
 	}
-	targetBase, err := s.nodeBaseURL(node.NodeID, node.Endpoint)
+	targetBase, relayAddr, err := s.nodeTargetURL(node.NodeID, node.Endpoint, node.EffectiveConnectivity(), node.RelayEndpoint)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	s.proxyToNode(w, r, targetBase, "/v1/storage/cached", node.NodeID, proxyOpts{
 		injectNodeAuth: true,
+		relayAddr:      relayAddr,
 	})
 }

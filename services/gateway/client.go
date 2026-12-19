@@ -51,6 +51,8 @@ type SchedulerClient interface {
 	DeletePlacement(ctx context.Context, vmID string) error
 	ListPlacements(ctx context.Context) ([]model.VmPlacement, error)
 	ListSnapshots(ctx context.Context) ([]model.SnapshotSummary, error)
+	GetAffinity(ctx context.Context, key string) (model.BuildAffinity, bool, error)
+	PutAffinity(ctx context.Context, key string, entry model.BuildAffinity, ttl time.Duration) error
 }
 
 // DirectSchedulerClient runs against an in-process *sched.Service (zero network hop).
@@ -99,6 +101,8 @@ func (c *DirectSchedulerClient) GetPlacement(_ context.Context, vmID string) (mo
 	}
 	if n, exists := c.svc.Registry().GetNode(p.NodeID); exists {
 		p.Endpoint = n.Endpoint
+		p.Connectivity = n.EffectiveConnectivity()
+		p.RelayEndpoint = n.RelayEndpoint
 	}
 	return p, nil
 }
@@ -109,11 +113,32 @@ func (c *DirectSchedulerClient) DeletePlacement(_ context.Context, vmID string) 
 }
 
 func (c *DirectSchedulerClient) ListPlacements(_ context.Context) ([]model.VmPlacement, error) {
-	return c.svc.Registry().Placements().List(), nil
+	list := c.svc.Registry().Placements().List()
+	nodes := c.svc.Registry().ListNodes()
+	nodeByID := make(map[string]model.NodeInfo, len(nodes))
+	for _, n := range nodes {
+		nodeByID[n.NodeID] = n
+	}
+	for i := range list {
+		if n, ok := nodeByID[list[i].NodeID]; ok {
+			list[i].Endpoint = n.Endpoint
+			list[i].Connectivity = n.EffectiveConnectivity()
+			list[i].RelayEndpoint = n.RelayEndpoint
+		}
+	}
+	return list, nil
 }
 
 func (c *DirectSchedulerClient) ListSnapshots(_ context.Context) ([]model.SnapshotSummary, error) {
 	return c.svc.Registry().ListSnapshots(), nil
+}
+
+func (c *DirectSchedulerClient) GetAffinity(_ context.Context, key string) (model.BuildAffinity, bool, error) {
+	return c.svc.Registry().GetAffinity(key)
+}
+
+func (c *DirectSchedulerClient) PutAffinity(_ context.Context, key string, entry model.BuildAffinity, ttl time.Duration) error {
+	return c.svc.Registry().PutAffinity(key, entry, ttl)
 }
 
 // HTTPSchedulerClient talks to a standalone nai-scheduler over HTTP/JSON.
@@ -248,4 +273,22 @@ func (c *HTTPSchedulerClient) ListSnapshots(ctx context.Context) ([]model.Snapsh
 	}
 	_, err := c.doJSON(ctx, http.MethodGet, "/internal/v1/snapshots", nil, &wrap)
 	return wrap.Snapshots, err
+}
+
+func (c *HTTPSchedulerClient) GetAffinity(ctx context.Context, key string) (model.BuildAffinity, bool, error) {
+	var out model.BuildAffinity
+	code, err := c.doJSON(ctx, http.MethodGet, "/internal/v1/affinities/"+key, nil, &out)
+	if code == http.StatusNotFound {
+		return model.BuildAffinity{}, false, nil
+	}
+	return out, err == nil, err
+}
+
+func (c *HTTPSchedulerClient) PutAffinity(ctx context.Context, key string, entry model.BuildAffinity, ttl time.Duration) error {
+	entry.Key = key
+	if ttl > 0 {
+		entry.TTLSeconds = int(ttl.Seconds())
+	}
+	_, err := c.doJSON(ctx, http.MethodPut, "/internal/v1/affinities/"+key, entry, nil)
+	return err
 }

@@ -96,6 +96,8 @@ func normalizeSchedulerRoute(path string) string {
 		return "/internal/v1/placements"
 	case strings.HasPrefix(path, "/internal/v1/placements/"):
 		return "/internal/v1/placements/{id}"
+	case strings.HasPrefix(path, "/internal/v1/affinities/"):
+		return "/internal/v1/affinities/{key}"
 	case path == "/internal/v1/snapshots":
 		return "/internal/v1/snapshots"
 	default:

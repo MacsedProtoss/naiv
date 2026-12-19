@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/naios/nai/services/pkg/model"
+	"github.com/naios/nai/services/relay"
 	sched "github.com/naios/nai/services/scheduler"
 )
 
@@ -46,24 +47,34 @@ const (
 // (VPC, WireGuard, Tailscale, or a TLS-terminating ingress proxy).
 type ServerConfig struct {
 	ProxyDomains           []string
-	APIKey                 string        // Required on control-plane routes when non-empty (X-API-Key or Bearer).
+	APIKey                 string        // Required on control-plane routes when non-empty (X-API-Key or Bearer); also reused for nai-relay CONNECT auth.
 	NodeAPIKey             string        // Forwarded to nai-manager nodes on control-plane requests; defaults to APIKey.
 	ClusterListNodeTimeout time.Duration // Per-node timeout for scatter-gather GET /v1/vms (default 5s).
+	RelayPublicURLs        []string      // Optional public/prod nai-relay URLs advertised to nodes that fail direct reachability probe.
+	SkipFleetMetrics       bool          // Omit fleet gauges from /metrics (recommended for N-replica gateways scraping scheduler separately).
+	ProbeTimeout           time.Duration // Direct /healthz reachability probe timeout (default 500ms).
+	ReverseReprobeInterval time.Duration // Periodic direct-recovery probe interval for reverse nodes (default 60s).
 }
 
-// Server implements nai-gateway: stateless control-plane router, AgentENV-compatible sandbox
-// gateway, real-time scatter-gather VM lister, and Mode A `<port>-<vm_id>.<domain>` data-plane proxy.
+// Server implements nai-gateway: 100% stateless control-plane router behind TLB, AgentENV-compatible
+// sandbox gateway, real-time scatter-gather VM lister, and Mode A `<port>-<vm_id>.<domain>` proxy.
 type Server struct {
 	sched                  SchedulerClient
 	rawSched               SchedulerClient
 	embeddedSched          *sched.Service
 	metrics                *gatewayMetrics
 	transport              *http.Transport
+	probeClient            *http.Client
 	proxyDomains           []string
 	apiKey                 string
 	nodeAPIKey             string
 	clusterListNodeTimeout time.Duration
-	buildAffinity          *buildAffinityStore
+	relayPublicURLs        []string
+	skipFleetMetrics       bool
+	probeTimeout           time.Duration
+	reverseReprobeEvery    time.Duration
+	probeMu                sync.Mutex
+	lastReverseProbe       map[string]time.Time
 }
 
 func NewServer(schedClient SchedulerClient, cfg ServerConfig) *Server {
@@ -76,31 +87,68 @@ func NewServer(schedClient SchedulerClient, cfg ServerConfig) *Server {
 	if listTimeout <= 0 {
 		listTimeout = defaultClusterListTimeout
 	}
-	transport := &http.Transport{
+	probeTimeout := cfg.ProbeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = defaultProbeTimeout
+	}
+	reprobeEvery := cfg.ReverseReprobeInterval
+	if reprobeEvery <= 0 {
+		reprobeEvery = defaultReverseReprobeEvery
+	}
+
+	m := newGatewayMetrics()
+	s := &Server{
+		sched:                  &instrumentedSchedulerClient{inner: schedClient, metrics: m},
+		rawSched:               schedClient,
+		embeddedSched:          extractEmbeddedScheduler(schedClient),
+		metrics:                m,
+		proxyDomains:           NormalizeProxyDomains(cfg.ProxyDomains),
+		apiKey:                 apiKey,
+		nodeAPIKey:             nodeAPIKey,
+		clusterListNodeTimeout: listTimeout,
+		relayPublicURLs:        normalizeRelayPublicURLs(cfg.RelayPublicURLs),
+		skipFleetMetrics:       cfg.SkipFleetMetrics,
+		probeTimeout:           probeTimeout,
+		reverseReprobeEvery:    reprobeEvery,
+		lastReverseProbe:       make(map[string]time.Time),
+	}
+
+	baseDialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	s.transport = &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if host, _, err := net.SplitHostPort(addr); err == nil && strings.HasSuffix(host, reverseHostSuffix) {
+				nodeID := strings.TrimSuffix(host, reverseHostSuffix)
+				relayAddr := relayAddrFromContext(ctx)
+				if relayAddr == "" {
+					if n, ok, _ := s.rawSched.GetNode(ctx, nodeID); ok && n.RelayEndpoint != "" {
+						relayAddr = n.RelayEndpoint
+					}
+				}
+				return relay.DialViaRelayConnect(ctx, relayAddr, nodeID, s.apiKey)
+			}
+			return baseDialer.DialContext(ctx, network, addr)
+		},
 		ForceAttemptHTTP2:     false,
 		MaxIdleConns:          512,
 		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
-	m := newGatewayMetrics()
-	return &Server{
-		sched:                  &instrumentedSchedulerClient{inner: schedClient, metrics: m},
-		rawSched:               schedClient,
-		embeddedSched:          extractEmbeddedScheduler(schedClient),
-		metrics:                m,
-		transport:              transport,
-		proxyDomains:           NormalizeProxyDomains(cfg.ProxyDomains),
-		apiKey:                 apiKey,
-		nodeAPIKey:             nodeAPIKey,
-		clusterListNodeTimeout: listTimeout,
-		buildAffinity:          newBuildAffinityStore(),
+	s.probeClient = &http.Client{
+		Timeout: probeTimeout,
+		Transport: &http.Transport{
+			Proxy:             nil,
+			DisableKeepAlives: true,
+			DialContext: (&net.Dialer{
+				Timeout: probeTimeout,
+			}).DialContext,
+		},
 	}
+	return s
 }
 
 func (s *Server) Close() {
@@ -274,10 +322,14 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 		if req.JoinToken == "" {
 			req.JoinToken = extractBearer(r.Header.Get("Authorization"))
 		}
+		s.applyRegisterProbe(r.Context(), &req)
 		resp, err := s.sched.RegisterNode(r.Context(), req)
 		if err != nil {
 			writeSchedulerError(w, err)
 			return
+		}
+		if resp.Connectivity == model.ConnectivityReverse && len(s.relayPublicURLs) > 0 {
+			resp.RelayURLs = append([]string(nil), s.relayPublicURLs...)
 		}
 		writeJSON(w, http.StatusOK, resp)
 
@@ -290,10 +342,14 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 		if req.NodeToken == "" {
 			req.NodeToken = extractBearer(r.Header.Get("Authorization"))
 		}
+		s.applyHeartbeatProbe(r.Context(), &req)
 		resp, err := s.sched.Heartbeat(r.Context(), req)
 		if err != nil {
 			writeSchedulerError(w, err)
 			return
+		}
+		if resp.Connectivity == model.ConnectivityReverse && len(s.relayPublicURLs) > 0 {
+			resp.RelayURLs = append([]string(nil), s.relayPublicURLs...)
 		}
 		writeJSON(w, http.StatusOK, resp)
 
@@ -383,7 +439,7 @@ func (s *Server) handleForkSnapshot(w http.ResponseWriter, r *http.Request, snap
 		return
 	}
 
-	targetBase, err := s.nodeBaseURL(decision.NodeID, decision.Endpoint)
+	targetBase, relayAddr, err := s.nodeTargetURL(decision.NodeID, decision.Endpoint, decision.Connectivity, decision.RelayEndpoint)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
@@ -391,6 +447,7 @@ func (s *Server) handleForkSnapshot(w http.ResponseWriter, r *http.Request, snap
 
 	s.proxyToNode(w, r, targetBase, "/v1/snapshots/"+snapshotID+"/fork", decision.NodeID, proxyOpts{
 		injectNodeAuth: true,
+		relayAddr:      relayAddr,
 		recordCreation: &creationRecordHint{
 			decision: decision,
 			schedReq: schedReq,
@@ -438,7 +495,7 @@ func (s *Server) handleVms(w http.ResponseWriter, r *http.Request, prefix string
 		return
 	}
 
-	targetBase, err := s.nodeBaseURL(placement.NodeID, placement.Endpoint)
+	targetBase, relayAddr, err := s.nodeTargetURL(placement.NodeID, placement.Endpoint, placement.Connectivity, placement.RelayEndpoint)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
@@ -465,6 +522,7 @@ func (s *Server) handleVms(w http.ResponseWriter, r *http.Request, prefix string
 
 	s.proxyToNode(w, r, targetBase, upstreamPath, placement.NodeID, proxyOpts{
 		injectNodeAuth: true,
+		relayAddr:      relayAddr,
 		onStatus: func(status int) {
 			if deleteAfterSuccess && (status < 300 || status == http.StatusNotFound) {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -503,7 +561,7 @@ func (s *Server) handleListVms(w http.ResponseWriter, r *http.Request) {
 
 	targets := make([]model.NodeInfo, 0, len(nodes))
 	for _, n := range nodes {
-		if n.State == model.NodeStateDead || strings.TrimSpace(n.Endpoint) == "" {
+		if !nodeReachableForRouting(n) {
 			continue
 		}
 		if filterNode != "" && n.NodeID != filterNode {
@@ -587,14 +645,14 @@ func (s *Server) fetchNodeVmList(ctx context.Context, node model.NodeInfo) ([]ma
 	nodeCtx, cancel := context.WithTimeout(ctx, s.clusterListNodeTimeout)
 	defer cancel()
 
-	targetBase, err := s.nodeBaseURL(node.NodeID, node.Endpoint)
+	targetBase, relayAddr, err := s.nodeTargetURL(node.NodeID, node.Endpoint, node.EffectiveConnectivity(), node.RelayEndpoint)
 	if err != nil {
 		return nil, err
 	}
 	targetURL := *targetBase
 	targetURL.Path = "/v1/vms"
 
-	req, err := http.NewRequestWithContext(nodeCtx, http.MethodGet, targetURL.String(), nil)
+	req, err := http.NewRequestWithContext(withRelayAddr(nodeCtx, relayAddr), http.MethodGet, targetURL.String(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -642,7 +700,7 @@ func (s *Server) handleCreateVm(w http.ResponseWriter, r *http.Request, prefix s
 		return
 	}
 
-	targetBase, err := s.nodeBaseURL(decision.NodeID, decision.Endpoint)
+	targetBase, relayAddr, err := s.nodeTargetURL(decision.NodeID, decision.Endpoint, decision.Connectivity, decision.RelayEndpoint)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
@@ -655,6 +713,7 @@ func (s *Server) handleCreateVm(w http.ResponseWriter, r *http.Request, prefix s
 
 	s.proxyToNode(w, r, targetBase, upstreamPath, decision.NodeID, proxyOpts{
 		injectNodeAuth: true,
+		relayAddr:      relayAddr,
 		recordCreation: &creationRecordHint{
 			decision: decision,
 			schedReq: schedReq,
@@ -678,7 +737,7 @@ func (s *Server) handleForkVm(w http.ResponseWriter, r *http.Request, sourceVmID
 		return
 	}
 
-	targetBase, err := s.nodeBaseURL(decision.NodeID, decision.Endpoint)
+	targetBase, relayAddr, err := s.nodeTargetURL(decision.NodeID, decision.Endpoint, decision.Connectivity, decision.RelayEndpoint)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
@@ -686,6 +745,7 @@ func (s *Server) handleForkVm(w http.ResponseWriter, r *http.Request, sourceVmID
 
 	s.proxyToNode(w, r, targetBase, "/v1/vms/"+sourceVmID+"/fork", decision.NodeID, proxyOpts{
 		injectNodeAuth: true,
+		relayAddr:      relayAddr,
 		recordCreation: &creationRecordHint{
 			decision: decision,
 			schedReq: schedReq,
@@ -705,7 +765,7 @@ func (s *Server) handleDataPlaneProxy(w http.ResponseWriter, r *http.Request, ro
 		return
 	}
 
-	targetBase, err := s.nodeBaseURL(placement.NodeID, placement.Endpoint)
+	targetBase, relayAddr, err := s.nodeTargetURL(placement.NodeID, placement.Endpoint, placement.Connectivity, placement.RelayEndpoint)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
@@ -718,6 +778,7 @@ func (s *Server) handleDataPlaneProxy(w http.ResponseWriter, r *http.Request, ro
 	}
 	s.proxyToNode(w, r, targetBase, upstreamPath, placement.NodeID, proxyOpts{
 		injectNodeAuth: false, // Data-plane requests never receive gateway management credentials.
+		relayAddr:      relayAddr,
 	})
 }
 
@@ -816,6 +877,9 @@ func (s *Server) handleDataPlaneConnect(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) dialNodeRaw(ctx context.Context, p model.VmPlacement) (net.Conn, error) {
+	if p.Connectivity == model.ConnectivityReverse && strings.TrimSpace(p.RelayEndpoint) != "" {
+		return relay.DialViaRelayConnect(ctx, p.RelayEndpoint, p.NodeID, s.apiKey)
+	}
 	u, err := url.Parse(p.Endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("invalid node endpoint %q: %w", p.Endpoint, err)
@@ -833,10 +897,8 @@ func (s *Server) dialNodeRaw(ctx context.Context, p model.VmPlacement) (net.Conn
 }
 
 func (s *Server) nodeBaseURL(nodeID, endpoint string) (*url.URL, error) {
-	if strings.TrimSpace(endpoint) == "" {
-		return nil, fmt.Errorf("node %s has no direct endpoint configured", nodeID)
-	}
-	return url.Parse(endpoint)
+	u, _, err := s.nodeTargetURL(nodeID, endpoint, model.ConnectivityDirect, "")
+	return u, err
 }
 
 func (s *Server) applyNodeAuth(req *http.Request) {
@@ -854,6 +916,7 @@ type creationRecordHint struct {
 
 type proxyOpts struct {
 	injectNodeAuth bool
+	relayAddr      string
 	recordCreation *creationRecordHint
 	onStatus       func(status int)
 }
@@ -866,6 +929,9 @@ func (s *Server) proxyToNode(
 	nodeID string,
 	opts proxyOpts,
 ) {
+	if opts.relayAddr != "" {
+		r = r.WithContext(withRelayAddr(r.Context(), opts.relayAddr))
+	}
 	proxyStart := time.Now()
 	proxyStatus := http.StatusOK
 	rp := &httputil.ReverseProxy{

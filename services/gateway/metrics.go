@@ -229,7 +229,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		// In embedded-scheduler mode, expose both scheduler fleet/decision metrics and gateway metrics
 		// from a single scrape target without duplicating fleet gauges.
 		s.embeddedSched.WriteMetrics(&buf)
-	} else {
+	} else if !s.skipFleetMetrics {
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
 		nodes, err := s.rawSched.ListNodes(ctx)
@@ -334,6 +334,20 @@ func (c *instrumentedSchedulerClient) ListSnapshots(ctx context.Context) ([]mode
 	resp, err := c.inner.ListSnapshots(ctx)
 	c.metrics.observeSchedulerCall("list_snapshots", start, err)
 	return resp, err
+}
+
+func (c *instrumentedSchedulerClient) GetAffinity(ctx context.Context, key string) (model.BuildAffinity, bool, error) {
+	start := time.Now()
+	entry, ok, err := c.inner.GetAffinity(ctx, key)
+	c.metrics.observeSchedulerCall("get_affinity", start, err)
+	return entry, ok, err
+}
+
+func (c *instrumentedSchedulerClient) PutAffinity(ctx context.Context, key string, entry model.BuildAffinity, ttl time.Duration) error {
+	start := time.Now()
+	err := c.inner.PutAffinity(ctx, key, entry, ttl)
+	c.metrics.observeSchedulerCall("put_affinity", start, err)
+	return err
 }
 
 func extractEmbeddedScheduler(c SchedulerClient) *sched.Service {

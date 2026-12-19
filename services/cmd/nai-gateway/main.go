@@ -24,8 +24,10 @@ func main() {
 		joinToken    = flag.String("join-token", os.Getenv("NAI_JOIN_TOKEN"), "Cluster join token")
 		apiToken     = flag.String("api-token", envFirst("NAI_API_TOKEN", "NAI_API_KEY"), "Shared API key required on control-plane requests (X-API-Key or Bearer; empty disables in dev mode)")
 		nodeAPIToken = flag.String("node-api-token", os.Getenv("NAI_NODE_API_TOKEN"), "API key forwarded to nai-manager nodes (defaults to --api-token when set)")
-		proxyDomains = flag.String("proxy-domains", envOr("NAI_PROXY_DOMAINS", "vm.nai.local"), "Comma-separated Mode A wildcard proxy domains (<port>-<vm_id>.<domain>)")
-		strategyName = flag.String("strategy", envOr("NAI_SCHEDULER_STRATEGY", "cache-affinity"), "Embedded scheduler strategy: cache-affinity | least-loaded")
+		proxyDomains     = flag.String("proxy-domains", envOr("NAI_PROXY_DOMAINS", "vm.nai.local"), "Comma-separated Mode A wildcard proxy domains (<port>-<vm_id>.<domain>)")
+		strategyName     = flag.String("strategy", envOr("NAI_SCHEDULER_STRATEGY", "cache-affinity"), "Embedded scheduler strategy: cache-affinity | least-loaded")
+		relayPublicURLs  = flag.String("relay-public-urls", os.Getenv("NAI_RELAY_PUBLIC_URLS"), "Optional comma-separated public nai-relay URLs advertised to Mac nodes that fail direct reachability probe")
+		skipFleetMetrics = flag.Bool("metrics-skip-fleet", envBool("NAI_GATEWAY_METRICS_SKIP_FLEET", false), "Omit fleet gauges from gateway /metrics (recommended for N-replica gateways scraping standalone nai-scheduler)")
 	)
 	flag.Parse()
 
@@ -53,10 +55,19 @@ func main() {
 		}
 	}
 
+	var relays []string
+	for _, u := range strings.Split(*relayPublicURLs, ",") {
+		if trimmed := strings.TrimSpace(u); trimmed != "" {
+			relays = append(relays, trimmed)
+		}
+	}
+
 	gatewayServer := gw.NewServer(schedClient, gw.ServerConfig{
-		ProxyDomains: domains,
-		APIKey:       *apiToken,
-		NodeAPIKey:   *nodeAPIToken,
+		ProxyDomains:     domains,
+		APIKey:           *apiToken,
+		NodeAPIKey:       *nodeAPIToken,
+		RelayPublicURLs:  relays,
+		SkipFleetMetrics: *skipFleetMetrics,
 	})
 	defer gatewayServer.Close()
 
@@ -114,4 +125,16 @@ func envFirst(keys ...string) string {
 		}
 	}
 	return ""
+}
+
+func envBool(k string, fallback bool) bool {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		switch strings.ToLower(v) {
+		case "1", "true", "yes", "on":
+			return true
+		case "0", "false", "no", "off":
+			return false
+		}
+	}
+	return fallback
 }

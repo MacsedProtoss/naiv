@@ -4,6 +4,7 @@
 //! - Dynamic cluster registration (`POST /v1/nodes/register`) and lease heartbeats (`POST /v1/nodes/heartbeat`)
 //!   over direct HTTP (LAN / VPC / WireGuard / Tailscale).
 
+use crate::revdial::RevDialController;
 use crate::state::ManagerState;
 use anyhow::{anyhow, bail, Context, Result};
 use nai_protocol::{MachineProfile, VmState};
@@ -11,6 +12,7 @@ use nai_storage::StorageDaemonClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +27,10 @@ pub(crate) struct ClusterJoinConfig {
     pub region: String,
     pub dc: String,
     pub advertise_endpoint: String,
+    pub listen_addr: SocketAddr,
+    pub connectivity_preference: String,
+    pub relay_urls: Vec<String>,
+    pub relay_api_token: String,
     pub labels: HashMap<String, String>,
     pub max_vms: usize,
     pub gui_max_slots: usize,
@@ -109,6 +115,10 @@ struct RegisterNodeReq {
     #[serde(skip_serializing_if = "String::is_empty")]
     dc: String,
     endpoint: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    connectivity_preference: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    relay_endpoint: String,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     labels: HashMap<String, String>,
     capacity: NodeCapacityWire,
@@ -128,6 +138,10 @@ struct RegisterNodeResp {
     heartbeat_interval_sec: u64,
     #[serde(default)]
     lease_ttl_sec: u64,
+    #[serde(default)]
+    connectivity: String,
+    #[serde(default)]
+    relay_urls: Vec<String>,
 }
 
 fn default_hb_interval() -> u64 {
@@ -140,6 +154,10 @@ struct HeartbeatReq {
     #[serde(skip_serializing_if = "String::is_empty")]
     node_token: String,
     endpoint: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    connectivity_preference: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    relay_endpoint: String,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     labels: HashMap<String, String>,
     capacity: NodeCapacityWire,
@@ -154,6 +172,10 @@ struct HeartbeatResp {
     node_id: String,
     #[serde(default)]
     state: String,
+    #[serde(default)]
+    connectivity: String,
+    #[serde(default)]
+    relay_urls: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -871,16 +893,83 @@ async fn build_node_snapshot(
 // Cluster Join + Heartbeat Agent (Direct LAN / VPN HTTP)
 // ---------------------------------------------------------------------------
 
-/// Spawn the background cluster agent that registers this Mac node with `nai-gateway`
-/// and streams periodic capacity/cache/VM lease heartbeats.
+/// Zero-packet OS FIB route lookup to determine the Mac's current outbound local IP toward gateway.
+pub(crate) fn detect_local_outbound_ip(gw_host: &str, gw_port: u16) -> Option<IpAddr> {
+    let target = (gw_host, gw_port).to_socket_addrs().ok()?.next()?;
+    let bind_addr = if target.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let sock = UdpSocket::bind(bind_addr).ok()?;
+    sock.connect(target).ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_unspecified() {
+        None
+    } else {
+        Some(ip)
+    }
+}
+
+fn resolve_advertise_endpoint(cfg: &ClusterJoinConfig, gw_url: &ParsedGatewayUrl) -> String {
+    let raw = cfg.advertise_endpoint.trim();
+    if !raw.is_empty() && !raw.eq_ignore_ascii_case("auto") {
+        return raw.to_string();
+    }
+    let port = cfg.listen_addr.port();
+    if let Some(ip) = detect_local_outbound_ip(&gw_url.host, gw_url.port) {
+        return match ip {
+            IpAddr::V4(v4) => format!("http://{v4}:{port}"),
+            IpAddr::V6(v6) => format!("http://[{v6}]:{port}"),
+        };
+    }
+    if !cfg.listen_addr.ip().is_unspecified() {
+        return format!("http://{}", cfg.listen_addr);
+    }
+    format!("http://127.0.0.1:{port}")
+}
+
+fn apply_connectivity_directive(
+    cfg: &ClusterJoinConfig,
+    revdial: &mut RevDialController,
+    server_connectivity: &str,
+    server_relay_urls: &[String],
+) {
+    let pref = cfg.connectivity_preference.trim().to_ascii_lowercase();
+    let want_reverse = if pref == "reverse" {
+        true
+    } else if pref == "direct" {
+        false
+    } else {
+        server_connectivity.eq_ignore_ascii_case("reverse")
+    };
+
+    if want_reverse {
+        let urls = if !cfg.relay_urls.is_empty() {
+            cfg.relay_urls.clone()
+        } else {
+            server_relay_urls.to_vec()
+        };
+        if urls.is_empty() {
+            tracing::warn!(
+                node_id = %cfg.node_id,
+                "reverse connectivity requested but no nai-relay URLs were provided by gateway or --relay-url"
+            );
+            return;
+        }
+        revdial.ensure_running(urls);
+    } else {
+        revdial.stop();
+    }
+}
+
+/// Spawn the background cluster agent that registers this Mac node with `nai-gateway`,
+/// refreshes dynamic outbound IP on every heartbeat, and activates `revdial` only when needed.
 pub(crate) fn spawn_cluster_agent(
     state: Arc<ManagerState>,
     cfg: ClusterJoinConfig,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let gw_url = ParsedGatewayUrl::parse(&cfg.gateway_url)?;
-    if cfg.advertise_endpoint.trim().is_empty() {
-        bail!("cluster join requires a non-empty direct advertise_endpoint");
-    }
     let http_client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
@@ -898,10 +987,23 @@ async fn run_cluster_agent_loop(
     gw_url: ParsedGatewayUrl,
     http_client: reqwest::Client,
 ) {
+    let immediate_hb = Arc::new(tokio::sync::Notify::new());
+    let mut revdial = RevDialController::new(
+        cfg.node_id.clone(),
+        cfg.relay_api_token.clone(),
+        cfg.listen_addr,
+        Arc::clone(&immediate_hb),
+    );
+    if cfg.connectivity_preference.eq_ignore_ascii_case("reverse") && !cfg.relay_urls.is_empty() {
+        revdial.ensure_running(cfg.relay_urls.clone());
+    }
+
     // Registration + Heartbeat loop (automatically re-registers on 401/404 after scheduler restart).
     let mut backoff_secs = 1u64;
     loop {
-        let reg = match register_once(&http_client, &state, &cfg, &gw_url).await {
+        let endpoint = resolve_advertise_endpoint(&cfg, &gw_url);
+        let relay_ep = revdial.active_relay_endpoint().unwrap_or_default();
+        let reg = match register_once(&http_client, &state, &cfg, &gw_url, &endpoint, &relay_ep).await {
             Ok(resp) => {
                 backoff_secs = 1;
                 resp
@@ -923,11 +1025,15 @@ async fn run_cluster_agent_loop(
             }
         };
 
+        let mut last_reported_ep = endpoint.clone();
+        apply_connectivity_directive(&cfg, &mut revdial, &reg.connectivity, &reg.relay_urls);
+
         let node_token = reg.node_token;
         let interval_secs = reg.heartbeat_interval_sec.clamp(1, 60);
         tracing::info!(
             node_id = %reg.node_id,
-            endpoint = %cfg.advertise_endpoint,
+            endpoint = %endpoint,
+            connectivity = %if reg.connectivity.is_empty() { "direct" } else { reg.connectivity.as_str() },
             heartbeat_interval_sec = interval_secs,
             lease_ttl_sec = reg.lease_ttl_sec,
             gateway = %cfg.gateway_url,
@@ -946,12 +1052,49 @@ async fn run_cluster_agent_loop(
                     need_reregister = false;
                     break;
                 }
-                _ = ticker.tick() => {
-                    match send_heartbeat(&http_client, &state, &cfg, &gw_url, &node_token).await {
+                _ = immediate_hb.notified() => {
+                    let cur_ep = resolve_advertise_endpoint(&cfg, &gw_url);
+                    let cur_relay = revdial.active_relay_endpoint().unwrap_or_default();
+                    match send_heartbeat(&http_client, &state, &cfg, &gw_url, &node_token, &cur_ep, &cur_relay).await {
                         Ok(hb) => {
+                            last_reported_ep = cur_ep;
+                            apply_connectivity_directive(&cfg, &mut revdial, &hb.connectivity, &hb.relay_urls);
+                            tracing::info!(
+                                node_id = %hb.node_id,
+                                relay_endpoint = %cur_relay,
+                                connectivity = %hb.connectivity,
+                                "sent immediate cluster heartbeat after relay connect"
+                            );
+                        }
+                        Err(HeartbeatError::Unauthorized(msg)) => {
+                            tracing::warn!(node_id = %cfg.node_id, error = %msg, "immediate heartbeat unauthorized; re-registering");
+                            need_reregister = true;
+                            break;
+                        }
+                        Err(HeartbeatError::Transient(msg)) => {
+                            tracing::warn!(node_id = %cfg.node_id, error = %msg, "immediate heartbeat failed (will retry on next tick)");
+                        }
+                    }
+                }
+                _ = ticker.tick() => {
+                    let cur_ep = resolve_advertise_endpoint(&cfg, &gw_url);
+                    if cur_ep != last_reported_ep {
+                        tracing::info!(
+                            node_id = %cfg.node_id,
+                            old_endpoint = %last_reported_ep,
+                            new_endpoint = %cur_ep,
+                            "detected outbound IP change; refreshing cluster advertise_endpoint"
+                        );
+                    }
+                    let cur_relay = revdial.active_relay_endpoint().unwrap_or_default();
+                    match send_heartbeat(&http_client, &state, &cfg, &gw_url, &node_token, &cur_ep, &cur_relay).await {
+                        Ok(hb) => {
+                            last_reported_ep = cur_ep;
+                            apply_connectivity_directive(&cfg, &mut revdial, &hb.connectivity, &hb.relay_urls);
                             tracing::debug!(
                                 node_id = %hb.node_id,
                                 state = %hb.state,
+                                connectivity = %hb.connectivity,
                                 "cluster heartbeat ok"
                             );
                         }
@@ -980,6 +1123,7 @@ async fn run_cluster_agent_loop(
             break;
         }
     }
+    revdial.stop();
 }
 
 async fn register_once(
@@ -987,6 +1131,8 @@ async fn register_once(
     state: &ManagerState,
     cfg: &ClusterJoinConfig,
     gw_url: &ParsedGatewayUrl,
+    endpoint: &str,
+    relay_endpoint: &str,
 ) -> Result<RegisterNodeResp> {
     let (capacity, cached_layers, local_snapshots, vms) = build_node_snapshot(state, cfg).await;
     let req = RegisterNodeReq {
@@ -997,7 +1143,9 @@ async fn register_once(
         macos_version: host_macos_version(),
         region: cfg.region.clone(),
         dc: cfg.dc.clone(),
-        endpoint: cfg.advertise_endpoint.clone(),
+        endpoint: endpoint.to_string(),
+        connectivity_preference: cfg.connectivity_preference.clone(),
+        relay_endpoint: relay_endpoint.to_string(),
         labels: cfg.labels.clone(),
         capacity,
         cached_layers,
@@ -1031,12 +1179,16 @@ async fn send_heartbeat(
     cfg: &ClusterJoinConfig,
     gw_url: &ParsedGatewayUrl,
     node_token: &str,
+    endpoint: &str,
+    relay_endpoint: &str,
 ) -> std::result::Result<HeartbeatResp, HeartbeatError> {
     let (capacity, cached_layers, local_snapshots, vms) = build_node_snapshot(state, cfg).await;
     let req = HeartbeatReq {
         node_id: cfg.node_id.clone(),
         node_token: node_token.to_string(),
-        endpoint: cfg.advertise_endpoint.clone(),
+        endpoint: endpoint.to_string(),
+        connectivity_preference: cfg.connectivity_preference.clone(),
+        relay_endpoint: relay_endpoint.to_string(),
         labels: cfg.labels.clone(),
         capacity,
         cached_layers,
@@ -1105,5 +1257,11 @@ mod tests {
             "normal" | "warn" | "critical"
         ));
         assert!(!host_hostname().is_empty());
+    }
+
+    #[test]
+    fn detects_local_outbound_ip_via_udp_fib() {
+        let ip = detect_local_outbound_ip("127.0.0.1", 8080).unwrap();
+        assert_eq!(ip.to_string(), "127.0.0.1");
     }
 }

@@ -12,6 +12,7 @@ mod events;
 mod http_api;
 mod metrics;
 mod mounts;
+mod revdial;
 mod services;
 mod state;
 mod tasks;
@@ -96,10 +97,19 @@ struct Args {
     #[arg(long, env = "NAI_DC", default_value = "")]
     dc: String,
 
-    /// Reachable direct HTTP endpoint advertised to `nai-gateway` (e.g. `http://10.0.1.12:9090` over LAN/VPC/WireGuard/Tailscale).
-    /// When omitted, inferred from `--listen` if bound to a concrete non-wildcard address.
+    /// Reachable direct HTTP endpoint advertised to `nai-gateway` (e.g. `http://10.0.1.12:9090` or `auto`).
+    /// When omitted or `auto`, dynamically detects the outbound local IP toward `--join` on every heartbeat.
     #[arg(long, env = "NAI_ADVERTISE_ENDPOINT")]
     advertise_endpoint: Option<String>,
+
+    /// Cluster connectivity mode: `auto` (direct-first, auto-fallback to `nai-relay` if unreachable),
+    /// `direct` (never use relay), or `reverse` (always connect outbound via `nai-relay`).
+    #[arg(long, env = "NAI_CONNECTIVITY", default_value = "auto")]
+    connectivity: String,
+
+    /// Optional explicit `nai-relay` URL(s) (comma-separated or repeatable; otherwise learned dynamically from `nai-gateway`).
+    #[arg(long = "relay-url", env = "NAI_RELAY_URL", value_delimiter = ',')]
+    relay_urls: Vec<String>,
 
     /// Custom node scheduling labels (`key=value`, repeatable, e.g. `--label chip=m4max`).
     #[arg(long = "label")]
@@ -246,19 +256,38 @@ async fn main() -> Result<()> {
             };
             labels.insert(k.trim().to_string(), v.trim().to_string());
         }
-        let advertise_endpoint = match args.advertise_endpoint.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-            Some(ep) => ep,
-            None => match bound_tcp_addr {
-                Some(addr) if !addr.ip().is_unspecified() => format!("http://{addr}"),
-                Some(addr) => bail!(
-                    "--join requires a reachable direct endpoint when --listen binds wildcard {addr}; pass --advertise-endpoint http://<lan-or-vpn-ip>:{}",
-                    addr.port()
-                ),
-                None => bail!(
-                    "--join requires direct HTTP connectivity: pass --listen <ip:port> (and --advertise-endpoint http://<lan-or-vpn-ip>:<port> when binding 0.0.0.0)"
-                ),
-            },
+        let listen_addr = match bound_tcp_addr {
+            Some(addr) => addr,
+            None => bail!(
+                "--join requires --listen <ip:port> (e.g. --listen 0.0.0.0:9090, or --listen 127.0.0.1:9090 with --connectivity reverse)"
+            ),
         };
+        let advertise_endpoint = match args
+            .advertise_endpoint
+            .clone()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(ep) => ep,
+            None => {
+                if !listen_addr.ip().is_unspecified() {
+                    format!("http://{listen_addr}")
+                } else {
+                    "auto".to_string()
+                }
+            }
+        };
+        let connectivity_preference = args.connectivity.trim().to_ascii_lowercase();
+        if !matches!(connectivity_preference.as_str(), "auto" | "direct" | "reverse") {
+            bail!(
+                "invalid --connectivity '{}' (expected auto, direct, or reverse)",
+                args.connectivity
+            );
+        }
+        let relay_api_token = state
+            .api_token
+            .clone()
+            .unwrap_or_else(|| args.join_token.clone());
         let node_id = args
             .node_id
             .clone()
@@ -270,6 +299,10 @@ async fn main() -> Result<()> {
             region: args.region.clone(),
             dc: args.dc.clone(),
             advertise_endpoint,
+            listen_addr,
+            connectivity_preference,
+            relay_urls: args.relay_urls.clone(),
+            relay_api_token,
             labels,
             max_vms: args.max_vms,
             gui_max_slots: args.gui_max_slots,

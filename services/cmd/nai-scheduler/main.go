@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -18,18 +19,41 @@ func main() {
 		listenAddr    = flag.String("listen", envOr("NAI_SCHEDULER_LISTEN", ":8090"), "HTTP listen address")
 		metricsListen = flag.String("metrics-listen", os.Getenv("NAI_SCHEDULER_METRICS_LISTEN"), "Optional dedicated Prometheus /metrics listen address (e.g. :9101; /metrics is always also served on --listen)")
 		joinToken     = flag.String("join-token", os.Getenv("NAI_JOIN_TOKEN"), "Cluster join token (empty disables join auth in dev mode)")
-		apiToken     = flag.String("api-token", envFirst("NAI_API_TOKEN", "NAI_API_KEY"), "API key required on internal scheduler routes (empty disables in dev mode)")
-		strategyName = flag.String("strategy", envOr("NAI_SCHEDULER_STRATEGY", "cache-affinity"), "Scheduling strategy: cache-affinity | least-loaded")
-		suspectSec   = flag.Int("suspect-sec", 15, "Heartbeat silence seconds before node becomes suspect")
-		deadSec      = flag.Int("dead-sec", 45, "Heartbeat silence seconds before node becomes dead")
+		apiToken      = flag.String("api-token", envFirst("NAI_API_TOKEN", "NAI_API_KEY"), "API key required on internal scheduler routes (empty disables in dev mode)")
+		strategyName  = flag.String("strategy", envOr("NAI_SCHEDULER_STRATEGY", "cache-affinity"), "Scheduling strategy: cache-affinity | least-loaded")
+		suspectSec    = flag.Int("suspect-sec", 15, "Heartbeat silence seconds before node becomes suspect")
+		deadSec       = flag.Int("dead-sec", 45, "Heartbeat silence seconds before node becomes dead")
+		redisAddr     = flag.String("redis-addr", os.Getenv("NAI_REDIS_ADDR"), "Optional Redis address for HA multi-replica state (host:port or redis://...; empty uses in-memory store)")
+		redisPassword = flag.String("redis-password", os.Getenv("NAI_REDIS_PASSWORD"), "Optional Redis password override")
+		redisDB       = flag.Int("redis-db", envInt("NAI_REDIS_DB", 0), "Optional Redis DB index")
+		redisPrefix   = flag.String("redis-prefix", envOr("NAI_REDIS_PREFIX", "nai:cluster:"), "Redis key prefix")
 	)
 	flag.Parse()
 
-	reg := sched.NewNodeRegistry(sched.RegistryConfig{
+	var store sched.ClusterStore
+	if *redisAddr != "" {
+		rs, err := sched.NewRedisStore(sched.RedisStoreConfig{
+			Addr:      *redisAddr,
+			Password:  *redisPassword,
+			DB:        *redisDB,
+			KeyPrefix: *redisPrefix,
+		})
+		if err != nil {
+			log.Fatalf("init redis store failed: %v", err)
+		}
+		defer rs.Close()
+		store = rs
+		log.Printf("nai-scheduler using Redis HA store (%s, prefix=%s)", *redisAddr, *redisPrefix)
+	} else {
+		store = sched.NewMemoryClusterStore(nil)
+		log.Printf("nai-scheduler using in-memory store (set --redis-addr for HA)")
+	}
+
+	reg := sched.NewNodeRegistryWithStore(sched.RegistryConfig{
 		JoinToken:    *joinToken,
 		SuspectAfter: time.Duration(*suspectSec) * time.Second,
 		DeadAfter:    time.Duration(*deadSec) * time.Second,
-	}, nil)
+	}, store)
 
 	var strat sched.Strategy = sched.NewCacheAffinityStrategy()
 	if *strategyName == "least-loaded" {
@@ -95,4 +119,13 @@ func envFirst(keys ...string) string {
 		}
 	}
 	return ""
+}
+
+func envInt(k string, fallback int) int {
+	if v := os.Getenv(k); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return fallback
 }

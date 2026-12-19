@@ -98,6 +98,7 @@ func (s *Service) registerRoutes() {
 	s.mux.HandleFunc("/internal/v1/schedule", s.handleSchedule)
 	s.mux.HandleFunc("/internal/v1/placements", s.handlePlacements)
 	s.mux.HandleFunc("/internal/v1/placements/", s.handlePlacementByID)
+	s.mux.HandleFunc("/internal/v1/affinities/", s.handleAffinityByKey)
 	s.mux.HandleFunc("/internal/v1/snapshots", s.handleListSnapshots)
 }
 
@@ -133,6 +134,8 @@ func (s *Service) handleRegisterNode(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnauthorized, err.Error())
 		case errors.Is(err, ErrInvalidNodeID), errors.Is(err, ErrMissingEndpoint):
 			writeError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, ErrStoreUnavailable):
+			writeError(w, http.StatusServiceUnavailable, err.Error())
 		default:
 			writeError(w, http.StatusInternalServerError, err.Error())
 		}
@@ -163,6 +166,8 @@ func (s *Service) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, err.Error())
 		case errors.Is(err, ErrInvalidNodeID):
 			writeError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, ErrStoreUnavailable):
+			writeError(w, http.StatusServiceUnavailable, err.Error())
 		default:
 			writeError(w, http.StatusInternalServerError, err.Error())
 		}
@@ -176,8 +181,13 @@ func (s *Service) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	nodes, err := s.registry.ListNodesErr()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"nodes": s.registry.ListNodes(),
+		"nodes": nodes,
 	})
 }
 
@@ -191,7 +201,11 @@ func (s *Service) handleNodeSubpath(w http.ResponseWriter, r *http.Request) {
 	nodeID := parts[0]
 
 	if len(parts) == 1 && r.Method == http.MethodGet {
-		n, ok := s.registry.GetNode(nodeID)
+		n, ok, err := s.registry.GetNodeErr(nodeID)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 		if !ok {
 			writeError(w, http.StatusNotFound, ErrNodeNotFound.Error())
 			return
@@ -207,11 +221,14 @@ func (s *Service) handleNodeSubpath(w http.ResponseWriter, r *http.Request) {
 		}
 		node, err := s.registry.SetDraining(nodeID, req.Draining)
 		if err != nil {
-			if errors.Is(err, ErrNodeNotFound) {
+			switch {
+			case errors.Is(err, ErrNodeNotFound):
 				writeError(w, http.StatusNotFound, err.Error())
-				return
+			case errors.Is(err, ErrStoreUnavailable):
+				writeError(w, http.StatusServiceUnavailable, err.Error())
+			default:
+				writeError(w, http.StatusInternalServerError, err.Error())
 			}
-			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, node)
@@ -236,7 +253,8 @@ func (s *Service) handleSchedule(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, ErrSourceVmNotFound):
 			writeError(w, http.StatusNotFound, err.Error())
-		case errors.Is(err, ErrNoEligibleNode), errors.Is(err, ErrSourceNodeNotReady):
+		case errors.Is(err, ErrNoEligibleNode), errors.Is(err, ErrSourceNodeNotReady),
+			errors.Is(err, ErrStoreUnavailable), errors.Is(err, ErrScheduleLockTimeout):
 			writeError(w, http.StatusServiceUnavailable, err.Error())
 		default:
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -249,8 +267,26 @@ func (s *Service) handleSchedule(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handlePlacements(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		list, err := s.registry.Store().ListPlacementsErr()
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		// Refresh live endpoint/connectivity from current node registry records.
+		nodes, _ := s.registry.ListNodesErr()
+		nodeByID := make(map[string]model.NodeInfo, len(nodes))
+		for _, n := range nodes {
+			nodeByID[n.NodeID] = n
+		}
+		for i := range list {
+			if n, ok := nodeByID[list[i].NodeID]; ok {
+				list[i].Endpoint = n.Endpoint
+				list[i].Connectivity = n.EffectiveConnectivity()
+				list[i].RelayEndpoint = n.RelayEndpoint
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"placements": s.registry.Placements().List(),
+			"placements": list,
 		})
 	case http.MethodPost, http.MethodPut:
 		var p model.VmPlacement
@@ -262,7 +298,10 @@ func (s *Service) handlePlacements(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "vm_id and node_id are required")
 			return
 		}
-		s.registry.Placements().Put(p)
+		if err := s.registry.Store().PutPlacementErr(p); err != nil {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, p)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -277,19 +316,71 @@ func (s *Service) handlePlacementByID(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		p, ok := s.registry.Placements().Get(vmID)
+		p, ok, err := s.registry.Store().GetPlacementErr(vmID)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 		if !ok {
 			writeError(w, http.StatusNotFound, "vm placement not found")
 			return
 		}
-		// Refresh live endpoint from registry if node re-registered.
-		if node, exists := s.registry.GetNode(p.NodeID); exists {
+		// Refresh live endpoint & connectivity from registry if node IP or relay changed.
+		if node, exists, nErr := s.registry.GetNodeErr(p.NodeID); nErr == nil && exists {
 			p.Endpoint = node.Endpoint
+			p.Connectivity = node.EffectiveConnectivity()
+			p.RelayEndpoint = node.RelayEndpoint
 		}
 		writeJSON(w, http.StatusOK, p)
 	case http.MethodDelete:
-		s.registry.Placements().Delete(vmID)
+		if err := s.registry.Store().DeletePlacementErr(vmID); err != nil {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"deleted": vmID})
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Service) handleAffinityByKey(w http.ResponseWriter, r *http.Request) {
+	key := strings.Trim(strings.TrimPrefix(r.URL.Path, "/internal/v1/affinities/"), "/")
+	if key == "" {
+		writeError(w, http.StatusBadRequest, "affinity key is required")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		entry, ok, err := s.registry.GetAffinity(key)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		if !ok {
+			writeError(w, http.StatusNotFound, "affinity not found")
+			return
+		}
+		writeJSON(w, http.StatusOK, entry)
+	case http.MethodPost, http.MethodPut:
+		var entry model.BuildAffinity
+		if err := json.NewDecoder(r.Body).Decode(&entry); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+			return
+		}
+		if strings.TrimSpace(entry.NodeID) == "" {
+			writeError(w, http.StatusBadRequest, "node_id is required")
+			return
+		}
+		ttl := 30 * time.Minute
+		if entry.TTLSeconds > 0 {
+			ttl = time.Duration(entry.TTLSeconds) * time.Second
+		}
+		entry.Key = key
+		if err := s.registry.PutAffinity(key, entry, ttl); err != nil {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, entry)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
