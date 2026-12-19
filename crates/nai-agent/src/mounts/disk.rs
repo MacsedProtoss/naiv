@@ -1,16 +1,24 @@
-//! `virtio-blk` device discovery (`ioreg` serial matching), formatting, and `diskutil` mounting.
+//! `virtio-blk` device discovery (`ioreg` serial matching), formatting, and APFS/`diskutil` mounting
+//! (works in both minimal headless macOS without `diskarbitrationd` and full GUI macOS).
 
 use super::{
     copy_up_if_volume_empty, current_mount_table, dir_has_user_entries, find_mount_source,
-    is_path_mounted,
+    is_path_mounted, run_umount,
 };
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 use std::process::Command;
 
-/// Locate the macOS BSD disk name (`diskN`) for a VirtIO-BLK device with the given `serial`
-/// by inspecting `ioreg` output for `AppleVirtIOBlockStorageDevice`.
-fn find_bsd_disk_for_serial(serial: &str) -> Result<String> {
+#[derive(Debug, PartialEq, Eq)]
+struct IoregDiskMatch {
+    whole_bsd: String,
+    apfs_volume_bsd: Option<String>,
+    slice_bsd: Option<String>,
+}
+
+/// Locate the macOS BSD disk (`diskN`) and any synthesized APFS volume (`diskMsK`) for a VirtIO-BLK
+/// device with the given `serial` by inspecting `ioreg -r -c AppleVirtIOBlockStorageDevice -l`.
+fn find_bsd_disk_for_serial(serial: &str) -> Result<IoregDiskMatch> {
     let out = Command::new("/usr/sbin/ioreg")
         .args(["-r", "-c", "AppleVirtIOBlockStorageDevice", "-l"])
         .output()
@@ -27,40 +35,72 @@ fn find_bsd_disk_for_serial(serial: &str) -> Result<String> {
         .with_context(|| format!("no VirtIO-BLK device found in ioreg with serial '{serial}'"))
 }
 
-/// Parse `ioreg -r -c AppleVirtIOBlockStorageDevice -l` text to match a `"Serial Number"`
-/// property to its child whole-disk `"BSD Name"` (e.g. `disk4`).
-fn parse_ioreg_disk_by_serial(ioreg_output: &str, serial: &str) -> Option<String> {
-    let serial_needle = format!("\"{serial}\"");
+/// Parse `ioreg -r -c AppleVirtIOBlockStorageDevice -l` output to match a VirtIO-BLK serial
+/// (either via `"Serial Number"` / `"Device Serial Number"` property OR AppleVirtIO's
+/// `Apple Inc. <serial> Media <class IOMedia>` node name) to its whole BSD disk and any nested
+/// `<class AppleAPFSVolume>` synthesized BSD volume name.
+fn parse_ioreg_disk_by_serial(ioreg_output: &str, serial: &str) -> Option<IoregDiskMatch> {
+    let serial_quoted = format!("\"{serial}\"");
+    let media_needle = format!(" {serial} Media");
     let mut in_matching_dev = false;
-    let mut candidate_bsd: Option<String> = None;
+    let mut in_apfs_volume = false;
+    let mut whole_bsd: Option<String> = None;
+    let mut apfs_volume_bsd: Option<String> = None;
+    let mut slice_bsd: Option<String> = None;
 
     for line in ioreg_output.lines() {
         if line.contains("<class AppleVirtIOBlockStorageDevice") {
-            if in_matching_dev && candidate_bsd.is_some() {
-                return candidate_bsd;
+            if in_matching_dev {
+                if let Some(whole) = whole_bsd {
+                    return Some(IoregDiskMatch {
+                        whole_bsd: whole,
+                        apfs_volume_bsd,
+                        slice_bsd,
+                    });
+                }
             }
             in_matching_dev = false;
-            candidate_bsd = None;
+            in_apfs_volume = false;
+            whole_bsd = None;
+            apfs_volume_bsd = None;
+            slice_bsd = None;
         }
-        if (line.contains("\"Serial Number\"") || line.contains("\"Device Serial Number\""))
-            && line.contains(&serial_needle)
+        if ((line.contains("\"Serial Number\"") || line.contains("\"Device Serial Number\""))
+            && line.contains(&serial_quoted))
+            || (line.contains("<class IOMedia,") && line.contains(&media_needle))
         {
             in_matching_dev = true;
         }
-        if in_matching_dev && line.contains("\"BSD Name\"") {
+        if !in_matching_dev {
+            continue;
+        }
+        if line.contains("<class AppleAPFSVolume,") {
+            in_apfs_volume = true;
+        } else if line.contains("+-o ") && !line.contains("<class AppleAPFSVolume,") {
+            in_apfs_volume = false;
+        }
+        if line.contains("\"BSD Name\"") {
             if let Some(val) = extract_quoted_rhs(line) {
-                // Prefer the whole-disk name (`diskN` without `sM` slice suffix)
-                if val.starts_with("disk") && !val[4..].contains('s') {
-                    return Some(val);
-                }
-                if candidate_bsd.is_none() {
-                    candidate_bsd = Some(val);
+                if in_apfs_volume {
+                    if apfs_volume_bsd.is_none() {
+                        apfs_volume_bsd = Some(val);
+                    }
+                } else if val.starts_with("disk") && !val[4..].contains('s') {
+                    if whole_bsd.is_none() {
+                        whole_bsd = Some(val);
+                    }
+                } else if slice_bsd.is_none() {
+                    slice_bsd = Some(val);
                 }
             }
         }
     }
     if in_matching_dev {
-        candidate_bsd
+        whole_bsd.map(|whole| IoregDiskMatch {
+            whole_bsd: whole,
+            apfs_volume_bsd,
+            slice_bsd,
+        })
     } else {
         None
     }
@@ -75,6 +115,26 @@ fn extract_quoted_rhs(line: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+fn mount_apfs_direct(dev: &str, target: &Path, read_only: bool) -> Result<()> {
+    let mut cmd = Command::new("/sbin/mount_apfs");
+    if read_only {
+        cmd.args(["-o", "rdonly"]);
+    }
+    cmd.arg(dev).arg(target);
+    let out = cmd
+        .output()
+        .with_context(|| format!("invoke /sbin/mount_apfs {dev} {}", target.display()))?;
+    if !out.status.success() {
+        bail!(
+            "mount_apfs {dev} -> {} failed: {}{}",
+            target.display(),
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn mount_virtioblk(
     serial: &str,
     guest_path: Option<&Path>,
@@ -82,24 +142,33 @@ pub(super) fn mount_virtioblk(
     fs_type: Option<&str>,
     copy_up: bool,
 ) -> Result<String> {
-    let bsd = find_bsd_disk_for_serial(serial)?;
+    let matched = find_bsd_disk_for_serial(serial)?;
+    let bsd = matched.whole_bsd;
     let whole_dev = format!("/dev/{bsd}");
 
     let Some(target) = guest_path else {
         return Ok(format!("attached at {whole_dev} (no guest mountpoint)"));
     };
 
+    let mut apfs_vol_dev = matched.apfs_volume_bsd.map(|v| format!("/dev/{v}"));
+    let mut slice = matched
+        .slice_bsd
+        .map(|s| format!("/dev/{s}"))
+        .or_else(|| find_mountable_slice(&bsd));
+
     let table = current_mount_table();
     if let Some(existing_src) = find_mount_source(&table, target) {
-        if existing_src.starts_with(&whole_dev) {
+        if existing_src.starts_with(&whole_dev)
+            || apfs_vol_dev
+                .as_deref()
+                .is_some_and(|v| existing_src == v)
+        {
             return Ok(format!("already mounted ({existing_src})"));
         }
     }
 
-    let mut slice = find_mountable_slice(&bsd);
-
     // If blank & writable & fs_type specified, format with `diskutil eraseDisk`.
-    if slice.is_none() && !read_only {
+    if apfs_vol_dev.is_none() && slice.is_none() && !read_only {
         if let Some(ft) = fs_type {
             let ft_lower = ft.to_ascii_lowercase();
             let diskutil_fs = match ft_lower.as_str() {
@@ -128,21 +197,55 @@ pub(super) fn mount_virtioblk(
                     String::from_utf8_lossy(&out.stderr).trim()
                 );
             }
-            slice = find_mountable_slice(&bsd);
+            if let Ok(refreshed) = find_bsd_disk_for_serial(serial) {
+                apfs_vol_dev = refreshed.apfs_volume_bsd.map(|v| format!("/dev/{v}"));
+                slice = refreshed
+                    .slice_bsd
+                    .map(|s| format!("/dev/{s}"))
+                    .or_else(|| find_mountable_slice(&bsd));
+            }
         }
     }
 
-    let mount_dev = slice.unwrap_or_else(|| whole_dev.clone());
     std::fs::create_dir_all(target)
         .with_context(|| format!("create mountpoint {}", target.display()))?;
 
+    // Fast path for APFS volumes (works in BOTH minimal headless macOS without `diskarbitrationd`
+    // and full GUI macOS!): mount synthesized APFS volume directly with `/sbin/mount_apfs`.
+    if let Some(ref apfs_dev) = apfs_vol_dev {
+        let mut copied_up = false;
+        if copy_up && !read_only && !is_path_mounted(target) && dir_has_user_entries(target) {
+            let staging = std::path::PathBuf::from(format!(
+                "/tmp/nai-copyup-blk-{}-{}",
+                std::process::id(),
+                serial.replace('/', "_")
+            ));
+            let _ = std::fs::remove_dir_all(&staging);
+            if std::fs::create_dir_all(&staging).is_ok() {
+                if mount_apfs_direct(apfs_dev, &staging, false).is_ok() {
+                    copied_up = copy_up_if_volume_empty(target, &staging).unwrap_or(false);
+                    let _ = run_umount(&staging);
+                }
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+        }
+        // Best-effort unmount if DiskArbitration auto-mounted it elsewhere.
+        let _ = Command::new("/sbin/umount").arg(apfs_dev).output();
+        mount_apfs_direct(apfs_dev, target, read_only)?;
+        return Ok(if copied_up {
+            format!("mounted {apfs_dev} via mount_apfs (copy-up ok)")
+        } else {
+            format!("mounted {apfs_dev} via mount_apfs")
+        });
+    }
+
+    let mount_dev = slice.unwrap_or_else(|| whole_dev.clone());
     // If macOS auto-mounted the volume under /Volumes/<Name>, unmount it first so we can mount at `target`.
     let _ = Command::new("/usr/sbin/diskutil")
         .args(["unmount", &mount_dev])
         .output();
 
-    // Docker-compatible empty-volume copy-up: if mounting a writable managed block volume over a
-    // non-empty image directory, stage-mount first and copy pre-existing files into the empty volume.
+    // Docker-compatible empty-volume copy-up for non-APFS block volumes.
     let mut copied_up = false;
     if copy_up && !read_only && !is_path_mounted(target) && dir_has_user_entries(target) {
         let staging = std::path::PathBuf::from(format!(
@@ -253,13 +356,48 @@ mod tests {
       | }
 "#;
         assert_eq!(
-            parse_ioreg_disk_by_serial(sample, "nai-disk-cache").as_deref(),
-            Some("disk4")
+            parse_ioreg_disk_by_serial(sample, "nai-disk-cache"),
+            Some(IoregDiskMatch {
+                whole_bsd: "disk4".into(),
+                apfs_volume_bsd: None,
+                slice_bsd: Some("disk4s2".into()),
+            })
         );
         assert_eq!(
-            parse_ioreg_disk_by_serial(sample, "data0").as_deref(),
-            Some("disk5")
+            parse_ioreg_disk_by_serial(sample, "data0"),
+            Some(IoregDiskMatch {
+                whole_bsd: "disk5".into(),
+                apfs_volume_bsd: None,
+                slice_bsd: None,
+            })
         );
         assert_eq!(parse_ioreg_disk_by_serial(sample, "missing"), None);
+    }
+
+    #[test]
+    fn parse_ioreg_matches_macos26_apple_virtio_media_and_apfs_volume() {
+        let sample = r#"
++-o AppleVirtIOBlockStorageDevice  <class AppleVirtIOBlockStorageDevice, id 0x100000191>
+  +-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x1000001ad>
+    +-o Apple Inc. some-repo-head Media  <class IOMedia, id 0x1000001b3>
+      |   "Content" = "GUID_partition_scheme"
+      |   "BSD Name" = "disk0"
+        +-o Untitled 1@1  <class IOMedia, id 0x1000001c0>
+          |   "BSD Name" = "disk0s1"
+          +-o AppleAPFSContainerScheme  <class AppleAPFSContainerScheme, id 0x1000001c8>
+            +-o AppleAPFSMedia  <class AppleAPFSMedia, id 0x1000001d1>
+              |   "BSD Name" = "disk2"
+              +-o AppleAPFSContainer  <class AppleAPFSContainer, id 0x1000001dc>
+                +-o some-repo@1  <class AppleAPFSVolume, id 0x1000001e5>
+                  |   "BSD Name" = "disk2s1"
+"#;
+        assert_eq!(
+            parse_ioreg_disk_by_serial(sample, "some-repo-head"),
+            Some(IoregDiskMatch {
+                whole_bsd: "disk0".into(),
+                apfs_volume_bsd: Some("disk2s1".into()),
+                slice_bsd: Some("disk0s1".into()),
+            })
+        );
     }
 }
