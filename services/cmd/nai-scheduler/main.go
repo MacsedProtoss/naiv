@@ -1,0 +1,66 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	sched "github.com/naios/nai/services/scheduler"
+)
+
+func main() {
+	var (
+		listenAddr   = flag.String("listen", envOr("NAI_SCHEDULER_LISTEN", ":8090"), "HTTP listen address")
+		joinToken    = flag.String("join-token", os.Getenv("NAI_JOIN_TOKEN"), "Cluster join token (empty disables join auth in dev mode)")
+		strategyName = flag.String("strategy", envOr("NAI_SCHEDULER_STRATEGY", "cache-affinity"), "Scheduling strategy: cache-affinity | least-loaded")
+		suspectSec   = flag.Int("suspect-sec", 15, "Heartbeat silence seconds before node becomes suspect")
+		deadSec      = flag.Int("dead-sec", 45, "Heartbeat silence seconds before node becomes dead")
+	)
+	flag.Parse()
+
+	reg := sched.NewNodeRegistry(sched.RegistryConfig{
+		JoinToken:    *joinToken,
+		SuspectAfter: time.Duration(*suspectSec) * time.Second,
+		DeadAfter:    time.Duration(*deadSec) * time.Second,
+	}, nil)
+
+	var strat sched.Strategy = sched.NewCacheAffinityStrategy()
+	if *strategyName == "least-loaded" {
+		strat = sched.NewLeastLoadedStrategy()
+	}
+	eng := sched.NewEngine(reg, strat)
+	svc := sched.NewService(reg, eng)
+
+	srv := &http.Server{
+		Addr:              *listenAddr,
+		Handler:           svc,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		log.Printf("nai-scheduler listening on %s (strategy=%s)", *listenAddr, strat.Name())
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("nai-scheduler failed: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+}
+
+func envOr(k, fallback string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return fallback
+}

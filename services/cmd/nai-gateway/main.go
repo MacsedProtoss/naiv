@@ -1,0 +1,85 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	gw "github.com/naios/nai/services/gateway"
+	sched "github.com/naios/nai/services/scheduler"
+)
+
+func main() {
+	var (
+		listenAddr   = flag.String("listen", envOr("NAI_GATEWAY_LISTEN", ":8080"), "HTTP listen address")
+		schedulerURL = flag.String("scheduler-url", os.Getenv("NAI_SCHEDULER_URL"), "External nai-scheduler HTTP URL (empty uses embedded scheduler)")
+		embedded     = flag.Bool("embedded-scheduler", false, "Run an embedded in-process nai-scheduler (auto-enabled when --scheduler-url is empty)")
+		joinToken    = flag.String("join-token", os.Getenv("NAI_JOIN_TOKEN"), "Cluster join token")
+		proxyDomains = flag.String("proxy-domains", envOr("NAI_PROXY_DOMAINS", "vm.nai.local"), "Comma-separated Mode A wildcard proxy domains (<port>-<vm_id>.<domain>)")
+		strategyName = flag.String("strategy", envOr("NAI_SCHEDULER_STRATEGY", "cache-affinity"), "Embedded scheduler strategy: cache-affinity | least-loaded")
+	)
+	flag.Parse()
+
+	var schedClient gw.SchedulerClient
+	if *embedded || strings.TrimSpace(*schedulerURL) == "" {
+		reg := sched.NewNodeRegistry(sched.RegistryConfig{
+			JoinToken: *joinToken,
+		}, nil)
+		var strat sched.Strategy = sched.NewCacheAffinityStrategy()
+		if *strategyName == "least-loaded" {
+			strat = sched.NewLeastLoadedStrategy()
+		}
+		svc := sched.NewService(reg, sched.NewEngine(reg, strat))
+		schedClient = gw.NewDirectSchedulerClient(svc)
+		log.Printf("nai-gateway using embedded scheduler (strategy=%s)", strat.Name())
+	} else {
+		schedClient = gw.NewHTTPSchedulerClient(*schedulerURL, *joinToken)
+		log.Printf("nai-gateway connecting to external scheduler %s", *schedulerURL)
+	}
+
+	var domains []string
+	for _, d := range strings.Split(*proxyDomains, ",") {
+		if trimmed := strings.TrimSpace(d); trimmed != "" {
+			domains = append(domains, trimmed)
+		}
+	}
+
+	gatewayServer := gw.NewServer(schedClient, gw.ServerConfig{
+		ProxyDomains: domains,
+	})
+	defer gatewayServer.Close()
+
+	srv := &http.Server{
+		Addr:              *listenAddr,
+		Handler:           gatewayServer,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		log.Printf("nai-gateway listening on %s (proxy_domains=%v)", *listenAddr, domains)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("nai-gateway failed: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+}
+
+func envOr(k, fallback string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return fallback
+}
