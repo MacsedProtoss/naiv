@@ -258,8 +258,9 @@ async fn tcp_api_auth_middleware(
 }
 
 fn build_router(state: Arc<ManagerState>) -> Router {
-    // Separate streaming `/cp` and `/proxy` routes so uploads & guest proxies aren't capped at 16 MiB.
+    // Separate streaming `/cp`, `/proxy`, and `/build/contexts` routes so uploads & guest proxies aren't capped at 16 MiB.
     let streaming_routes = Router::new()
+        .route("/v1/build/contexts", post(crate::build::build_context_upload))
         .route("/v1/vms/{id}/cp", get(vm_cp_download).put(vm_cp_upload))
         .route("/v1/vms/{id}/proxy/{port}", any(vm_guest_proxy_root))
         .route("/v1/vms/{id}/proxy/{port}/{*rest}", any(vm_guest_proxy_path))
@@ -275,7 +276,13 @@ fn build_router(state: Arc<ManagerState>) -> Router {
         .route("/v1/system/df", get(system_df))
         .route("/v1/events", get(system_events_sse))
         .route("/v1/daemon/shutdown", post(daemon_shutdown))
-        // Images & Lazy Cache
+        // Images, Builder & Lazy Cache
+        .route("/v1/build", post(crate::build::build_start))
+        .route(
+            "/v1/builds/{id}",
+            axum::routing::delete(crate::build::build_cancel),
+        )
+        .route("/v1/builder/prune", post(crate::build::builder_prune))
         .route("/v1/images", get(images_list))
         .route("/v1/images/pull", post(images_pull))
         .route("/v1/images/tag", post(images_tag))
@@ -345,6 +352,7 @@ fn build_router(state: Arc<ManagerState>) -> Router {
         .route("/v1/snapshots/{id}/fork", post(snapshot_fork))
         // Volumes & Host Disks
         .route("/v1/volumes", get(volumes_list).post(volumes_create))
+        .route("/v1/volumes/prune", post(volumes_prune))
         .route(
             "/v1/volumes/{id}",
             get(volume_get).delete(volume_delete),
@@ -793,14 +801,25 @@ async fn vm_get(
     ))
 }
 
+#[derive(Deserialize)]
+struct VmDeleteQuery {
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    volumes: bool,
+}
+
 async fn vm_delete(
     State(state): State<Arc<ManagerState>>,
     AxumPath(id): AxumPath<String>,
-    Query(q): Query<ForceQuery>,
+    Query(q): Query<VmDeleteQuery>,
 ) -> ApiResult<Json<Value>> {
     Ok(Json(
         state
-            .dispatch_rpc("delete_vm", json!({ "vm_id": id, "force": q.force }))
+            .dispatch_rpc(
+                "delete_vm",
+                json!({ "vm_id": id, "force": q.force, "volumes": q.volumes }),
+            )
             .await?,
     ))
 }
@@ -1300,9 +1319,10 @@ async fn vm_ws_exec(
     ws: WebSocketUpgrade,
 ) -> ApiResult<Response> {
     let dial_sock = state.running_vm_dial_sock(&id)?;
+    let inherited_rc = state.vm_image_runtime_config(&id);
     Ok(ws
         .on_upgrade(move |mut socket| async move {
-            if let Err(e) = bridge_ws_exec(&mut socket, &dial_sock).await {
+            if let Err(e) = bridge_ws_exec(&mut socket, &dial_sock, inherited_rc).await {
                 tracing::debug!(vm_id = %id, error = %e, "ws /exec ended with error");
                 let mut err_frame = vec![AgentStreamTag::Error as u8];
                 err_frame.extend_from_slice(format!("{e:#}").as_bytes());
@@ -1318,8 +1338,12 @@ async fn vm_ws_exec(
         .into_response())
 }
 
-async fn bridge_ws_exec(ws: &mut WebSocket, dial_sock: &Path) -> Result<()> {
-    let params: AgentExecStreamParams = loop {
+async fn bridge_ws_exec(
+    ws: &mut WebSocket,
+    dial_sock: &Path,
+    inherited_rc: Option<nai_protocol::ImageRuntimeConfig>,
+) -> Result<()> {
+    let mut params: AgentExecStreamParams = loop {
         match ws.recv().await {
             Some(Ok(Message::Text(text))) => {
                 break serde_json::from_str(text.as_str())
@@ -1336,6 +1360,23 @@ async fn bridge_ws_exec(ws: &mut WebSocket, dial_sock: &Path) -> Result<()> {
             Some(Err(e)) => return Err(anyhow!("ws read error: {e}")),
         }
     };
+
+    // Inherit image runtime_config defaults (`ENV`, `WORKDIR`, `USER`) whenever caller didn't override.
+    if let Some(rc) = inherited_rc {
+        if !rc.env.is_empty() {
+            let mut merged: std::collections::BTreeMap<String, String> = rc.env;
+            for (k, v) in params.env {
+                merged.insert(k, v);
+            }
+            params.env = merged.into_iter().collect();
+        }
+        if params.workdir.is_none() {
+            params.workdir = rc.workdir;
+        }
+        if params.user.is_none() {
+            params.user = rc.user;
+        }
+    }
 
     let agent_stream = dial_agent_with_retry(dial_sock)
         .await
@@ -1938,6 +1979,14 @@ async fn volume_delete(
             .dispatch_rpc("delete_volume", json!({ "name": id, "force": q.force }))
             .await?,
     ))
+}
+
+async fn volumes_prune(
+    State(state): State<Arc<ManagerState>>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let val = parse_optional_json(&body)?;
+    Ok(Json(state.dispatch_rpc("prune_volumes", val).await?))
 }
 
 async fn disks_create(

@@ -24,6 +24,7 @@ pub(crate) fn build_agent_directives(mounts: &[MountSpec]) -> Vec<AgentMountDire
                 },
                 guest_path: Some(b.guest_path.clone()),
                 read_only: b.read_only,
+                copy_up: b.copy_up,
             },
             MountSpec::Disk(d) => AgentMountDirective {
                 kind: AgentMountKind::VirtioBlk {
@@ -32,6 +33,7 @@ pub(crate) fn build_agent_directives(mounts: &[MountSpec]) -> Vec<AgentMountDire
                 },
                 guest_path: d.guest_path.clone(),
                 read_only: d.mode == DiskMountMode::ReadOnly,
+                copy_up: d.copy_up,
             },
         })
         .collect()
@@ -160,6 +162,7 @@ pub(crate) fn reconcile_fork_mounts(
                     if let (Some(hp), Some(gp)) = (&slot.host_path, &slot.guest_path) {
                         effective.push(MountSpec::Bind(BindMountSpec {
                             tag: slot.tag_or_id.clone(),
+                            volume_name: None,
                             host_path: hp.clone(),
                             guest_path: gp.clone(),
                             read_only: slot.read_only,
@@ -167,6 +170,7 @@ pub(crate) fn reconcile_fork_mounts(
                             gid: slot.gid,
                             cache: slot.cache,
                             xattr: slot.xattr,
+                            copy_up: false,
                         }));
                     }
                 }
@@ -177,6 +181,7 @@ pub(crate) fn reconcile_fork_mounts(
                 } else if let Some(ref hp) = slot.host_path {
                     effective.push(MountSpec::Disk(DiskMountSpec {
                         id: slot.tag_or_id.clone(),
+                        volume_name: None,
                         source_path: hp.clone(),
                         guest_path: slot.guest_path.clone(),
                         backend: slot.backend,
@@ -189,6 +194,7 @@ pub(crate) fn reconcile_fork_mounts(
                         snapshot: slot.snapshot_disk,
                         fs_type: slot.fs_type.clone(),
                         overlaybd_lower_layers: Vec::new(),
+                        copy_up: false,
                     }));
                 }
             }
@@ -310,6 +316,7 @@ mod tests {
         ];
         let requested = vec![MountSpec::Bind(BindMountSpec {
             tag: "workspace".into(),
+            volume_name: None,
             host_path: PathBuf::from("/tmp/repo-branch-a"),
             guest_path: PathBuf::from("/workspace"),
             read_only: false,
@@ -317,6 +324,7 @@ mod tests {
             gid: None,
             cache: None,
             xattr: FsXattrMode::On,
+            copy_up: false,
         })];
 
         let (eff, unmounts) = reconcile_fork_mounts(&parent_slots, &requested).unwrap();
@@ -352,6 +360,7 @@ mod tests {
         )];
         let requested = vec![MountSpec::Bind(BindMountSpec {
             tag: "extra".into(),
+            volume_name: None,
             host_path: PathBuf::from("/tmp/work"),
             guest_path: PathBuf::from("/work"),
             read_only: false,
@@ -359,6 +368,7 @@ mod tests {
             gid: None,
             cache: None,
             xattr: FsXattrMode::On,
+            copy_up: false,
         })];
         let err = reconcile_fork_mounts(&parent_slots, &requested).unwrap_err();
         assert!(err.to_string().contains("--mount-slots"));

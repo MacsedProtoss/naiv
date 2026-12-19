@@ -123,6 +123,7 @@ pub async fn handle_exec(client: &NaiClient, args: ExecArgs, out: OutputCtx) -> 
         cols,
         rows,
         detach: args.detach,
+        ..Default::default()
     };
 
     let res = exec_stream_via_api(client, &rec.vm_id, params, Duration::from_secs(0)).await?;

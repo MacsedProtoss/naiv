@@ -46,6 +46,10 @@ pub(crate) struct PersistedVm {
     pub(crate) config: VmConfig,
 }
 
+/// Default virtual capacity (10 GiB sparse) when `nai volume create` or auto-created named/anonymous
+/// volumes omit `--size`.
+const DEFAULT_VOLUME_SIZE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct VolumeRecord {
     pub name: String,
@@ -54,6 +58,10 @@ pub(crate) struct VolumeRecord {
     pub mode: String,
     pub size_bytes: u64,
     pub created_at_unix_ms: u64,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub anonymous: bool,
 }
 
 pub(crate) struct ManagerState {
@@ -69,6 +77,7 @@ pub(crate) struct ManagerState {
     pub(crate) vms: Mutex<HashMap<String, PersistedVm>>,
     pub(crate) volumes: Mutex<HashMap<String, VolumeRecord>>,
     pub(crate) children: Mutex<HashMap<String, Child>>,
+    pub(crate) active_builds: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
     pub(crate) events: Arc<EventBus>,
     pub(crate) tasks: Arc<TaskManager>,
     pub(crate) metrics: Arc<MetricsStore>,
@@ -106,6 +115,7 @@ impl ManagerState {
             vms: Mutex::new(vms),
             volumes: Mutex::new(volumes),
             children: Mutex::new(HashMap::new()),
+            active_builds: Mutex::new(HashMap::new()),
             events,
             tasks,
             metrics,
@@ -306,13 +316,24 @@ impl ManagerState {
                     name: image_id.to_string(),
                     backend: DiskBackendKind::OverlayBd,
                     root_path: layer_path.clone(),
-                    layers: vec![layer_path],
+                    layers: vec![layer_path.clone()],
+                    layer_refs: vec![nai_protocol::LayerRef::Local {
+                        path: layer_path,
+                        digest: None,
+                        size_bytes: None,
+                    }],
                     aux_path: None,
                     ecid: None,
                     kernel_path: None,
                     boot_args: None,
                     oci_reference: None,
                     oci_digest: None,
+                    kind: Default::default(),
+                    rootfs_fs: Default::default(),
+                    boot_contract: Default::default(),
+                    runtime_config: Default::default(),
+                    warm_snapshot_id: None,
+                    build_provenance: None,
                     virtual_size,
                     created_at_unix_ms: now_unix_ms(),
                 };
@@ -377,6 +398,10 @@ impl ManagerState {
                     .get("force")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let remove_volumes = params
+                    .get("volumes")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let state = self
                     .vms
                     .lock()
@@ -389,7 +414,7 @@ impl ManagerState {
                     }
                     self.stop_vm(vm_id, 5, true).await?;
                 }
-                self.vms.lock().remove(vm_id);
+                let removed_vm = self.vms.lock().remove(vm_id);
                 self.metrics.remove(vm_id);
                 self.persist_vms()?;
                 if let Some(run_dir) = safe_child_path(&self.data_dir.join("run"), vm_id) {
@@ -397,9 +422,65 @@ impl ManagerState {
                         let _ = std::fs::remove_dir_all(&run_dir);
                     }
                 }
+
+                // `nai rm -v`: delete unreferenced anonymous volumes that were attached to this VM
+                // (named volumes are always preserved, matching `docker rm -v`).
+                let mut removed_anon_volumes: Vec<String> = Vec::new();
+                if remove_volumes {
+                    if let Some(vm) = removed_vm {
+                        let mut attached_vol_names = Vec::new();
+                        for m in &vm.config.mounts {
+                            match m {
+                                MountSpec::Bind(b) => {
+                                    if let Some(ref vn) = b.volume_name {
+                                        attached_vol_names.push(vn.clone());
+                                    }
+                                }
+                                MountSpec::Disk(d) => {
+                                    if let Some(ref vn) = d.volume_name {
+                                        attached_vol_names.push(vn.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if !attached_vol_names.is_empty() {
+                            let still_referenced = self.referenced_volume_names_and_paths();
+                            let mut to_delete = Vec::new();
+                            {
+                                let mut vols = self.volumes.lock();
+                                for vn in attached_vol_names {
+                                    if let Some(rec) = vols.get(&vn) {
+                                        let in_use = still_referenced.0.contains(&rec.name)
+                                            || still_referenced.1.contains(&rec.path);
+                                        if rec.anonymous && !in_use {
+                                            if let Some(r) = vols.remove(&vn) {
+                                                to_delete.push(r);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !to_delete.is_empty() {
+                                let _ = self.persist_volumes();
+                                for rec in to_delete {
+                                    remove_volume_backing_path(&rec.path);
+                                    removed_anon_volumes.push(rec.name.clone());
+                                    self.events.emit(
+                                        "volume.deleted",
+                                        "volume",
+                                        &rec.name,
+                                        json!({ "name": rec.name, "deleted": true }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let out = json!({
                     "vm_id": vm_id,
                     "deleted": true,
+                    "removed_volumes": removed_anon_volumes,
                 });
                 self.events.emit("vm.deleted", "vm", vm_id, out.clone());
                 Ok(out)
@@ -414,6 +495,10 @@ impl ManagerState {
                 if self.vms.lock().contains_key(&config.vm_id) {
                     bail!("VM '{}' already exists", config.vm_id);
                 }
+                self.resolve_and_attach_volumes(
+                    &mut config.mounts,
+                    config.image_id.as_deref(),
+                )?;
                 nai_protocol::validate_mount_specs(
                     config.profile,
                     config.aux_disk.is_some(),
@@ -572,12 +657,13 @@ impl ManagerState {
                     .get("memory_mib")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(manifest.memory_bytes / (1024 * 1024));
-                let requested_mounts: Vec<MountSpec> = params
+                let mut requested_mounts: Vec<MountSpec> = params
                     .get("mounts")
                     .map(|v| serde_json::from_value(v.clone()))
                     .transpose()
                     .context("parse fork `mounts`")?
                     .unwrap_or_default();
+                self.resolve_and_attach_volumes(&mut requested_mounts, None)?;
                 let requested_ports: Vec<PortMapping> = params
                     .get("ports")
                     .map(|v| serde_json::from_value(v.clone()))
@@ -740,9 +826,10 @@ impl ManagerState {
                     .get("dry_run")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let protected = self.protected_snapshot_ids();
                 let report = self
                     .snapshots
-                    .run_gc_with_options(&std::collections::HashSet::new(), dry_run)?;
+                    .run_gc_with_options(&protected, dry_run)?;
                 let val = serde_json::to_value(&report)?;
                 if !dry_run && !report.reclaimed.is_empty() {
                     self.events
@@ -751,7 +838,13 @@ impl ManagerState {
                 Ok(val)
             }
             "list_volumes" => {
-                let mut list: Vec<VolumeRecord> = self.volumes.lock().values().cloned().collect();
+                let mut list: Vec<VolumeRecord> = self
+                    .volumes
+                    .lock()
+                    .values()
+                    .cloned()
+                    .map(refresh_volume_display_size)
+                    .collect();
                 list.sort_by(|a, b| a.name.cmp(&b.name));
                 Ok(serde_json::to_value(list)?)
             }
@@ -762,6 +855,7 @@ impl ManagerState {
                     .lock()
                     .get(name)
                     .cloned()
+                    .map(refresh_volume_display_size)
                     .with_context(|| format!("unknown volume '{name}'"))?;
                 Ok(serde_json::to_value(rec)?)
             }
@@ -773,41 +867,96 @@ impl ManagerState {
                 if self.volumes.lock().contains_key(name) {
                     bail!("volume '{name}' already exists");
                 }
-                let size_bytes = params
-                    .get("size_bytes")
-                    .and_then(|v| v.as_u64())
-                    .context("missing `size_bytes`")?;
-                let format = params
+                let explicit_size = params.get("size_bytes").and_then(|v| v.as_u64());
+                // Plan A default: `dir` (virtio-fs) when neither `--format` nor `--size` is passed;
+                // `raw` block disk automatically when `--size` is given without `--format`.
+                let format_raw = params
                     .get("format")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("raw")
-                    .to_string();
-                let mode = params
-                    .get("mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("exclusive")
-                    .to_string();
-                if !matches!(mode.as_str(), "exclusive" | "ro") {
-                    bail!("invalid volume mode '{mode}' (expected exclusive or ro)");
-                }
-                let ext = match format.as_str() {
-                    "obd" | "overlaybd" => "obd",
-                    "raw" | "img" => "raw",
-                    other => bail!("unsupported volume format '{other}' (expected raw or obd)"),
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| {
+                        if explicit_size.is_some() {
+                            "raw".to_string()
+                        } else {
+                            "dir".to_string()
+                        }
+                    });
+                let labels: BTreeMap<String, String> = params
+                    .get("labels")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()
+                    .context("parse volume `labels`")?
+                    .unwrap_or_default();
+                let anonymous = params
+                    .get("anonymous")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let (canonical_format, mode, size_bytes, path) = match format_raw.as_str() {
+                    "dir" | "directory" | "virtiofs" | "virtio-fs" => {
+                        if let Some(sz) = explicit_size.filter(|&s| s > 0) {
+                            bail!(
+                                "directory volume ('--format dir') does not accept --size ({sz}); omit --size or pass --format raw|obd"
+                            );
+                        }
+                        let mode = params
+                            .get("mode")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("shared")
+                            .to_string();
+                        if !matches!(mode.as_str(), "shared" | "ro") {
+                            bail!("invalid dir volume mode '{mode}' (expected shared or ro)");
+                        }
+                        let path = params
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| self.data_dir.join("volumes").join(name));
+                        std::fs::create_dir_all(&path)?;
+                        ("dir".to_string(), mode, 0u64, path)
+                    }
+                    "obd" | "overlaybd" | "raw" | "img" => {
+                        let ext = if matches!(format_raw.as_str(), "obd" | "overlaybd") {
+                            "obd"
+                        } else {
+                            "raw"
+                        };
+                        let size_bytes = explicit_size.unwrap_or(DEFAULT_VOLUME_SIZE_BYTES);
+                        if size_bytes == 0 || !size_bytes.is_multiple_of(512) {
+                            bail!("volume size ({size_bytes} bytes) must be a non-zero multiple of 512 bytes");
+                        }
+                        let mode = params
+                            .get("mode")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("exclusive")
+                            .to_string();
+                        if !matches!(mode.as_str(), "exclusive" | "ro") {
+                            bail!("invalid block volume mode '{mode}' (expected exclusive or ro)");
+                        }
+                        let path = params
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| {
+                                self.data_dir.join("volumes").join(format!("{name}.{ext}"))
+                            });
+                        create_host_data_disk(&path, size_bytes, ext)?;
+                        (ext.to_string(), mode, size_bytes, path)
+                    }
+                    other => {
+                        bail!("unsupported volume format '{other}' (expected dir, raw, or obd)")
+                    }
                 };
-                let path = params
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| self.data_dir.join("volumes").join(format!("{name}.{ext}")));
-                create_host_data_disk(&path, size_bytes, &format)?;
+
                 let rec = VolumeRecord {
                     name: name.to_string(),
                     path,
-                    format: ext.to_string(),
+                    format: canonical_format,
                     mode,
                     size_bytes,
                     created_at_unix_ms: now_unix_ms(),
+                    labels,
+                    anonymous,
                 };
                 self.volumes.lock().insert(name.to_string(), rec.clone());
                 self.persist_volumes()?;
@@ -831,8 +980,15 @@ impl ManagerState {
                 let mut attached: Vec<String> = Vec::new();
                 for v in self.vms.lock().values() {
                     let uses = v.config.mounts.iter().any(|m| match m {
-                        MountSpec::Disk(d) => d.source_path == rec.path || d.id == rec.name,
-                        MountSpec::Bind(b) => b.host_path == rec.path,
+                        MountSpec::Disk(d) => {
+                            d.volume_name.as_deref() == Some(rec.name.as_str())
+                                || d.source_path == rec.path
+                                || d.id == rec.name
+                        }
+                        MountSpec::Bind(b) => {
+                            b.volume_name.as_deref() == Some(rec.name.as_str())
+                                || b.host_path == rec.path
+                        }
                     });
                     if uses {
                         attached.push(v.record.vm_id.clone());
@@ -847,15 +1003,27 @@ impl ManagerState {
                 }
                 self.volumes.lock().remove(name);
                 self.persist_volumes()?;
-                if rec.path.exists() {
-                    let _ = std::fs::remove_file(&rec.path);
-                }
+                remove_volume_backing_path(&rec.path);
                 let out = json!({
                     "name": name,
                     "deleted": true,
                 });
                 self.events.emit("volume.deleted", "volume", name, out.clone());
                 Ok(out)
+            }
+            "prune_volumes" => {
+                self.reap_exited_children();
+                let all = params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+                let dry_run = params
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let report = self.prune_volumes_inner(all, dry_run)?;
+                let val = serde_json::to_value(&report)?;
+                if !dry_run && !report.volumes_removed.is_empty() {
+                    self.events.emit("volume.pruned", "volume", "*", val.clone());
+                }
+                Ok(val)
             }
             "system_df" => {
                 self.reap_exited_children();
@@ -871,6 +1039,10 @@ impl ManagerState {
                 let reclaimable_snapshots = self
                     .snapshots
                     .run_gc_with_options(&std::collections::HashSet::new(), true)
+                    .map(|r| r.bytes_reclaimed)
+                    .unwrap_or(0);
+                let reclaimable_volumes = self
+                    .prune_volumes_inner(true, true)
                     .map(|r| r.bytes_reclaimed)
                     .unwrap_or(0);
                 Ok(json!({
@@ -904,7 +1076,7 @@ impl ManagerState {
                             "kind": "volumes",
                             "count": volumes_count,
                             "size_bytes": volumes_bytes,
-                            "reclaimable_bytes": 0u64,
+                            "reclaimable_bytes": reclaimable_volumes,
                         },
                     ],
                     "total_bytes": images_bytes + lazy_cache_bytes + snapshots_bytes + vm_uppers_bytes + volumes_bytes,
@@ -932,8 +1104,15 @@ impl ManagerState {
             })
         });
         if let Some(ref img) = resolved_img {
-            if persisted.config.overlaybd_lower_layers.is_empty() && !img.layers.is_empty() {
-                persisted.config.overlaybd_lower_layers = img.layers.clone();
+            if persisted.config.overlaybd_lower_layers.is_empty() {
+                let eff_layers: Vec<PathBuf> = img
+                    .effective_layer_refs()
+                    .into_iter()
+                    .map(|lref| PathBuf::from(lref.storage_spec()))
+                    .collect();
+                if !eff_layers.is_empty() {
+                    persisted.config.overlaybd_lower_layers = eff_layers;
+                }
             }
             if let nai_protocol::BootMode::Ambrosia {
                 ref mut ecid,
@@ -1126,7 +1305,7 @@ impl ManagerState {
         }
     }
 
-    async fn wait_child_exit(&self, vm_id: &str, timeout: Duration) -> bool {
+    pub(crate) async fn wait_child_exit(&self, vm_id: &str, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if !self.is_child_alive(vm_id) {
@@ -1137,6 +1316,365 @@ impl ManagerState {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Return all snapshot IDs protected from GC: active build leases, image warm snapshots, and
+    /// cached builder checkpoints in `build-cache/index.json`.
+    pub(crate) fn protected_snapshot_ids(&self) -> std::collections::HashSet<String> {
+        let mut protected = std::collections::HashSet::new();
+        if let Ok((_blobs, snaps)) = nai_build::scan_active_leases(&self.data_dir) {
+            protected.extend(snaps);
+        }
+        if let Ok(cache) = nai_build::BuildCache::open(&self.data_dir) {
+            if let Ok((_blobs, snaps)) = cache.referenced_artifacts() {
+                protected.extend(snaps);
+            }
+        }
+        for img in self.images.lock().values() {
+            if let Some(ref sid) = img.warm_snapshot_id {
+                protected.insert(sid.clone());
+            }
+        }
+        protected
+    }
+
+    /// Register or replace an `ImageRecord` atomically (used by `nai build`).
+    pub(crate) fn upsert_image(&self, rec: ImageRecord) -> Result<()> {
+        let name = rec.name.clone();
+        self.images.lock().insert(name.clone(), rec.clone());
+        self.persist_images()?;
+        if let Ok(val) = serde_json::to_value(&rec) {
+            self.events.emit("image.registered", "image", &name, val);
+        }
+        Ok(())
+    }
+
+    /// Look up the inherited `ImageRuntimeConfig` for a VM (if backed by a registered image).
+    pub(crate) fn vm_image_runtime_config(
+        &self,
+        vm_id: &str,
+    ) -> Option<nai_protocol::ImageRuntimeConfig> {
+        let image_id = self.vms.lock().get(vm_id)?.config.image_id.clone()?;
+        let images = self.images.lock();
+        let rec = images.get(&image_id).or_else(|| {
+            images
+                .values()
+                .find(|r| r.oci_reference.as_deref() == Some(image_id.as_str()))
+        })?;
+        if rec.runtime_config.is_empty() {
+            None
+        } else {
+            Some(rec.runtime_config.clone())
+        }
+    }
+
+    /// Look up or auto-create a managed volume (named or anonymous) under `<data_dir>/volumes/`.
+    /// Under Plan A, `default_format` is `"dir"` unless the caller requested block-only options
+    /// (`cow` / `snapshot` / `backend` / `fs`).
+    fn ensure_managed_volume(
+        &self,
+        requested_name: Option<&str>,
+        anonymous: bool,
+        default_format: &str,
+    ) -> Result<VolumeRecord> {
+        let name = match requested_name {
+            Some(n) if !n.is_empty() => {
+                if safe_child_path(&self.data_dir.join("volumes"), n).is_none() {
+                    bail!("invalid volume name '{n}'");
+                }
+                if let Some(existing) = self.volumes.lock().get(n).cloned() {
+                    return Ok(existing);
+                }
+                n.to_string()
+            }
+            _ => format!(
+                "anon-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            ),
+        };
+
+        let rec = if default_format == "dir" {
+            let path = self.data_dir.join("volumes").join(&name);
+            std::fs::create_dir_all(&path)?;
+            VolumeRecord {
+                name: name.clone(),
+                path,
+                format: "dir".to_string(),
+                mode: "shared".to_string(),
+                size_bytes: 0,
+                created_at_unix_ms: now_unix_ms(),
+                labels: BTreeMap::new(),
+                anonymous,
+            }
+        } else {
+            let ext = if default_format == "obd" { "obd" } else { "raw" };
+            let path = self.data_dir.join("volumes").join(format!("{name}.{ext}"));
+            create_host_data_disk(&path, DEFAULT_VOLUME_SIZE_BYTES, ext)?;
+            VolumeRecord {
+                name: name.clone(),
+                path,
+                format: ext.to_string(),
+                mode: "exclusive".to_string(),
+                size_bytes: DEFAULT_VOLUME_SIZE_BYTES,
+                created_at_unix_ms: now_unix_ms(),
+                labels: BTreeMap::new(),
+                anonymous,
+            }
+        };
+        self.volumes.lock().insert(name.clone(), rec.clone());
+        self.persist_volumes()?;
+        if let Ok(val) = serde_json::to_value(&rec) {
+            self.events.emit("volume.created", "volume", &name, val);
+        }
+        Ok(rec)
+    }
+
+    fn referenced_volume_names_and_paths(
+        &self,
+    ) -> (std::collections::HashSet<String>, std::collections::HashSet<PathBuf>) {
+        let mut names = std::collections::HashSet::new();
+        let mut paths = std::collections::HashSet::new();
+        for v in self.vms.lock().values() {
+            for m in &v.config.mounts {
+                match m {
+                    MountSpec::Disk(d) => {
+                        if let Some(ref vn) = d.volume_name {
+                            names.insert(vn.clone());
+                        }
+                        names.insert(d.id.clone());
+                        paths.insert(d.source_path.clone());
+                    }
+                    MountSpec::Bind(b) => {
+                        if let Some(ref vn) = b.volume_name {
+                            names.insert(vn.clone());
+                        }
+                        paths.insert(b.host_path.clone());
+                    }
+                }
+            }
+        }
+        (names, paths)
+    }
+
+    /// Resolve named/anonymous `MountSpec::Disk` entries (`volume_name.is_some()`) against
+    /// `self.volumes` (auto-creating missing volumes under Plan A: `dir` by default, or `raw`/`obd`
+    /// when block options are requested), convert `dir` volumes into `MountSpec::Bind` (`virtio-fs`),
+    /// default `fs_type = Some("apfs")` on writable block volumes so blank disks auto-format cleanly,
+    /// and auto-attach anonymous `dir` volumes for image `Dockerfile VOLUME` mountpoints.
+    pub(crate) fn resolve_and_attach_volumes(
+        &self,
+        mounts: &mut Vec<MountSpec>,
+        image_id: Option<&str>,
+    ) -> Result<()> {
+        for m in mounts.iter_mut() {
+            let replacement: Option<MountSpec> = match m {
+                MountSpec::Disk(d) => {
+                    let Some(raw_vol) = d.volume_name.clone() else {
+                        continue;
+                    };
+                    let is_anon = raw_vol.is_empty();
+                    let block_opts_requested = d.mode == nai_protocol::DiskMountMode::Cow
+                        || d.snapshot
+                        || d.backend.is_some()
+                        || d.fs_type.is_some();
+                    let default_fmt = if !block_opts_requested {
+                        "dir"
+                    } else if d.backend == Some(DiskBackendKind::OverlayBd) {
+                        "obd"
+                    } else {
+                        "raw"
+                    };
+                    let rec = self.ensure_managed_volume(
+                        if is_anon { None } else { Some(raw_vol.as_str()) },
+                        is_anon,
+                        default_fmt,
+                    )?;
+
+                    if rec.format == "dir" {
+                        if block_opts_requested {
+                            bail!(
+                                "volume '{}' has format 'dir' (virtio-fs) and does not support block-only options (cow/snapshot/backend/fs)",
+                                rec.name
+                            );
+                        }
+                        let guest_path = d.guest_path.clone().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "directory volume '{}' requires a target guest mount path",
+                                rec.name
+                            )
+                        })?;
+                        let read_only = d.mode == nai_protocol::DiskMountMode::ReadOnly
+                            || rec.mode == "ro";
+                        let tag = nai_protocol::sanitize_virtiofs_tag(
+                            &rec.name,
+                            &format!("{}:{}", rec.name, guest_path.display()),
+                        );
+                        Some(MountSpec::Bind(nai_protocol::BindMountSpec {
+                            tag,
+                            volume_name: Some(rec.name),
+                            host_path: rec.path,
+                            guest_path,
+                            read_only,
+                            uid: None,
+                            gid: None,
+                            cache: None,
+                            xattr: nai_protocol::FsXattrMode::On,
+                            copy_up: !read_only,
+                        }))
+                    } else {
+                        d.volume_name = Some(rec.name.clone());
+                        d.source_path = rec.path.clone();
+                        if d.backend.is_none() {
+                            d.backend = Some(if rec.format == "obd" {
+                                DiskBackendKind::OverlayBd
+                            } else {
+                                DiskBackendKind::RawApfs
+                            });
+                        }
+                        if rec.mode == "ro" && d.mode == nai_protocol::DiskMountMode::Direct {
+                            d.mode = nai_protocol::DiskMountMode::ReadOnly;
+                        } else if rec.format == "obd"
+                            && d.mode == nai_protocol::DiskMountMode::Direct
+                            && d.backend == Some(DiskBackendKind::OverlayBd)
+                        {
+                            d.mode = nai_protocol::DiskMountMode::Cow;
+                        }
+                        // Default blank writable block volumes to APFS so first mount auto-formats cleanly!
+                        if d.fs_type.is_none() && d.mode != nai_protocol::DiskMountMode::ReadOnly {
+                            d.fs_type = Some("apfs".to_string());
+                        }
+                        d.copy_up = d.mode != nai_protocol::DiskMountMode::ReadOnly;
+                        let seed = format!(
+                            "{}:{}",
+                            rec.name,
+                            d.guest_path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default()
+                        );
+                        d.id = nai_protocol::sanitize_disk_id(&rec.name, &seed);
+                        None
+                    }
+                }
+                MountSpec::Bind(_) => None,
+            };
+            if let Some(new_spec) = replacement {
+                *m = new_spec;
+            }
+        }
+
+        // Auto-attach anonymous `dir` volumes for any Dockerfile `VOLUME` declarations on the image
+        // not already covered by an explicit caller mount!
+        if let Some(img_id) = image_id {
+            let image_volumes: Vec<String> = {
+                let images = self.images.lock();
+                images
+                    .get(img_id)
+                    .or_else(|| {
+                        images
+                            .values()
+                            .find(|r| r.oci_reference.as_deref() == Some(img_id))
+                    })
+                    .map(|r| r.runtime_config.volumes.clone())
+                    .unwrap_or_default()
+            };
+            for vol_path in image_volumes {
+                let target = PathBuf::from(&vol_path);
+                let already_mounted = mounts.iter().any(|m| match m {
+                    MountSpec::Bind(b) => b.guest_path == target,
+                    MountSpec::Disk(d) => d.guest_path.as_ref() == Some(&target),
+                });
+                if already_mounted {
+                    continue;
+                }
+                let rec = self.ensure_managed_volume(None, true, "dir")?;
+                let tag = nai_protocol::sanitize_virtiofs_tag(&rec.name, &vol_path);
+                mounts.push(MountSpec::Bind(nai_protocol::BindMountSpec {
+                    tag,
+                    volume_name: Some(rec.name),
+                    host_path: rec.path,
+                    guest_path: target,
+                    read_only: false,
+                    uid: None,
+                    gid: None,
+                    cache: None,
+                    xattr: nai_protocol::FsXattrMode::On,
+                    copy_up: true,
+                }));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Prune unreferenced managed volumes.
+    /// - `all == false` (default, matching Docker Engine 23+): prune unreferenced anonymous volumes.
+    /// - `all == true`: prune all unreferenced volumes (both anonymous and named).
+    pub(crate) fn prune_volumes_inner(
+        &self,
+        all: bool,
+        dry_run: bool,
+    ) -> Result<nai_protocol::VolumePruneReport> {
+        let (referenced_names, referenced_paths) = self.referenced_volume_names_and_paths();
+
+        let candidates: Vec<VolumeRecord> = {
+            let vols = self.volumes.lock();
+            let mut list: Vec<VolumeRecord> = vols
+                .values()
+                .filter(|rec| {
+                    let in_use = referenced_names.contains(&rec.name)
+                        || referenced_paths.contains(&rec.path);
+                    !in_use && (all || rec.anonymous)
+                })
+                .cloned()
+                .collect();
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+            list
+        };
+
+        let mut removed = Vec::with_capacity(candidates.len());
+        let mut bytes_reclaimed = 0u64;
+        for rec in &candidates {
+            let actual_bytes = if rec.path.is_dir() {
+                dir_size_recursive(&rec.path)
+            } else {
+                std::fs::metadata(&rec.path)
+                    .map(|m| {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            let blocks = m.blocks().saturating_mul(512);
+                            if blocks > 0 { blocks } else { m.len() }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            m.len()
+                        }
+                    })
+                    .unwrap_or(0)
+            };
+            bytes_reclaimed = bytes_reclaimed.saturating_add(actual_bytes);
+            removed.push(rec.name.clone());
+        }
+
+        if !dry_run && !candidates.is_empty() {
+            {
+                let mut vols = self.volumes.lock();
+                for rec in &candidates {
+                    vols.remove(&rec.name);
+                }
+            }
+            self.persist_volumes()?;
+            for rec in &candidates {
+                remove_volume_backing_path(&rec.path);
+            }
+        }
+
+        Ok(nai_protocol::VolumePruneReport {
+            dry_run,
+            volumes_removed: removed,
+            bytes_reclaimed,
+        })
     }
 
     async fn pause_vm(&self, vm_id: &str) -> Result<VmRecord> {
@@ -1350,6 +1888,21 @@ pub(crate) fn dir_size_recursive(dir: &std::path::Path) -> u64 {
     total
 }
 
+fn refresh_volume_display_size(mut rec: VolumeRecord) -> VolumeRecord {
+    if rec.format == "dir" {
+        rec.size_bytes = dir_size_recursive(&rec.path);
+    }
+    rec
+}
+
+fn remove_volume_backing_path(path: &std::path::Path) {
+    if path.is_dir() {
+        let _ = std::fs::remove_dir_all(path);
+    } else if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1428,12 +1981,19 @@ mod tests {
             backend: DiskBackendKind::OverlayBd,
             root_path: root_file.clone(),
             layers: vec![root_file],
+            layer_refs: Vec::new(),
             aux_path: None,
             ecid: None,
             kernel_path: None,
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
+            kind: Default::default(),
+            rootfs_fs: Default::default(),
+            boot_contract: Default::default(),
+            runtime_config: Default::default(),
+            warm_snapshot_id: None,
+            build_provenance: None,
             virtual_size: 4096,
             created_at_unix_ms: 1,
         };
@@ -1564,12 +2124,19 @@ mod tests {
             backend: DiskBackendKind::OverlayBd,
             root_path: root_file.clone(),
             layers: vec![root_file.clone()],
+            layer_refs: Vec::new(),
             aux_path: None,
             ecid: None,
             kernel_path: None,
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
+            kind: Default::default(),
+            rootfs_fs: Default::default(),
+            boot_contract: Default::default(),
+            runtime_config: Default::default(),
+            warm_snapshot_id: None,
+            build_provenance: None,
             virtual_size: 4096,
             created_at_unix_ms: 1,
         };

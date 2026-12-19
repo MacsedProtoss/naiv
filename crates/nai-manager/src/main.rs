@@ -6,6 +6,7 @@
 //! - Manages base images (OverlayBD / raw APFS), VM lifecycles, COW snapshot forks,
 //!   ancestor `flock(LOCK_SH)` lease inheritance into `nai-vmm`, async tasks, events, metrics, and GC.
 
+mod build;
 mod cluster;
 mod events;
 mod http_api;

@@ -106,14 +106,379 @@ fn run_nai(data_dir: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
-fn build_placeholder_returns_exit_code_2() {
+fn build_and_builder_prune_e2e() {
     let tmp = tempfile::tempdir().unwrap();
-    let out = run_nai(tmp.path(), &["build", ".", "-t", "test:v1"]);
-    assert_eq!(out.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("not yet implemented"), "stderr: {stderr}");
-    assert!(stderr.contains("hint:"), "stderr: {stderr}");
-    assert!(out.stdout.is_empty(), "stdout should be empty on error");
+    let data_dir = tmp.path().join("data");
+    let fake_vmm = create_fake_vmm(tmp.path());
+    let _mgr = spawn_manager(&data_dir, &fake_vmm);
+    let api_sock = data_dir.join("nai.sock");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Register a local base image via POST /v1/images/register so `nai build` resolves `FROM base:test`.
+    let base_obd = tmp.path().join("base.obd");
+    std::fs::write(&base_obd, vec![0u8; 4096]).unwrap();
+    let base_rec = nai_protocol::ImageRecord {
+        name: "base:test".to_string(),
+        backend: nai_protocol::DiskBackendKind::OverlayBd,
+        root_path: base_obd.clone(),
+        layers: vec![base_obd.clone()],
+        layer_refs: Vec::new(),
+        aux_path: None,
+        ecid: Some(7),
+        kernel_path: None,
+        boot_args: None,
+        oci_reference: None,
+        oci_digest: None,
+        kind: Default::default(),
+        rootfs_fs: Default::default(),
+        boot_contract: Default::default(),
+        runtime_config: Default::default(),
+        warm_snapshot_id: None,
+        build_provenance: None,
+        virtual_size: 1024 * 1024 * 1024,
+        created_at_unix_ms: 1_700_000_000_000,
+    };
+    let reg_body = serde_json::to_vec(&base_rec).unwrap();
+    let (status, reg_resp) = rt.block_on(http_request_uds(
+        &api_sock,
+        "POST",
+        "/v1/images/register",
+        Some(&reg_body),
+    ));
+    assert!(
+        status == 200 || status == 201,
+        "register base failed: status={status} body={reg_resp}"
+    );
+
+    // 2. Build a metadata-only Dockerfile (`0-VM` fast path) via real `POST /v1/build` SSE!
+    let ctx_dir = tmp.path().join("ctx");
+    std::fs::create_dir_all(&ctx_dir).unwrap();
+    std::fs::write(
+        ctx_dir.join("Dockerfile"),
+        r#"FROM base:test
+WORKDIR /opt/app
+ENV APP_ENV=production
+LABEL io.nai.boot-args="-v"
+EXPOSE 8080/tcp
+CMD ["/bin/sh", "-c", "echo ready"]
+"#,
+    )
+    .unwrap();
+
+    let built = run_nai(
+        &data_dir,
+        &[
+            "build",
+            ctx_dir.to_str().unwrap(),
+            "-t",
+            "myapp:e2e",
+            "--progress",
+            "json",
+        ],
+    );
+    assert!(
+        built.status.success(),
+        "nai build failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let build_stdout = String::from_utf8_lossy(&built.stdout);
+    assert!(build_stdout.contains("\"type\":\"started\""), "stdout: {build_stdout}");
+    assert!(build_stdout.contains("\"type\":\"done\""), "stdout: {build_stdout}");
+
+    // 3. Inspect registered image -> verify `runtime_config`, `layer_refs`, and `manifest.json`!
+    let insp = run_nai(&data_dir, &["image", "inspect", "myapp:e2e", "-o", "json"]);
+    assert!(
+        insp.status.success(),
+        "inspect built image failed: {}",
+        String::from_utf8_lossy(&insp.stderr)
+    );
+    let detail: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(detail["runtime_config"]["workdir"], "/opt/app");
+    assert_eq!(detail["runtime_config"]["env"]["APP_ENV"], "production");
+    assert_eq!(
+        detail["runtime_config"]["cmd"],
+        serde_json::json!(["/bin/sh", "-c", "echo ready"])
+    );
+    assert_eq!(detail["boot_args"], "-v");
+    assert_eq!(detail["layer_refs"].as_array().unwrap().len(), 1);
+
+    // 4. `nai builder prune --all -o json` succeeds cleanly!
+    let pruned = run_nai(&data_dir, &["builder", "prune", "--all", "-o", "json"]);
+    assert!(
+        pruned.status.success(),
+        "nai builder prune failed: {}",
+        String::from_utf8_lossy(&pruned.stderr)
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&pruned.stdout).unwrap();
+    assert!(rep.get("entries_removed").is_some());
+
+    // 5. Unsupported instruction fails fast with line number and non-zero exit code!
+    std::fs::write(
+        ctx_dir.join("Dockerfile.bad"),
+        "FROM base:test\nONBUILD RUN echo nope\n",
+    )
+    .unwrap();
+    let bad = run_nai(
+        &data_dir,
+        &[
+            "build",
+            ctx_dir.to_str().unwrap(),
+            "-f",
+            ctx_dir.join("Dockerfile.bad").to_str().unwrap(),
+            "-t",
+            "bad:v1",
+        ],
+    );
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("line 2"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
+
+#[test]
+fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let fake_vmm = create_fake_vmm(tmp.path());
+    let _mgr = spawn_manager(&data_dir, &fake_vmm);
+    let api_sock = data_dir.join("nai.sock");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Register base image and build an image declaring `VOLUME ["/Volumes/app-data"]`
+    let base_obd = tmp.path().join("base.obd");
+    std::fs::write(&base_obd, vec![0u8; 4096]).unwrap();
+    let base_rec = nai_protocol::ImageRecord {
+        name: "base:vol".to_string(),
+        backend: nai_protocol::DiskBackendKind::OverlayBd,
+        root_path: base_obd.clone(),
+        layers: vec![base_obd],
+        layer_refs: Vec::new(),
+        aux_path: None,
+        ecid: None,
+        kernel_path: None,
+        boot_args: None,
+        oci_reference: None,
+        oci_digest: None,
+        kind: Default::default(),
+        rootfs_fs: Default::default(),
+        boot_contract: Default::default(),
+        runtime_config: Default::default(),
+        warm_snapshot_id: None,
+        build_provenance: None,
+        virtual_size: 1024 * 1024 * 1024,
+        created_at_unix_ms: 1_700_000_000_000,
+    };
+    let (status, _) = rt.block_on(http_request_uds(
+        &api_sock,
+        "POST",
+        "/v1/images/register",
+        Some(&serde_json::to_vec(&base_rec).unwrap()),
+    ));
+    assert!(status == 200 || status == 201);
+
+    let ctx_dir = tmp.path().join("ctx");
+    std::fs::create_dir_all(&ctx_dir).unwrap();
+    std::fs::write(
+        ctx_dir.join("Dockerfile"),
+        "FROM base:vol\nVOLUME [\"/Volumes/app-data\"]\n",
+    )
+    .unwrap();
+    let built = run_nai(
+        &data_dir,
+        &["build", ctx_dir.to_str().unwrap(), "-t", "volapp:v1"],
+    );
+    assert!(
+        built.status.success(),
+        "build volapp failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    // 1. Plan A defaults:
+    //    - `nai volume create shared-dir --label env=dev` (no --format, no --size) -> `dir` (shared virtio-fs)!
+    let vc_dir = run_nai(
+        &data_dir,
+        &[
+            "volume",
+            "create",
+            "shared-dir",
+            "--label",
+            "env=dev",
+            "-o",
+            "json",
+        ],
+    );
+    assert!(
+        vc_dir.status.success(),
+        "dir volume create failed: {}",
+        String::from_utf8_lossy(&vc_dir.stderr)
+    );
+    let vol_dir_json: Value = serde_json::from_slice(&vc_dir.stdout).unwrap();
+    assert_eq!(vol_dir_json["name"], "shared-dir");
+    assert_eq!(vol_dir_json["format"], "dir");
+    assert_eq!(vol_dir_json["mode"], "shared");
+    assert_eq!(vol_dir_json["labels"]["env"], "dev");
+    assert!(std::path::Path::new(vol_dir_json["path"].as_str().unwrap()).is_dir());
+
+    //    - `nai volume create blk-data --size 512M` (no --format, explicit --size) -> infers `raw` block disk!
+    let vc_blk = run_nai(
+        &data_dir,
+        &["volume", "create", "blk-data", "--size", "512M", "-o", "json"],
+    );
+    assert!(
+        vc_blk.status.success(),
+        "block volume create failed: {}",
+        String::from_utf8_lossy(&vc_blk.stderr)
+    );
+    let vol_blk_json: Value = serde_json::from_slice(&vc_blk.stdout).unwrap();
+    assert_eq!(vol_blk_json["format"], "raw");
+    assert_eq!(vol_blk_json["mode"], "exclusive");
+    assert_eq!(vol_blk_json["size_bytes"], 512u64 * 1024 * 1024);
+
+    //    - `--format dir --size 1G` must fail explicitly!
+    let vc_bad = run_nai(
+        &data_dir,
+        &["volume", "create", "bad-dir", "--format", "dir", "--size", "1G"],
+    );
+    assert!(!vc_bad.status.success());
+
+    // 2. `nai create volapp:v1` with:
+    //    - `shared-dir` (`dir` -> Bind virtio-fs, copy_up=true)
+    //    - `blk-data` (`raw` -> Disk virtio-blk, fs_type="apfs", copy_up=true)
+    //    - `autocreated` (missing -> auto-created as `dir` under Plan A!)
+    //    - `/Volumes/scratch` (explicit anonymous -> `dir`!)
+    //    - image `VOLUME ["/Volumes/app-data"]` (auto-attached anonymous `dir`!)
+    let cr = run_nai(
+        &data_dir,
+        &[
+            "create",
+            "volapp:v1",
+            "--name",
+            "vm-vol-1",
+            "-v",
+            "shared-dir:/Volumes/shared",
+            "-v",
+            "blk-data:/Volumes/blk",
+            "-v",
+            "autocreated:/Volumes/auto",
+            "-v",
+            "/Volumes/scratch",
+        ],
+    );
+    assert!(
+        cr.status.success(),
+        "nai create with volumes failed: {}",
+        String::from_utf8_lossy(&cr.stderr)
+    );
+
+    // Inspect VM -> verify 5 mounts (4 Bind virtio-fs + 1 Disk virtio-blk with default fs_type="apfs"!)
+    let insp = run_nai(&data_dir, &["inspect", "vm-vol-1", "-o", "json"]);
+    assert!(insp.status.success());
+    let vm_detail: Value = serde_json::from_slice(&insp.stdout).unwrap();
+    let mounts = vm_detail["config"]["mounts"].as_array().unwrap();
+    assert_eq!(mounts.len(), 5, "mounts: {mounts:?}");
+    let shared_m = mounts
+        .iter()
+        .find(|m| m["volume_name"] == "shared-dir")
+        .unwrap();
+    assert_eq!(shared_m["type"], "bind");
+    assert_eq!(shared_m["copy_up"], true);
+    let blk_m = mounts
+        .iter()
+        .find(|m| m["volume_name"] == "blk-data")
+        .unwrap();
+    assert_eq!(blk_m["type"], "disk");
+    assert_eq!(blk_m["fs_type"], "apfs");
+    assert_eq!(blk_m["copy_up"], true);
+
+    // Second VM can share `shared-dir` concurrently!
+    let cr2 = run_nai(
+        &data_dir,
+        &[
+            "create",
+            "base:vol",
+            "--name",
+            "vm-vol-2",
+            "-v",
+            "shared-dir:/Volumes/shared",
+        ],
+    );
+    assert!(
+        cr2.status.success(),
+        "second VM sharing dir volume failed: {}",
+        String::from_utf8_lossy(&cr2.stderr)
+    );
+
+    // Passing block-only option `:cow` to a `dir` volume must be rejected cleanly!
+    let cr_bad = run_nai(
+        &data_dir,
+        &[
+            "create",
+            "base:vol",
+            "--name",
+            "vm-vol-bad",
+            "-v",
+            "shared-dir:/Volumes/shared:cow",
+        ],
+    );
+    assert!(!cr_bad.status.success());
+
+    // 3. `nai volume ls --filter` works for `format=`, `label=`, and `dangling=`!
+    let flt_raw = run_nai(&data_dir, &["volume", "ls", "--filter", "format=raw", "-o", "json"]);
+    assert!(flt_raw.status.success());
+    let raw_vols: Vec<Value> = serde_json::from_slice(&flt_raw.stdout).unwrap();
+    assert_eq!(raw_vols.len(), 1);
+    assert_eq!(raw_vols[0]["name"], "blk-data");
+
+    let flt_lbl = run_nai(&data_dir, &["volume", "ls", "--filter", "label=env=dev", "-o", "json"]);
+    assert!(flt_lbl.status.success());
+    let lbl_vols: Vec<Value> = serde_json::from_slice(&flt_lbl.stdout).unwrap();
+    assert_eq!(lbl_vols.len(), 1);
+    assert_eq!(lbl_vols[0]["name"], "shared-dir");
+
+    // `nai volume rm shared-dir` must FAIL while referenced!
+    let rm_busy = run_nai(&data_dir, &["volume", "rm", "shared-dir"]);
+    assert!(!rm_busy.status.success());
+
+    // 4. `nai rm -f -v vm-vol-1` removes ONLY vm-vol-1's 2 anonymous volumes, keeping named volumes!
+    let rm_vm1 = run_nai(&data_dir, &["rm", "-f", "-v", "vm-vol-1"]);
+    assert!(
+        rm_vm1.status.success(),
+        "nai rm -v failed: {}",
+        String::from_utf8_lossy(&rm_vm1.stderr)
+    );
+    let vls_after_rm1 = run_nai(&data_dir, &["volume", "ls", "-o", "json"]);
+    let vols_after_rm1: Vec<Value> = serde_json::from_slice(&vls_after_rm1.stdout).unwrap();
+    // Only the 3 named volumes remain (`shared-dir`, `blk-data`, `autocreated`); both anon volumes deleted!
+    assert_eq!(vols_after_rm1.len(), 3, "vols: {vols_after_rm1:?}");
+
+    // `shared-dir` is still attached to `vm-vol-2`, while `blk-data` and `autocreated` are dangling!
+    let flt_dang = run_nai(
+        &data_dir,
+        &["volume", "ls", "--filter", "dangling=true", "-o", "json"],
+    );
+    assert!(flt_dang.status.success());
+    let dang_vols: Vec<Value> = serde_json::from_slice(&flt_dang.stdout).unwrap();
+    assert_eq!(dang_vols.len(), 2, "dangling: {dang_vols:?}");
+
+    // Remove vm-vol-2, then `nai volume prune --all` cleans up all 3 remaining named volumes!
+    assert!(run_nai(&data_dir, &["rm", "-f", "vm-vol-2"]).status.success());
+    let prune_all = run_nai(&data_dir, &["volume", "prune", "--all", "-o", "json"]);
+    assert!(prune_all.status.success());
+    let rep2: Value = serde_json::from_slice(&prune_all.stdout).unwrap();
+    assert_eq!(rep2["volumes_removed"].as_array().unwrap().len(), 3);
+
+    let vls_final = run_nai(&data_dir, &["volume", "ls", "-o", "json"]);
+    let vols_final: Vec<Value> = serde_json::from_slice(&vls_final.stdout).unwrap();
+    assert!(vols_final.is_empty());
 }
 
 #[test]
@@ -1200,12 +1565,19 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         backend: nai_protocol::DiskBackendKind::OverlayBd,
         root_path: base_obd.clone(),
         layers: vec![base_obd.clone()],
+        layer_refs: Vec::new(),
         aux_path: None,
         kernel_path: None,
         ecid: None,
         boot_args: None,
         oci_reference: Some("registry.example.com/nai/demo:v1".to_string()),
         oci_digest: None,
+        kind: Default::default(),
+        rootfs_fs: Default::default(),
+        boot_contract: Default::default(),
+        runtime_config: Default::default(),
+        warm_snapshot_id: None,
+        build_provenance: None,
         virtual_size: 4096,
         created_at_unix_ms: 1_700_000_000_000,
     };

@@ -66,6 +66,9 @@ pub struct RmArgs {
     /// Force removal of running VMs (stops them first).
     #[arg(short = 'f', long)]
     pub force: bool,
+    /// Remove anonymous volumes associated with the VM (matching `docker rm -v`; named volumes are kept).
+    #[arg(short = 'v', long = "volumes")]
+    pub volumes: bool,
 }
 
 #[derive(Args, Debug)]
@@ -438,7 +441,12 @@ pub async fn handle_rm(client: &NaiClient, args: RmArgs, out: OutputCtx) -> Resu
     let mut results: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for vm_id in args.vms {
-        let url = format!("/v1/vms/{}?force={}", percent_encode(&vm_id), args.force);
+        let url = format!(
+            "/v1/vms/{}?force={}&volumes={}",
+            percent_encode(&vm_id),
+            args.force,
+            args.volumes
+        );
         match client.delete_json(&url).await {
             Ok(val) => {
                 if !out.is_json() {

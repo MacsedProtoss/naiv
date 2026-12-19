@@ -1,33 +1,42 @@
 use crate::client::{percent_encode, NaiClient};
-use crate::output::{render_volumes, OutputCtx, VolumeRecordView};
+use crate::output::{format_bytes, render_volumes, OutputCtx, VolumeRecordView};
 use crate::parse::{absolutize_path, parse_byte_size};
 use anyhow::{bail, Result};
 use clap::Subcommand;
+use nai_protocol::api::VolumePruneReport;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Subcommand, Debug)]
 pub enum VolumeCmd {
-    /// Create a managed data volume (sparse raw or OverlayBD COW disk).
+    /// Create a managed volume (`dir` virtio-fs by default; `--size` infers `raw` block disk).
     Create {
         /// Volume name.
         name: String,
-        /// Disk capacity (e.g. `10G`, `512M`, `2048K`, or exact bytes).
+        /// Disk capacity for block volumes (`raw`/`obd`), e.g. `10G`, `512M` (implies `--format raw` if `--format` is omitted).
         #[arg(long)]
-        size: String,
-        /// Disk format: `raw` (sparse APFS file) or `obd` (OverlayBD COW layer).
-        #[arg(long, default_value = "raw")]
-        format: String,
-        /// Attachment mode: `exclusive` (writable) or `ro` (shared read-only).
-        #[arg(long, default_value = "exclusive")]
-        mode: String,
-        /// Optional custom host file path (defaults to `<data-dir>/volumes/<name>.<ext>`).
+        size: Option<String>,
+        /// Volume format: `dir` (default virtio-fs shared directory), `raw` (sparse APFS disk), or `obd` (OverlayBD COW disk).
+        #[arg(long)]
+        format: Option<String>,
+        /// Attachment mode: `shared` or `ro` for `dir`; `exclusive` or `ro` for `raw`/`obd`.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Optional metadata labels (`KEY=VALUE`, repeatable).
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// Optional custom host path (defaults to `<data-dir>/volumes/<name>[.<ext>]`).
         #[arg(long)]
         path: Option<PathBuf>,
     },
     /// List managed volumes.
     #[command(visible_alias = "list")]
-    Ls,
+    Ls {
+        /// Filter output (`label=KEY=VALUE`, `label=KEY`, `format=dir|raw|obd`, `dangling=true|false`).
+        #[arg(short = 'f', long = "filter")]
+        filters: Vec<String>,
+    },
     /// Inspect a managed volume.
     Inspect { name: String },
     /// Remove one or more managed volumes.
@@ -39,6 +48,30 @@ pub enum VolumeCmd {
         #[arg(short = 'f', long)]
         force: bool,
     },
+    /// Remove unused managed volumes (anonymous volumes by default; pass `--all` for all unused volumes).
+    Prune {
+        /// Remove all unused volumes, not just anonymous ones.
+        #[arg(short = 'a', long)]
+        all: bool,
+        /// Show which volumes would be removed without deleting them.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip confirmation prompt (accepted for Docker CLI compatibility).
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
+}
+
+fn parse_label_flags(raw: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for item in raw {
+        if let Some((k, v)) = item.split_once('=') {
+            map.insert(k.to_string(), v.to_string());
+        } else if !item.trim().is_empty() {
+            map.insert(item.trim().to_string(), String::new());
+        }
+    }
+    Ok(map)
 }
 
 pub async fn handle(client: &NaiClient, sub: VolumeCmd, out: OutputCtx) -> Result<()> {
@@ -48,19 +81,34 @@ pub async fn handle(client: &NaiClient, sub: VolumeCmd, out: OutputCtx) -> Resul
             size,
             format,
             mode,
+            labels,
             path,
         } => {
-            let size_bytes = parse_byte_size(&size)?;
-            if size_bytes == 0 || !size_bytes.is_multiple_of(512) {
-                bail!("volume size ({size_bytes} bytes) must be a non-zero multiple of 512 bytes");
-            }
+            let size_bytes = match size.as_deref() {
+                Some(s) => {
+                    let b = parse_byte_size(s)?;
+                    if b == 0 || !b.is_multiple_of(512) {
+                        bail!("volume size ({b} bytes) must be a non-zero multiple of 512 bytes");
+                    }
+                    Some(b)
+                }
+                None => None,
+            };
             let abs_path = path.as_deref().map(absolutize_path).transpose()?;
+            let parsed_labels = parse_label_flags(&labels)?;
             let mut params = json!({
                 "name": name,
-                "size_bytes": size_bytes,
-                "format": format,
-                "mode": mode,
+                "labels": parsed_labels,
             });
+            if let Some(b) = size_bytes {
+                params["size_bytes"] = json!(b);
+            }
+            if let Some(ref f) = format {
+                params["format"] = json!(f);
+            }
+            if let Some(ref m) = mode {
+                params["mode"] = json!(m);
+            }
             if let Some(p) = abs_path {
                 params["path"] = json!(p);
             }
@@ -72,8 +120,49 @@ pub async fn handle(client: &NaiClient, sub: VolumeCmd, out: OutputCtx) -> Resul
             }
             Ok(())
         }
-        VolumeCmd::Ls => {
-            let vols: Vec<VolumeRecordView> = client.get_typed("/v1/volumes").await?;
+        VolumeCmd::Ls { filters } => {
+            let mut vols: Vec<VolumeRecordView> = client.get_typed("/v1/volumes").await?;
+            if !filters.is_empty() {
+                let mut dangling_set: Option<std::collections::HashSet<String>> = None;
+                for raw in &filters {
+                    let Some((k, v)) = raw.split_once('=') else {
+                        bail!("invalid --filter '{raw}' (expected key=value)");
+                    };
+                    match k {
+                        "format" => {
+                            let target = v.to_ascii_lowercase();
+                            vols.retain(|vol| vol.format.eq_ignore_ascii_case(&target));
+                        }
+                        "label" => {
+                            if let Some((lk, lv)) = v.split_once('=') {
+                                vols.retain(|vol| {
+                                    vol.labels.get(lk).map(String::as_str) == Some(lv)
+                                });
+                            } else {
+                                vols.retain(|vol| vol.labels.contains_key(v));
+                            }
+                        }
+                        "dangling" => {
+                            let want_dangling = matches!(v, "true" | "1" | "yes");
+                            if dangling_set.is_none() {
+                                let rep: VolumePruneReport = client
+                                    .post_typed(
+                                        "/v1/volumes/prune",
+                                        &json!({ "all": true, "dry_run": true }),
+                                    )
+                                    .await?;
+                                dangling_set =
+                                    Some(rep.volumes_removed.into_iter().collect());
+                            }
+                            let set = dangling_set.as_ref().unwrap();
+                            vols.retain(|vol| set.contains(&vol.name) == want_dangling);
+                        }
+                        other => bail!(
+                            "unknown --filter key '{other}' (supported: label, format, dangling)"
+                        ),
+                    }
+                }
+            }
             render_volumes(out, &vols)
         }
         VolumeCmd::Inspect { name } => {
@@ -105,6 +194,39 @@ pub async fn handle(client: &NaiClient, sub: VolumeCmd, out: OutputCtx) -> Resul
             }
             if !errors.is_empty() {
                 bail!("{}", errors.join("; "));
+            }
+            Ok(())
+        }
+        VolumeCmd::Prune {
+            all,
+            dry_run,
+            force: _,
+        } => {
+            let report: VolumePruneReport = client
+                .post_typed(
+                    "/v1/volumes/prune",
+                    &json!({ "all": all, "dry_run": dry_run }),
+                )
+                .await?;
+            if out.is_json() {
+                out.print_json(&report)?;
+            } else if out.quiet {
+                for name in &report.volumes_removed {
+                    out.print_id(name);
+                }
+            } else {
+                let prefix = if report.dry_run { "[dry-run] " } else { "" };
+                if !report.volumes_removed.is_empty() {
+                    println!("{prefix}Deleted Volumes:");
+                    for name in &report.volumes_removed {
+                        println!("{name}");
+                    }
+                }
+                println!(
+                    "{prefix}Total reclaimed space: {} ({} volume(s))",
+                    format_bytes(report.bytes_reclaimed),
+                    report.volumes_removed.len()
+                );
             }
             Ok(())
         }

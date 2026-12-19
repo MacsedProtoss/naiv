@@ -572,6 +572,91 @@ impl NaiClient {
         Ok(SseReader::new(resp.into_body()))
     }
 
+    /// Stream an arbitrary `AsyncRead` body via HTTP/1.1 chunked `POST` with optional custom headers
+    /// (used by `POST /v1/build/contexts`).
+    pub async fn post_upload_stream<R: AsyncRead + Send + Unpin + 'static>(
+        &self,
+        path_and_query: &str,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+        reader: R,
+    ) -> Result<(HashMap<String, String>, Value)> {
+        let stream = self.connect().await?;
+        let uri = self.resolve_uri(path_and_query);
+        let body_stream = ReaderStream::with_capacity(reader, 64 * 1024).map_ok(Frame::data);
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(&uri)
+            .header(HOST, self.host_header())
+            .header(CONTENT_TYPE, content_type)
+            .header(CONNECTION, "close");
+        if let Some(auth) = self.auth_header() {
+            builder = builder.header(AUTHORIZATION, auth);
+        }
+        for (k, v) in extra_headers {
+            builder = builder.header(*k, *v);
+        }
+        let req = builder.body(StreamBody::new(body_stream))?;
+
+        let resp = send_hyper_request(stream, req).await?;
+        let status = resp.status().as_u16();
+        let headers = headers_to_map(resp.headers());
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .context("collect POST upload response body")?
+            .to_bytes()
+            .to_vec();
+        let val = decode_json_response(HttpResponse {
+            status,
+            headers: headers.clone(),
+            body,
+        })?;
+        Ok((headers, val))
+    }
+
+    /// Send a JSON `POST` and open a Server-Sent Events stream (`Accept: text/event-stream`),
+    /// returning `(response_headers, SseReader)` (used by `POST /v1/build`).
+    pub async fn post_sse(
+        &self,
+        path_and_query: &str,
+        body: &Value,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(HashMap<String, String>, SseReader)> {
+        let stream = self.connect().await?;
+        let uri = self.resolve_uri(path_and_query);
+        let encoded = serde_json::to_vec(body)?;
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(&uri)
+            .header(HOST, self.host_header())
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "text/event-stream")
+            .header(CONNECTION, "close");
+        if let Some(auth) = self.auth_header() {
+            builder = builder.header(AUTHORIZATION, auth);
+        }
+        for (k, v) in extra_headers {
+            builder = builder.header(*k, *v);
+        }
+        let req = builder.body(Full::new(Bytes::from(encoded)))?;
+
+        let resp = send_hyper_request(stream, req).await?;
+        let status = resp.status().as_u16();
+        let headers = headers_to_map(resp.headers());
+        if !(200..300).contains(&status) {
+            let raw = resp
+                .into_body()
+                .collect()
+                .await
+                .map(|c| c.to_bytes().to_vec())
+                .unwrap_or_default();
+            return Err(format_http_error(status, &raw));
+        }
+        Ok((headers, SseReader::new(resp.into_body())))
+    }
+
     /// Perform an RFC 6455 WebSocket upgrade over `nai.sock` or a remote cluster gateway using `tokio-tungstenite`.
     pub async fn open_ws(&self, path_and_query: &str) -> Result<WebSocketStream<ClientStream>> {
         let stream = self.connect().await?;

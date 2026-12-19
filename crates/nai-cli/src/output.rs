@@ -374,6 +374,10 @@ pub struct VolumeRecordView {
     pub mode: String,
     pub size_bytes: u64,
     pub created_at_unix_ms: u64,
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub anonymous: bool,
 }
 
 #[derive(Tabled)]

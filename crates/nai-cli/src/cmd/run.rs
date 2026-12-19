@@ -82,10 +82,10 @@ pub struct RunArgs {
     /// Enable 2x Retina HiDPI display scaling (`gui` profile).
     #[arg(long)]
     pub hidpi: bool,
-    /// Docker-style volume mount: `/host:/guest[:ro|rw|cow|direct]`.
+    /// Docker-style volume mount: `<vol_name|host_path>:<guest>[:ro|rw|cow|direct]` or `<guest>` (anonymous volume).
     #[arg(short = 'v', long = "volume")]
     pub volumes: Vec<String>,
-    /// Structured mount: `type=bind|disk,source=...,target=...,readonly`.
+    /// Structured mount: `type=volume|bind|disk,source=...,target=...,readonly`.
     #[arg(long = "mount")]
     pub mounts: Vec<String>,
     /// Pre-allocate `N` empty `virtio-fs` slots (`nai-slot-0..N-1`) for dynamic COW fork rebinding.
@@ -141,10 +141,10 @@ pub struct CreateArgs {
     /// Enable 2x Retina HiDPI display scaling (`gui` profile).
     #[arg(long)]
     pub hidpi: bool,
-    /// Docker-style volume mount: `/host:/guest[:ro|rw|cow|direct]`.
+    /// Docker-style volume mount: `<vol_name|host_path>:<guest>[:ro|rw|cow|direct]` or `<guest>` (anonymous volume).
     #[arg(short = 'v', long = "volume")]
     pub volumes: Vec<String>,
-    /// Structured mount: `type=bind|disk,source=...,target=...,readonly`.
+    /// Structured mount: `type=volume|bind|disk,source=...,target=...,readonly`.
     #[arg(long = "mount")]
     pub mounts: Vec<String>,
     /// Pre-allocate `N` empty `virtio-fs` slots (`nai-slot-0..N-1`) for dynamic COW fork rebinding.
@@ -472,7 +472,29 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
         !args.detach && !args.view && (!args.command.is_empty() || args.interactive || args.tty);
 
     if should_exec {
-        let (cmd, cmd_args) = if let Some((first, rest)) = args.command.split_first() {
+        // Inherit ENTRYPOINT / CMD from image runtime_config when running from a built image.
+        let img_rc = match rec.image_id.as_deref() {
+            Some(img_id) => client
+                .get_typed::<ImageDetail>(&format!("/v1/images/{}", percent_encode(img_id)))
+                .await
+                .ok()
+                .map(|d| d.runtime_config),
+            None => None,
+        };
+        let effective_argv: Vec<String> = match img_rc {
+            Some(ref rc) if !rc.entrypoint.is_empty() => {
+                let mut full = rc.entrypoint.clone();
+                if !args.command.is_empty() {
+                    full.extend(args.command.iter().cloned());
+                } else {
+                    full.extend(rc.cmd.iter().cloned());
+                }
+                full
+            }
+            Some(ref rc) if args.command.is_empty() && !rc.cmd.is_empty() => rc.cmd.clone(),
+            _ => args.command.clone(),
+        };
+        let (cmd, cmd_args) = if let Some((first, rest)) = effective_argv.split_first() {
             (first.clone(), rest.to_vec())
         } else {
             ("/bin/zsh".to_string(), vec!["-l".to_string()])
@@ -488,6 +510,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
             cols: None,
             rows: None,
             detach: false,
+            ..Default::default()
         };
         let exec_res =
             exec_stream_via_api(client, &rec.vm_id, params, Duration::from_secs(30)).await;

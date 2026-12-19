@@ -1,13 +1,32 @@
+//! `nai build` and `nai builder prune`: unified local UDS + remote cluster HTTP/SSE build client.
+
+use crate::client::{percent_encode, NaiClient};
+use crate::cmd::image::{handle_push, PushCmdArgs};
 use crate::error::ExitCodeError;
-use anyhow::Result;
-use clap::{Args, ValueEnum};
-use std::path::PathBuf;
+use crate::output::{format_bytes, OutputCtx};
+use crate::parse::{parse_byte_size, parse_memory_mib};
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
+use clap::{Args, Subcommand, ValueEnum};
+use nai_build::{
+    collect_context_entries, parse_dockerfile, stage_entries_to_dir, BaseSource, BuildStep,
+    CopySource, DockerIgnore, ParseOptions,
+};
+use nai_protocol::api::{
+    BuildContextUploadResp, BuildEvent, BuildRequest, BuilderPruneReport, BuilderPruneRequest,
+    ImageDetail,
+};
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub enum BuildProgress {
     Auto,
     Plain,
     Tty,
+    Json,
 }
 
 #[derive(Args, Debug)]
@@ -21,19 +40,28 @@ pub struct BuildArgs {
     /// Name and optionally tag in `name:tag` format (repeatable).
     #[arg(short = 't', long = "tag")]
     pub tags: Vec<String>,
-    /// Set build-time variables (`KEY=VALUE`, repeatable).
+    /// Set build-time variables (`KEY=VALUE` or `KEY` inherited from host env, repeatable).
     #[arg(long = "build-arg")]
     pub build_args: Vec<String>,
+    /// Secret file to expose to `RUN --mount=type=secret`: `id=<name>,src=<path>` (repeatable).
+    #[arg(long = "secret")]
+    pub secrets: Vec<String>,
     /// Set the target build stage to build.
     #[arg(long)]
     pub target: Option<String>,
     /// Do not use cache when building the image.
     #[arg(long)]
     pub no_cache: bool,
+    /// Always pull the latest base image before building.
+    #[arg(long)]
+    pub pull: bool,
     /// Squash all changes relative to `FROM` into a single `.zstd.obd` delta layer.
     #[arg(long)]
     pub squash: bool,
-    /// Type of progress output (`auto`, `plain`, `tty`).
+    /// Save a warm snapshot at build completion for sub-second `nai run` forks.
+    #[arg(long)]
+    pub snapshot: bool,
+    /// Type of progress output (`auto`, `plain`, `tty`, `json`).
     #[arg(long, value_enum, default_value_t = BuildProgress::Auto)]
     pub progress: BuildProgress,
     /// Override default machine profile of the built image (`headless` or `gui`).
@@ -45,21 +73,485 @@ pub struct BuildArgs {
     /// Memory allocated to the temporary builder VM (e.g. `4G`, `4096M`, or MiB).
     #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"])]
     pub memory: Option<String>,
+    /// Compression codec for sealed delta layers (`zstd`, `lz4`, `none`).
+    #[arg(long)]
+    pub compression: Option<String>,
+    /// Network mode for build VM (`nat` or `none`).
+    #[arg(long)]
+    pub network: Option<String>,
+    /// Per-RUN step timeout in seconds.
+    #[arg(long)]
+    pub timeout: Option<u64>,
+    /// Explicit target cluster node ID (`X-Nai-Target-Node`) when building via `nai-gateway`.
+    #[arg(long = "node")]
+    pub target_node: Option<String>,
     /// Keep the temporary builder VM if a build step fails (for debugging).
     #[arg(long)]
     pub keep_failed_vm: bool,
     /// Explicitly capture modified `aux.img` instead of inheriting from `FROM`.
     #[arg(long)]
     pub capture_aux: bool,
+    /// Automatically push all `-t` tags to their OCI registries after build succeeds.
+    #[arg(long)]
+    pub push: bool,
 }
 
-pub fn handle(_args: BuildArgs) -> Result<()> {
-    Err(ExitCodeError::new(
-        2,
-        "`nai build` is not yet implemented.",
-    )
-    .with_hint(
-        "use `nai image import-raw`, `nai image import-ipsw`, or `nai snapshot create` in the meantime.",
-    )
-    .into())
+#[derive(Subcommand, Debug)]
+pub enum BuilderCmd {
+    /// Remove unused build cache entries, unreferenced blobs, and internal builder snapshots.
+    Prune(BuilderPruneArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct BuilderPruneArgs {
+    /// Remove all unreferenced build cache entries (not just stale/dangling ones).
+    #[arg(short = 'a', long)]
+    pub all: bool,
+    /// Target maximum build cache size to retain via LRU eviction (e.g. `10G`, `512M`).
+    #[arg(long = "keep-storage")]
+    pub keep_storage: Option<String>,
+    /// Show what would be pruned without deleting any files.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Target a specific cluster node ID (`X-Nai-Target-Node`) when using `nai-gateway`.
+    #[arg(long = "node")]
+    pub node: Option<String>,
+}
+
+pub fn parse_build_args_flags(raw: &[String]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for item in raw {
+        if let Some((k, v)) = item.split_once('=') {
+            map.insert(k.to_string(), v.to_string());
+        } else if let Ok(v) = std::env::var(item) {
+            map.insert(item.clone(), v);
+        }
+    }
+    map
+}
+
+pub fn parse_secret_flags(raw: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    let b64 = base64::engine::general_purpose::STANDARD;
+    for spec in raw {
+        let mut id = None;
+        let mut src = None;
+        for part in spec.split(',') {
+            if let Some((k, v)) = part.split_once('=') {
+                match k.trim() {
+                    "id" => id = Some(v.trim().to_string()),
+                    "src" | "source" => src = Some(PathBuf::from(v.trim())),
+                    other => bail!("unknown --secret option '{other}' in '{spec}'"),
+                }
+            }
+        }
+        let id = id.ok_or_else(|| anyhow!("--secret '{spec}' missing id=<name>"))?;
+        let src = src.ok_or_else(|| anyhow!("--secret '{spec}' missing src=<file>"))?;
+        let bytes = std::fs::read(&src)
+            .with_context(|| format!("read secret '{id}' from '{}'", src.display()))?;
+        map.insert(id, b64.encode(&bytes));
+    }
+    Ok(map)
+}
+
+pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -> Result<()> {
+    let context_dir = std::fs::canonicalize(&args.context).with_context(|| {
+        format!(
+            "resolve build context directory '{}'",
+            args.context.display()
+        )
+    })?;
+    if !context_dir.is_dir() {
+        bail!(
+            "build context '{}' is not a directory",
+            context_dir.display()
+        );
+    }
+
+    let dockerfile_path = match &args.file {
+        Some(f) if f.is_absolute() => f.clone(),
+        Some(f) => {
+            if f.is_file() {
+                f.clone()
+            } else {
+                context_dir.join(f)
+            }
+        }
+        None => context_dir.join("Dockerfile"),
+    };
+    let dockerfile_text = std::fs::read_to_string(&dockerfile_path).with_context(|| {
+        format!("read Dockerfile '{}'", dockerfile_path.display())
+    })?;
+
+    let build_args = parse_build_args_flags(&args.build_args);
+    let secrets = parse_secret_flags(&args.secrets)?;
+    let memory_mib = match args.memory.as_deref() {
+        Some(m) => Some(parse_memory_mib(m)?),
+        None => None,
+    };
+
+    // Fail-fast local parse validation + check whether Dockerfile reads any files from context
+    // + extract FROM base references for `X-Nai-Layer-Digests` cluster affinity!
+    let plan = parse_dockerfile(
+        &dockerfile_text,
+        &ParseOptions {
+            build_args: build_args.clone(),
+            target: args.target.clone(),
+        },
+    )?;
+
+    let needs_context = plan.required_stages().into_iter().any(|idx| {
+        plan.stages[idx].steps.iter().any(|s| {
+            matches!(
+                s,
+                BuildStep::Copy(cp) if matches!(cp.source, CopySource::Context { .. })
+            )
+        })
+    });
+
+    // Best-effort affinity header `X-Nai-Layer-Digests` from local base image metadata if present.
+    let mut layer_digests_hint = Vec::new();
+    for &idx in &plan.required_stages() {
+        if let BaseSource::ImageRef { ref reference } = plan.stages[idx].base {
+            if let Ok(detail) = client
+                .get_typed::<ImageDetail>(&format!("/v1/images/{}", percent_encode(reference)))
+                .await
+            {
+                for l in detail.layer_refs {
+                    if let Some(d) = l.digest() {
+                        if !layer_digests_hint.contains(&d.to_string()) {
+                            layer_digests_hint.push(d.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut extra_headers_owned: Vec<(String, String)> = Vec::new();
+    if let Some(ref node) = args.target_node {
+        extra_headers_owned.push(("X-Nai-Target-Node".to_string(), node.clone()));
+    }
+    if !layer_digests_hint.is_empty() {
+        extra_headers_owned.push((
+            "X-Nai-Layer-Digests".to_string(),
+            layer_digests_hint.join(","),
+        ));
+    }
+
+    // Step 1: Upload filtered build context when remote (or use zero-copy `context_path` over local UDS!).
+    let (context_id, context_path) = if !needs_context {
+        (None, None)
+    } else if !client.is_remote() {
+        (None, Some(context_dir.display().to_string()))
+    } else {
+        let tar_bytes = pack_filtered_context_tar(&context_dir, Some(&dockerfile_path))?;
+        let header_refs: Vec<(&str, &str)> = extra_headers_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let (_resp_hdrs, resp_val) = client
+            .post_upload_stream(
+                "/v1/build/contexts",
+                "application/x-tar",
+                &header_refs,
+                std::io::Cursor::new(tar_bytes),
+            )
+            .await?;
+        let uploaded: BuildContextUploadResp = serde_json::from_value(resp_val)?;
+        (Some(uploaded.context_id), None)
+    };
+
+    // Step 2: Invoke `POST /v1/build` and stream real-time SSE `BuildEvent`s!
+    let req = BuildRequest {
+        context_id,
+        context_path,
+        dockerfile: Some(dockerfile_path.display().to_string()),
+        dockerfile_inline: Some(dockerfile_text),
+        tags: args.tags.clone(),
+        build_args,
+        target: args.target.clone(),
+        no_cache: args.no_cache,
+        pull: args.pull,
+        cpus: args.cpus,
+        memory_mib,
+        compression: args.compression.clone(),
+        save_warm_snapshot: args.snapshot,
+        network_mode: args.network.clone(),
+        step_timeout_secs: args.timeout,
+        squash: args.squash,
+        keep_failed_vm: args.keep_failed_vm,
+        secrets,
+    };
+
+    let header_refs: Vec<(&str, &str)> = extra_headers_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let req_val = serde_json::to_value(&req)?;
+    let (resp_headers, mut sse) = client
+        .post_sse("/v1/build", &req_val, &header_refs)
+        .await?;
+    let build_id = resp_headers.get("x-nai-build-id").cloned();
+
+    let json_events = out.is_json() || args.progress == BuildProgress::Json;
+    let mut final_summary = None;
+
+    loop {
+        let next_ev = tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                if let Some(ref bid) = build_id {
+                    let _ = client.delete_json(&format!("/v1/builds/{}", percent_encode(bid))).await;
+                }
+                return Err(ExitCodeError::new(130, "build cancelled by SIGINT").into());
+            }
+            ev = sse.next_event() => ev?,
+        };
+
+        let Some(raw) = next_ev else {
+            break;
+        };
+        if raw.data.trim().is_empty() {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<BuildEvent>(&raw.data) else {
+            continue;
+        };
+
+        if json_events {
+            if !out.quiet {
+                println!("{}", serde_json::to_string(&ev)?);
+            }
+        } else if !out.quiet {
+            render_build_event(&ev);
+        }
+
+        match ev {
+            BuildEvent::Done { summary } => {
+                final_summary = Some(summary);
+                break;
+            }
+            BuildEvent::Error {
+                message,
+                exit_code,
+                kept_vm_id,
+                ..
+            } => {
+                let code = exit_code.unwrap_or(1);
+                let mut err = ExitCodeError::new(code, message);
+                if let Some(vm) = kept_vm_id {
+                    err = err.with_hint(format!(
+                        "failed builder VM retained as '{vm}'; inspect via `nai exec {vm} /bin/sh` and remove via `nai rm -f {vm}`"
+                    ));
+                }
+                return Err(err.into());
+            }
+            _ => {}
+        }
+    }
+
+    let Some(summary) = final_summary else {
+        bail!("build SSE stream terminated unexpectedly before completion");
+    };
+
+    if out.quiet {
+        for tag in &summary.image_names {
+            println!("{tag}");
+        }
+    }
+
+    if args.push {
+        for tag in &summary.image_names {
+            handle_push(
+                client,
+                PushCmdArgs {
+                    reference: tag.clone(),
+                    target: None,
+                    layers: Vec::new(),
+                    aux_disk: None,
+                    ecid: None,
+                    boot_args: None,
+                    extra_tags: Vec::new(),
+                    profile: args
+                        .profile
+                        .clone()
+                        .unwrap_or_else(|| "macos-headless".to_string()),
+                    username: None,
+                    password: None,
+                },
+                out,
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+fn render_build_event(ev: &BuildEvent) {
+    match ev {
+        BuildEvent::Started {
+            build_id,
+            total_steps,
+            stage,
+        } => {
+            let st = stage.as_deref().unwrap_or("default");
+            eprintln!("==> Building ({build_id}, stage={st}, {total_steps} step(s))");
+        }
+        BuildEvent::StepStart {
+            step_index,
+            total_steps,
+            stage,
+            instruction,
+        } => {
+            eprintln!(
+                "[{}/{}] ({stage}) {instruction}",
+                step_index + 1,
+                total_steps
+            );
+        }
+        BuildEvent::StepCached {
+            step_index,
+            layer_digest,
+            ..
+        } => {
+            let dig = layer_digest
+                .as_deref()
+                .map(|d| format!(" ({})", &d[..d.len().min(19)]))
+                .unwrap_or_default();
+            eprintln!("  --> CACHED [step {}]{dig}", step_index + 1);
+        }
+        BuildEvent::StepLog { stream, data, .. } => {
+            if stream == "stderr" {
+                let _ = std::io::stderr().write_all(data.as_bytes());
+                let _ = std::io::stderr().flush();
+            } else {
+                let _ = std::io::stdout().write_all(data.as_bytes());
+                let _ = std::io::stdout().flush();
+            }
+        }
+        BuildEvent::StepSeal {
+            layer_digest,
+            size_bytes,
+            empty,
+            duration_ms,
+            ..
+        } => {
+            if *empty {
+                eprintln!("  --> sealed empty delta (skipped, {duration_ms}ms)");
+            } else {
+                let dig = layer_digest.as_deref().unwrap_or("sha256:unknown");
+                eprintln!(
+                    "  --> sealed layer {} ({}, {}ms)",
+                    &dig[..dig.len().min(19)],
+                    format_bytes(*size_bytes),
+                    duration_ms
+                );
+            }
+        }
+        BuildEvent::StepDone { .. } => {}
+        BuildEvent::Warning { message } => {
+            eprintln!("warning: {message}");
+        }
+        BuildEvent::Done { summary } => {
+            eprintln!(
+                "==> Built {} ({} layer(s), {} cached, {} executed, {:.2}s)",
+                summary.image_names.join(", "),
+                summary.layer_count,
+                summary.cache_hits,
+                summary.steps_executed,
+                summary.total_duration_ms as f64 / 1000.0
+            );
+        }
+        BuildEvent::Error { .. } => {}
+    }
+}
+
+/// Pack a `.dockerignore`-filtered tar archive of `context_dir` for remote `POST /v1/build/contexts`.
+/// Honors BuildKit's per-Dockerfile `<dockerfile>.dockerignore` convention when present.
+fn pack_filtered_context_tar(context_dir: &Path, dockerfile_path: Option<&Path>) -> Result<Vec<u8>> {
+    let ignore = DockerIgnore::for_dockerfile(context_dir, dockerfile_path)?;
+    let entries = collect_context_entries(context_dir, &ignore, &[".".to_string()])?;
+    let staging = tempfile::tempdir()?;
+    stage_entries_to_dir(&entries, staging.path())?;
+
+    // Preserve active ignore rules inside staged root as `.dockerignore` for remote server consistency.
+    let active_ignore = dockerfile_path
+        .and_then(|df| {
+            let mut p = df.as_os_str().to_os_string();
+            p.push(".dockerignore");
+            let cand = PathBuf::from(p);
+            cand.is_file().then_some(cand)
+        })
+        .or_else(|| {
+            let def = context_dir.join(".dockerignore");
+            def.is_file().then_some(def)
+        });
+    if let Some(ig) = active_ignore {
+        let _ = std::fs::copy(&ig, staging.path().join(".dockerignore"));
+    }
+
+    let names: Vec<String> = std::fs::read_dir(staging.path())?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let out = std::process::Command::new("/usr/bin/tar")
+        .env("COPYFILE_DISABLE", "1")
+        .arg("-C")
+        .arg(staging.path())
+        .arg("-cf")
+        .arg("-")
+        .arg("--")
+        .args(&names)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("spawn /usr/bin/tar to pack filtered build context")?;
+    if !out.status.success() {
+        bail!(
+            "tar pack build context failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out.stdout)
+}
+
+pub async fn handle_builder(client: &NaiClient, sub: BuilderCmd, out: OutputCtx) -> Result<()> {
+    match sub {
+        BuilderCmd::Prune(args) => {
+            let keep_storage_bytes = match args.keep_storage.as_deref() {
+                Some(s) => Some(parse_byte_size(s)?),
+                None => None,
+            };
+            let req = BuilderPruneRequest {
+                all: args.all,
+                keep_storage_bytes,
+                dry_run: args.dry_run,
+            };
+            let req_val = serde_json::to_value(&req)?;
+            let path = match args.node.as_deref() {
+                Some(n) => format!("/v1/builder/prune?node_id={}", percent_encode(n)),
+                None => "/v1/builder/prune".to_string(),
+            };
+            let report: BuilderPruneReport = client.post_typed(&path, &req_val).await?;
+            if out.is_json() {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if !out.quiet {
+                let prefix = if report.dry_run { "[dry-run] " } else { "" };
+                println!(
+                    "{prefix}Removed {} cache entr(ies) and {} layer(s); reclaimed {} (skipped {} active lease(s)).",
+                    report.entries_removed,
+                    report.layers_removed,
+                    format_bytes(report.bytes_reclaimed),
+                    report.active_leases_skipped,
+                );
+            }
+            Ok(())
+        }
+    }
 }

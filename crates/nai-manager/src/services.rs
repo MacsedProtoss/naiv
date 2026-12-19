@@ -230,6 +230,11 @@ impl ManagerState {
             DiskBackendKind::RawApfs => "raw-apfs",
         };
 
+        let effective_refs = rec.effective_layer_refs();
+        if effective_refs.iter().any(|r| r.is_external()) {
+            is_lazy = true;
+        }
+
         ImageDetail {
             image_id: rec.name.clone(),
             name: rec.name.clone(),
@@ -247,6 +252,12 @@ impl ManagerState {
             aux_path: rec.aux_path.as_ref().map(|p| p.display().to_string()),
             ecid: rec.ecid,
             boot_args: rec.boot_args.clone(),
+            image_kind: rec.kind,
+            rootfs_fs: rec.rootfs_fs,
+            boot_contract: rec.boot_contract,
+            layer_refs: effective_refs,
+            runtime_config: rec.runtime_config.clone(),
+            warm_snapshot_id: rec.warm_snapshot_id.clone(),
             created_at_unix_ms: rec.created_at_unix_ms,
         }
     }
@@ -517,13 +528,24 @@ impl ManagerState {
                     name: id_copy.clone(),
                     backend: DiskBackendKind::OverlayBd,
                     root_path: layer_path.clone(),
-                    layers: vec![layer_path],
+                    layers: vec![layer_path.clone()],
+                    layer_refs: vec![nai_protocol::LayerRef::Local {
+                        path: layer_path,
+                        digest: None,
+                        size_bytes: None,
+                    }],
                     aux_path: None,
                     ecid: None,
                     kernel_path: None,
                     boot_args: None,
                     oci_reference: None,
                     oci_digest: None,
+                    kind: Default::default(),
+                    rootfs_fs: Default::default(),
+                    boot_contract: Default::default(),
+                    runtime_config: Default::default(),
+                    warm_snapshot_id: None,
+                    build_provenance: None,
                     virtual_size,
                     created_at_unix_ms: now_unix_ms(),
                 };

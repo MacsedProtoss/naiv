@@ -176,7 +176,18 @@ pub async fn handle_pull(client: &NaiClient, args: PullCmdArgs, out: OutputCtx) 
 }
 
 pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) -> Result<()> {
-    let (push_ref, layers, aux_disk, parsed_ecid, boot_args) = if args.layers.is_empty() {
+    let (
+        push_ref,
+        layers,
+        layer_refs,
+        aux_disk,
+        parsed_ecid,
+        boot_args,
+        runtime_config,
+        image_kind,
+        rootfs_fs,
+        boot_contract,
+    ) = if args.layers.is_empty() {
         // Resolve local image metadata via `~/.nai/nai.sock` when `--layer` is omitted.
         let local_name = &args.reference;
         let url = format!("/v1/images/{}", percent_encode(local_name));
@@ -191,6 +202,14 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
         let push_ref = args
             .target
             .or(detail.oci_reference.clone())
+            .or_else(|| {
+                // Allow `nai push registry.example.com/repo/app:v1` when the local tag itself is an OCI ref.
+                if local_name.contains('/') {
+                    Some(local_name.clone())
+                } else {
+                    None
+                }
+            })
             .with_context(|| {
                 format!(
                     "no remote OCI reference known for local image '{local_name}'; pass `nai push {local_name} <registry/repo:tag>`"
@@ -209,21 +228,36 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             Some(s) => Some(oci::parse_ecid(s)?),
             None => detail.ecid,
         };
+        let rc = if detail.runtime_config.is_empty() {
+            None
+        } else {
+            Some(detail.runtime_config)
+        };
         (
             push_ref,
             layers,
+            detail.layer_refs,
             args.aux_disk.or_else(|| detail.aux_path.map(PathBuf::from)),
             ecid,
             args.boot_args.or(detail.boot_args),
+            rc,
+            detail.image_kind,
+            detail.rootfs_fs,
+            detail.boot_contract,
         )
     } else {
         let ecid = args.ecid.as_deref().map(oci::parse_ecid).transpose()?;
         (
             args.target.unwrap_or(args.reference),
             args.layers,
+            Vec::new(),
             args.aux_disk,
             ecid,
             args.boot_args,
+            None,
+            Default::default(),
+            Default::default(),
+            Default::default(),
         )
     };
 
@@ -232,11 +266,16 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
         PushArgs {
             reference: push_ref,
             layers,
+            layer_refs,
             aux_disk,
             ecid: parsed_ecid,
             boot_args,
             extra_tags: args.extra_tags,
             profile: args.profile,
+            runtime_config,
+            image_kind,
+            rootfs_fs,
+            boot_contract,
             username: args.username,
             password: args.password,
         },

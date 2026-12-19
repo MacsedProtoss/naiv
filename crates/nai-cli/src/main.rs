@@ -9,7 +9,7 @@ mod parse;
 use crate::client::{default_data_dir, percent_encode, NaiClient};
 use crate::cmd::{
     auth::{LoginArgs, LogoutArgs},
-    build::BuildArgs,
+    build::{BuildArgs, BuilderCmd},
     completion::CompletionArgs,
     cp::CpArgs,
     daemon::DaemonCmd,
@@ -111,8 +111,13 @@ enum Cmd {
     Tunnel(TunnelArgs),
 
     // --- Build, Images & Registry ---
-    /// Build an OverlayBD macOS VM image from a Dockerfile (reserved placeholder).
+    /// Build an OverlayBD macOS VM image from a Dockerfile.
     Build(BuildArgs),
+    /// Manage the build cache (prune unused layers and builder snapshots).
+    Builder {
+        #[command(subcommand)]
+        sub: BuilderCmd,
+    },
     /// Authenticate with an OCI registry and store credentials in `<data-dir>/config.json`.
     Login(LoginArgs),
     /// Remove saved credentials for an OCI registry.
@@ -225,11 +230,6 @@ fn run_cli() -> Result<()> {
         return cmd::completion::handle(args, &mut command);
     }
 
-    // `nai build` placeholder exits with code 2 immediately without starting a daemon.
-    if let Cmd::Build(args) = cli.cmd {
-        return cmd::build::handle(args);
-    }
-
     // External plugin dispatch: `nai <plugin> ...` -> `nai-<plugin> ...`.
     if let Cmd::External(args) = cli.cmd {
         return dispatch_external_plugin(&args);
@@ -332,6 +332,8 @@ async fn async_dispatch(client: &NaiClient, cmd: Cmd, out: OutputCtx) -> Result<
         Cmd::Logs(args) => cmd::lifecycle::handle_logs(client, args).await,
         Cmd::Inspect(args) => cmd::lifecycle::handle_inspect(client, args, out).await,
         Cmd::Tunnel(args) => cmd::lifecycle::handle_tunnel(client, args).await,
+        Cmd::Build(args) => cmd::build::handle_build(client, args, out).await,
+        Cmd::Builder { sub } => cmd::build::handle_builder(client, sub, out).await,
         Cmd::Login(args) => cmd::auth::handle_login(client, args, out).await,
         Cmd::Logout(args) => cmd::auth::handle_logout(client, args, out),
         Cmd::Pull(args) => cmd::image::handle_pull(client, args, out).await,
@@ -352,7 +354,6 @@ async fn async_dispatch(client: &NaiClient, cmd: Cmd, out: OutputCtx) -> Result<
         Cmd::Run(_)
         | Cmd::Fork(_)
         | Cmd::View(_)
-        | Cmd::Build(_)
         | Cmd::Completion(_)
         | Cmd::External(_) => unreachable!("handled prior to async_dispatch"),
     }
@@ -437,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_build_placeholder_flags_and_exit_code() {
+    fn parse_build_and_builder_flags() {
         let c = Cli::try_parse_from([
             "nai",
             "build",
@@ -448,7 +449,10 @@ mod tests {
             "my-img:v1",
             "--build-arg",
             "FOO=bar",
+            "--secret",
+            "id=gh,src=/tmp/gh.tok",
             "--squash",
+            "--snapshot",
             "--profile",
             "gui",
             "--cpus",
@@ -457,6 +461,8 @@ mod tests {
             "8G",
             "--keep-failed-vm",
             "--capture-aux",
+            "--progress",
+            "json",
         ])
         .unwrap();
         let Cmd::Build(args) = c.cmd else {
@@ -464,9 +470,20 @@ mod tests {
         };
         assert_eq!(args.tags, vec!["my-img:v1"]);
         assert!(args.squash);
-        let err = cmd::build::handle(args).unwrap_err();
-        let exit = err.downcast_ref::<ExitCodeError>().expect("ExitCodeError");
-        assert_eq!(exit.code, 2);
+        assert!(args.snapshot);
+        assert_eq!(args.secrets, vec!["id=gh,src=/tmp/gh.tok"]);
+
+        let bp = Cli::try_parse_from([
+            "nai",
+            "builder",
+            "prune",
+            "--all",
+            "--keep-storage",
+            "10G",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(bp.cmd, Cmd::Builder { .. }));
     }
 
     #[test]
