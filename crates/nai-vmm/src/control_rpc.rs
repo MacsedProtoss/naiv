@@ -871,6 +871,58 @@ async fn handle_control_rpc(
                 Err(e) => RpcResponse::err(req.id, -32000, format!("seal_layer join failed: {e}")),
             }
         }
+        "repoint_lower_layer" => {
+            let Some(old_path) = req
+                .params
+                .get("old_path")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+            else {
+                return RpcResponse::err(req.id, -32602, "missing old_path");
+            };
+            let Some(new_path) = req
+                .params
+                .get("new_path")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+            else {
+                return RpcResponse::err(req.id, -32602, "missing new_path");
+            };
+            let disk_id = req
+                .params
+                .get("disk_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let target_disk: Arc<dyn nai_storage::BlockBackend> = match disk_id.as_deref() {
+                None | Some("root") => Arc::clone(&machine.root_disk),
+                Some(id) => match machine.data_disks.iter().find(|d| d.spec.id == id) {
+                    Some(d) => Arc::clone(&d.backend),
+                    None => {
+                        return RpcResponse::err(
+                            req.id,
+                            -32000,
+                            format!("unknown data disk id '{id}'"),
+                        )
+                    }
+                },
+            };
+            match target_disk.repoint_lower_layer(&old_path, &new_path) {
+                Ok(updated) => RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({
+                        "updated": updated,
+                        "lower_layers": target_disk
+                            .lower_layers()
+                            .into_iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>(),
+                    }),
+                ),
+                Err(e) => {
+                    RpcResponse::err(req.id, -32000, format!("repoint_lower_layer failed: {e:#}"))
+                }
+            }
+        }
         "mounts" => {
             let fs_list: Vec<serde_json::Value> = machine
                 .virtio_fs

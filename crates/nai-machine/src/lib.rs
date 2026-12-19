@@ -113,6 +113,7 @@ pub struct VmMachine {
     pub input_kbd: Option<VirtioInputHandle>,
     pub input_ptr: Option<VirtioInputHandle>,
     pub root_disk: Arc<dyn BlockBackend>,
+    pub aux_disk: Option<Arc<dyn BlockBackend>>,
     pub aux_disk_path: Option<std::path::PathBuf>,
     pub data_disks: Vec<AttachedDataDisk>,
     pub virtio_fs: Vec<AttachedVirtioFs>,
@@ -174,6 +175,7 @@ impl VmMachine {
             MSI_SPI_COUNT,
             Arc::clone(&irq),
         ));
+        let aux_disk_for_machine = aux_disk.clone();
         let bdif = Arc::new(BdifDevice::new(
             memory.clone(),
             Arc::clone(&root_disk),
@@ -540,6 +542,7 @@ impl VmMachine {
             input_kbd,
             input_ptr,
             root_disk,
+            aux_disk: aux_disk_for_machine,
             aux_disk_path,
             data_disks,
             virtio_fs,

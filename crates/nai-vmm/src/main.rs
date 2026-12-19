@@ -277,24 +277,51 @@ async fn async_main(args: Args) -> Result<()> {
     // 2. Open COW block backend (OverlayBD or RawAPFS)
     let root_disk: Arc<dyn BlockBackend> = match config.disk_backend {
         DiskBackendKind::OverlayBd => {
-            let remote_layers: Vec<String> = if config
-                .overlaybd_lower_layers
+            let mut resolved_lowers: Vec<PathBuf> = if !config.overlaybd_lower_layers.is_empty() {
+                config.overlaybd_lower_layers.clone()
+            } else if let Some(ref base) = args.root_disk {
+                vec![base.clone()]
+            } else if !config.root_disk.as_os_str().is_empty()
+                && (config.root_disk.to_str().is_some_and(is_remote_layer_uri)
+                    || config.root_disk.exists())
+            {
+                vec![config.root_disk.clone()]
+            } else {
+                vec![]
+            };
+            let mut base_lowers = resolved_lowers.clone();
+            if let Some(ref snap_id) = config.snapshot_parent_id {
+                let chain = store.resolve_ancestor_chain(snap_id)?;
+                if resolved_lowers.is_empty() {
+                    if let Some(root_m) = chain.first() {
+                        for p in &root_m.disk_artifact.base_lower_layers {
+                            let is_remote = p.to_str().is_some_and(is_remote_layer_uri);
+                            if (is_remote || p.exists()) && !resolved_lowers.contains(p) {
+                                resolved_lowers.push(p.clone());
+                            }
+                        }
+                        base_lowers = resolved_lowers.clone();
+                    }
+                }
+                for m in &chain {
+                    let delta = store.snapshot_dir(&m.snapshot_id).join("disk.obd");
+                    if delta.exists() && !resolved_lowers.contains(&delta) {
+                        resolved_lowers.push(delta);
+                    }
+                }
+            }
+            // Persist resolved base lower layers into config so snapshots taken from
+            // this VM record their base image layers for future `nai-manager` forks.
+            config.overlaybd_lower_layers = base_lowers;
+
+            let remote_layers: Vec<String> = if resolved_lowers
                 .iter()
                 .any(|p| p.to_str().is_some_and(is_remote_layer_uri))
             {
-                config
-                    .overlaybd_lower_layers
+                resolved_lowers
                     .iter()
                     .filter_map(|p| p.to_str().map(str::to_string))
                     .collect()
-            } else if let Some(uri) = args
-                .root_disk
-                .as_deref()
-                .and_then(|p| p.to_str())
-                .filter(|s| is_remote_layer_uri(s))
-                .or_else(|| config.root_disk.to_str().filter(|s| is_remote_layer_uri(s)))
-            {
-                vec![uri.to_string()]
             } else {
                 Vec::new()
             };
@@ -376,38 +403,7 @@ async fn async_main(args: Args) -> Result<()> {
                     )?)
                 }
             } else {
-                let mut lowers: Vec<PathBuf> = if !config.overlaybd_lower_layers.is_empty() {
-                    config.overlaybd_lower_layers.clone()
-                } else if let Some(ref base) = args.root_disk {
-                    vec![base.clone()]
-                } else if !config.root_disk.as_os_str().is_empty() && config.root_disk.exists() {
-                    vec![config.root_disk.clone()]
-                } else {
-                    vec![]
-                };
-                let mut base_lowers = lowers.clone();
-                if let Some(ref snap_id) = config.snapshot_parent_id {
-                    let chain = store.resolve_ancestor_chain(snap_id)?;
-                    if lowers.is_empty() {
-                        if let Some(root_m) = chain.first() {
-                            for p in &root_m.disk_artifact.base_lower_layers {
-                                if p.exists() && !lowers.contains(p) {
-                                    lowers.push(p.clone());
-                                }
-                            }
-                            base_lowers = lowers.clone();
-                        }
-                    }
-                    for m in &chain {
-                        let delta = store.snapshot_dir(&m.snapshot_id).join("disk.obd");
-                        if delta.exists() && !lowers.contains(&delta) {
-                            lowers.push(delta);
-                        }
-                    }
-                }
-                // Persist resolved base lower layers into config so snapshots taken from
-                // this VM record their base image layers for future `nai-manager` forks.
-                config.overlaybd_lower_layers = base_lowers;
+                let lowers = resolved_lowers;
                 let upper = run_dir.join("root-upper");
                 let cap = if let Some(ref pm) = parent_manifest {
                     pm.disk_artifact.virtual_size
@@ -699,6 +695,13 @@ async fn async_main(args: Args) -> Result<()> {
             if !flush_machine.root_disk.is_read_only() {
                 if let Err(e) = flush_machine.root_disk.flush() {
                     tracing::warn!(error = %e, "root disk flush on VMM exit failed");
+                }
+            }
+            if let Some(ref aux) = flush_machine.aux_disk {
+                if !aux.is_read_only() {
+                    if let Err(e) = aux.flush() {
+                        tracing::warn!(error = %e, "aux disk flush on VMM exit failed");
+                    }
                 }
             }
             for d in &flush_machine.data_disks {
