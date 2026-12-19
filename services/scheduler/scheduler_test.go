@@ -1,7 +1,11 @@
 package scheduler
 
 import (
+	"bytes"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -222,5 +226,68 @@ func TestCacheAffinityStrategyAndHardFilters(t *testing.T) {
 	})
 	if err != nil || warnRes.NodeID == "mac-warm-b" {
 		t.Fatalf("expected UMA warn + starting burst penalty to steer away from mac-warm-b, got %+v err=%v", warnRes, err)
+	}
+}
+
+func TestSchedulerMetricsExposition(t *testing.T) {
+	reg := NewNodeRegistry(RegistryConfig{}, nil)
+	eng := NewEngine(reg, NewCacheAffinityStrategy())
+	svc := NewService(reg, eng)
+	svc.SetAPIKey("secret-sched-key")
+
+	_, err := reg.RegisterNode(model.RegisterNodeRequest{
+		NodeID:   "mac-obs-1",
+		Region:   "us-west",
+		DC:       "dc1",
+		Endpoint: "http://10.0.0.10:7654",
+		Capacity: model.NodeCapacity{
+			TotalVcpus: 16, UsedVcpus: 4,
+			TotalMemoryMB: 32768, FreeMemoryMB: 24576,
+			MemoryPressure: model.MemoryPressureNormal,
+			MaxVms:         20, RunningVms: 2, VmStartingCount: 1,
+			StoragedUsedGB: 2.5, StoragedHitRatio: 0.9,
+		},
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	// Trigger a successful and an error scheduling decision via HTTP.
+	reqOK := httptest.NewRequest(http.MethodPost, "/internal/v1/schedule", bytes.NewBufferString(`{"vcpus":2,"memory_mb":2048}`))
+	reqOK.Header.Set("X-API-Key", "secret-sched-key")
+	recOK := httptest.NewRecorder()
+	svc.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 schedule, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+
+	reqErr := httptest.NewRequest(http.MethodPost, "/internal/v1/schedule", bytes.NewBufferString(`{"vcpus":999,"memory_mb":2048}`))
+	reqErr.Header.Set("X-API-Key", "secret-sched-key")
+	recErr := httptest.NewRecorder()
+	svc.ServeHTTP(recErr, reqErr)
+	if recErr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 schedule error, got %d", recErr.Code)
+	}
+
+	// /metrics must be exempt from API key auth and include histograms + fleet gauges.
+	recM := httptest.NewRecorder()
+	svc.ServeHTTP(recM, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recM.Code != http.StatusOK {
+		t.Fatalf("expected 200 /metrics without auth, got %d", recM.Code)
+	}
+	body := recM.Body.String()
+	for _, want := range []string{
+		`nai_cluster_nodes{state="ready"} 1`,
+		`nai_cluster_vcpus_total 16`,
+		`nai_node_running_vms{node_id="mac-obs-1",region="us-west",dc="dc1"} 2`,
+		`nai_node_storaged_hit_ratio{node_id="mac-obs-1"} 0.9`,
+		`nai_scheduler_schedule_assignments_total{strategy="cache-affinity",status="ok"} 1`,
+		`nai_scheduler_schedule_assignments_total{strategy="cache-affinity",status="error"} 1`,
+		`nai_scheduler_schedule_duration_seconds_count{strategy="cache-affinity",status="ok"} 1`,
+		`nai_scheduler_http_request_duration_seconds_count{method="POST",route="/internal/v1/schedule",status="200"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing metric %q in:\n%s", want, body)
+		}
 	}
 }

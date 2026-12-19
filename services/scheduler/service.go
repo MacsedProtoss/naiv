@@ -4,17 +4,19 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/naios/nai/services/pkg/model"
+	"github.com/naios/nai/services/pkg/prom"
 )
 
 // Service exposes the nai-scheduler HTTP/JSON control API.
 type Service struct {
 	registry *NodeRegistry
 	engine   *Engine
+	metrics  *schedulerMetrics
 	apiKey   string
 	mux      *http.ServeMux
 }
@@ -23,9 +25,12 @@ func NewService(registry *NodeRegistry, engine *Engine) *Service {
 	if engine == nil {
 		engine = NewEngine(registry, NewCacheAffinityStrategy())
 	}
+	m := newSchedulerMetrics()
+	engine.attachMetrics(m)
 	s := &Service{
 		registry: registry,
 		engine:   engine,
+		metrics:  m,
 		mux:      http.NewServeMux(),
 	}
 	s.registerRoutes()
@@ -41,13 +46,23 @@ func (s *Service) Registry() *NodeRegistry { return s.registry }
 func (s *Service) Engine() *Engine         { return s.engine }
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	sw := &statusCaptureWriter{ResponseWriter: w}
+	defer func() {
+		status := sw.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		s.metrics.observeHTTP(r.Method, r.URL.Path, status, start)
+	}()
+
 	if s.apiKey != "" && s.requiresAPIKey(r.URL.Path) {
 		if !s.validAPIKey(r) {
-			writeError(w, http.StatusUnauthorized, "unauthorized: valid X-API-Key or Bearer token required")
+			writeError(sw, http.StatusUnauthorized, "unauthorized: valid X-API-Key or Bearer token required")
 			return
 		}
 	}
-	s.mux.ServeHTTP(w, r)
+	s.mux.ServeHTTP(sw, r)
 }
 
 func (s *Service) requiresAPIKey(path string) bool {
@@ -94,41 +109,8 @@ func (s *Service) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Service) handleMetrics(w http.ResponseWriter, _ *http.Request) {
-	nodes := s.registry.ListNodes()
-	var ready, draining, suspect, dead, runningVms, startingVms int
-	for _, n := range nodes {
-		switch n.State {
-		case model.NodeStateReady:
-			ready++
-		case model.NodeStateDraining:
-			draining++
-		case model.NodeStateSuspect:
-			suspect++
-		case model.NodeStateDead:
-			dead++
-		}
-		runningVms += n.Capacity.RunningVms
-		startingVms += n.Capacity.VmStartingCount
-	}
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	_, _ = fmt.Fprintf(w,
-		"# HELP nai_cluster_nodes Number of Mac nodes by state\n"+
-			"# TYPE nai_cluster_nodes gauge\n"+
-			"nai_cluster_nodes{state=\"ready\"} %d\n"+
-			"nai_cluster_nodes{state=\"draining\"} %d\n"+
-			"nai_cluster_nodes{state=\"suspect\"} %d\n"+
-			"nai_cluster_nodes{state=\"dead\"} %d\n"+
-			"# HELP nai_cluster_running_vms Total running VMs reported across fleet\n"+
-			"# TYPE nai_cluster_running_vms gauge\n"+
-			"nai_cluster_running_vms %d\n"+
-			"# HELP nai_cluster_starting_vms Total VMs currently booting across fleet\n"+
-			"# TYPE nai_cluster_starting_vms gauge\n"+
-			"nai_cluster_starting_vms %d\n"+
-			"# HELP nai_cluster_placements Tracked VM placements\n"+
-			"# TYPE nai_cluster_placements gauge\n"+
-			"nai_cluster_placements %d\n",
-		ready, draining, suspect, dead, runningVms, startingVms, len(s.registry.Placements().List()),
-	)
+	w.Header().Set("Content-Type", prom.ContentType)
+	s.WriteMetrics(w)
 }
 
 func (s *Service) handleRegisterNode(w http.ResponseWriter, r *http.Request) {

@@ -17,8 +17,9 @@ import (
 
 func main() {
 	var (
-		listenAddr   = flag.String("listen", envOr("NAI_GATEWAY_LISTEN", ":8080"), "HTTP listen address")
-		schedulerURL = flag.String("scheduler-url", os.Getenv("NAI_SCHEDULER_URL"), "External nai-scheduler HTTP URL (empty uses embedded scheduler)")
+		listenAddr    = flag.String("listen", envOr("NAI_GATEWAY_LISTEN", ":8080"), "HTTP listen address")
+		metricsListen = flag.String("metrics-listen", os.Getenv("NAI_GATEWAY_METRICS_LISTEN"), "Optional dedicated Prometheus /metrics listen address (e.g. :9102; /metrics is always also served on --listen)")
+		schedulerURL  = flag.String("scheduler-url", os.Getenv("NAI_SCHEDULER_URL"), "External nai-scheduler HTTP URL (empty uses embedded scheduler)")
 		embedded     = flag.Bool("embedded-scheduler", false, "Run an embedded in-process nai-scheduler (auto-enabled when --scheduler-url is empty)")
 		joinToken    = flag.String("join-token", os.Getenv("NAI_JOIN_TOKEN"), "Cluster join token")
 		apiToken     = flag.String("api-token", envFirst("NAI_API_TOKEN", "NAI_API_KEY"), "Shared API key required on control-plane requests (X-API-Key or Bearer; empty disables in dev mode)")
@@ -75,10 +76,28 @@ func main() {
 		}
 	}()
 
+	var metricsSrv *http.Server
+	if *metricsListen != "" {
+		metricsSrv = &http.Server{
+			Addr:              *metricsListen,
+			Handler:           gatewayServer.MetricsHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		go func() {
+			log.Printf("nai-gateway metrics listening on %s", *metricsListen)
+			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("nai-gateway metrics server failed: %v", err)
+			}
+		}()
+	}
+
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+	if metricsSrv != nil {
+		_ = metricsSrv.Shutdown(shutdownCtx)
+	}
 }
 
 func envOr(k, fallback string) string {

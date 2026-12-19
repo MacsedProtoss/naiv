@@ -55,6 +55,9 @@ type ServerConfig struct {
 // gateway, real-time scatter-gather VM lister, and Mode A `<port>-<vm_id>.<domain>` data-plane proxy.
 type Server struct {
 	sched                  SchedulerClient
+	rawSched               SchedulerClient
+	embeddedSched          *sched.Service
+	metrics                *gatewayMetrics
 	transport              *http.Transport
 	proxyDomains           []string
 	apiKey                 string
@@ -84,8 +87,12 @@ func NewServer(schedClient SchedulerClient, cfg ServerConfig) *Server {
 		IdleConnTimeout:       90 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+	m := newGatewayMetrics()
 	return &Server{
-		sched:                  schedClient,
+		sched:                  &instrumentedSchedulerClient{inner: schedClient, metrics: m},
+		rawSched:               schedClient,
+		embeddedSched:          extractEmbeddedScheduler(schedClient),
+		metrics:                m,
 		transport:              transport,
 		proxyDomains:           NormalizeProxyDomains(cfg.ProxyDomains),
 		apiKey:                 apiKey,
@@ -100,64 +107,87 @@ func (s *Server) Close() {
 
 // ServeHTTP dispatches Mode A subdomain traffic and authenticated cluster control-plane routes.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	rec := &statusRecorder{
+		ResponseWriter: w,
+		routeSource:    routeSourceControlPlane,
+	}
+	defer func() {
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		s.metrics.observeHTTP(r.Method, r.URL.Path, rec.routeSource, status, start)
+	}()
+
 	// 1. Mode A subdomain data-plane proxy: `<port>-<vm_id>.<domain>` (HTTP/WS/SSE/CONNECT).
 	// Aligned with AgentENV: data-plane requests bypass gateway API-key auth and are authenticated
 	// (if enabled) by the owning node; gateway never injects its management API key here.
 	if route, err := ParseRequestHostRoute(r, s.proxyDomains); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		rec.routeSource = routeSourceProxyHost
+		writeJSONError(rec, http.StatusBadRequest, err.Error())
 		return
 	} else if route != nil {
-		s.handleDataPlaneProxy(w, r, route)
+		if r.Method == http.MethodConnect {
+			rec.routeSource = routeSourceProxyConnect
+		} else {
+			rec.routeSource = routeSourceProxyHost
+		}
+		s.handleDataPlaneProxy(rec, r, route)
 		return
 	}
 
-	// 2. Public health check.
+	// 2. Public health & Prometheus metrics probes (exempt from API-key auth, aligned with AgentENV).
 	if r.URL.Path == "/healthz" {
-		s.handleHealthz(w, r)
+		s.handleHealthz(rec, r)
+		return
+	}
+	if r.URL.Path == "/metrics" {
+		s.handleMetrics(rec, r)
 		return
 	}
 
 	// 3. Node bootstrap/lease routes authenticate with JoinToken / minted NodeToken directly.
 	if r.URL.Path == "/v1/nodes/register" || r.URL.Path == "/v1/nodes/heartbeat" {
-		s.handleNodes(w, r)
+		s.handleNodes(rec, r)
 		return
 	}
 
 	// 4. Control-plane API authentication (X-API-Key or Authorization: Bearer <token>).
 	if s.apiKey != "" && !s.validControlPlaneKey(r) {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized: valid X-API-Key or Bearer token required")
+		writeJSONError(rec, http.StatusUnauthorized, "unauthorized: valid X-API-Key or Bearer token required")
 		return
 	}
 
 	// 5. Cluster system info (`/v1/system/info`).
 	if r.URL.Path == "/v1/system/info" && r.Method == http.MethodGet {
-		s.handleSystemInfo(w, r)
+		s.handleSystemInfo(rec, r)
 		return
 	}
 
 	// 6. Node cluster lifecycle APIs (`/v1/nodes*`).
 	if r.URL.Path == "/v1/nodes" || strings.HasPrefix(r.URL.Path, "/v1/nodes/") {
-		s.handleNodes(w, r)
+		s.handleNodes(rec, r)
 		return
 	}
 
 	// 7. Snapshots cluster catalog (`/v1/snapshots*`).
 	if r.URL.Path == "/v1/snapshots" || strings.HasPrefix(r.URL.Path, "/v1/snapshots/") {
-		s.handleSnapshots(w, r)
+		s.handleSnapshots(rec, r)
 		return
 	}
 
 	// 8. Native VM API (`/v1/vms*`) + AgentENV compatibility aliases (`/sandboxes*`).
 	if r.URL.Path == "/v1/vms" || strings.HasPrefix(r.URL.Path, "/v1/vms/") {
-		s.handleVms(w, r, "/v1/vms")
+		s.handleVms(rec, r, "/v1/vms")
 		return
 	}
 	if r.URL.Path == "/sandboxes" || strings.HasPrefix(r.URL.Path, "/sandboxes/") {
-		s.handleVms(w, r, "/sandboxes")
+		s.handleVms(rec, r, "/sandboxes")
 		return
 	}
 
-	writeJSONError(w, http.StatusNotFound, "unknown gateway route: "+r.URL.Path)
+	writeJSONError(rec, http.StatusNotFound, "unknown gateway route: "+r.URL.Path)
 }
 
 func (s *Server) validControlPlaneKey(r *http.Request) bool {
@@ -294,6 +324,10 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, node)
 			return
 		}
+		if len(parts) == 3 && parts[1] == "storage" && parts[2] == "cached" {
+			s.proxyNodeStorageCached(w, r, nodeID)
+			return
+		}
 		writeJSONError(w, http.StatusNotFound, "unknown node operation")
 
 	default:
@@ -367,6 +401,12 @@ func (s *Server) handleVms(w http.ResponseWriter, r *http.Request, prefix string
 		default:
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		}
+		return
+	}
+
+	// Batch multi-VM metrics aggregation: `GET /v1/vms/metrics?vm_ids=...` or `/sandboxes/metrics?sandbox_ids=...`
+	if tail == "metrics" {
+		s.handleBatchVmMetrics(w, r, prefix)
 		return
 	}
 
@@ -490,6 +530,7 @@ func (s *Server) handleListVms(w http.ResponseWriter, r *http.Request) {
 	for _, res := range results {
 		if res.err != nil {
 			unreachable = append(unreachable, res.nodeID)
+			s.metrics.unreachableNodes.Inc("list_vms")
 			continue
 		}
 		for _, vm := range res.vms {
@@ -814,6 +855,8 @@ func (s *Server) proxyToNode(
 	nodeID string,
 	opts proxyOpts,
 ) {
+	proxyStart := time.Now()
+	proxyStatus := http.StatusOK
 	rp := &httputil.ReverseProxy{
 		Transport:     s.transport,
 		FlushInterval: -1, // Zero-latency flush for SSE / streaming exec / logs.
@@ -828,6 +871,7 @@ func (s *Server) proxyToNode(
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			proxyStatus = resp.StatusCode
 			resp.Header.Set(HeaderNodeID, nodeID)
 			if opts.recordCreation != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				if err := s.recordCreationFromResponse(resp, opts.recordCreation); err != nil {
@@ -840,10 +884,12 @@ func (s *Server) proxyToNode(
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, err error) {
+			proxyStatus = http.StatusBadGateway
 			writeJSONError(rw, http.StatusBadGateway, fmt.Sprintf("proxy to node %s failed: %v", nodeID, err))
 		},
 	}
 	rp.ServeHTTP(w, r)
+	s.metrics.observeUpstreamProxy(upstreamPath, proxyStatus, proxyStart)
 }
 
 // recordCreationFromResponse reads a bounded create/fork response body, restores it for the client,

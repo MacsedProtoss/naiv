@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/naios/nai/services/pkg/model"
 )
@@ -27,6 +28,7 @@ type Engine struct {
 	registry       *NodeRegistry
 	strategy       Strategy
 	vcpuOvercommit float64
+	metrics        *schedulerMetrics
 }
 
 func NewEngine(registry *NodeRegistry, strategy Strategy) *Engine {
@@ -40,6 +42,10 @@ func NewEngine(registry *NodeRegistry, strategy Strategy) *Engine {
 	}
 }
 
+func (e *Engine) attachMetrics(m *schedulerMetrics) {
+	e.metrics = m
+}
+
 func (e *Engine) SetVcpuOvercommit(factor float64) {
 	if factor >= 1.0 {
 		e.vcpuOvercommit = factor
@@ -47,7 +53,13 @@ func (e *Engine) SetVcpuOvercommit(factor float64) {
 }
 
 // Schedule evaluates all registered nodes and returns the best eligible Mac node for req.
-func (e *Engine) Schedule(req model.ScheduleRequest) (model.ScheduleResponse, error) {
+func (e *Engine) Schedule(req model.ScheduleRequest) (resp model.ScheduleResponse, err error) {
+	start := time.Now()
+	defer func() {
+		if e.metrics != nil {
+			e.metrics.observeSchedule(e.strategy.Name(), start, err)
+		}
+	}()
 	nodes := e.registry.ListNodes()
 
 	// Fork path: bind strictly to the node hosting SourceVmID for local APFS/Mach COW.

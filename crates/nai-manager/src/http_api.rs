@@ -195,7 +195,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn is_tcp_auth_exempt(method: &Method, path: &str) -> bool {
-    if path == "/healthz" || *method == Method::CONNECT {
+    if path == "/healthz" || path == "/metrics" || *method == Method::CONNECT {
         return true;
     }
     // Mode A guest data-plane HTTP/WS proxy: `/v1/vms/{id}/proxy/{port}[/...]`
@@ -266,8 +266,9 @@ fn build_router(state: Arc<ManagerState>) -> Router {
         .layer(DefaultBodyLimit::disable());
 
     Router::new()
-        // Health probe (used by nai-gateway / load balancers)
+        // Health & Prometheus metrics probes (exempt from TCP API-key auth, aligned with AgentENV)
         .route("/healthz", get(healthz))
+        .route("/metrics", get(prometheus_metrics))
         // System & Daemon
         .route("/v1/system/info", get(system_info))
         .route("/v1/system/doctor", get(system_doctor))
@@ -291,6 +292,7 @@ fn build_router(state: Arc<ManagerState>) -> Router {
         .route("/v1/storage/cache/prune", post(storage_cache_prune))
         // VMs: Lifecycle, Fork, Snapshots, Metrics, Ports, Mounts, Logs
         .route("/v1/vms", get(vms_list).post(vms_create))
+        .route("/v1/vms/metrics", get(vms_batch_metrics))
         .route("/v1/vms/{id}", get(vm_get).delete(vm_delete))
         .route("/v1/vms/{id}/start", post(vm_start))
         .route("/v1/vms/{id}/stop", post(vm_stop))
@@ -355,11 +357,46 @@ fn build_router(state: Arc<ManagerState>) -> Router {
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
         .merge(streaming_routes)
         .fallback(fallback_handler)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            http_metrics_middleware,
+        ))
         .with_state(state)
+}
+
+async fn http_metrics_middleware(
+    State(state): State<Arc<ManagerState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    let start = std::time::Instant::now();
+    let resp = next.run(req).await;
+    state.metrics.observe_http(
+        &method,
+        &path,
+        resp.status().as_u16(),
+        start.elapsed().as_secs_f64(),
+    );
+    resp
 }
 
 async fn healthz() -> impl IntoResponse {
     Json(json!({ "status": "ok" }))
+}
+
+async fn prometheus_metrics(State(state): State<Arc<ManagerState>>) -> impl IntoResponse {
+    let sock = state.effective_storaged_sock();
+    let storaged = crate::metrics::query_storaged_stats(sock.as_deref()).await;
+    let body = state
+        .metrics
+        .render_prometheus(&state, storaged.as_ref());
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, crate::metrics::PROMETHEUS_CONTENT_TYPE)],
+        body,
+    )
 }
 
 async fn fallback_handler(State(state): State<Arc<ManagerState>>, req: Request) -> Response {
@@ -397,6 +434,14 @@ struct BitmapQuery {
 
 #[derive(Deserialize, Default)]
 struct MetricsQuery {
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct BatchMetricsQuery {
+    vm_ids: Option<String>,
+    sandbox_ids: Option<String>,
     start_ms: Option<u64>,
     end_ms: Option<u64>,
 }
@@ -849,6 +894,65 @@ async fn vm_metrics(
     }
     let samples = state.metrics.history(&id, q.start_ms, q.end_ms);
     Ok(json_status(StatusCode::OK, &samples))
+}
+
+async fn vms_batch_metrics(
+    State(state): State<Arc<ManagerState>>,
+    Query(q): Query<BatchMetricsQuery>,
+) -> ApiResult<Response> {
+    let raw_ids = q.vm_ids.as_deref().or(q.sandbox_ids.as_deref());
+    let target_ids: Vec<String> = match raw_ids {
+        Some(raw) => {
+            if raw.is_empty() {
+                return Err(ApiErr::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_argument",
+                    "vm_ids must be a non-empty comma-separated list",
+                ));
+            }
+            let parts: Vec<&str> = raw.split(',').collect();
+            if parts.len() > 100 {
+                return Err(ApiErr::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_argument",
+                    "vm_ids must contain at most 100 IDs",
+                ));
+            }
+            let mut seen = std::collections::HashSet::with_capacity(parts.len());
+            let mut ids = Vec::with_capacity(parts.len());
+            for id in parts {
+                if id.trim().is_empty() || id.trim() != id || !seen.insert(id) {
+                    return Err(ApiErr::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_argument",
+                        "vm_ids must contain distinct, non-empty IDs without whitespace",
+                    ));
+                }
+                ids.push(id.to_string());
+            }
+            ids
+        }
+        None => {
+            let mut ids: Vec<String> = state.vms.lock().keys().cloned().collect();
+            ids.sort();
+            ids
+        }
+    };
+
+    let existing: Vec<String> = {
+        let vms = state.vms.lock();
+        target_ids
+            .into_iter()
+            .filter(|id| vms.contains_key(id))
+            .collect()
+    };
+
+    let mut out = serde_json::Map::with_capacity(existing.len());
+    for id in existing {
+        let samples = state.metrics.history(&id, q.start_ms, q.end_ms);
+        out.insert(id, serde_json::to_value(samples).unwrap_or_else(|_| json!([])));
+    }
+    Ok(json_status(StatusCode::OK, &json!({ "vms": out })))
 }
 
 async fn vm_stats_sse(
@@ -2495,6 +2599,151 @@ mod tests {
         );
 
         storaged_task.abort();
+        state.shutdown.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+    }
+
+    #[tokio::test]
+    async fn prometheus_metrics_and_batch_vm_metrics_work_with_tcp_auth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = ManagerState::new(
+            tmp.path().to_path_buf(),
+            PathBuf::from("/bin/true"),
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Some("node-metrics-secret".to_string()),
+        )
+        .unwrap();
+
+        // Seed a synthetic running VM & metrics sample so per-VM gauges and batch metrics are exercised.
+        {
+            let vm_id = "vm-prom-1".to_string();
+            let rec = nai_protocol::VmRecord {
+                vm_id: vm_id.clone(),
+                name: "prom-test".to_string(),
+                profile: nai_protocol::MachineProfile::MacosHeadless,
+                state: nai_protocol::VmState::Running,
+                pid: None,
+                cpus: 2,
+                memory_mib: 1024,
+                dial_sock: tmp.path().join("dial.sock"),
+                control_sock: tmp.path().join("ctrl.sock"),
+                network_mode: nai_protocol::NetworkMode::DynamicProxy,
+                image_id: None,
+                parent_snapshot: None,
+                ports: Vec::new(),
+                created_at_unix_ms: 1_700_000_000_000,
+            };
+            let cfg = nai_protocol::VmConfig {
+                vm_id: vm_id.clone(),
+                name: "prom-test".to_string(),
+                profile: nai_protocol::MachineProfile::MacosHeadless,
+                boot_mode: nai_protocol::BootMode::Ambrosia {
+                    firmware_path: PathBuf::from("/dev/null"),
+                    boot_args: None,
+                    ecid: None,
+                },
+                cpus: 2,
+                memory_mib: 1024,
+                disk_backend: nai_protocol::DiskBackendKind::RawApfs,
+                root_disk: PathBuf::from("/dev/null"),
+                aux_disk: None,
+                overlaybd_lower_layers: Vec::new(),
+                overlaybd_upper_dir: None,
+                image_id: None,
+                snapshot_parent_id: None,
+                restore_from: None,
+                network_mode: nai_protocol::NetworkMode::DynamicProxy,
+                serial_log: None,
+                control_sock: tmp.path().join("ctrl.sock"),
+                dial_sock: tmp.path().join("dial.sock"),
+                vsock_sock: None,
+                inherited_lease_fds: Vec::new(),
+                display_width: None,
+                display_height: None,
+                display_hidpi: false,
+                mounts: Vec::new(),
+                reserved_fs_slots: 0,
+                ports: Vec::new(),
+                camera: None,
+                camera_label: None,
+            };
+            state
+                .vms
+                .lock()
+                .insert(vm_id.clone(), crate::state::PersistedVm { record: rec, config: cfg });
+            state.metrics.record(
+                &vm_id,
+                nai_protocol::VmMetricsSample {
+                    timestamp_ms: 1_700_000_001_000,
+                    cpu_percent: 33.5,
+                    memory: nai_protocol::VmMemoryMetrics {
+                        allocated_bytes: 1024 * 1024 * 1024,
+                        host_rss_bytes: 256 * 1024 * 1024,
+                        cow_shared_bytes: 768 * 1024 * 1024,
+                        cow_dirty_bytes: 256 * 1024 * 1024,
+                    },
+                    storage: nai_protocol::VmStorageMetrics {
+                        upper_disk_bytes: 4096,
+                        lazy_cache_hit_bytes: 0,
+                        lazy_cache_miss_bytes: 0,
+                        lazy_cache_hits: 0,
+                        lazy_cache_misses: 0,
+                    },
+                },
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(serve_tcp_listener(listener, Arc::clone(&state)));
+
+        // 1. Batch VM metrics requires TCP API key and returns samples map.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            b"GET /v1/vms/metrics?vm_ids=vm-prom-1,vm-missing HTTP/1.1\r\nHost: localhost\r\nX-API-Key: node-metrics-secret\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "batch resp={resp}");
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["vms"]["vm-prom-1"][0]["cpu_percent"], 33.5);
+        assert!(v["vms"].get("vm-missing").is_none());
+
+        // 2. Invalid duplicate vm_ids returns 400.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            b"GET /v1/vms/metrics?vm_ids=vm-prom-1,vm-prom-1 HTTP/1.1\r\nHost: localhost\r\nX-API-Key: node-metrics-secret\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp_bad = String::new();
+        s.read_to_string(&mut resp_bad).await.unwrap();
+        assert!(resp_bad.starts_with("HTTP/1.1 400"), "dup resp={resp_bad}");
+
+        // 3. GET /metrics is exempt from TCP API key auth and includes node + VM + HTTP histogram metrics.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp_m = String::new();
+        s.read_to_string(&mut resp_m).await.unwrap();
+        assert!(resp_m.starts_with("HTTP/1.1 200"), "metrics resp={resp_m}");
+        for want in [
+            "nai_node_vcpus_total ",
+            "nai_node_vms{state=\"running\"} 1",
+            "nai_vm_vcpus{vm_id=\"vm-prom-1\",profile=\"macosheadless\"} 2",
+            "nai_vm_memory_rss_bytes{vm_id=\"vm-prom-1\",profile=\"macosheadless\"} 268435456",
+            "nai_storaged_up 0",
+            "nai_manager_http_request_duration_seconds_count{method=\"GET\",route=\"/v1/vms/metrics\",status=\"200\"} 1",
+        ] {
+            assert!(resp_m.contains(want), "missing {want} in:\n{resp_m}");
+        }
+
         state.shutdown.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
     }
