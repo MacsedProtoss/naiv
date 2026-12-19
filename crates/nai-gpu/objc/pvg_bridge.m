@@ -141,10 +141,25 @@ static void write_err(char *buf, size_t len, NSString *msg) {
     snprintf(buf, len, "%s", utf8 ? utf8 : "unknown error");
 }
 
-static void sanitize_display_dims(uint32_t *w, uint32_t *h, bool hidpi) {
+static uint32_t normalize_display_scale(uint32_t scale, bool hidpi) {
+    if (scale == 0u) return hidpi ? 2u : 1u;
+    if (scale > 3u) return 3u;
+    return scale;
+}
+
+static void sanitize_display_dims(uint32_t *w, uint32_t *h, uint32_t scale) {
     uint32_t cw = *w;
     uint32_t ch = *h;
-    if (hidpi) {
+    if (scale >= 3u) {
+        if (cw == 0) cw = 1178;
+        if (ch == 0) ch = 2556;
+        if (cw < 320) cw = 320;
+        if (cw > 5120) cw = 5120;
+        if (ch < 320) ch = 320;
+        if (ch > 4096) ch = 4096;
+        cw &= ~1u;
+        ch &= ~1u;
+    } else if (scale == 2u) {
         if (cw == 0) cw = 2560;
         if (ch == 0) ch = 1600;
         if (cw < 1280) cw = 1280;
@@ -167,14 +182,16 @@ static void sanitize_display_dims(uint32_t *w, uint32_t *h, bool hidpi) {
     *h = ch;
 }
 
-static NSArray<PGDisplayMode *> *build_mode_list(uint32_t w, uint32_t h, uint32_t hz, bool hidpi) {
-    sanitize_display_dims(&w, &h, hidpi);
+static NSArray<PGDisplayMode *> *build_mode_list(uint32_t w, uint32_t h, uint32_t hz, uint32_t scale) {
+    sanitize_display_dims(&w, &h, scale);
     if (hz == 0) hz = 60;
     NSMutableArray<PGDisplayMode *> *modes = [NSMutableArray array];
     [modes addObject:[[PGDisplayMode alloc]
         initWithSizeInPixels:(PGDisplayCoord_t){(uint16_t)w, (uint16_t)h}
              refreshRateInHz:(double)hz]];
-    if (hidpi) {
+    if (scale >= 3u) {
+        /* Keep primary 3x mobile/foldable mode uncluttered. */
+    } else if (scale == 2u) {
         if (w != 3840 || h != 2160) {
             [modes addObject:[[PGDisplayMode alloc]
                 initWithSizeInPixels:(PGDisplayCoord_t){3840, 2160}
@@ -559,25 +576,26 @@ static id<PGDisplay> create_pg_display_for_device(
     uint32_t      width,
     uint32_t      height,
     uint32_t      refresh_hz,
-    bool          hidpi,
+    uint32_t      scale,
     bool          restoring,
     char         *err_buf,
     size_t        err_buf_len
 ) {
-    sanitize_display_dims(&width, &height, hidpi);
+    scale = normalize_display_scale(scale, false);
+    sanitize_display_dims(&width, &height, scale);
     if (refresh_hz == 0) refresh_hz = 60;
 
     PGDisplayDescriptor *dd = [[PGDisplayDescriptor alloc] init];
     dd.name = @"Nai Paravirtualized Display";
-    if (hidpi) {
-        /* Report ~227 PPI Retina density (MacBook Pro standard) so macOS WindowServer enables 2x HiDPI. */
-        const double kRetinaPpi = 227.0;
+    if (scale >= 2u) {
+        /* Report ~460 PPI for 3x mobile Retina or ~227 PPI for 2x Mac Retina. */
+        const double kRetinaPpi = (scale >= 3u) ? 460.0 : 227.0;
         double mm_w = ((double)width / kRetinaPpi) * 25.4;
         double mm_h = ((double)height / kRetinaPpi) * 25.4;
         dd.sizeInMillimeters = NSMakeSize(mm_w, mm_h);
         SEL setScaleSel = @selector(setScaleFactor:);
         if ([dd respondsToSelector:setScaleSel]) {
-            ((void (*)(id, SEL, uint8_t))objc_msgSend)(dd, setScaleSel, (uint8_t)2);
+            ((void (*)(id, SEL, uint8_t))objc_msgSend)(dd, setScaleSel, (uint8_t)scale);
         }
     } else {
         dd.sizeInMillimeters = NSMakeSize(400.0, 250.0);
@@ -649,7 +667,7 @@ static id<PGDisplay> create_pg_display_for_device(
         return nil;
     }
 
-    NSArray<PGDisplayMode *> *modes = build_mode_list(width, height, refresh_hz, hidpi);
+    NSArray<PGDisplayMode *> *modes = build_mode_list(width, height, refresh_hz, scale);
     disp.modeList = modes;
     return disp;
 }
@@ -803,7 +821,7 @@ static bool build_devices_locked(
         h->cfg.display_width,
         h->cfg.display_height,
         h->cfg.display_refresh_hz,
-        h->cfg.display_hidpi,
+        normalize_display_scale(h->cfg.display_scale, h->cfg.display_hidpi),
         restoring,
         err_buf,
         err_buf_len
@@ -855,14 +873,17 @@ NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_
         h->cmd_queue = cq;
         h->disp_queue = dispatch_queue_create("nai.pvg.display", DISPATCH_QUEUE_SERIAL);
         h->display_serial = next_display_serial();
+        uint32_t init_scale = normalize_display_scale(cfg->display_scale, cfg->display_hidpi);
         uint32_t init_w = cfg->display_width;
         uint32_t init_h = cfg->display_height;
-        sanitize_display_dims(&init_w, &init_h, cfg->display_hidpi);
+        sanitize_display_dims(&init_w, &init_h, init_scale);
+        h->cfg.display_scale = init_scale;
+        h->cfg.display_hidpi = (init_scale >= 2u);
         h->cfg.display_width = init_w;
         h->cfg.display_height = init_h;
         h->cur_width = init_w;
         h->cur_height = init_h;
-        atomic_init(&h->scale_factor, cfg->display_hidpi ? 2u : 1u);
+        atomic_init(&h->scale_factor, init_scale);
         atomic_init(&h->frame_in_flight, false);
         atomic_init(&h->frame_pending, false);
         atomic_init(&h->active_viewers, 0);
@@ -1181,7 +1202,7 @@ bool nai_pvg_reconfigure_display(
     uint32_t      width,
     uint32_t      height,
     uint32_t      refresh_hz,
-    int32_t       hidpi_mode,
+    uint32_t      scale_mode,
     char         *err_buf,
     size_t        err_buf_len
 ) {
@@ -1193,19 +1214,19 @@ bool nai_pvg_reconfigure_display(
 
     @autoreleasepool {
         os_unfair_lock_lock(&h->lock);
-        bool cur_hidpi = h->cfg.display_hidpi;
-        bool new_hidpi = (hidpi_mode < 0) ? cur_hidpi : (hidpi_mode != 0);
-        sanitize_display_dims(&width, &height, new_hidpi);
+        uint32_t cur_scale = normalize_display_scale(h->cfg.display_scale, h->cfg.display_hidpi);
+        uint32_t new_scale = (scale_mode == 0u) ? cur_scale : normalize_display_scale(scale_mode, false);
+        sanitize_display_dims(&width, &height, new_scale);
 
         id<PGDisplay> disp = h->display;
         id<PGDevice> pgdev = h->pgdev;
-        if (!pgdev || (!disp && new_hidpi == cur_hidpi)) {
+        if (!pgdev || (!disp && new_scale == cur_scale)) {
             os_unfair_lock_unlock(&h->lock);
             write_err(err_buf, err_buf_len, @"PGDevice/PGDisplay not active");
             return false;
         }
 
-        if (new_hidpi == cur_hidpi
+        if (new_scale == cur_scale
             && width == h->cur_width
             && height == h->cur_height
             && refresh_hz == h->cfg.display_refresh_hz) {
@@ -1237,7 +1258,7 @@ bool nai_pvg_reconfigure_display(
             width,
             height,
             refresh_hz,
-            new_hidpi,
+            new_scale,
             false,
             err_buf,
             err_buf_len
@@ -1252,8 +1273,9 @@ bool nai_pvg_reconfigure_display(
         h->cfg.display_width = width;
         h->cfg.display_height = height;
         h->cfg.display_refresh_hz = refresh_hz;
-        h->cfg.display_hidpi = new_hidpi;
-        atomic_store_explicit(&h->scale_factor, new_hidpi ? 2u : 1u, memory_order_release);
+        h->cfg.display_scale = new_scale;
+        h->cfg.display_hidpi = (new_scale >= 2u);
+        atomic_store_explicit(&h->scale_factor, new_scale, memory_order_release);
         os_unfair_lock_unlock(&h->lock);
 
         os_unfair_lock_lock(&h->frame_lock);
@@ -1276,7 +1298,7 @@ bool nai_pvg_set_display_mode(
     uint32_t      height,
     uint32_t      refresh_hz
 ) {
-    return nai_pvg_reconfigure_display(h, width, height, refresh_hz, -1, NULL, 0);
+    return nai_pvg_reconfigure_display(h, width, height, refresh_hz, 0u, NULL, 0);
 }
 
 bool nai_pvg_capture_png(

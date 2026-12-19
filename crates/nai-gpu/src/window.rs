@@ -433,7 +433,11 @@ pub fn run_viewer_on_ctrl_sock(
                                     let dt = fps_window.elapsed();
                                     if dt >= Duration::from_secs(1) {
                                         let fps = (fps_frames as f64) / dt.as_secs_f64();
-                                        let stag = if info.scale_factor >= 2 { " @ 2x" } else { "" };
+                                        let stag = if info.scale_factor >= 2 {
+                                            format!(" @ {}x", info.scale_factor)
+                                        } else {
+                                            String::new()
+                                        };
                                         sub_handle.set_title(&format!(
                                             "{sub_title} ({}x{}{stag} · {:.0} fps · zero-copy IOSurface) [Ctrl+Opt+Q to close]",
                                             info.width, info.height, fps
