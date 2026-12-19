@@ -472,6 +472,23 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
         !args.detach && !args.view && (!args.command.is_empty() || args.interactive || args.tty);
 
     if should_exec {
+        // Ensure all configured mounts (`-v`, `--mount`, Dockerfile `VOLUME`) are mounted inside
+        // the guest before executing the attached command (eliminating the cold-boot mount race).
+        let mounts_url = format!("/v1/vms/{}/mounts", percent_encode(&rec.vm_id));
+        let has_mounts = client
+            .get_json(&mounts_url)
+            .await
+            .ok()
+            .and_then(|v| {
+                v.get("configured_mounts")
+                    .and_then(|m| m.as_array())
+                    .map(|a| !a.is_empty())
+            })
+            .unwrap_or(!args.volumes.is_empty() || !args.mounts.is_empty());
+        if has_mounts {
+            wait_and_sync_mounts(client, &rec.vm_id, Duration::from_secs(120)).await?;
+        }
+
         // Inherit ENTRYPOINT / CMD from image runtime_config when running from a built image.
         let img_rc = match rec.image_id.as_deref() {
             Some(img_id) => client
@@ -513,7 +530,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
             ..Default::default()
         };
         let exec_res =
-            exec_stream_via_api(client, &rec.vm_id, params, Duration::from_secs(30)).await;
+            exec_stream_via_api(client, &rec.vm_id, params, Duration::from_secs(120)).await;
         if args.rm {
             let _ = client
                 .delete_json(&format!(
@@ -542,6 +559,40 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
     }
 
     Ok(rec)
+}
+
+/// Poll `POST /v1/vms/{id}/mounts/sync` until `nai-agent` is up and reports all configured mounts
+/// reconciled (`ok == true`), eliminating the cold-boot race for non-interactive `nai run -v ... -- <cmd>`.
+async fn wait_and_sync_mounts(
+    client: &NaiClient,
+    vm_id: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let url = format!("/v1/vms/{}/mounts/sync", percent_encode(vm_id));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_err: Option<String> = None;
+    while tokio::time::Instant::now() < deadline {
+        match client.post_json(&url, &json!({})).await {
+            Ok(val) => {
+                if val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    return Ok(());
+                }
+                last_err = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or_else(|| Some(val.to_string()));
+            }
+            Err(e) => {
+                last_err = Some(format!("{e:#}"));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    bail!(
+        "timed out waiting for guest mounts on VM '{vm_id}' to sync: {}",
+        last_err.unwrap_or_else(|| "nai-agent unreachable".to_string())
+    )
 }
 
 async fn create_and_start_from_image(
