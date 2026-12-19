@@ -290,7 +290,7 @@ impl VmUserspaceNat {
                 let mut keep = Vec::with_capacity(active_bridges.len());
                 for (h, mut unix) in active_bridges {
                     let sock = sockets.get_mut::<smol_tcp::Socket>(h);
-                    let mut alive = sock.is_active();
+                    let mut alive = sock.is_open();
                     if sock.can_recv() {
                         if let Ok(n) = sock.recv_slice(&mut tmp_buf) {
                             if n > 0 && unix.write_all(&tmp_buf[..n]).await.is_err() {
@@ -299,16 +299,26 @@ impl VmUserspaceNat {
                         }
                     }
                     if sock.can_send() {
-                        match unix.try_read(&mut tmp_buf) {
-                            Ok(0) => alive = false,
-                            Ok(n) => {
-                                let _ = sock.send_slice(&tmp_buf[..n]);
+                        let avail = sock
+                            .send_capacity()
+                            .saturating_sub(sock.send_queue())
+                            .min(tmp_buf.len());
+                        if avail > 0 {
+                            match unix.try_read(&mut tmp_buf[..avail]) {
+                                Ok(0) => {
+                                    // Half-close TX toward guest (sends FIN) while keeping RX open
+                                    // so protocols like `cp_upload` can read the completion reply.
+                                    sock.close();
+                                }
+                                Ok(n) => {
+                                    let _ = sock.send_slice(&tmp_buf[..n]);
+                                }
+                                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(_) => alive = false,
                             }
-                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                            Err(_) => alive = false,
                         }
                     }
-                    if alive {
+                    if alive && sock.state() != smol_tcp::State::Closed {
                         keep.push((h, unix));
                     } else {
                         sockets.remove(h);
@@ -329,15 +339,21 @@ impl VmUserspaceNat {
                         }
                     }
                     if sock.can_send() {
-                        match tcp.try_read(&mut tmp_buf) {
-                            Ok(0) => {
-                                sock.close();
+                        let avail = sock
+                            .send_capacity()
+                            .saturating_sub(sock.send_queue())
+                            .min(tmp_buf.len());
+                        if avail > 0 {
+                            match tcp.try_read(&mut tmp_buf[..avail]) {
+                                Ok(0) => {
+                                    sock.close();
+                                }
+                                Ok(n) => {
+                                    let _ = sock.send_slice(&tmp_buf[..n]);
+                                }
+                                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(_) => alive = false,
                             }
-                            Ok(n) => {
-                                let _ = sock.send_slice(&tmp_buf[..n]);
-                            }
-                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                            Err(_) => alive = false,
                         }
                     }
                     if alive && sock.state() != smol_tcp::State::Closed {
