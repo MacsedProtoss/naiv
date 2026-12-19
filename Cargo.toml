@@ -8,6 +8,7 @@ members = [
     "crates/nai-gpu",
     "crates/nai-net",
     "crates/nai-oci",
+    "crates/nai-build",
     "crates/nai-snapshot",
     "crates/nai-machine",
     "crates/nai-vmm",
@@ -25,6 +26,7 @@ default-members = [
     "crates/nai-gpu",
     "crates/nai-net",
     "crates/nai-oci",
+    "crates/nai-build",
     "crates/nai-snapshot",
     "crates/nai-machine",
     "crates/nai-vmm",
@@ -52,6 +54,7 @@ clap_complete = "4"
 crossterm = "0.28"
 eventsource-stream = "0.2"
 futures-util = "0.3"
+globset = "0.4"
 hex = "0.4"
 http = "1"
 http-body-util = "0.1"
@@ -59,7 +62,9 @@ hyper = { version = "1", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 nix = { version = "0.30", default-features = false, features = ["term", "user", "process", "ioctl", "fs", "signal"] }
+oci-spec = "0.10"
 parking_lot = "0.12"
+parse-dockerfile = { version = "0.1", default-features = false }
 percent-encoding = "2"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
@@ -88,6 +93,7 @@ nai-devices = { path = "crates/nai-devices" }
 nai-gpu = { path = "crates/nai-gpu" }
 nai-net = { path = "crates/nai-net" }
 nai-oci = { path = "crates/nai-oci" }
+nai-build = { path = "crates/nai-build" }
 nai-snapshot = { path = "crates/nai-snapshot" }
 nai-machine = { path = "crates/nai-machine" }
 

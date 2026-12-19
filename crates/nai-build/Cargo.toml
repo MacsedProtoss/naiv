@@ -1,0 +1,30 @@
+[package]
+name = "nai-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dockerfile Stage-DAG build frontend, content-addressed cache, and Stage 1 VmExecutor for nai"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+globset.workspace = true
+hex.workspace = true
+libc.workspace = true
+nai-oci.workspace = true
+nai-protocol.workspace = true
+nai-storage.workspace = true
+oci-spec.workspace = true
+parse-dockerfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

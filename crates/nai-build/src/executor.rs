@@ -1,0 +1,203 @@
+//! `BuildExecutor`, `BuildSession`, `BuildObserver`, and `BaseImageResolver` trait boundaries
+//! decoupling `BuildOrchestrator` from the concrete VM/container runtime (Stage 1 VM -> Stage 2
+//! Hybrid -> Stage 3 XNU Container).
+
+use crate::cache::BlobStore;
+use crate::plan::{CopyOp, RunOp};
+use anyhow::Result;
+use async_trait::async_trait;
+use nai_protocol::{
+    BootContractKind, BuildEvent, ImageKind, ImageRuntimeConfig, LayerRef, MachineProfile,
+    RootfsFsKind,
+};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// Observer receiving structured `BuildEvent` notifications (for SSE streaming or CLI output).
+pub trait BuildObserver: Send + Sync {
+    fn on_event(&self, event: BuildEvent);
+}
+
+/// No-op observer for silent builds and unit tests.
+pub struct NullObserver;
+
+impl BuildObserver for NullObserver {
+    fn on_event(&self, _event: BuildEvent) {}
+}
+
+/// Channel-backed observer forwarding `BuildEvent` items to an async SSE stream.
+pub struct ChannelObserver {
+    tx: mpsc::UnboundedSender<BuildEvent>,
+}
+
+impl ChannelObserver {
+    pub fn new(tx: mpsc::UnboundedSender<BuildEvent>) -> Self {
+        Self { tx }
+    }
+}
+
+impl BuildObserver for ChannelObserver {
+    fn on_event(&self, event: BuildEvent) {
+        let _ = self.tx.send(event);
+    }
+}
+
+/// Resolved metadata and layer chain of a `FROM` base image.
+#[derive(Clone, Debug)]
+pub struct ResolvedBaseImage {
+    /// Canonical base digest or stable content hash used as root of `CacheKey` chains.
+    pub base_digest: String,
+    pub image_kind: ImageKind,
+    pub rootfs_fs: RootfsFsKind,
+    pub boot_contract: BootContractKind,
+    pub profile: MachineProfile,
+    pub os_version: Option<String>,
+    pub virtual_size: u64,
+    pub layer_refs: Vec<LayerRef>,
+    pub aux_path: Option<PathBuf>,
+    pub aux_digest: Option<String>,
+    pub boot_args: Option<String>,
+    pub ecid: Option<u64>,
+    pub runtime_config: ImageRuntimeConfig,
+    pub warm_snapshot_id: Option<String>,
+}
+
+/// Resolves a `FROM <image>` reference (local `images.json` first, then remote OCI manifest/lazy).
+#[async_trait]
+pub trait BaseImageResolver: Send + Sync {
+    async fn resolve_base_image(&self, reference: &str) -> Result<ResolvedBaseImage>;
+}
+
+/// Parameters passed to [`BuildExecutor::start_session`] to materialize a build environment at a
+/// specific layer stack or Warm Builder Snapshot.
+#[derive(Clone, Debug)]
+pub struct SessionStartReq {
+    pub build_id: String,
+    pub stage_name: String,
+    pub base_layers: Vec<LayerRef>,
+    pub aux_path: Option<PathBuf>,
+    pub boot_args: Option<String>,
+    pub ecid: Option<u64>,
+    pub virtual_size: u64,
+    pub profile: MachineProfile,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    /// Optional local Warm Builder Snapshot ID (`builder-<short>`) for fast COW fork startup.
+    pub warm_snapshot_id: Option<String>,
+    /// Cache mount IDs required by `RUN --mount=type=cache` steps in this stage.
+    pub cache_mount_ids: Vec<String>,
+}
+
+/// Effective execution context for a single build step (`COPY` or `RUN`).
+#[derive(Clone, Debug, Default)]
+pub struct StepExecCtx {
+    pub step_index: usize,
+    pub workdir: String,
+    pub user: Option<String>,
+    /// Effective `ENV` + in-scope `ARG` map passed to the executed command.
+    pub env: BTreeMap<String, String>,
+    /// Secret values passed via `--secret id=...,src=...` (held ONLY in memory, never logged or
+    /// serialized into `config.json` / `history`).
+    pub secrets: BTreeMap<String, Vec<u8>>,
+}
+
+/// Numeric result of executing a `RUN` command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunOutcome {
+    pub exit_code: i32,
+    pub signal: Option<i32>,
+}
+
+impl RunOutcome {
+    pub fn success(&self) -> bool {
+        self.exit_code == 0 && self.signal.is_none()
+    }
+}
+
+/// Options for [`BuildSession::commit_layer`].
+#[derive(Clone, Debug)]
+pub struct CommitLayerOpts {
+    /// When true, perform final clean unmount/poweroff + offline seal (Stage 1).
+    pub final_clean: bool,
+    /// When true, capture a local Warm Builder Snapshot for fast subsequent incremental builds.
+    pub save_builder_checkpoint: bool,
+    /// Layer compression codec (`"zstd"`, `"lz4"`, `"none"`).
+    pub compression: String,
+    /// Optional human-readable cache key prefix used to name `builder-<short>` snapshots.
+    pub checkpoint_tag: Option<String>,
+}
+
+/// Result returned by [`BuildSession::commit_layer`].
+#[derive(Clone, Debug)]
+pub struct CommittedLayer {
+    pub empty: bool,
+    pub digest: Option<String>,
+    pub size_bytes: u64,
+    pub blob_path: Option<PathBuf>,
+    pub builder_snapshot_id: Option<String>,
+    pub host_abi: Option<String>,
+}
+
+/// Abstract build backend factory (Stage 1: `Stage1VmExecutor`; Stage 2: `HybridExecutor`; Stage 3: `RunnerContainerExecutor`).
+#[async_trait]
+pub trait BuildExecutor: Send + Sync {
+    fn rootfs_fs(&self) -> RootfsFsKind;
+    fn image_kind(&self) -> ImageKind;
+    /// Current host ABI fingerprint used to verify whether cached Warm Builder Snapshots can fork.
+    fn host_abi(&self) -> String;
+
+    /// Boot or fork a build session positioned at `req.base_layers` (or `req.warm_snapshot_id`).
+    async fn start_session(
+        &self,
+        req: SessionStartReq,
+        cancel: CancellationToken,
+    ) -> Result<Box<dyn BuildSession>>;
+}
+
+/// Live build session executing `COPY`, `RUN`, layer commits, and multi-stage file exports.
+#[async_trait]
+pub trait BuildSession: Send {
+    /// Optional VM identifier exposed when `--keep-failed-vm` retains a failed session for debugging.
+    fn vm_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Execute a `COPY`/`ADD` instruction whose inputs have already been filtered & staged into
+    /// `staged_host_dir`.
+    async fn apply_copy(
+        &mut self,
+        op: &CopyOp,
+        staged_host_dir: &Path,
+        ctx: &StepExecCtx,
+    ) -> Result<()>;
+
+    /// Execute a `RUN` instruction, streaming stdout/stderr chunks to `observer` and returning the
+    /// exact POSIX exit code.
+    async fn apply_run(
+        &mut self,
+        op: &RunOp,
+        ctx: &StepExecCtx,
+        observer: &dyn BuildObserver,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome>;
+
+    /// Export guest paths from this stage into `host_dest_dir` so downstream stages can satisfy
+    /// `COPY --from=<stage>`. Invoked BEFORE final `Poweroff` when downstream stages reference this stage.
+    async fn export_stage_files(
+        &mut self,
+        guest_paths: &[String],
+        host_dest_dir: &Path,
+    ) -> Result<()>;
+
+    /// Seal the active writable upper layer into `blob_store` (skipping empty uppers cleanly).
+    async fn commit_layer(
+        &mut self,
+        blob_store: &BlobStore,
+        opts: CommitLayerOpts,
+    ) -> Result<CommittedLayer>;
+
+    /// Tear down or retain the session (`keep_vm == true` leaves the debug VM running on failure).
+    async fn finish(self: Box<Self>, keep_vm: bool) -> Result<Option<String>>;
+}

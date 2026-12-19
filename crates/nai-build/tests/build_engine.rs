@@ -1,0 +1,907 @@
+use anyhow::Result;
+use async_trait::async_trait;
+use nai_build::{
+    collect_context_entries, compute_copy_content_hash, parse_dockerfile, scan_active_leases,
+    BaseImageResolver, BaseSource, BlobStore, BuildCache, BuildExecutor, BuildJob, BuildObserver,
+    BuildOrchestrator, BuildSession, BuildStep, CacheEntry, CommitLayerOpts, CommittedLayer,
+    CopyOp, CopySource, DockerIgnore, ParseOptions, ResolvedBaseImage, RunCommand, RunMount,
+    RunOp, RunOutcome, SessionStartReq, StepExecCtx,
+};
+use nai_protocol::{
+    BootContractKind, BuildEvent, BuildRequest, BuilderPruneRequest, ImageKind,
+    ImageRuntimeConfig, LayerRef, MachineProfile, RootfsFsKind,
+};
+use std::collections::{BTreeMap, HashSet};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
+
+#[test]
+fn dockerfile_parser_handles_args_heredocs_multistage_and_rejects_unsupported() {
+    let df = r#"
+# syntax=docker/dockerfile:1
+ARG BASE_TAG=26.5-core
+
+FROM naios:${BASE_TAG} AS builder
+ARG TOOL_VER=1.2.3
+# comment inside continuation should be ignored
+ENV APP_HOME=/opt/app \
+    # ignored comment
+    TOOL_VERSION=${TOOL_VER}
+WORKDIR /opt/app
+COPY --chown=501:20 --chmod=0755 src/ ./src/
+COPY <<'EOF' /opt/app/config.toml
+raw = "${TOOL_VER}"
+EOF
+RUN --mount=type=cache,id=brew,target=/opt/homebrew/cache \
+    --mount=type=secret,id=gh_token,target=/run/secrets/gh \
+    <<EOF
+set -e
+echo "building $TOOL_VERSION" > /opt/app/out.bin
+EOF
+
+FROM naios:${BASE_TAG} AS runtime
+WORKDIR /srv
+COPY --from=builder /opt/app/out.bin /srv/out.bin
+LABEL io.nai.boot-args="-v"
+EXPOSE 8080/tcp
+CMD ["/srv/out.bin"]
+"#;
+
+    let mut build_args = BTreeMap::new();
+    build_args.insert("TOOL_VER".to_string(), "2.0.0".to_string());
+    let plan = parse_dockerfile(
+        df,
+        &ParseOptions {
+            build_args,
+            target: None,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(plan.stages.len(), 2);
+    assert_eq!(plan.target_stage, 1);
+    assert_eq!(plan.required_stages(), vec![0, 1]);
+    assert_eq!(
+        plan.stages[0].base,
+        BaseSource::ImageRef {
+            reference: "naios:26.5-core".to_string()
+        }
+    );
+
+    // Verify inline heredoc COPY preserved literal `${TOOL_VER}` because delimiter was single-quoted
+    let inline_copy = plan.stages[0]
+        .steps
+        .iter()
+        .find_map(|s| match s {
+            BuildStep::Copy(c) => match &c.source {
+                CopySource::Inline { content, .. } => Some(content.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(String::from_utf8(inline_copy).unwrap(), "raw = \"${TOOL_VER}\"\n");
+
+    // Verify RUN mounts parsed both cache and secret cleanly
+    let run_op = plan.stages[0]
+        .steps
+        .iter()
+        .find_map(|s| match s {
+            BuildStep::Run(r) => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(run_op.mounts.len(), 2);
+    assert!(matches!(
+        &run_op.mounts[0],
+        RunMount::Cache { id, target, .. } if id == "brew" && target == "/opt/homebrew/cache"
+    ));
+    assert!(matches!(
+        &run_op.mounts[1],
+        RunMount::Secret { id, target, .. } if id == "gh_token" && target == "/run/secrets/gh"
+    ));
+
+    // Verify `--target builder` prunes stage 1 cleanly
+    let targeted = parse_dockerfile(
+        df,
+        &ParseOptions {
+            build_args: BTreeMap::new(),
+            target: Some("builder".to_string()),
+        },
+    )
+    .unwrap();
+    assert_eq!(targeted.required_stages(), vec![0]);
+
+    // Unsupported instructions fail loudly with line numbers!
+    for bad in [
+        "FROM base\nONBUILD RUN echo hi\n",
+        "FROM base\nHEALTHCHECK CMD true\n",
+        "FROM base\nSTOPSIGNAL SIGTERM\n",
+        "FROM base\nADD https://example.com/foo.tgz /tmp/\n",
+    ] {
+        let err = parse_dockerfile(bad, &ParseOptions::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("line 2"),
+            "expected line 2 error for '{bad}', got: {err}"
+        );
+    }
+}
+
+#[test]
+fn dockerignore_negation_traversal_and_mtime_free_content_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("target/debug")).unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/main.rs"), b"fn main() {}\n").unwrap();
+    std::fs::write(dir.path().join("src/notes.log"), b"debug\n").unwrap();
+    std::fs::write(dir.path().join("target/debug/junk"), b"x").unwrap();
+    std::fs::write(dir.path().join("target/important.bin"), b"keep").unwrap();
+
+    let ignore = DockerIgnore::parse(
+        r#"
+# Ignore build outputs and logs, except target/important.bin
+target
+!target/important.bin
+**/*.log
+"#,
+    );
+
+    let entries = collect_context_entries(dir.path(), &ignore, &[".".to_string()]).unwrap();
+    let paths: Vec<&str> = entries.iter().map(|e| e.context_rel_path.as_str()).collect();
+    assert!(paths.contains(&"src/main.rs"), "paths: {paths:?}");
+    assert!(paths.contains(&"target/important.bin"), "paths: {paths:?}");
+    assert!(!paths.contains(&"src/notes.log"), "paths: {paths:?}");
+    assert!(!paths.contains(&"target/debug/junk"), "paths: {paths:?}");
+
+    // Path traversal outside context must be rejected!
+    assert!(collect_context_entries(dir.path(), &ignore, &["../outside".to_string()]).is_err());
+
+    // Hash must be strictly mtime-free, yet change when chmod or file bytes change!
+    let h1 = compute_copy_content_hash(&entries).unwrap();
+    // Touch mtime without changing contents or mode
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("src/main.rs"))
+        .unwrap();
+    f.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        .unwrap();
+    drop(f);
+    let entries2 = collect_context_entries(dir.path(), &ignore, &[".".to_string()]).unwrap();
+    let h2 = compute_copy_content_hash(&entries2).unwrap();
+    assert_eq!(h1, h2, "mtime change must NOT bust copy content hash!");
+
+    // Change permission mode -> hash MUST change!
+    std::fs::set_permissions(
+        dir.path().join("src/main.rs"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let entries3 = collect_context_entries(dir.path(), &ignore, &[".".to_string()]).unwrap();
+    let h3 = compute_copy_content_hash(&entries3).unwrap();
+    assert_ne!(h1, h3, "permission bit change MUST change copy content hash!");
+}
+
+#[test]
+fn build_cache_flock_concurrency_and_lease_gc_protection() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = BuildCache::open(dir.path()).unwrap();
+
+    // 1. 8 threads hammering index.json concurrently under flock(LOCK_EX)
+    let handles: Vec<_> = (0..8)
+        .map(|t| {
+            let c = cache.clone();
+            std::thread::spawn(move || {
+                for j in 0..15 {
+                    let key = format!("sha256:t{t:02}-k{j:02}");
+                    let (digest, sz, _) = c
+                        .blob_store()
+                        .ingest_bytes(format!("payload-{t}-{j}").as_bytes())
+                        .unwrap();
+                    c.put(CacheEntry {
+                        cache_key: key.clone(),
+                        layer_digest: Some(digest),
+                        layer_size_bytes: sz,
+                        empty_layer: false,
+                        builder_snapshot_id: None,
+                        host_abi: Some("arm64-test".to_string()),
+                        created_at: 0,
+                        last_used_at: 0,
+                        instruction: format!("RUN step {t}-{j}"),
+                    })
+                    .unwrap();
+                    assert!(c.lookup(&key).unwrap().is_some());
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let (blobs, _) = cache.referenced_artifacts().unwrap();
+    assert_eq!(blobs.len(), 8 * 15);
+
+    // 2. Active BuildLease protects pinned blob from prune(); dropping lease allows reclaim!
+    let (pinned_digest, pinned_sz, _) = cache.blob_store().ingest_bytes(b"pinned-blob-data").unwrap();
+    cache
+        .put(CacheEntry {
+            cache_key: "sha256:pinned".to_string(),
+            layer_digest: Some(pinned_digest.clone()),
+            layer_size_bytes: pinned_sz,
+            empty_layer: false,
+            builder_snapshot_id: None,
+            host_abi: None,
+            created_at: 0,
+            last_used_at: 0,
+            instruction: "RUN pinned".to_string(),
+        })
+        .unwrap();
+
+    let mut lease = nai_build::BuildLease::acquire(dir.path(), "build-live-1").unwrap();
+    lease.pin_blob(&pinned_digest).unwrap();
+    let (leased_blobs, _) = scan_active_leases(dir.path()).unwrap();
+    assert!(leased_blobs.contains(&pinned_digest));
+
+    let (report, _) = cache
+        .prune(
+            dir.path(),
+            &BuilderPruneRequest {
+                all: true,
+                keep_storage_bytes: None,
+                dry_run: false,
+            },
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .unwrap();
+    assert!(report.entries_removed > 0);
+    // Pinned blob MUST still exist on disk while lease is live!
+    assert!(cache.blob_store().exists(&pinned_digest));
+
+    // Re-insert entry, drop lease -> prune MUST reclaim blob!
+    drop(lease);
+    cache
+        .put(CacheEntry {
+            cache_key: "sha256:pinned".to_string(),
+            layer_digest: Some(pinned_digest.clone()),
+            layer_size_bytes: pinned_sz,
+            empty_layer: false,
+            builder_snapshot_id: None,
+            host_abi: None,
+            created_at: 0,
+            last_used_at: 0,
+            instruction: "RUN pinned".to_string(),
+        })
+        .unwrap();
+    let (report2, _) = cache
+        .prune(
+            dir.path(),
+            &BuilderPruneRequest {
+                all: true,
+                keep_storage_bytes: None,
+                dry_run: false,
+            },
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .unwrap();
+    assert_eq!(report2.layers_removed, 1);
+    assert!(!cache.blob_store().exists(&pinned_digest));
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic MockBuildExecutor for full BuildOrchestrator state-machine tests
+// ---------------------------------------------------------------------------
+
+struct MockResolver {
+    base: ResolvedBaseImage,
+}
+
+#[async_trait]
+impl BaseImageResolver for MockResolver {
+    async fn resolve_base_image(&self, _reference: &str) -> Result<ResolvedBaseImage> {
+        Ok(self.base.clone())
+    }
+}
+
+struct MockExecutorState {
+    sessions_started: AtomicUsize,
+    warm_snapshot_starts: AtomicUsize,
+    commits: Mutex<Vec<CommitLayerOpts>>,
+    observed_secrets: Mutex<Vec<(String, String)>>,
+    last_copied_files: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+struct MockBuildExecutor {
+    state: Arc<MockExecutorState>,
+}
+
+impl MockBuildExecutor {
+    fn new() -> (Self, Arc<MockExecutorState>) {
+        let state = Arc::new(MockExecutorState {
+            sessions_started: AtomicUsize::new(0),
+            warm_snapshot_starts: AtomicUsize::new(0),
+            commits: Mutex::new(Vec::new()),
+            observed_secrets: Mutex::new(Vec::new()),
+            last_copied_files: Mutex::new(BTreeMap::new()),
+        });
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+}
+
+#[async_trait]
+impl BuildExecutor for MockBuildExecutor {
+    fn rootfs_fs(&self) -> RootfsFsKind {
+        RootfsFsKind::Apfs
+    }
+    fn image_kind(&self) -> ImageKind {
+        ImageKind::Macos
+    }
+    fn host_abi(&self) -> String {
+        "darwin-arm64-mock-v1".to_string()
+    }
+
+    async fn start_session(
+        &self,
+        req: SessionStartReq,
+        _cancel: CancellationToken,
+    ) -> Result<Box<dyn BuildSession>> {
+        let n = self.state.sessions_started.fetch_add(1, Ordering::SeqCst) + 1;
+        if req.warm_snapshot_id.is_some() {
+            self.state
+                .warm_snapshot_starts
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(Box::new(MockSession {
+            vm_id: format!("mock-vm-{n}"),
+            state: Arc::clone(&self.state),
+            dirty_payload: Vec::new(),
+            guest_files: BTreeMap::new(),
+        }))
+    }
+}
+
+struct MockSession {
+    vm_id: String,
+    state: Arc<MockExecutorState>,
+    dirty_payload: Vec<u8>,
+    guest_files: BTreeMap<String, Vec<u8>>,
+}
+
+#[async_trait]
+impl BuildSession for MockSession {
+    fn vm_id(&self) -> Option<String> {
+        Some(self.vm_id.clone())
+    }
+
+    async fn apply_copy(
+        &mut self,
+        op: &CopyOp,
+        staged_host_dir: &Path,
+        _ctx: &StepExecCtx,
+    ) -> Result<()> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(staged_host_dir)? {
+            let entry = entry?;
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_file() {
+                let bytes = std::fs::read(entry.path())?;
+                self.guest_files
+                    .insert(format!("{}/{}", op.dest.trim_end_matches('/'), fname), bytes.clone());
+                self.state
+                    .last_copied_files
+                    .lock()
+                    .unwrap()
+                    .insert(fname.clone(), bytes);
+            }
+            names.push(fname);
+        }
+        names.sort();
+        self.dirty_payload
+            .extend_from_slice(format!("COPY:{}:{}", op.dest, names.join(",")).as_bytes());
+        Ok(())
+    }
+
+    async fn apply_run(
+        &mut self,
+        op: &RunOp,
+        ctx: &StepExecCtx,
+        observer: &dyn BuildObserver,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("cancelled");
+        }
+        for m in &op.mounts {
+            if let RunMount::Secret { id, .. } = m {
+                if let Some(val) = ctx.secrets.get(id) {
+                    self.state
+                        .observed_secrets
+                        .lock()
+                        .unwrap()
+                        .push((id.clone(), String::from_utf8_lossy(val).into_owned()));
+                }
+            }
+        }
+        let script = match &op.command {
+            RunCommand::Shell { script, .. } => script.clone(),
+            RunCommand::Exec { argv } => argv.join(" "),
+        };
+        observer.on_event(BuildEvent::StepLog {
+            step_index: ctx.step_index,
+            stream: "stdout".to_string(),
+            data: format!("ran: {script}\n"),
+        });
+        if script.contains("FAIL_42") {
+            return Ok(RunOutcome {
+                exit_code: 42,
+                signal: None,
+            });
+        }
+        if script.contains("NOOP_EMPTY") {
+            // Simulate zero disk writes -> commit_layer returns empty = true!
+            return Ok(RunOutcome {
+                exit_code: 0,
+                signal: None,
+            });
+        }
+        if script.contains("EMIT_ARTIFACT") {
+            self.guest_files
+                .insert("/out/artifact.bin".to_string(), b"COMPILED-BINARY-V1".to_vec());
+        }
+        self.dirty_payload
+            .extend_from_slice(format!("RUN:{}:{script}", ctx.workdir).as_bytes());
+        Ok(RunOutcome {
+            exit_code: 0,
+            signal: None,
+        })
+    }
+
+    async fn export_stage_files(
+        &mut self,
+        guest_paths: &[String],
+        host_dest_dir: &Path,
+    ) -> Result<()> {
+        for gp in guest_paths {
+            if let Some(bytes) = self.guest_files.get(gp) {
+                let fname = Path::new(gp).file_name().unwrap();
+                std::fs::write(host_dest_dir.join(fname), bytes)?;
+            } else {
+                anyhow::bail!("mock stage file '{gp}' not found");
+            }
+        }
+        Ok(())
+    }
+
+    async fn commit_layer(
+        &mut self,
+        blob_store: &BlobStore,
+        opts: CommitLayerOpts,
+    ) -> Result<CommittedLayer> {
+        self.state.commits.lock().unwrap().push(opts.clone());
+        if self.dirty_payload.is_empty() {
+            return Ok(CommittedLayer {
+                empty: true,
+                digest: None,
+                size_bytes: 0,
+                blob_path: None,
+                builder_snapshot_id: None,
+                host_abi: Some("darwin-arm64-mock-v1".to_string()),
+            });
+        }
+        let payload = std::mem::take(&mut self.dirty_payload);
+        let (digest, size_bytes, blob_path) = blob_store.ingest_bytes(&payload)?;
+        let snap_id = if opts.save_builder_checkpoint {
+            Some(format!(
+                "builder-{}",
+                opts.checkpoint_tag.as_deref().unwrap_or("snap")
+            ))
+        } else {
+            None
+        };
+        Ok(CommittedLayer {
+            empty: false,
+            digest: Some(digest),
+            size_bytes,
+            blob_path: Some(blob_path),
+            builder_snapshot_id: snap_id,
+            host_abi: Some("darwin-arm64-mock-v1".to_string()),
+        })
+    }
+
+    async fn finish(self: Box<Self>, keep_vm: bool) -> Result<Option<String>> {
+        Ok(if keep_vm { Some(self.vm_id) } else { None })
+    }
+}
+
+struct CollectingObserver {
+    events: Mutex<Vec<BuildEvent>>,
+}
+
+impl CollectingObserver {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            events: Mutex::new(Vec::new()),
+        })
+    }
+    fn snapshot(&self) -> Vec<BuildEvent> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl BuildObserver for CollectingObserver {
+    fn on_event(&self, event: BuildEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+fn hybrid_base_image() -> ResolvedBaseImage {
+    ResolvedBaseImage {
+        base_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .to_string(),
+        image_kind: ImageKind::Macos,
+        rootfs_fs: RootfsFsKind::Apfs,
+        boot_contract: BootContractKind::VmappleDirect,
+        profile: MachineProfile::MacosHeadless,
+        os_version: Some("26.5".to_string()),
+        virtual_size: 8 * 1024 * 1024 * 1024,
+        layer_refs: vec![LayerRef::External {
+            oci_ref: "oci://hub.internal/nai/base:26.5".to_string(),
+            digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                .to_string(),
+            size_bytes: 512 * 1024 * 1024,
+            media_type: None,
+            title: Some("base.zstd.obd".to_string()),
+        }],
+        aux_path: None,
+        aux_digest: None,
+        boot_args: Some("-v".to_string()),
+        ecid: Some(42),
+        runtime_config: ImageRuntimeConfig::default(),
+        warm_snapshot_id: None,
+    }
+}
+
+#[tokio::test]
+async fn orchestrator_cold_build_zero_vm_cache_hit_partial_prefix_empty_skip_and_squash() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let ctx_dir = tempfile::tempdir().unwrap();
+    std::fs::write(ctx_dir.path().join("app.txt"), b"hello-v1").unwrap();
+
+    let (executor, exec_state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(
+        Arc::new(MockResolver {
+            base: hybrid_base_image(),
+        }),
+        Arc::new(executor),
+    );
+
+    let df1 = r#"
+FROM base:26.5
+WORKDIR /app
+COPY app.txt /app/
+RUN NOOP_EMPTY
+RUN echo step2
+ENV APP_MODE=prod
+CMD ["/bin/sh"]
+"#;
+
+    // 1. Cold build: 1 VM started, External base preserved, empty RUN skipped, 2 new Local layers sealed!
+    let obs1 = CollectingObserver::new();
+    let out1 = orch
+        .execute(
+            BuildJob {
+                build_id: "b-cold".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df1.to_string()),
+                    tags: vec!["myapp:v1".to_string()],
+                    ..Default::default()
+                },
+                context_dir: Some(ctx_dir.path().to_path_buf()),
+                secret_values: BTreeMap::new(),
+            },
+            obs1.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 1);
+    assert_eq!(out1.executed_steps, 3); // COPY + NOOP_EMPTY + echo step2
+    // Layers: 1 External base + 1 Local (COPY) + 0 (NOOP_EMPTY skipped!) + 1 Local (RUN echo step2) = 3!
+    assert_eq!(out1.primary_image.layer_refs.len(), 3);
+    assert!(out1.primary_image.layer_refs[0].is_external());
+    assert!(!out1.primary_image.layer_refs[1].is_external());
+    assert!(!out1.primary_image.layer_refs[2].is_external());
+    // Local image dir has ONLY 2 local symlinks (External base is NOT symlinked!)
+    assert_eq!(out1.primary_image.layers.len(), 2);
+    assert_eq!(out1.primary_image.runtime_config.env.get("APP_MODE").map(String::as_str), Some("prod"));
+    assert_eq!(out1.primary_image.runtime_config.workdir.as_deref(), Some("/app"));
+
+    // Confirm final disk step used `final_clean == true`, intermediate steps used `final_clean == false`!
+    {
+        let commits = exec_state.commits.lock().unwrap();
+        assert_eq!(commits.len(), 3);
+        assert!(!commits[0].final_clean);
+        assert!(!commits[1].final_clean);
+        assert!(commits[2].final_clean);
+    }
+
+    // 2. Second build changing ONLY trailing MetaOp (`ENV`/`LABEL`) -> ZERO VM starts!!
+    let df2 = df1.replace("APP_MODE=prod", "APP_MODE=staging");
+    let out2 = orch
+        .execute(
+            BuildJob {
+                build_id: "b-meta-only".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df2),
+                    tags: vec!["myapp:v2".to_string()],
+                    ..Default::default()
+                },
+                context_dir: Some(ctx_dir.path().to_path_buf()),
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        exec_state.sessions_started.load(Ordering::SeqCst),
+        1,
+        "100% cache hit + trailing MetaOp change must start ZERO VMs!"
+    );
+    assert_eq!(out2.executed_steps, 0);
+    assert_eq!(out2.primary_image.layer_refs.len(), 3);
+    assert_eq!(out2.primary_image.runtime_config.env.get("APP_MODE").map(String::as_str), Some("staging"));
+
+    // 3. Partial prefix hit: modify ONLY final `RUN` -> reuses COPY + Warm Builder Snapshot!
+    let df3 = df1.replace("echo step2", "echo step2-edited");
+    let out3 = orch
+        .execute(
+            BuildJob {
+                build_id: "b-partial".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df3),
+                    tags: vec!["myapp:v3".to_string()],
+                    ..Default::default()
+                },
+                context_dir: Some(ctx_dir.path().to_path_buf()),
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        exec_state.warm_snapshot_starts.load(Ordering::SeqCst),
+        1,
+        "partial prefix hit must fork from cached Warm Builder Snapshot!"
+    );
+    assert_eq!(out3.executed_steps, 1);
+
+    // 4. `--squash` mode merges all 3 disk steps into 1 single clean layer!
+    exec_state.commits.lock().unwrap().clear();
+    let out_sq = orch
+        .execute(
+            BuildJob {
+                build_id: "b-squash".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df1.to_string()),
+                    tags: vec!["myapp:squashed".to_string()],
+                    squash: true,
+                    ..Default::default()
+                },
+                context_dir: Some(ctx_dir.path().to_path_buf()),
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_sq.primary_image.layer_refs.len(), 2); // 1 External base + 1 squashed Local layer!
+    let sq_commits = exec_state.commits.lock().unwrap();
+    assert_eq!(sq_commits.len(), 1);
+    assert!(sq_commits[0].final_clean);
+}
+
+#[tokio::test]
+async fn orchestrator_multistage_secrets_redaction_and_keep_failed_vm() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let (executor, exec_state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(
+        Arc::new(MockResolver {
+            base: hybrid_base_image(),
+        }),
+        Arc::new(executor),
+    );
+
+    let df = r#"
+FROM base:26.5 AS builder
+RUN --mount=type=secret,id=npm_token,target=/run/secrets/npm EMIT_ARTIFACT
+
+FROM base:26.5 AS final
+COPY --from=builder /out/artifact.bin /usr/local/bin/
+"#;
+
+    let mut secrets = BTreeMap::new();
+    secrets.insert("npm_token".to_string(), b"SUPER_SECRET_TOKEN_XYZ".to_vec());
+
+    let out = orch
+        .execute(
+            BuildJob {
+                build_id: "b-multi".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    tags: vec!["multi:v1".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: secrets,
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Verify secret reached builder RUN in-memory...
+    assert_eq!(
+        exec_state.observed_secrets.lock().unwrap().as_slice(),
+        &[("npm_token".to_string(), "SUPER_SECRET_TOKEN_XYZ".to_string())]
+    );
+    // ...and artifact was extracted from builder stage and copied into final stage!
+    assert_eq!(
+        exec_state
+            .last_copied_files
+            .lock()
+            .unwrap()
+            .get("artifact.bin")
+            .map(Vec::as_slice),
+        Some(b"COMPILED-BINARY-V1".as_slice())
+    );
+    // ...and secret value NEVER leaked into config.json or manifest.json!
+    let cfg_text = std::fs::read_to_string(
+        data_dir
+            .path()
+            .join("images")
+            .join(nai_build::safe_image_dir_name(&out.primary_image.name))
+            .join("config.json"),
+    )
+    .unwrap();
+    assert!(!cfg_text.contains("SUPER_SECRET_TOKEN_XYZ"));
+
+    // Verify failure + `--keep-failed-vm` emits exit_code=42 and kept_vm_id!
+    let fail_obs = CollectingObserver::new();
+    let res = orch
+        .execute(
+            BuildJob {
+                build_id: "b-fail".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some("FROM base:26.5\nRUN FAIL_42\n".to_string()),
+                    tags: vec!["fail:v1".to_string()],
+                    keep_failed_vm: true,
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            fail_obs.clone(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(res.is_err());
+    let events = fail_obs.snapshot();
+    let err_ev = events
+        .iter()
+        .find_map(|e| match e {
+            BuildEvent::Error {
+                exit_code,
+                kept_vm_id,
+                ..
+            } => Some((*exit_code, kept_vm_id.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(err_ev.0, Some(42));
+    assert!(err_ev.1.is_some());
+}
+
+#[test]
+fn per_dockerfile_dockerignore_takes_precedence_over_default() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("keep_a.txt"), b"a").unwrap();
+    std::fs::write(dir.path().join("keep_b.txt"), b"b").unwrap();
+    std::fs::write(dir.path().join(".dockerignore"), "keep_a.txt\n").unwrap();
+    let df_b = dir.path().join("Dockerfile.b");
+    std::fs::write(&df_b, "FROM base\n").unwrap();
+    std::fs::write(dir.path().join("Dockerfile.b.dockerignore"), "keep_b.txt\n").unwrap();
+
+    // Default Dockerfile uses `.dockerignore` (ignores keep_a.txt)
+    let ig_default = DockerIgnore::for_dockerfile(dir.path(), Some(&dir.path().join("Dockerfile"))).unwrap();
+    assert!(ig_default.is_ignored("keep_a.txt"));
+    assert!(!ig_default.is_ignored("keep_b.txt"));
+
+    // Dockerfile.b uses `Dockerfile.b.dockerignore` (ignores keep_b.txt, keeps keep_a.txt!)
+    let ig_b = DockerIgnore::for_dockerfile(dir.path(), Some(&df_b)).unwrap();
+    assert!(!ig_b.is_ignored("keep_a.txt"));
+    assert!(ig_b.is_ignored("keep_b.txt"));
+}
+
+#[tokio::test]
+async fn dockerfile_volume_populates_runtime_config_and_oci_config() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let (executor, _state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(
+        Arc::new(MockResolver {
+            base: hybrid_base_image(),
+        }),
+        Arc::new(executor),
+    );
+
+    let df = r#"
+FROM base:26.5
+WORKDIR /srv
+VOLUME ["/data", "logs"]
+VOLUME /var/cache/app
+"#;
+    let out = orch
+        .execute(
+            BuildJob {
+                build_id: "b-vol".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    tags: vec!["volimg:v1".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        out.primary_image.runtime_config.volumes,
+        vec!["/data", "/srv/logs", "/var/cache/app"]
+    );
+    let cfg_text = std::fs::read_to_string(
+        data_dir
+            .path()
+            .join("images")
+            .join(nai_build::safe_image_dir_name("volimg:v1"))
+            .join("config.json"),
+    )
+    .unwrap();
+    let cfg_json: serde_json::Value = serde_json::from_str(&cfg_text).unwrap();
+    let vols_obj = cfg_json["config"]["Volumes"].as_object().unwrap();
+    assert!(vols_obj.contains_key("/data"));
+    assert!(vols_obj.contains_key("/srv/logs"));
+    assert!(vols_obj.contains_key("/var/cache/app"));
+}

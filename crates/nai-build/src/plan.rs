@@ -1,0 +1,420 @@
+//! Stage-DAG Intermediate Representation (`BuildPlan`) produced by the Dockerfile frontend and
+//! consumed by `BuildOrchestrator` + `BuildExecutor`.
+
+use nai_protocol::ImageRuntimeConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+
+/// Complete parsed Dockerfile represented as a multi-stage DAG.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildPlan {
+    pub stages: Vec<BuildStage>,
+    /// Index into `stages` of the final target stage (defaults to the last stage; overridden by `--target`).
+    pub target_stage: usize,
+    /// Global `ARG` defaults declared before the first `FROM`.
+    pub global_args: BTreeMap<String, Option<String>>,
+}
+
+impl BuildPlan {
+    /// Return the ordered list of stage indices required to build `target_stage`, in topological
+    /// dependency order (dependencies strictly before dependents).
+    pub fn required_stages(&self) -> Vec<usize> {
+        let mut visited = HashSet::new();
+        let mut order = Vec::new();
+        fn dfs(
+            idx: usize,
+            stages: &[BuildStage],
+            visited: &mut HashSet<usize>,
+            order: &mut Vec<usize>,
+        ) {
+            if !visited.insert(idx) {
+                return;
+            }
+            if let Some(stage) = stages.get(idx) {
+                if let BaseSource::Stage(dep) = stage.base {
+                    dfs(dep, stages, visited, order);
+                }
+                for step in &stage.steps {
+                    if let BuildStep::Copy(cp) = step {
+                        if let CopySource::Stage { stage_idx, .. } = cp.source {
+                            dfs(stage_idx, stages, visited, order);
+                        }
+                    }
+                }
+                order.push(idx);
+            }
+        }
+        dfs(self.target_stage, &self.stages, &mut visited, &mut order);
+        order
+    }
+}
+
+/// One `FROM ... [AS name]` build stage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildStage {
+    pub index: usize,
+    pub name: Option<String>,
+    pub base: BaseSource,
+    pub base_platform: Option<String>,
+    pub steps: Vec<BuildStep>,
+}
+
+/// Base source of a `FROM` instruction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BaseSource {
+    /// External OCI image or local `images.json` name.
+    ImageRef { reference: String },
+    /// Reference to an earlier stage in the same Dockerfile (`FROM <stage>`).
+    Stage(usize),
+}
+
+/// One normalized build step inside a stage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BuildStep {
+    /// Pure metadata instruction (`ENV`, `WORKDIR`, `USER`, `CMD`, `ENTRYPOINT`, `EXPOSE`, `LABEL`,
+    /// `ARG`, `SHELL`). Never writes disk or seals a layer, yet participates in subsequent
+    /// `CacheKey` calculation.
+    Meta(MetaOp),
+    /// Filesystem copy (`COPY` or local `ADD`) from context, earlier stage, or external image.
+    Copy(CopyOp),
+    /// Command execution inside the build session (`RUN`).
+    Run(RunOp),
+}
+
+impl BuildStep {
+    /// Human-readable one-line summary for build logs and OCI `history.created_by` (redacts secret values).
+    pub fn display_instruction(&self) -> String {
+        match self {
+            BuildStep::Meta(m) => m.display_instruction(),
+            BuildStep::Copy(c) => c.display_instruction(),
+            BuildStep::Run(r) => r.display_instruction(),
+        }
+    }
+
+    pub fn mutates_disk(&self) -> bool {
+        !matches!(self, BuildStep::Meta(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum MetaOp {
+    Arg {
+        name: String,
+        value: Option<String>,
+    },
+    Env {
+        pairs: Vec<(String, String)>,
+    },
+    Workdir {
+        /// Always normalized POSIX path (resolved against prior WORKDIR).
+        path: String,
+    },
+    User {
+        user: String,
+    },
+    Cmd {
+        argv: Vec<String>,
+        shell_form: bool,
+    },
+    Entrypoint {
+        argv: Vec<String>,
+        shell_form: bool,
+    },
+    Expose {
+        ports: Vec<String>,
+    },
+    Label {
+        pairs: Vec<(String, String)>,
+    },
+    Shell {
+        argv: Vec<String>,
+    },
+    Volume {
+        paths: Vec<String>,
+    },
+}
+
+impl MetaOp {
+    pub fn display_instruction(&self) -> String {
+        match self {
+            MetaOp::Arg { name, value } => match value {
+                Some(v) => format!("ARG {name}={v}"),
+                None => format!("ARG {name}"),
+            },
+            MetaOp::Env { pairs } => {
+                let joined = pairs
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("ENV {joined}")
+            }
+            MetaOp::Workdir { path } => format!("WORKDIR {path}"),
+            MetaOp::User { user } => format!("USER {user}"),
+            MetaOp::Cmd { argv, .. } => format!("CMD {}", serde_json::to_string(argv).unwrap_or_default()),
+            MetaOp::Entrypoint { argv, .. } => {
+                format!("ENTRYPOINT {}", serde_json::to_string(argv).unwrap_or_default())
+            }
+            MetaOp::Expose { ports } => format!("EXPOSE {}", ports.join(" ")),
+            MetaOp::Label { pairs } => {
+                let joined = pairs
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("LABEL {joined}")
+            }
+            MetaOp::Shell { argv } => {
+                format!("SHELL {}", serde_json::to_string(argv).unwrap_or_default())
+            }
+            MetaOp::Volume { paths } => {
+                format!("VOLUME {}", serde_json::to_string(paths).unwrap_or_default())
+            }
+        }
+    }
+
+    /// Apply this metadata step onto an in-memory `ImageRuntimeConfig`.
+    pub fn apply_to_runtime_config(&self, cfg: &mut ImageRuntimeConfig) {
+        match self {
+            MetaOp::Arg { .. } | MetaOp::Shell { .. } => {}
+            MetaOp::Env { pairs } => {
+                for (k, v) in pairs {
+                    cfg.env.insert(k.clone(), v.clone());
+                }
+            }
+            MetaOp::Workdir { path } => {
+                cfg.workdir = Some(path.clone());
+            }
+            MetaOp::User { user } => {
+                cfg.user = Some(user.clone());
+            }
+            MetaOp::Cmd { argv, .. } => {
+                cfg.cmd = argv.clone();
+            }
+            MetaOp::Entrypoint { argv, .. } => {
+                cfg.entrypoint = argv.clone();
+                // Docker spec: setting ENTRYPOINT resets inherited CMD unless CMD is set afterwards.
+                cfg.cmd.clear();
+            }
+            MetaOp::Expose { ports } => {
+                for p in ports {
+                    if !cfg.exposed_ports.contains(p) {
+                        cfg.exposed_ports.push(p.clone());
+                    }
+                }
+            }
+            MetaOp::Label { pairs } => {
+                for (k, v) in pairs {
+                    cfg.labels.insert(k.clone(), v.clone());
+                }
+            }
+            MetaOp::Volume { paths } => {
+                for p in paths {
+                    if !cfg.volumes.contains(p) {
+                        cfg.volumes.push(p.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CopySource {
+    Context { paths: Vec<String> },
+    Inline {
+        filename: String,
+        content: Vec<u8>,
+    },
+    Stage { stage_idx: usize, paths: Vec<String> },
+    Image { reference: String, paths: Vec<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyOp {
+    pub source: CopySource,
+    /// Normalized POSIX destination path inside the guest (trailing `/` preserved when directory).
+    pub dest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chmod: Option<String>,
+    #[serde(default)]
+    pub unpack_archive: bool,
+    #[serde(default = "default_true")]
+    pub strip_quarantine: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl CopyOp {
+    pub fn display_instruction(&self) -> String {
+        let verb = if self.unpack_archive { "ADD" } else { "COPY" };
+        let mut flags = Vec::new();
+        if let CopySource::Stage { stage_idx, .. } = &self.source {
+            flags.push(format!("--from=stage:{stage_idx}"));
+        } else if let CopySource::Image { reference, .. } = &self.source {
+            flags.push(format!("--from={reference}"));
+        }
+        if let Some(ref c) = self.chown {
+            flags.push(format!("--chown={c}"));
+        }
+        if let Some(ref m) = self.chmod {
+            flags.push(format!("--chmod={m}"));
+        }
+        let flag_str = if flags.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", flags.join(" "))
+        };
+        let srcs = match &self.source {
+            CopySource::Context { paths }
+            | CopySource::Stage { paths, .. }
+            | CopySource::Image { paths, .. } => paths.join(" "),
+            CopySource::Inline { filename, .. } => format!("<<{filename}"),
+        };
+        format!("{verb} {flag_str}{srcs} {}", self.dest)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunCommand {
+    Shell {
+        script: String,
+        shell: Vec<String>,
+    },
+    Exec {
+        argv: Vec<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheSharing {
+    Shared,
+    Private,
+    Locked,
+}
+
+impl Default for CacheSharing {
+    fn default() -> Self {
+        Self::Shared
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RunMount {
+    Cache {
+        id: String,
+        target: String,
+        #[serde(default)]
+        sharing: CacheSharing,
+        #[serde(default)]
+        readonly: bool,
+    },
+    Secret {
+        id: String,
+        target: String,
+        #[serde(default = "default_secret_mode")]
+        mode: String,
+        #[serde(default)]
+        required: bool,
+    },
+}
+
+fn default_secret_mode() -> String {
+    "0400".to_string()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunNetworkMode {
+    #[default]
+    Default,
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOp {
+    pub command: RunCommand,
+    #[serde(default)]
+    pub mounts: Vec<RunMount>,
+    #[serde(default)]
+    pub network: RunNetworkMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+impl RunOp {
+    /// Human-readable instruction string; secret mounts record ONLY their `id` & `target` (never values).
+    pub fn display_instruction(&self) -> String {
+        let mut prefix = String::from("RUN ");
+        for m in &self.mounts {
+            match m {
+                RunMount::Cache { id, target, .. } => {
+                    prefix.push_str(&format!("--mount=type=cache,id={id},target={target} "));
+                }
+                RunMount::Secret { id, target, .. } => {
+                    prefix.push_str(&format!("--mount=type=secret,id={id},target={target} "));
+                }
+            }
+        }
+        if self.network == RunNetworkMode::None {
+            prefix.push_str("--network=none ");
+        }
+        match &self.command {
+            RunCommand::Shell { script, .. } => {
+                let compact = script.lines().collect::<Vec<_>>().join(" \\n ");
+                format!("{prefix}{compact}")
+            }
+            RunCommand::Exec { argv } => {
+                format!("{prefix}{}", serde_json::to_string(argv).unwrap_or_default())
+            }
+        }
+    }
+}
+
+/// Normalize a POSIX path relative to `base_workdir`, collapsing `.` and `..` without touching host FS.
+pub fn normalize_posix_path(base_workdir: &str, raw: &str) -> String {
+    let trailing_slash = raw.ends_with('/') && raw != "/";
+    let combined = if raw.starts_with('/') {
+        raw.to_string()
+    } else if base_workdir.ends_with('/') {
+        format!("{base_workdir}{raw}")
+    } else {
+        format!("{base_workdir}/{raw}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut out = if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    };
+    if trailing_slash && out != "/" {
+        out.push('/');
+    }
+    out
+}
+
+/// Helper to return a `PathBuf` copy of a normalized guest path.
+pub fn guest_path_buf(base_workdir: &str, raw: &str) -> PathBuf {
+    PathBuf::from(normalize_posix_path(base_workdir, raw))
+}
