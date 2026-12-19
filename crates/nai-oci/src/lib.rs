@@ -85,6 +85,225 @@ pub fn load_nai_config(data_dir: &Path) -> NaiRegistryConfig {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
+/// Atomically persist `<data_dir>/config.json` with `0600` permissions on Unix.
+pub fn save_nai_config(data_dir: &Path, cfg: &NaiRegistryConfig) -> Result<()> {
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("create data dir {}", data_dir.display()))?;
+    let path = data_dir.join("config.json");
+    let tmp = data_dir.join(format!("config.json.tmp.{}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(cfg)?;
+    std::fs::write(&tmp, &bytes).with_context(|| format!("write {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, &path)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LoginResult {
+    pub registry: String,
+    pub username: String,
+    pub verified: bool,
+    pub config_path: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LogoutResult {
+    pub registry: String,
+    pub removed: bool,
+    pub config_path: PathBuf,
+}
+
+/// Verify credentials against `<scheme>://<host>/v2/` (supports Anonymous 200, Basic, and Bearer).
+pub async fn verify_registry_auth(
+    scheme: &str,
+    host: &str,
+    auth: &RegistryAuth,
+) -> Result<()> {
+    let http = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("build reqwest client")?;
+    let ping_url = format!("{scheme}://{host}/v2/");
+
+    let resp = http
+        .get(&ping_url)
+        .send()
+        .await
+        .with_context(|| format!("connect to registry {ping_url}"))?;
+
+    if resp.status().is_success() {
+        return Ok(());
+    }
+
+    if resp.status() != StatusCode::UNAUTHORIZED {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("registry {host} rejected login probe ({st}): {body}");
+    }
+
+    let www = resp
+        .headers()
+        .get(WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    if let Some(ref hdr) = www {
+        if let Some(params) = parse_bearer_challenge(hdr) {
+            let realm = params
+                .get("realm")
+                .ok_or_else(|| anyhow!("missing realm in WWW-Authenticate"))?;
+            let mut query = Vec::new();
+            if let Some(svc) = params.get("service") {
+                query.push(("service", svc.clone()));
+            }
+            if let Some(scope) = params.get("scope") {
+                query.push(("scope", scope.clone()));
+            }
+            let tok_resp = http
+                .get(realm)
+                .query(&query)
+                .header(AUTHORIZATION, auth.basic_header())
+                .send()
+                .await
+                .with_context(|| format!("request OCI bearer token from {realm}"))?;
+            if !tok_resp.status().is_success() {
+                let st = tok_resp.status();
+                let body = tok_resp.text().await.unwrap_or_default();
+                bail!("authentication failed for {host} ({st}): {body}");
+            }
+            let val: Value = tok_resp
+                .json()
+                .await
+                .context("parse OCI token JSON response")?;
+            let tok = val
+                .get("token")
+                .or_else(|| val.get("access_token"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("OCI token response missing 'token' field"))?;
+            let retry = http
+                .get(&ping_url)
+                .header(AUTHORIZATION, format!("Bearer {tok}"))
+                .send()
+                .await
+                .with_context(|| format!("verify bearer token at {ping_url}"))?;
+            if !retry.status().is_success() {
+                let st = retry.status();
+                let body = retry.text().await.unwrap_or_default();
+                bail!("registry {host} rejected bearer token ({st}): {body}");
+            }
+            return Ok(());
+        }
+    }
+
+    // Fallback: HTTP Basic auth directly on /v2/
+    let retry = http
+        .get(&ping_url)
+        .header(AUTHORIZATION, auth.basic_header())
+        .send()
+        .await
+        .with_context(|| format!("verify basic credentials at {ping_url}"))?;
+    if !retry.status().is_success() {
+        let st = retry.status();
+        let body = retry.text().await.unwrap_or_default();
+        bail!("authentication failed for {host} ({st}): {body}");
+    }
+    Ok(())
+}
+
+/// Authenticate (unless `verify == false`) and persist credentials into `<data_dir>/config.json`.
+pub async fn login(
+    data_dir: &Path,
+    registry: Option<&str>,
+    username: &str,
+    password: &str,
+    verify: bool,
+) -> Result<LoginResult> {
+    if username.trim().is_empty() {
+        bail!("username must not be empty");
+    }
+    if password.is_empty() {
+        bail!("password must not be empty");
+    }
+    let mut cfg = load_nai_config(data_dir);
+    let raw_reg = registry
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| resolve_default_registry(&cfg).0);
+    let (scheme, host) = split_scheme_host(&raw_reg);
+    let host = host.split('/').next().unwrap_or(&host).to_string();
+    if host.is_empty() {
+        bail!("invalid registry '{raw_reg}'");
+    }
+
+    let auth = RegistryAuth {
+        username: username.to_string(),
+        password: password.to_string(),
+    };
+    if verify {
+        verify_registry_auth(&scheme, &host, &auth).await?;
+    }
+
+    let encoded = base64::engine::general_purpose::STANDARD
+        .encode(format!("{}:{}", auth.username, auth.password));
+    cfg.auths.insert(
+        host.clone(),
+        AuthEntry {
+            auth: Some(encoded),
+            username: None,
+            password: None,
+        },
+    );
+    save_nai_config(data_dir, &cfg)?;
+    Ok(LoginResult {
+        registry: host,
+        username: auth.username,
+        verified: verify,
+        config_path: data_dir.join("config.json"),
+    })
+}
+
+/// Remove saved credentials for a registry from `<data_dir>/config.json`.
+pub fn logout(data_dir: &Path, registry: Option<&str>) -> Result<LogoutResult> {
+    let mut cfg = load_nai_config(data_dir);
+    let raw_reg = registry
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| resolve_default_registry(&cfg).0);
+    let (_, host) = split_scheme_host(&raw_reg);
+    let host = host.split('/').next().unwrap_or(&host).to_string();
+    if host.is_empty() {
+        bail!("invalid registry '{raw_reg}'");
+    }
+
+    let mut removed = false;
+    for key in [
+        host.clone(),
+        format!("https://{host}"),
+        format!("https://{host}/v1/"),
+        format!("http://{host}"),
+    ] {
+        if cfg.auths.remove(&key).is_some() {
+            removed = true;
+        }
+    }
+    if removed {
+        save_nai_config(data_dir, &cfg)?;
+    }
+    Ok(LogoutResult {
+        registry: host,
+        removed,
+        config_path: data_dir.join("config.json"),
+    })
+}
+
 fn load_docker_daemon_mirrors() -> Vec<String> {
     let mut candidates = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
@@ -171,11 +390,11 @@ impl ImageRef {
             (None, trimmed)
         };
 
-        let (scheme, host, path_and_ref) = if explicit_scheme.is_some() {
+        let (scheme, host, path_and_ref) = if let Some(scheme_str) = explicit_scheme {
             let (h, p) = rest.split_once('/').ok_or_else(|| {
                 anyhow!("OCI reference with scheme must include repository path: '{raw}'")
             })?;
-            (explicit_scheme.unwrap().to_string(), h.to_string(), p.to_string())
+            (scheme_str.to_string(), h.to_string(), p.to_string())
         } else if let Some((first, tail)) = rest.split_once('/') {
             if looks_like_registry_host(first) {
                 ("https".to_string(), first.to_string(), tail.to_string())
@@ -392,7 +611,7 @@ pub fn parse_bearer_challenge(header: &str) -> Option<BTreeMap<String, String>> 
         let mut val = String::new();
         if chars.peek() == Some(&'"') {
             chars.next();
-            while let Some(c) = chars.next() {
+            for c in chars.by_ref() {
                 if c == '"' {
                     break;
                 }
@@ -1223,5 +1442,80 @@ mod tests {
             Some("http://auth.example.com/v1/registry/token/")
         );
         assert_eq!(p.get("service").map(String::as_str), Some("docker"));
+    }
+
+    #[tokio::test]
+    async fn login_and_logout_persist_and_verify_basic_and_bearer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Spin up a local mock OCI v2 registry verifying Basic auth on /v2/
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("alice:s3cr3t")
+        );
+        let expected_clone = expected_auth.clone();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let exp = expected_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains(&format!("authorization: {exp}"))
+                        || req.contains(&format!("Authorization: {exp}"))
+                    {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let reg_url = format!("http://{addr}");
+
+        // Wrong password rejected
+        let bad = login(tmp.path(), Some(&reg_url), "alice", "wrong", true).await;
+        assert!(bad.is_err());
+
+        // Right password verified and persisted with 0600 permissions
+        let ok = login(tmp.path(), Some(&reg_url), "alice", "s3cr3t", true)
+            .await
+            .unwrap();
+        assert_eq!(ok.registry, addr.to_string());
+        assert!(ok.verified);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&ok.config_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let cfg = load_nai_config(tmp.path());
+        let resolved = resolve_auth(&addr.to_string(), &cfg, None, None).unwrap();
+        assert_eq!(resolved.username, "alice");
+        assert_eq!(resolved.password, "s3cr3t");
+
+        // Logout clears entry
+        let out = logout(tmp.path(), Some(&reg_url)).unwrap();
+        assert!(out.removed);
+        let cfg2 = load_nai_config(tmp.path());
+        assert!(lookup_auth_map(&cfg2.auths, &addr.to_string()).is_none());
     }
 }

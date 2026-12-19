@@ -1,11 +1,13 @@
+pub mod auth;
 pub mod build;
 pub mod completion;
+pub mod cp;
 pub mod daemon;
+pub mod exec;
 pub mod gui;
 pub mod image;
 pub mod lifecycle;
 pub mod mount;
-pub mod oci;
 pub mod run;
 pub mod snapshot;
 pub mod system;

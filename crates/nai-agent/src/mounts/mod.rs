@@ -5,11 +5,11 @@ mod virtiofs;
 
 use anyhow::{bail, Context, Result};
 use nai_protocol::{AgentMountDirective, AgentMountKind};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct MountResultItem {
     pub target: String,
     pub kind: String,

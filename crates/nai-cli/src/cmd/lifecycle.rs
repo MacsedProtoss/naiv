@@ -32,12 +32,26 @@ pub struct StopArgs {
     /// One or more VM IDs to stop.
     #[arg(required = true)]
     pub vms: Vec<String>,
-    /// Seconds to wait before killing (reserved for graceful shutdown in Milestone 2).
+    /// Seconds to wait for graceful guest poweroff before escalating to VMM shutdown / SIGKILL.
     #[arg(short = 't', long = "time", default_value_t = 15)]
     pub time: u64,
-    /// Immediately terminate the VM process.
+    /// Immediately terminate the VM process with SIGKILL.
     #[arg(short = 'f', long)]
     pub force: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct PauseArgs {
+    /// One or more running VM IDs to pause.
+    #[arg(required = true)]
+    pub vms: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ResumeArgs {
+    /// One or more paused VM IDs to resume.
+    #[arg(required = true)]
+    pub vms: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -177,6 +191,66 @@ pub async fn handle_stop(client: &NaiClient, args: StopArgs, out: OutputCtx) -> 
                     "force": args.force,
                 }),
             )
+            .await
+        {
+            Ok(rec) => {
+                if !out.is_json() {
+                    out.print_id(&rec.vm_id);
+                }
+                results.push(rec);
+            }
+            Err(e) => errors.push(format!("{vm_id}: {e}")),
+        }
+    }
+    if out.is_json() && !results.is_empty() {
+        if results.len() == 1 {
+            out.print_json(&results[0])?;
+        } else {
+            out.print_json(&results)?;
+        }
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("; "));
+    }
+    Ok(())
+}
+
+pub async fn handle_pause(client: &NaiClient, args: PauseArgs, out: OutputCtx) -> Result<()> {
+    let mut results: Vec<VmRecord> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for vm_id in args.vms {
+        match client
+            .call_manager_typed::<VmRecord>("pause_vm", json!({ "vm_id": vm_id }))
+            .await
+        {
+            Ok(rec) => {
+                if !out.is_json() {
+                    out.print_id(&rec.vm_id);
+                }
+                results.push(rec);
+            }
+            Err(e) => errors.push(format!("{vm_id}: {e}")),
+        }
+    }
+    if out.is_json() && !results.is_empty() {
+        if results.len() == 1 {
+            out.print_json(&results[0])?;
+        } else {
+            out.print_json(&results)?;
+        }
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("; "));
+    }
+    Ok(())
+}
+
+pub async fn handle_resume(client: &NaiClient, args: ResumeArgs, out: OutputCtx) -> Result<()> {
+    let mut results: Vec<VmRecord> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for vm_id in args.vms {
+        match client
+            .call_manager_typed::<VmRecord>("resume_vm", json!({ "vm_id": vm_id }))
             .await
         {
             Ok(rec) => {

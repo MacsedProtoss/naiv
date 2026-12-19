@@ -1,11 +1,14 @@
 use std::fmt;
 
-/// Error wrapper carrying an explicit process exit code (e.g. `2` for unimplemented placeholders).
+/// Error wrapper carrying an explicit process exit code (e.g. `2` for unimplemented placeholders,
+/// or passthrough guest command exit codes for `nai exec` / `nai run <target> <cmd>`).
 #[derive(Debug)]
 pub struct ExitCodeError {
     pub code: i32,
     pub message: String,
     pub hint: Option<String>,
+    /// When true, `main()` exits with `code` without printing an extra `error:` line to stderr.
+    pub silent: bool,
 }
 
 impl ExitCodeError {
@@ -14,6 +17,16 @@ impl ExitCodeError {
             code,
             message: message.into(),
             hint: None,
+            silent: false,
+        }
+    }
+
+    pub fn silent(code: i32) -> Self {
+        Self {
+            code,
+            message: String::new(),
+            hint: None,
+            silent: true,
         }
     }
 

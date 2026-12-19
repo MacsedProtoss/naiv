@@ -8,12 +8,18 @@ mod parse;
 
 use crate::client::{default_data_dir, NaiClient};
 use crate::cmd::{
+    auth::{LoginArgs, LogoutArgs},
     build::BuildArgs,
     completion::CompletionArgs,
+    cp::CpArgs,
     daemon::DaemonCmd,
+    exec::{ConnectArgs, ExecArgs},
     gui::{GuiCmd, ViewArgs},
-    image::{ImageCmd, PullCmdArgs, PushCmdArgs, RmiArgs},
-    lifecycle::{InspectArgs, LogsArgs, PsArgs, RmArgs, StartArgs, StopArgs, TunnelArgs},
+    image::{ImageCmd, PullCmdArgs, PushCmdArgs, RmiArgs, TagArgs},
+    lifecycle::{
+        InspectArgs, LogsArgs, PauseArgs, PsArgs, ResumeArgs, RmArgs, StartArgs, StopArgs,
+        TunnelArgs,
+    },
     mount::MountCmd,
     run::{CreateArgs, ForkArgs, RunArgs},
     snapshot::SnapshotCmd,
@@ -66,11 +72,21 @@ enum Cmd {
     Ps(PsArgs),
     /// Start one or more created/stopped VMs.
     Start(StartArgs),
-    /// Stop one or more running VMs.
+    /// Stop one or more running VMs (graceful guest poweroff -> VMM shutdown -> SIGKILL).
     Stop(StopArgs),
+    /// Pause all vCPUs and GPU of one or more running VMs.
+    Pause(PauseArgs),
+    /// Resume one or more paused VMs.
+    Resume(ResumeArgs),
     /// Remove one or more VMs.
     #[command(visible_alias = "delete")]
     Rm(RmArgs),
+    /// Execute a command inside a running VM via `nai-agent` (supports `-it` PTY & streaming stdio).
+    Exec(ExecArgs),
+    /// Open an interactive login shell inside a running VM (`exec -it <vm> -- /bin/zsh -l`).
+    Connect(ConnectArgs),
+    /// Copy files or directories between the host and a running VM (`<VM>:<PATH>`).
+    Cp(CpArgs),
     /// Open a native zero-copy Metal desktop window for a running GUI VM.
     View(ViewArgs),
     /// Fetch serial console logs of a VM.
@@ -80,18 +96,24 @@ enum Cmd {
     /// Open a local TCP tunnel to a guest port.
     Tunnel(TunnelArgs),
 
-    // --- Build & Images ---
+    // --- Build, Images & Registry ---
     /// Build an OverlayBD macOS VM image from a Dockerfile (reserved placeholder).
     Build(BuildArgs),
+    /// Authenticate with an OCI registry and store credentials in `<data-dir>/config.json`.
+    Login(LoginArgs),
+    /// Remove saved credentials for an OCI registry.
+    Logout(LogoutArgs),
     /// Pull an OCI OverlayBD image from a registry.
     Pull(PullCmdArgs),
     /// Push a local image or OverlayBD layers to an OCI registry.
     Push(PushCmdArgs),
+    /// Create a local tag/alias pointing to an existing image.
+    Tag(TagArgs),
     /// List locally registered images.
     Images,
     /// Remove one or more local images.
     Rmi(RmiArgs),
-    /// Manage base OS images (ls, pull, push, rm, inspect, import-raw, import-ipsw).
+    /// Manage base OS images (ls, pull, push, tag, rm, inspect, import-raw, import-ipsw).
     Image {
         #[command(subcommand)]
         sub: ImageCmd,
@@ -148,9 +170,11 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             if let Some(exit_err) = err.downcast_ref::<ExitCodeError>() {
-                eprintln!("error: {}", exit_err.message);
-                if let Some(hint) = &exit_err.hint {
-                    eprintln!("hint: {hint}");
+                if !exit_err.silent {
+                    eprintln!("error: {}", exit_err.message);
+                    if let Some(hint) = &exit_err.hint {
+                        eprintln!("hint: {hint}");
+                    }
                 }
                 let code = u8::try_from(exit_err.code).unwrap_or(1);
                 return ExitCode::from(code);
@@ -260,12 +284,20 @@ async fn async_dispatch(client: &NaiClient, cmd: Cmd, out: OutputCtx) -> Result<
         Cmd::Ps(args) => cmd::lifecycle::handle_ps(client, args, out).await,
         Cmd::Start(args) => cmd::lifecycle::handle_start(client, args, out).await,
         Cmd::Stop(args) => cmd::lifecycle::handle_stop(client, args, out).await,
+        Cmd::Pause(args) => cmd::lifecycle::handle_pause(client, args, out).await,
+        Cmd::Resume(args) => cmd::lifecycle::handle_resume(client, args, out).await,
         Cmd::Rm(args) => cmd::lifecycle::handle_rm(client, args, out).await,
+        Cmd::Exec(args) => cmd::exec::handle_exec(client, args, out).await,
+        Cmd::Connect(args) => cmd::exec::handle_connect(client, args, out).await,
+        Cmd::Cp(args) => cmd::cp::handle_cp(client, args, out).await,
         Cmd::Logs(args) => cmd::lifecycle::handle_logs(client, args).await,
         Cmd::Inspect(args) => cmd::lifecycle::handle_inspect(client, args, out).await,
         Cmd::Tunnel(args) => cmd::lifecycle::handle_tunnel(client, args).await,
+        Cmd::Login(args) => cmd::auth::handle_login(client, args, out).await,
+        Cmd::Logout(args) => cmd::auth::handle_logout(client, args, out),
         Cmd::Pull(args) => cmd::image::handle_pull(client, args, out).await,
         Cmd::Push(args) => cmd::image::handle_push(client, args, out).await,
+        Cmd::Tag(args) => cmd::image::handle_tag(client, args, out).await,
         Cmd::Images => cmd::image::handle_images(client, out).await,
         Cmd::Rmi(args) => cmd::image::handle_rmi(client, args, out).await,
         Cmd::Image { sub } => cmd::image::handle(client, sub, out).await,
@@ -483,5 +515,82 @@ mod tests {
         // Legacy `nai vm` is no longer a built-in command (falls through to External).
         let c = Cli::try_parse_from(["nai", "vm", "list"]).unwrap();
         assert!(matches!(c.cmd, Cmd::External(_)));
+    }
+
+    #[test]
+    fn parse_milestone2_commands() {
+        // `nai exec -it -u admin -w /tmp -e FOO=bar dev1 -- /bin/sh -c 'echo hi'`
+        let c = Cli::try_parse_from([
+            "nai", "exec", "-it", "-u", "admin", "-w", "/tmp", "-e", "FOO=bar", "dev1", "--",
+            "/bin/sh", "-c", "echo hi",
+        ])
+        .unwrap();
+        let Cmd::Exec(e) = c.cmd else {
+            panic!("expected Exec");
+        };
+        assert!(e.interactive && e.tty && !e.detach);
+        assert_eq!(e.user.as_deref(), Some("admin"));
+        assert_eq!(e.workdir.as_deref(), Some("/tmp"));
+        assert_eq!(e.env, vec!["FOO=bar"]);
+        assert_eq!(e.vm, "dev1");
+        assert_eq!(e.command, vec!["/bin/sh", "-c", "echo hi"]);
+
+        // `nai connect dev1`
+        let c = Cli::try_parse_from(["nai", "connect", "-u", "mobile", "dev1"]).unwrap();
+        let Cmd::Connect(conn) = c.cmd else {
+            panic!("expected Connect");
+        };
+        assert_eq!(conn.vm, "dev1");
+        assert_eq!(conn.user.as_deref(), Some("mobile"));
+        assert_eq!(conn.shell, "/bin/zsh");
+
+        // `nai cp -a -L ./a.txt dev1:/tmp/a.txt`
+        let c = Cli::try_parse_from(["nai", "cp", "-a", "-L", "./a.txt", "dev1:/tmp/a.txt"])
+            .unwrap();
+        let Cmd::Cp(cp) = c.cmd else {
+            panic!("expected Cp");
+        };
+        assert!(cp.archive && cp.follow_link);
+        assert_eq!(cp.src, "./a.txt");
+        assert_eq!(cp.dst, "dev1:/tmp/a.txt");
+
+        // `nai pause` / `nai resume`
+        let c = Cli::try_parse_from(["nai", "pause", "dev1", "dev2"]).unwrap();
+        assert!(matches!(c.cmd, Cmd::Pause(PauseArgs { vms }) if vms == vec!["dev1", "dev2"]));
+        let c = Cli::try_parse_from(["nai", "resume", "dev1"]).unwrap();
+        assert!(matches!(c.cmd, Cmd::Resume(ResumeArgs { vms }) if vms == vec!["dev1"]));
+
+        // `nai login` / `nai logout` / `nai tag` / `nai image tag`
+        let c = Cli::try_parse_from([
+            "nai", "login", "registry.example.com", "-u", "alice", "--password-stdin",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Login(LoginArgs {
+                password_stdin: true,
+                ..
+            })
+        ));
+        let c = Cli::try_parse_from(["nai", "logout", "registry.example.com"]).unwrap();
+        assert!(matches!(c.cmd, Cmd::Logout(_)));
+        let c = Cli::try_parse_from(["nai", "tag", "base:v1", "registry.example.com/nai/base:v1"])
+            .unwrap();
+        assert!(matches!(c.cmd, Cmd::Tag(_)));
+        let c = Cli::try_parse_from(["nai", "image", "tag", "base:v1", "alias:v1"]).unwrap();
+        assert!(matches!(c.cmd, Cmd::Image { sub: ImageCmd::Tag(_) }));
+
+        // `nai run --rm -e A=1 demo:v1 -- /bin/sh -c 'exit 7'`
+        let c = Cli::try_parse_from([
+            "nai", "run", "--rm", "-e", "A=1", "demo:v1", "--", "/bin/sh", "-c", "exit 7",
+        ])
+        .unwrap();
+        let Cmd::Run(r) = c.cmd else {
+            panic!("expected Run");
+        };
+        assert!(r.rm);
+        assert_eq!(r.env, vec!["A=1"]);
+        assert_eq!(r.target, "demo:v1");
+        assert_eq!(r.command, vec!["/bin/sh", "-c", "exit 7"]);
     }
 }

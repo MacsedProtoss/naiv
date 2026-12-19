@@ -226,6 +226,7 @@ async fn handle_control_rpc(
                     "cpus": machine.config.cpus,
                     "memory_mib": machine.config.memory_mib,
                     "running": !machine.shutdown_flag.load(Ordering::Relaxed),
+                    "paused": machine.control.is_paused(),
                     "panicked": machine.pvpanic.has_panicked(),
                     "gpu": gpu,
                     "input": {
@@ -771,11 +772,16 @@ async fn handle_control_rpc(
             let m = Arc::clone(machine);
             let s = Arc::clone(store);
             let res = tokio::task::spawn_blocking(move || {
-                tracing::info!(snapshot_id = %snap_id, "pausing all vCPUs for live snapshot");
-                m.control.pause_all();
+                let was_paused = m.control.is_paused();
+                if !was_paused {
+                    tracing::info!(snapshot_id = %snap_id, "pausing all vCPUs for live snapshot");
+                    m.control.pause_all();
+                }
                 let saved = m.save_snapshot(&s, &snap_id, parent_id, mode);
-                m.control.resume_all();
-                tracing::info!(snapshot_id = %snap_id, ok = saved.is_ok(), "resumed all vCPUs after live snapshot");
+                if !was_paused {
+                    m.control.resume_all();
+                    tracing::info!(snapshot_id = %snap_id, ok = saved.is_ok(), "resumed all vCPUs after live snapshot");
+                }
                 saved
             })
             .await;
@@ -986,6 +992,40 @@ async fn handle_control_rpc(
             }
         }
         "record_status" => RpcResponse::ok(req.id, recorder.status()),
+        "pause" => {
+            let m = Arc::clone(machine);
+            match tokio::task::spawn_blocking(move || {
+                if !m.control.is_paused() {
+                    tracing::info!("pausing VM vCPUs and GPU via control RPC");
+                    m.control.pause_all();
+                    if let Some(ref gpu) = m.gpu {
+                        gpu.pause();
+                    }
+                }
+            })
+            .await
+            {
+                Ok(()) => RpcResponse::ok(req.id, serde_json::json!({ "paused": true })),
+                Err(e) => RpcResponse::err(req.id, -32000, format!("pause join failed: {e}")),
+            }
+        }
+        "resume" => {
+            let m = Arc::clone(machine);
+            match tokio::task::spawn_blocking(move || {
+                if m.control.is_paused() {
+                    tracing::info!("resuming VM GPU and vCPUs via control RPC");
+                    if let Some(ref gpu) = m.gpu {
+                        gpu.unpause();
+                    }
+                    m.control.resume_all();
+                }
+            })
+            .await
+            {
+                Ok(()) => RpcResponse::ok(req.id, serde_json::json!({ "paused": false })),
+                Err(e) => RpcResponse::err(req.id, -32000, format!("resume join failed: {e}")),
+            }
+        }
         "shutdown" => {
             machine.control.request_shutdown();
             RpcResponse::ok(req.id, serde_json::json!({ "ok": true }))

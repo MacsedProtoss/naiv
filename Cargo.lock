@@ -1392,9 +1392,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "nai-protocol",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1405,20 +1407,15 @@ name = "nai-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "clap",
  "clap_complete",
- "futures-util",
- "hex",
  "libc",
  "nai-gpu",
  "nai-net",
+ "nai-oci",
  "nai-protocol",
- "nai-storage",
- "reqwest 0.12.28",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tabled",
  "tempfile",
  "tokio",
@@ -1488,6 +1485,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "nai-net",
  "nai-protocol",
  "nai-snapshot",
@@ -1515,6 +1513,23 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "nai-oci"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "futures-util",
+ "hex",
+ "nai-protocol",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

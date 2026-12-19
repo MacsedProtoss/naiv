@@ -356,6 +356,11 @@ impl LiveControl {
         self.pause_cv.notify_all();
     }
 
+    /// Return `true` when vCPUs are currently paused (either for live snapshot or user `pause`).
+    pub fn is_paused(&self) -> bool {
+        self.pause_mu.lock().pause_requested
+    }
+
     /// Request graceful VM shutdown and kick all vCPUs out of `hv_vcpu_run`.
     pub fn request_shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);

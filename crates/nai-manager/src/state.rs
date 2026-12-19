@@ -191,17 +191,52 @@ impl ManagerState {
                     );
                 }
 
-                self.images.lock().remove(image_id);
+                let removed = self.images.lock().remove(image_id);
+                let still_shared = removed.as_ref().is_some_and(|rem| {
+                    let images = self.images.lock();
+                    let dir = safe_child_path(&self.data_dir.join("images"), image_id);
+                    images.values().any(|other| {
+                        other.root_path == rem.root_path
+                            || dir.as_ref().is_some_and(|d| other.root_path.starts_with(d))
+                    })
+                });
                 self.persist_images()?;
-                if let Some(dir) = safe_child_path(&self.data_dir.join("images"), image_id) {
-                    if dir.exists() {
-                        let _ = std::fs::remove_dir_all(&dir);
+                if !still_shared {
+                    if let Some(dir) = safe_child_path(&self.data_dir.join("images"), image_id) {
+                        if dir.exists() {
+                            let _ = std::fs::remove_dir_all(&dir);
+                        }
                     }
                 }
                 Ok(json!({
                     "image_id": image_id,
                     "deleted": true,
                 }))
+            }
+            "tag_image" => {
+                let source = req_str(&params, "source")?;
+                let target = req_str(&params, "target")?;
+                if target.trim().is_empty()
+                    || target.contains("..")
+                    || target.starts_with('/')
+                    || target.starts_with('\\')
+                {
+                    bail!("invalid target image name '{target}'");
+                }
+                let mut cloned = self
+                    .images
+                    .lock()
+                    .get(source)
+                    .cloned()
+                    .with_context(|| format!("unknown source image '{source}'"))?;
+                cloned.name = target.to_string();
+                if target.contains('/') || target.contains(':') {
+                    cloned.oci_reference = Some(target.to_string());
+                }
+                cloned.created_at_unix_ms = now_unix_ms();
+                self.images.lock().insert(target.to_string(), cloned.clone());
+                self.persist_images()?;
+                Ok(serde_json::to_value(cloned)?)
             }
             "import_raw_image" => {
                 let image_id = req_str(&params, "image_id")?;
@@ -261,7 +296,7 @@ impl ManagerState {
                     .cloned()
                     .with_context(|| format!("unknown vm '{vm_id}'"))?;
                 let record = Self::normalized_vm_record(&persisted);
-                let live_status = if record.state == VmState::Running
+                let live_status = if matches!(record.state, VmState::Running | VmState::Paused)
                     && record.control_sock.exists()
                 {
                     send_uds_rpc(&record.control_sock, "status", json!({}))
@@ -294,7 +329,7 @@ impl ManagerState {
                     if !force {
                         bail!("VM '{vm_id}' is running; stop it first or pass --force");
                     }
-                    self.stop_vm(vm_id)?;
+                    self.stop_vm(vm_id, 5, true).await?;
                 }
                 self.vms.lock().remove(vm_id);
                 self.persist_vms()?;
@@ -365,7 +400,28 @@ impl ManagerState {
             }
             "stop_vm" => {
                 let vm_id = req_str(&params, "vm_id")?;
-                let rec = self.stop_vm(vm_id)?;
+                let timeout_secs = params
+                    .get("timeout_secs")
+                    .or_else(|| params.get("timeout"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(15);
+                let force = params
+                    .get("force")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let rec = self.stop_vm(vm_id, timeout_secs, force).await?;
+                Ok(serde_json::to_value(rec)?)
+            }
+            "pause_vm" => {
+                self.reap_exited_children();
+                let vm_id = req_str(&params, "vm_id")?;
+                let rec = self.pause_vm(vm_id).await?;
+                Ok(serde_json::to_value(rec)?)
+            }
+            "resume_vm" => {
+                self.reap_exited_children();
+                let vm_id = req_str(&params, "vm_id")?;
+                let rec = self.resume_vm(vm_id).await?;
                 Ok(serde_json::to_value(rec)?)
             }
             "list_mounts" => {
@@ -917,9 +973,185 @@ impl ManagerState {
         Ok(out)
     }
 
-    fn stop_vm(&self, vm_id: &str) -> Result<VmRecord> {
+    fn is_child_alive(&self, vm_id: &str) -> bool {
+        let mut children = self.children.lock();
+        let Some(child) = children.get_mut(vm_id) else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                children.remove(vm_id);
+                false
+            }
+            Ok(None) => true,
+            Err(_) => {
+                children.remove(vm_id);
+                false
+            }
+        }
+    }
+
+    async fn wait_child_exit(&self, vm_id: &str, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if !self.is_child_alive(vm_id) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn pause_vm(&self, vm_id: &str) -> Result<VmRecord> {
+        let (state, control_sock) = {
+            let vms = self.vms.lock();
+            let entry = vms
+                .get(vm_id)
+                .with_context(|| format!("unknown vm_id {vm_id}"))?;
+            (entry.record.state, entry.record.control_sock.clone())
+        };
+        if state == VmState::Paused {
+            let vms = self.vms.lock();
+            return Ok(Self::normalized_vm_record(vms.get(vm_id).unwrap()));
+        }
+        if state != VmState::Running {
+            bail!("VM '{vm_id}' is not running (current state: {state:?})");
+        }
+        if !control_sock.exists() {
+            bail!(
+                "VM '{vm_id}' control socket {} is not available",
+                control_sock.display()
+            );
+        }
+        send_uds_rpc(&control_sock, "pause", json!({}))
+            .await
+            .with_context(|| format!("pause VM '{vm_id}' via control socket"))?;
+
+        let mut vms = self.vms.lock();
+        let entry = vms
+            .get_mut(vm_id)
+            .with_context(|| format!("unknown vm_id {vm_id}"))?;
+        entry.record.state = VmState::Paused;
+        let out = Self::normalized_vm_record(entry);
+        drop(vms);
+        self.persist_vms()?;
+        Ok(out)
+    }
+
+    async fn resume_vm(&self, vm_id: &str) -> Result<VmRecord> {
+        let (state, control_sock) = {
+            let vms = self.vms.lock();
+            let entry = vms
+                .get(vm_id)
+                .with_context(|| format!("unknown vm_id {vm_id}"))?;
+            (entry.record.state, entry.record.control_sock.clone())
+        };
+        if state == VmState::Running {
+            let vms = self.vms.lock();
+            return Ok(Self::normalized_vm_record(vms.get(vm_id).unwrap()));
+        }
+        if state != VmState::Paused {
+            bail!("VM '{vm_id}' is not paused (current state: {state:?})");
+        }
+        if !control_sock.exists() {
+            bail!(
+                "VM '{vm_id}' control socket {} is not available",
+                control_sock.display()
+            );
+        }
+        send_uds_rpc(&control_sock, "resume", json!({}))
+            .await
+            .with_context(|| format!("resume VM '{vm_id}' via control socket"))?;
+
+        let mut vms = self.vms.lock();
+        let entry = vms
+            .get_mut(vm_id)
+            .with_context(|| format!("unknown vm_id {vm_id}"))?;
+        entry.record.state = VmState::Running;
+        let out = Self::normalized_vm_record(entry);
+        drop(vms);
+        self.persist_vms()?;
+        Ok(out)
+    }
+
+    async fn stop_vm(&self, vm_id: &str, timeout_secs: u64, force: bool) -> Result<VmRecord> {
+        let (state, dial_sock, control_sock, child_pid) = {
+            let vms = self.vms.lock();
+            let entry = vms
+                .get(vm_id)
+                .with_context(|| format!("unknown vm_id {vm_id}"))?;
+            let pid = self
+                .children
+                .lock()
+                .get(vm_id)
+                .map(|c| c.id())
+                .or(entry.record.pid);
+            (
+                entry.record.state,
+                entry.record.dial_sock.clone(),
+                entry.record.control_sock.clone(),
+                pid,
+            )
+        };
+
+        if !force && matches!(state, VmState::Running | VmState::Paused) {
+            let mut stopped = !self.is_child_alive(vm_id);
+
+            // Tier 1: Ask in-guest `nai-agent` to perform a clean OS shutdown (`PSCI_SYSTEM_OFF`).
+            if !stopped && state == VmState::Running && timeout_secs > 0 && dial_sock.exists() {
+                let agent_res = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    push_agent_request(
+                        &dial_sock,
+                        json!({
+                            "op": "poweroff",
+                            "timeout_secs": timeout_secs,
+                        }),
+                    ),
+                )
+                .await;
+                if matches!(agent_res, Ok(Ok(_))) {
+                    tracing::info!(
+                        vm_id = %vm_id,
+                        timeout_secs,
+                        "guest poweroff requested via nai-agent; waiting for clean VMM exit"
+                    );
+                    stopped = self
+                        .wait_child_exit(vm_id, Duration::from_secs(timeout_secs))
+                        .await;
+                }
+            }
+
+            // Tier 2: Ask `nai-vmm` control socket to shut down cleanly.
+            if !stopped && control_sock.exists() {
+                let vmm_res = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    send_uds_rpc(&control_sock, "shutdown", json!({})),
+                )
+                .await;
+                if matches!(vmm_res, Ok(Ok(_))) {
+                    stopped = self.wait_child_exit(vm_id, Duration::from_secs(3)).await;
+                }
+            }
+
+            // Tier 3: Send SIGTERM and give VMM 1s to flush before falling through to SIGKILL.
+            if !stopped {
+                if let Some(pid) = child_pid {
+                    unsafe {
+                        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                    }
+                    let _ = self.wait_child_exit(vm_id, Duration::from_secs(1)).await;
+                }
+            }
+        }
+
+        // Final tier (or immediate when `force == true`): SIGKILL and reap.
         if let Some(mut child) = self.children.lock().remove(vm_id) {
-            let _ = child.kill();
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+            }
             let _ = child.wait();
         }
         self.dial_registry.unregister(vm_id);
@@ -1157,6 +1389,151 @@ mod tests {
         let dv = call(&st, "delete_volume", json!({ "name": "cache-vol" })).await;
         assert!(dv.error.is_none());
         assert!(!tmp.path().join("volumes").join("cache-vol.raw").exists());
+    }
+
+    #[tokio::test]
+    async fn tag_image_preserves_shared_files_and_pause_resume_stop_work() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let st = test_state(&tmp);
+
+        // Register base image and tag an alias
+        let img_dir = tmp.path().join("images").join("base-v1");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let root_file = img_dir.join("base.obd");
+        std::fs::write(&root_file, b"image-bytes").unwrap();
+        let img = ImageRecord {
+            name: "base-v1".to_string(),
+            backend: DiskBackendKind::OverlayBd,
+            root_path: root_file.clone(),
+            layers: vec![root_file.clone()],
+            aux_path: None,
+            ecid: None,
+            kernel_path: None,
+            boot_args: None,
+            oci_reference: None,
+            oci_digest: None,
+            virtual_size: 4096,
+            created_at_unix_ms: 1,
+        };
+        assert!(call(&st, "register_image", json!({ "record": img }))
+            .await
+            .error
+            .is_none());
+
+        let tagged = call(
+            &st,
+            "tag_image",
+            json!({ "source": "base-v1", "target": "registry.example.com/nai/demo:v1" }),
+        )
+        .await;
+        assert!(tagged.error.is_none(), "{:?}", tagged.error);
+        assert_eq!(
+            tagged.result.unwrap()["oci_reference"],
+            "registry.example.com/nai/demo:v1"
+        );
+
+        // Deleting base-v1 must NOT delete shared files on disk while alias exists!
+        assert!(call(&st, "delete_image", json!({ "image_id": "base-v1" }))
+            .await
+            .error
+            .is_none());
+        assert!(root_file.exists(), "shared image file must survive untag");
+
+        // Create VM and spin up a mock VMM child + control socket to verify pause/resume/graceful stop
+        let cfg = dummy_vm_config(tmp.path(), "vm-live", "registry.example.com/nai/demo:v1");
+        assert!(call(&st, "create_vm", json!({ "config": cfg.clone() }))
+            .await
+            .error
+            .is_none());
+
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        st.children.lock().insert("vm-live".to_string(), child);
+        {
+            let mut vms = st.vms.lock();
+            let v = vms.get_mut("vm-live").unwrap();
+            v.record.state = VmState::Running;
+            v.record.pid = Some(child_pid);
+        }
+
+        // Mock control socket serving pause / resume / status / shutdown
+        let ctrl_path = cfg.control_sock.clone();
+        let paused_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let paused_clone = Arc::clone(&paused_flag);
+        let shutdown_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_clone = Arc::clone(&shutdown_called);
+        let listener = UnixListener::bind(&ctrl_path).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let pf = Arc::clone(&paused_clone);
+                let sf = Arc::clone(&shutdown_clone);
+                tokio::spawn(async move {
+                    let mut br = BufReader::new(stream);
+                    let mut line = String::new();
+                    if br.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: RpcRequest = serde_json::from_str(line.trim()).unwrap();
+                    let resp = match req.method.as_str() {
+                        "pause" => {
+                            pf.store(true, std::sync::atomic::Ordering::SeqCst);
+                            RpcResponse::ok(req.id, json!({ "paused": true }))
+                        }
+                        "resume" => {
+                            pf.store(false, std::sync::atomic::Ordering::SeqCst);
+                            RpcResponse::ok(req.id, json!({ "paused": false }))
+                        }
+                        "status" => RpcResponse::ok(
+                            req.id,
+                            json!({ "running": true, "paused": pf.load(std::sync::atomic::Ordering::SeqCst) }),
+                        ),
+                        "shutdown" => {
+                            sf.store(true, std::sync::atomic::Ordering::SeqCst);
+                            unsafe {
+                                let _ = libc::kill(child_pid as libc::pid_t, libc::SIGTERM);
+                            }
+                            RpcResponse::ok(req.id, json!({ "ok": true }))
+                        }
+                        _ => RpcResponse::err(req.id, -32601, "unknown"),
+                    };
+                    let mut out = serde_json::to_vec(&resp).unwrap();
+                    out.push(b'\n');
+                    let _ = br.into_inner().write_all(&out).await;
+                });
+            }
+        });
+
+        let p = call(&st, "pause_vm", json!({ "vm_id": "vm-live" })).await;
+        assert!(p.error.is_none(), "{:?}", p.error);
+        assert_eq!(p.result.unwrap()["state"], "paused");
+        assert!(paused_flag.load(std::sync::atomic::Ordering::SeqCst));
+
+        let r = call(&st, "resume_vm", json!({ "vm_id": "vm-live" })).await;
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(r.result.unwrap()["state"], "running");
+        assert!(!paused_flag.load(std::sync::atomic::Ordering::SeqCst));
+
+        let stopped = call(
+            &st,
+            "stop_vm",
+            json!({ "vm_id": "vm-live", "timeout_secs": 3, "force": false }),
+        )
+        .await;
+        assert!(stopped.error.is_none(), "{:?}", stopped.error);
+        assert_eq!(stopped.result.unwrap()["state"], "stopped");
+        assert!(
+            shutdown_called.load(std::sync::atomic::Ordering::SeqCst),
+            "graceful stop should invoke VMM shutdown RPC before SIGKILL"
+        );
     }
 
     #[test]

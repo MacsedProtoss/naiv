@@ -1,5 +1,6 @@
 use crate::client::NaiClient;
-use crate::cmd::oci::{self, PullArgs};
+use crate::cmd::exec::{exec_stream_on_dial_sock, parse_env_flags};
+use crate::error::ExitCodeError;
 use crate::output::{format_mib, format_ports, format_profile, OutputCtx};
 use crate::parse::{
     generate_id, looks_like_oci_ref, parse_cli_mounts, parse_cli_ports, parse_disk_backend,
@@ -8,11 +9,14 @@ use crate::parse::{
 use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
 use nai_net::default_dial_sock_path;
+use nai_oci::{self as oci, PullArgs};
 use nai_protocol::{
-    validate_mount_specs, BootMode, ImageRecord, NetworkMode, SnapshotManifest, VmConfig, VmRecord,
+    validate_mount_specs, AgentExecStreamParams, BootMode, ImageRecord, NetworkMode,
+    SnapshotManifest, VmConfig, VmRecord,
 };
 use serde_json::json;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub enum PullPolicy {
@@ -31,12 +35,27 @@ pub struct RunArgs {
     /// Run in background and print VM ID.
     #[arg(short = 'd', long)]
     pub detach: bool,
-    /// Automatically remove the VM when stopped (used with `--view`).
+    /// Keep STDIN open when running an attached command or shell.
+    #[arg(short = 'i', long)]
+    pub interactive: bool,
+    /// Allocate a pseudo-TTY when running an attached command or shell.
+    #[arg(short = 't', long)]
+    pub tty: bool,
+    /// Automatically remove the VM when the attached command, interactive shell, or `--view` exits.
     #[arg(long)]
     pub rm: bool,
     /// Open native zero-copy Metal desktop window after starting.
     #[arg(long)]
     pub view: bool,
+    /// Username or UID for the attached guest command (`<name|uid>[:<group|gid>]`).
+    #[arg(short = 'u', long)]
+    pub user: Option<String>,
+    /// Working directory inside the guest for the attached command.
+    #[arg(short = 'w', long)]
+    pub workdir: Option<String>,
+    /// Environment variables for the attached command (`KEY=VALUE` or `KEY` from host).
+    #[arg(short = 'e', long = "env")]
+    pub env: Vec<String>,
     /// Treat `<TARGET>` explicitly as a local snapshot ID (COW fork).
     #[arg(long, conflicts_with = "from_image")]
     pub from_snapshot: bool,
@@ -95,6 +114,10 @@ pub struct RunArgs {
     /// Kernel / firmware boot arguments.
     #[arg(long, help_heading = "Advanced Boot Options")]
     pub boot_args: Option<String>,
+
+    /// Optional command and arguments to execute inside the VM via `nai-agent`.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -423,6 +446,41 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
             create_and_start_from_image(client, &args, pulled.name).await?
         }
     };
+
+    let should_exec =
+        !args.detach && !args.view && (!args.command.is_empty() || args.interactive || args.tty);
+
+    if should_exec {
+        let (cmd, cmd_args) = if let Some((first, rest)) = args.command.split_first() {
+            (first.clone(), rest.to_vec())
+        } else {
+            ("/bin/zsh".to_string(), vec!["-l".to_string()])
+        };
+        let params = AgentExecStreamParams {
+            cmd,
+            args: cmd_args,
+            env: parse_env_flags(&args.env),
+            workdir: args.workdir.clone(),
+            user: args.user.clone(),
+            stdin: args.interactive || args.tty,
+            tty: args.tty,
+            cols: None,
+            rows: None,
+            detach: false,
+        };
+        let exec_res =
+            exec_stream_on_dial_sock(&rec.dial_sock, params, Duration::from_secs(30)).await;
+        if args.rm {
+            let _ = client
+                .call_manager("delete_vm", json!({ "vm_id": rec.vm_id, "force": true }))
+                .await;
+        }
+        let outcome = exec_res?;
+        if outcome.exit_code != 0 {
+            return Err(ExitCodeError::silent(outcome.exit_code).into());
+        }
+        return Ok(rec);
+    }
 
     if out.quiet || args.detach {
         if out.is_json() && !out.quiet {

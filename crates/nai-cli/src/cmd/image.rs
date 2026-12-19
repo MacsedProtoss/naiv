@@ -1,9 +1,9 @@
 use crate::client::NaiClient;
-use crate::cmd::oci::{self, PullArgs, PushArgs};
 use crate::output::{render_images, OutputCtx};
 use crate::parse::absolutize_path;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
+use nai_oci::{self as oci, PullArgs, PushArgs};
 use nai_protocol::ImageRecord;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -72,6 +72,14 @@ pub struct RmiArgs {
     pub force: bool,
 }
 
+#[derive(Args, Debug)]
+pub struct TagArgs {
+    /// Existing local image name.
+    pub source: String,
+    /// New tag or OCI reference name to assign locally.
+    pub target: String,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum ImageCmd {
     /// List locally registered images.
@@ -81,6 +89,8 @@ pub enum ImageCmd {
     Pull(PullCmdArgs),
     /// Push a local image or OverlayBD layers to an OCI registry.
     Push(PushCmdArgs),
+    /// Create a local alias/tag pointing to an existing image.
+    Tag(TagArgs),
     /// Remove one or more local images.
     #[command(visible_alias = "delete")]
     Rm(RmiArgs),
@@ -244,11 +254,32 @@ pub async fn handle_rmi(client: &NaiClient, args: RmiArgs, out: OutputCtx) -> Re
     Ok(())
 }
 
+pub async fn handle_tag(client: &NaiClient, args: TagArgs, out: OutputCtx) -> Result<()> {
+    let rec: ImageRecord = client
+        .call_manager_typed(
+            "tag_image",
+            json!({
+                "source": args.source,
+                "target": args.target,
+            }),
+        )
+        .await?;
+    if out.is_json() {
+        out.print_json(&rec)?;
+    } else if out.quiet {
+        out.print_id(&rec.name);
+    } else {
+        println!("Tagged {} -> {}", args.source, rec.name);
+    }
+    Ok(())
+}
+
 pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result<()> {
     match sub {
         ImageCmd::Ls => handle_images(client, out).await,
         ImageCmd::Pull(args) => handle_pull(client, args, out).await,
         ImageCmd::Push(args) => handle_push(client, args, out).await,
+        ImageCmd::Tag(args) => handle_tag(client, args, out).await,
         ImageCmd::Rm(args) => handle_rmi(client, args, out).await,
         ImageCmd::Inspect { image } => {
             let val = client
