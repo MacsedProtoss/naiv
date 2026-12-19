@@ -1568,6 +1568,7 @@ impl BuildSession for Stage1VmSession {
                 paths: quiesce_paths,
                 clean_caches: false,
                 trim: opts.final_clean,
+                trim_ubc: false,
             })
             .await?;
 

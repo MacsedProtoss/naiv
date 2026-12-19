@@ -337,6 +337,60 @@ impl VirtioPciDevice {
         }
     }
 
+    pub fn is_driver_ok(&self) -> bool {
+        (self.inner.lock().status & 4) != 0
+    }
+
+    pub fn driver_features(&self) -> u64 {
+        self.inner.lock().driver_features
+    }
+
+    /// Increment `config_generation` and deliver a VirtIO Configuration Change interrupt.
+    ///
+    /// Guards against firing before `DRIVER_OK` and strictly avoids falling back to legacy
+    /// INTx SPI when `msix_enabled` is true (per VirtIO 1.2 §4.1.5.1.2).
+    pub fn notify_config_change(&self) -> bool {
+        enum IrqAction {
+            Msi(u64, u32),
+            LegacySpi,
+            None,
+        }
+
+        let (sent, action) = {
+            let mut g = self.inner.lock();
+            if (g.status & 4) == 0 {
+                return false;
+            }
+            g.config_generation = g.config_generation.wrapping_add(1);
+            if g.msix_enabled {
+                let vec = g.msix_config_vector;
+                if (vec as usize) < self.msix_vectors {
+                    let entry = g.msix_table[vec as usize];
+                    let addr = ((entry.addr_hi as u64) << 32) | (entry.addr_lo as u64);
+                    if !g.msix_func_mask && (entry.vec_ctrl & 1) == 0 && addr != 0 {
+                        g.msix_pba &= !(1u64 << vec);
+                        (true, IrqAction::Msi(addr, entry.msg_data))
+                    } else {
+                        g.msix_pba |= 1u64 << vec;
+                        (true, IrqAction::None)
+                    }
+                } else {
+                    (false, IrqAction::None)
+                }
+            } else {
+                g.isr_status |= 0x02;
+                (true, IrqAction::LegacySpi)
+            }
+        };
+
+        match action {
+            IrqAction::Msi(addr, data) => self.irq.send_msi(addr, data),
+            IrqAction::LegacySpi => self.irq.set_spi(self.spi_intid, true),
+            IrqAction::None => {}
+        }
+        sent
+    }
+
     fn signal_queue_irq(&self, q_idx: usize) {
         enum IrqAction {
             Msi(u64, u32),
@@ -527,6 +581,8 @@ impl VirtioPciDevice {
             msix_enabled: g.msix_enabled,
             msix_func_mask: g.msix_func_mask,
             msix_pba: g.msix_pba,
+            msix_config_vector: g.msix_config_vector,
+            config_generation: g.config_generation,
             msix_table: g.msix_table.to_vec(),
             queues: g.queues.clone(),
         }
@@ -549,6 +605,8 @@ impl VirtioPciDevice {
         g.msix_enabled = snap.msix_enabled;
         g.msix_func_mask = snap.msix_func_mask;
         g.msix_pba = snap.msix_pba;
+        g.msix_config_vector = snap.msix_config_vector;
+        g.config_generation = snap.config_generation;
         let cap_off = g.msix_cap_off;
         let mut msg_ctrl = u16::from_le_bytes([g.config_space[cap_off + 2], g.config_space[cap_off + 3]]);
         if snap.msix_enabled {
@@ -672,7 +730,7 @@ impl MmioDevice for VirtioPciDevice {
     fn write(&self, offset: u64, size: u8, value: u64) {
         if offset < Self::ISR_OFF as u64 {
             let mut did_reset = false;
-            let mut became_driver_ok = false;
+            let mut became_driver_ok_features: Option<u64> = None;
             {
                 let mut g = self.inner.lock();
                 let qsel = g.queue_select as usize;
@@ -705,7 +763,7 @@ impl MmioDevice for VirtioPciDevice {
                             }
                             did_reset = true;
                         } else if !prev_ok && (g.status & 4) != 0 {
-                            became_driver_ok = true;
+                            became_driver_ok_features = Some(g.driver_features);
                         }
                     }
                     0x16 => g.queue_select = value as u16,
@@ -774,7 +832,8 @@ impl MmioDevice for VirtioPciDevice {
             }
             if did_reset {
                 self.backend.on_reset();
-            } else if became_driver_ok {
+            } else if let Some(features) = became_driver_ok_features {
+                self.backend.on_driver_ok(features);
                 self.process_queue(0);
             }
         } else if offset >= Self::NOTIFY_OFF as u64 && offset < Self::DEVICE_OFF as u64 {

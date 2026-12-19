@@ -3,7 +3,9 @@
 
 use crate::cluster::{disk_free_gb, host_memory_pressure, host_total_memory_mb, host_total_vcpus};
 use crate::state::ManagerState;
-use nai_protocol::{VmMemoryMetrics, VmMetricsSample, VmState, VmStorageMetrics};
+use nai_protocol::{
+    MemoryReclaimSummary, VmMemoryMetrics, VmMetricsSample, VmState, VmStorageMetrics,
+};
 use nai_storage::{SharedPoolStats, StorageDaemonClient};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -47,6 +49,7 @@ impl Default for HistogramSeries {
 
 pub(crate) struct MetricsStore {
     buckets: Mutex<HashMap<String, VmMetricBucket>>,
+    reclaim_cache: Mutex<HashMap<String, MemoryReclaimSummary>>,
     sys: Mutex<System>,
     http_hist: Mutex<BTreeMap<(String, String, u16), HistogramSeries>>,
 }
@@ -55,9 +58,18 @@ impl MetricsStore {
     pub(crate) fn new() -> Self {
         Self {
             buckets: Mutex::new(HashMap::new()),
+            reclaim_cache: Mutex::new(HashMap::new()),
             sys: Mutex::new(System::new()),
             http_hist: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn record_reclaim(&self, vm_id: &str, summary: MemoryReclaimSummary) {
+        self.reclaim_cache.lock().insert(vm_id.to_string(), summary);
+    }
+
+    pub(crate) fn latest_reclaim(&self, vm_id: &str) -> Option<MemoryReclaimSummary> {
+        self.reclaim_cache.lock().get(vm_id).cloned()
     }
 
     pub(crate) fn observe_http(&self, method: &str, path: &str, status: u16, elapsed_secs: f64) {
@@ -141,6 +153,7 @@ impl MetricsStore {
 
     pub(crate) fn remove(&self, vm_id: &str) {
         self.buckets.lock().remove(vm_id);
+        self.reclaim_cache.lock().remove(vm_id);
     }
 
     /// Sample host RSS (bytes) and CPU% for a live child PID via `sysinfo`.
@@ -367,6 +380,77 @@ impl MetricsStore {
                         escape_prom_label(id),
                         escape_prom_label(profile),
                         s.storage.upper_disk_bytes
+                    );
+                }
+            }
+
+            let mut reclaim_rows: Vec<(&str, MemoryReclaimSummary)> = Vec::new();
+            for (id, _, _, _) in &live_vms {
+                if let Some(r) = self.latest_reclaim(id) {
+                    reclaim_rows.push((id.as_str(), r));
+                }
+            }
+            if !reclaim_rows.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "# HELP nai_vm_memory_reclaim_info Active memory reclaim mode per running VM\n# TYPE nai_vm_memory_reclaim_info gauge"
+                );
+                for (id, r) in &reclaim_rows {
+                    let _ = writeln!(
+                        out,
+                        "nai_vm_memory_reclaim_info{{vm_id=\"{}\",configured_mode=\"{}\",active_mode=\"{}\"}} 1",
+                        escape_prom_label(id),
+                        r.configured_mode.as_str(),
+                        r.active_mode.as_str()
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "# HELP nai_vm_balloon_target_bytes Current target VirtIO balloon size in bytes\n# TYPE nai_vm_balloon_target_bytes gauge"
+                );
+                for (id, r) in &reclaim_rows {
+                    let _ = writeln!(
+                        out,
+                        "nai_vm_balloon_target_bytes{{vm_id=\"{}\"}} {}",
+                        escape_prom_label(id),
+                        r.balloon_target_mib.saturating_mul(1024 * 1024)
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "# HELP nai_vm_balloon_inflated_bytes Current inflated VirtIO balloon size in bytes\n# TYPE nai_vm_balloon_inflated_bytes gauge"
+                );
+                for (id, r) in &reclaim_rows {
+                    let _ = writeln!(
+                        out,
+                        "nai_vm_balloon_inflated_bytes{{vm_id=\"{}\"}} {}",
+                        escape_prom_label(id),
+                        r.balloon_inflated_mib.saturating_mul(1024 * 1024)
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "# HELP nai_vm_memory_reclaimed_private_bytes_total Cumulative host private bytes reclaimed per VM\n# TYPE nai_vm_memory_reclaimed_private_bytes_total counter"
+                );
+                for (id, r) in &reclaim_rows {
+                    let _ = writeln!(
+                        out,
+                        "nai_vm_memory_reclaimed_private_bytes_total{{vm_id=\"{}\",source=\"{}\"}} {}",
+                        escape_prom_label(id),
+                        r.active_mode.as_str(),
+                        r.reclaimed_private_bytes
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "# HELP nai_vm_balloon_emergency_deflates_total Cumulative emergency balloon deflates per VM\n# TYPE nai_vm_balloon_emergency_deflates_total counter"
+                );
+                for (id, r) in &reclaim_rows {
+                    let _ = writeln!(
+                        out,
+                        "nai_vm_balloon_emergency_deflates_total{{vm_id=\"{}\"}} {}",
+                        escape_prom_label(id),
+                        r.balloon_emergency_deflates
                     );
                 }
             }

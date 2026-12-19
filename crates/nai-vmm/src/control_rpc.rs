@@ -5,8 +5,11 @@ use nai_devices::{
     MouseButton, ScrollMomentum, SwipeDirection, SwipeKind,
 };
 use nai_gpu::recorder::VideoCodec;
-use nai_machine::VmMachine;
-use nai_protocol::{DiskMountMode, RpcRequest, RpcResponse, SnapshotCommitMode};
+use nai_machine::{HostPressureLevel, VmMachine};
+use nai_protocol::{
+    AgentMemStats, DiskMountMode, MemoryReclaimMode, RpcRequest, RpcResponse, SnapshotCommitMode,
+    NAI_AGENT_GUEST_PORT,
+};
 use nai_snapshot::SnapshotStore;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -14,6 +17,57 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
+
+pub(crate) async fn query_agent_mem_stats_quiet(
+    dial_sock: &std::path::Path,
+) -> Option<AgentMemStats> {
+    let mut stream = tokio::time::timeout(
+        Duration::from_millis(500),
+        nai_net::dial_guest_tcp_quiet(dial_sock, NAI_AGENT_GUEST_PORT),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        stream.write_all(b"{\"op\":\"mem_stats\"}\n"),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    tokio::time::timeout(Duration::from_millis(500), reader.read_line(&mut line))
+        .await
+        .ok()?
+        .ok()?;
+    let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if !val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    serde_json::from_value(val.get("mem_stats")?.clone()).ok()
+}
+
+async fn request_agent_quiesce_trim_ubc(dial_sock: &std::path::Path) {
+    let Ok(Ok(mut stream)) = tokio::time::timeout(
+        Duration::from_millis(500),
+        nai_net::dial_guest_tcp_quiet(dial_sock, NAI_AGENT_GUEST_PORT),
+    )
+    .await
+    else {
+        return;
+    };
+    let payload = b"{\"op\":\"quiesce_fs\",\"trim_ubc\":true}\n";
+    if tokio::time::timeout(Duration::from_millis(500), stream.write_all(payload))
+        .await
+        .is_ok()
+    {
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream);
+        let _ = tokio::time::timeout(Duration::from_millis(1500), reader.read_line(&mut line))
+            .await;
+    }
+}
 
 pub(crate) async fn serve_control_sock(
     listener: UnixListener,
@@ -78,6 +132,7 @@ pub(crate) async fn serve_control_sock(
                         .unwrap_or(false);
                     let _recorder_guard = is_recorder.then(|| recorder.acquire_external_guard());
                     let _viewer_guard = gpu.attach_viewer_paced(max_fps);
+                    machine.reclaim.note_activity();
                     let mut frame_rx = gpu.subscribe_frames();
                     let mut cursor_rx = gpu.subscribe_cursor();
                     let mut last_sent_glyph_hash: u64 = 0;
@@ -235,6 +290,7 @@ async fn handle_control_rpc(
                         "pointer": machine.input_ptr.is_some(),
                     },
                     "camera": machine.xhci.as_ref().map(|x| x.camera_status()),
+                    "memory_reclaim": machine.reclaim.summary(),
                 }),
             )
         }
@@ -769,10 +825,54 @@ async fn handle_control_rpc(
                 Some("committed") => SnapshotCommitMode::Committed,
                 _ => SnapshotCommitMode::Sealed,
             };
+            let reclaim_before_save = req
+                .params
+                .get("reclaim_before_save")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| {
+                    matches!(
+                        machine.reclaim.active_mode(),
+                        MemoryReclaimMode::Balloon | MemoryReclaimMode::Hvc
+                    )
+                });
+            let reclaim_timeout_ms = req
+                .params
+                .get("reclaim_timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3000)
+                .clamp(200, 15000);
+
+            let was_paused = machine.control.is_paused();
+            let dial_sock = if machine.config.dial_sock.as_os_str().is_empty() {
+                run_dir.join(format!("vm-{}.dial.sock", machine.config.vm_id))
+            } else {
+                machine.config.dial_sock.clone()
+            };
+            let pre_save_agent_stats = if !was_paused
+                && reclaim_before_save
+                && machine.reclaim.active_mode() == MemoryReclaimMode::Balloon
+            {
+                query_agent_mem_stats_quiet(&dial_sock).await
+            } else {
+                None
+            };
+            if !was_paused
+                && reclaim_before_save
+                && machine.reclaim.active_mode() == MemoryReclaimMode::Hvc
+            {
+                request_agent_quiesce_trim_ubc(&dial_sock).await;
+            }
+
             let m = Arc::clone(machine);
             let s = Arc::clone(store);
             let res = tokio::task::spawn_blocking(move || {
                 let was_paused = m.control.is_paused();
+                m.reclaim.prepare_for_snapshot(
+                    reclaim_before_save,
+                    was_paused,
+                    pre_save_agent_stats.as_ref(),
+                    Duration::from_millis(reclaim_timeout_ms),
+                );
                 if !was_paused {
                     tracing::info!(snapshot_id = %snap_id, "pausing all vCPUs for live snapshot");
                     m.control.pause_all();
@@ -782,6 +882,7 @@ async fn handle_control_rpc(
                     m.control.resume_all();
                     tracing::info!(snapshot_id = %snap_id, ok = saved.is_ok(), "resumed all vCPUs after live snapshot");
                 }
+                m.reclaim.finish_snapshot();
                 saved
             })
             .await;
@@ -1151,12 +1252,43 @@ async fn handle_control_rpc(
                     }
                     m.control.resume_all();
                 }
+                m.reclaim.note_activity();
             })
             .await
             {
                 Ok(()) => RpcResponse::ok(req.id, serde_json::json!({ "paused": false })),
                 Err(e) => RpcResponse::err(req.id, -32000, format!("resume join failed: {e}")),
             }
+        }
+        "balloon_set_target" => {
+            let Some(target_mib) = req.params.get("target_mib").and_then(|v| v.as_u64()) else {
+                return RpcResponse::err(req.id, -32602, "missing 'target_mib' parameter");
+            };
+            match machine.reclaim.set_balloon_target_mib(target_mib) {
+                Ok(clamped) => RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({
+                        "ok": true,
+                        "target_mib": clamped,
+                        "memory_reclaim": machine.reclaim.summary(),
+                    }),
+                ),
+                Err(e) => RpcResponse::err(req.id, -32000, format!("balloon_set_target failed: {e:#}")),
+            }
+        }
+        "reclaim_set_host_pressure" => {
+            let level_str = req
+                .params
+                .get("level")
+                .and_then(|v| v.as_str())
+                .unwrap_or("normal");
+            machine
+                .reclaim
+                .set_host_pressure(HostPressureLevel::parse(level_str));
+            RpcResponse::ok(
+                req.id,
+                serde_json::json!({ "ok": true, "level": level_str }),
+            )
         }
         "shutdown" => {
             machine.control.request_shutdown();

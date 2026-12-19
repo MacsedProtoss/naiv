@@ -113,6 +113,12 @@ pub struct RunArgs {
     /// Kernel / firmware boot arguments.
     #[arg(long, help_heading = "Advanced Boot Options")]
     pub boot_args: Option<String>,
+    /// Host physical memory reclaim strategy: `auto` (default), `balloon`, `hvc`, or `none`.
+    #[arg(long, default_value = "auto", help_heading = "Advanced Memory Options")]
+    pub memory_reclaim: String,
+    /// Minimum guest memory floor (e.g. `2G`, `1536M`); also enables elastic boot floor.
+    #[arg(long, help_heading = "Advanced Memory Options")]
+    pub memory_min: Option<String>,
 
     /// Optional command and arguments to execute inside the VM via `nai-agent`.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -172,6 +178,12 @@ pub struct CreateArgs {
     /// Kernel / firmware boot arguments.
     #[arg(long, help_heading = "Advanced Boot Options")]
     pub boot_args: Option<String>,
+    /// Host physical memory reclaim strategy: `auto` (default), `balloon`, `hvc`, or `none`.
+    #[arg(long, default_value = "auto", help_heading = "Advanced Memory Options")]
+    pub memory_reclaim: String,
+    /// Minimum guest memory floor (e.g. `2G`, `1536M`); also enables elastic boot floor.
+    #[arg(long, help_heading = "Advanced Memory Options")]
+    pub memory_min: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -211,6 +223,12 @@ pub struct ForkArgs {
     /// Optional per-VM text overlay stamped onto virtual camera frames.
     #[arg(long)]
     pub camera_label: Option<String>,
+    /// Host physical memory reclaim strategy: `auto` (default), `balloon`, `hvc`, or `none`.
+    #[arg(long, default_value = "auto", help_heading = "Advanced Memory Options")]
+    pub memory_reclaim: String,
+    /// Minimum guest memory floor (e.g. `2G`, `1536M`).
+    #[arg(long, help_heading = "Advanced Memory Options")]
+    pub memory_min: Option<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -269,6 +287,22 @@ pub fn resolve_run_target(
     )
 }
 
+fn build_memory_reclaim_config(
+    mode_str: &str,
+    memory_min: Option<&str>,
+) -> Result<nai_protocol::MemoryReclaimConfig> {
+    let mode = nai_protocol::MemoryReclaimMode::parse_str(mode_str)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let min_memory_mib = memory_min.map(parse_memory_mib).transpose()?;
+    Ok(nai_protocol::MemoryReclaimConfig {
+        mode,
+        min_memory_mib,
+        elastic_boot_floor: min_memory_mib.is_some(),
+        target_headroom_mib: None,
+        idle_threshold_secs: None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_vm_config(
     data_dir: &std::path::Path,
@@ -289,6 +323,8 @@ fn build_vm_config(
     ports: &[String],
     camera: Option<String>,
     camera_label: Option<String>,
+    memory_reclaim_str: &str,
+    memory_min_str: Option<&str>,
 ) -> Result<VmConfig> {
     let profile = parse_profile(profile_str)?;
     let (display_width, display_height) = parse_display(display_str)?;
@@ -342,6 +378,7 @@ fn build_vm_config(
         ports: parsed_ports,
         camera,
         camera_label,
+        memory_reclaim: build_memory_reclaim_config(memory_reclaim_str, memory_min_str)?,
     })
 }
 
@@ -366,6 +403,8 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
         &args.ports,
         args.camera,
         args.camera_label,
+        &args.memory_reclaim,
+        args.memory_min.as_deref(),
     )?;
     let rec: VmRecord = client
         .post_typed("/v1/vms", &json!({ "config": cfg }))
@@ -433,6 +472,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                         "ports": parsed_ports,
                         "camera": args.camera,
                         "camera_label": args.camera_label,
+                        "memory_reclaim": build_memory_reclaim_config(&args.memory_reclaim, args.memory_min.as_deref())?,
                     }),
                 )
                 .await?
@@ -620,6 +660,8 @@ async fn create_and_start_from_image(
         &args.ports,
         args.camera.clone(),
         args.camera_label.clone(),
+        &args.memory_reclaim,
+        args.memory_min.as_deref(),
     )?;
     let _created: VmRecord = client
         .post_typed("/v1/vms", &json!({ "config": cfg }))
@@ -672,6 +714,7 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
             "ports": parsed_ports,
             "camera": args.camera,
             "camera_label": args.camera_label,
+            "memory_reclaim": build_memory_reclaim_config(&args.memory_reclaim, args.memory_min.as_deref())?,
         });
         let url = if is_snapshot {
             format!("/v1/snapshots/{}/fork", percent_encode(&args.snapshot))

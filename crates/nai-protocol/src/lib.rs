@@ -252,6 +252,95 @@ pub enum SnapshotCommitMode {
     Committed,
 }
 
+/// Unified host physical memory reclaim strategy for a VM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemoryReclaimMode {
+    /// Default: attach 2-queue `virtio-balloon` (+ Ambrosia `Kernel.Patch` on cold boot)
+    /// and listen for `hvc #0x4e42`; auto-switch to `Hvc` on first HVC call.
+    #[default]
+    Auto,
+    /// Force host-driven VirtIO Balloon reclaim (suppress `hvc #0x4e42`).
+    Balloon,
+    /// Force naiOS custom XNU `hvc #0x4e42` reclaim (omit Balloon PCI device).
+    Hvc,
+    /// Disable active memory reclaim (suppress `hvc #0x4e42`).
+    None,
+}
+
+impl MemoryReclaimMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Balloon => "balloon",
+            Self::Hvc => "hvc",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "balloon" => Ok(Self::Balloon),
+            "hvc" => Ok(Self::Hvc),
+            "none" | "off" => Ok(Self::None),
+            other => Err(format!(
+                "invalid memory-reclaim mode {other:?} (expected auto|balloon|hvc|none)"
+            )),
+        }
+    }
+
+    /// Whether a cold-boot VM with this mode should attach the VirtIO Balloon PCI device
+    /// and inject Ambrosia's in-memory `AppleVirtIOBalloon` `Kernel.Patch`.
+    pub fn attaches_balloon_on_cold_boot(&self) -> bool {
+        matches!(self, Self::Auto | Self::Balloon)
+    }
+}
+
+/// Per-VM memory reclaim configuration embedded in `VmConfig`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryReclaimConfig {
+    #[serde(default)]
+    pub mode: MemoryReclaimMode,
+    /// Minimum memory floor (MiB) preserved for the guest under balloon inflation.
+    /// Also used as the elastic cold-boot floor when `elastic_boot_floor` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_memory_mib: Option<u64>,
+    /// When true and `min_memory_mib` is set, pre-inflate unzeroed balloon pages on
+    /// `DRIVER_OK` before userland boots (relies on Ambrosia's no-zero patch).
+    #[serde(default)]
+    pub elastic_boot_floor: bool,
+    /// Target available headroom (MiB) kept inside guest before inflating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_headroom_mib: Option<u64>,
+    /// Idle seconds before active balloon starts gentle inflation (default: 15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_threshold_secs: Option<u64>,
+}
+
+/// Live memory reclaim telemetry summary exposed by `nai-vmm` `"status"`, `nai inspect`, and `nai-manager`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryReclaimSummary {
+    pub configured_mode: MemoryReclaimMode,
+    pub active_mode: MemoryReclaimMode,
+    pub balloon_attached: bool,
+    pub balloon_driver_ok: bool,
+    pub agent_telemetry_connected: bool,
+    pub guest_ram_mib: u64,
+    pub min_memory_mib: u64,
+    pub balloon_target_mib: u64,
+    pub balloon_inflated_mib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_available_mib: Option<u64>,
+    #[serde(default)]
+    pub guest_pressure_level: String,
+    pub reclaimed_private_bytes: u64,
+    pub hvc_calls: u64,
+    pub balloon_inflates: u64,
+    pub balloon_deflates: u64,
+    pub balloon_emergency_deflates: u64,
+}
+
 /// Per-instance launch configuration passed from `nai-manager` (or CLI) to `nai-vmm`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VmConfig {
@@ -318,6 +407,9 @@ pub struct VmConfig {
     /// Optional per-VM text label stamped onto the virtual camera's NV12 frames.
     #[serde(default)]
     pub camera_label: Option<String>,
+    /// Unified host physical memory reclaim configuration (`auto|balloon|hvc|none`).
+    #[serde(default)]
+    pub memory_reclaim: MemoryReclaimConfig,
 }
 
 /// Snapshot disk layer artifact metadata.

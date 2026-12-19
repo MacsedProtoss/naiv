@@ -738,6 +738,12 @@ impl ManagerState {
                         .get("camera_label")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string()),
+                    memory_reclaim: params
+                        .get("memory_reclaim")
+                        .map(|v| serde_json::from_value(v.clone()))
+                        .transpose()
+                        .context("parse fork `memory_reclaim`")?
+                        .unwrap_or_default(),
                 };
                 let rec = VmRecord {
                     vm_id: new_vm_id.clone(),
@@ -2135,6 +2141,7 @@ mod tests {
             ports: vec![PortMapping::parse_docker_spec("18080:8080").unwrap()],
             camera: None,
             camera_label: None,
+            memory_reclaim: Default::default(),
         }
     }
 

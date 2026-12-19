@@ -43,11 +43,13 @@ impl ManagerState {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut tick_count: u64 = 0;
             loop {
                 tokio::select! {
                     _ = st.shutdown.notified() => break,
                     _ = interval.tick() => {
-                        let targets: Vec<(String, Option<u32>, u64, PathBuf)> = {
+                        tick_count = tick_count.wrapping_add(1);
+                        let targets: Vec<(String, Option<u32>, u64, PathBuf, PathBuf)> = {
                             let vms = st.vms.lock();
                             vms.values()
                                 .filter(|v| matches!(v.record.state, VmState::Running | VmState::Paused))
@@ -57,6 +59,7 @@ impl ManagerState {
                                         v.record.pid,
                                         v.record.memory_mib.saturating_mul(1024 * 1024),
                                         st.data_dir.join("run").join(&v.record.vm_id),
+                                        v.record.control_sock.clone(),
                                     )
                                 })
                                 .collect()
@@ -65,15 +68,53 @@ impl ManagerState {
                             continue;
                         }
                         let st_bg = Arc::clone(&st);
+                        let targets_proc: Vec<(String, Option<u32>, u64, PathBuf)> = targets
+                            .iter()
+                            .map(|(id, pid, alloc, rd, _)| (id.clone(), *pid, *alloc, rd.clone()))
+                            .collect();
                         let _ = tokio::task::spawn_blocking(move || {
                             let now = now_unix_ms();
-                            for (vm_id, pid, alloc_bytes, run_dir) in targets {
+                            for (vm_id, pid, alloc_bytes, run_dir) in targets_proc {
                                 let upper_bytes = dir_size_recursive(&run_dir.join("root-upper"));
                                 let sample = st_bg.metrics.sample_process(pid, alloc_bytes, upper_bytes, now);
                                 st_bg.metrics.record(&vm_id, sample);
                             }
                         })
                         .await;
+
+                        // Every 5 s, refresh cached `memory_reclaim` telemetry from each VM's
+                        // `control_sock` (300 ms timeout) so `/metrics` never fans out UDS RPCs.
+                        if tick_count % 5 == 0 {
+                            let pressure = crate::cluster::host_memory_pressure();
+                            for (vm_id, _, _, _, ctrl_sock) in targets {
+                                if !ctrl_sock.exists() {
+                                    continue;
+                                }
+                                if let Ok(Ok(val)) = tokio::time::timeout(
+                                    Duration::from_millis(300),
+                                    crate::send_uds_rpc(&ctrl_sock, "status", json!({})),
+                                )
+                                .await
+                                {
+                                    if let Some(mr) = val.get("memory_reclaim") {
+                                        if let Ok(summary) = serde_json::from_value::<nai_protocol::MemoryReclaimSummary>(mr.clone()) {
+                                            st.metrics.record_reclaim(&vm_id, summary);
+                                        }
+                                    }
+                                }
+                                if pressure != "normal" {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(200),
+                                        crate::send_uds_rpc(
+                                            &ctrl_sock,
+                                            "reclaim_set_host_pressure",
+                                            json!({ "level": pressure }),
+                                        ),
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
                     }
                 }
             }

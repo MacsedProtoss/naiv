@@ -29,14 +29,13 @@ impl VmMachine {
                 let effective_ecid = ecid.unwrap_or(0xc601_757a_09b9_f451);
                 self.write_ambrosia_config_block(effective_ecid)?;
                 if !self.has_parent_snapshot {
-                    if let Some(args) = boot_args.as_deref() {
-                        if !args.is_empty() {
-                            let cpio = build_ambrosia_boot_args_cpio(args);
-                            let bundle_gpa = RAM_BASE_GPA + 0x2000_0000;
-                            if bundle_gpa + cpio.len() as u64 <= RAM_BASE_GPA + self.memory.ram.size()
-                            {
-                                self.memory.ram.write_bytes(bundle_gpa, &cpio)?;
-                            }
+                    let args_str = boot_args.as_deref().unwrap_or("");
+                    let inject_balloon_patch = self.balloon_backend.is_some();
+                    if !args_str.is_empty() || inject_balloon_patch {
+                        let cpio = build_ambrosia_bundle_cpio(args_str, inject_balloon_patch);
+                        let bundle_gpa = RAM_BASE_GPA + 0x2000_0000;
+                        if bundle_gpa + cpio.len() as u64 <= RAM_BASE_GPA + self.memory.ram.size() {
+                            self.memory.ram.write_bytes(bundle_gpa, &cpio)?;
                         }
                     }
                 }
@@ -121,7 +120,7 @@ impl VmMachine {
     }
 }
 
-fn build_ambrosia_boot_args_cpio(boot_args: &str) -> Vec<u8> {
+fn build_ambrosia_bundle_cpio(boot_args: &str, inject_balloon_patch: bool) -> Vec<u8> {
     let unsealed_ssv = boot_args.split_whitespace().any(|t| t == "naios.unsealed_ssv=1");
     // Preserve `naios.unsealed_ssv=1` in kernel boot-args so custom naiOS XNU handles
     // csr_check/csrctl/rootvp natively from source without brittle byte patches;
@@ -130,18 +129,17 @@ fn build_ambrosia_boot_args_cpio(boot_args: &str) -> Vec<u8> {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    let kernel_patch_xml = if unsealed_ssv {
+
+    let mut patch_entries = String::new();
+    if unsealed_ssv {
         // Opt-in Ambrosia Kernel.Patch for unsealed naios APFS rootfs on stock Darwin:
         // Coexisting rules for macOS 27.2 (26B123) and macOS 26.5 (25F71, xnu-12377.121.6).
         // Each rule's Find pattern is unique to its kernelcache (0 cross-matches):
         // 1. _csr_check -> `mov w0, #0; ret` (allows CSR_ALLOW_UNAUTHENTICATED_ROOT)
         // 2. bsd_init rootvp auth check -> NOP branch to panic("rootvp not authenticated after mounting")
         // 3. apfs _is_root_hash_authentication_required -> `mov w0, #0; ret`
-        "  <key>Kernel</key>\n\
-           <dict>\n\
-             <key>Patch</key>\n\
-             <array>\n\
-               <dict>\n\
+        patch_entries.push_str(
+            "               <dict>\n\
                  <key>Comment</key>\n\
                  <string>27.2 (26B123) _csr_check</string>\n\
                  <key>Enabled</key>\n\
@@ -238,11 +236,87 @@ fn build_ambrosia_boot_args_cpio(boot_args: &str) -> Vec<u8> {
                  <data>AACAUsADX9b4XwSp9lcFqfRPBqn9ewep/cMBkfMDAar2AwCqAAKAUg==</data>\n\
                  <key>Count</key>\n\
                  <integer>1</integer>\n\
+               </dict>\n",
+        );
+    }
+
+    if inject_balloon_patch {
+        // In-memory Ambrosia Kernel.Patch fixing AppleVirtIOBalloon's arm64e 16 KiB page ratio
+        // bug (0x4000 / PAGE_SIZE == 1 -> 4) in initWithPageCount + split, plus non-zeroing
+        // single-page balloon buffer allocation (Z_ZERO clear via bit 31) so elastic boot-floor
+        // reservations do not Stage-2 fault untouched guest RAM. Keeps SIP ON and SSV sealed.
+        patch_entries.push_str(
+            "               <dict>\n\
+                 <key>Comment</key>\n\
+                 <string>AppleVirtIOBalloonMemory::initWithPageCount 16KiB ratio udiv -> movz x8, #4</string>\n\
+                 <key>Enabled</key>\n\
+                 <true/>\n\
+                 <key>Identifier</key>\n\
+                 <string>com.apple.driver.AppleVirtIO</string>\n\
+                 <key>Find</key>\n\
+                 <data>KACAUggh1RoIfUCTCQCIUigJyJo=</data>\n\
+                 <key>Replace</key>\n\
+                 <data>KACAUggh1RoIfUCTCQCIUogAgNI=</data>\n\
+                 <key>Count</key>\n\
+                 <integer>1</integer>\n\
                </dict>\n\
-             </array>\n\
-           </dict>\n"
+               <dict>\n\
+                 <key>Comment</key>\n\
+                 <string>AppleVirtIOBalloonMemory::split 16KiB ratio udiv -> movz x8, #4</string>\n\
+                 <key>Enabled</key>\n\
+                 <true/>\n\
+                 <key>Identifier</key>\n\
+                 <string>com.apple.driver.AppleVirtIO</string>\n\
+                 <key>Find</key>\n\
+                 <data>KACAUggh2RoIfUCTCQCIUigJyJo=</data>\n\
+                 <key>Replace</key>\n\
+                 <data>KACAUggh2RoIfUCTCQCIUogAgNI=</data>\n\
+                 <key>Count</key>\n\
+                 <integer>1</integer>\n\
+               </dict>\n\
+               <dict>\n\
+                 <key>Comment</key>\n\
+                 <string>AppleVirtIOBalloonMemory::initWithPageCount withOptions 0x10 -> 0x80000000 (no-zero)</string>\n\
+                 <key>Enabled</key>\n\
+                 <true/>\n\
+                 <key>Identifier</key>\n\
+                 <string>com.apple.driver.AppleVirtIO</string>\n\
+                 <key>Find</key>\n\
+                 <data>AAKAUgEAiFICAIhS</data>\n\
+                 <key>Replace</key>\n\
+                 <data>AACwUgEAiFICAIhS</data>\n\
+                 <key>Count</key>\n\
+                 <integer>1</integer>\n\
+               </dict>\n\
+               <dict>\n\
+                 <key>Comment</key>\n\
+                 <string>26.5 (25F71) IOBufferMemoryDescriptor::initWithPhysicalMask clear Z_ZERO on bit 31</string>\n\
+                 <key>Enabled</key>\n\
+                 <true/>\n\
+                 <key>Identifier</key>\n\
+                 <string>com.apple.kernel</string>\n\
+                 <key>Find</key>\n\
+                 <data>nwIA8YgAglKJBIJSKAGIGuADFqrhAxWqfwgA8UMKAFTiAwOq4wMIqg==</data>\n\
+                 <key>Replace</key>\n\
+                 <data>nwIA8YgAglKJBIJSKAGIGuADFqrhAxWqfwgA8UMKAFTiAwOqA3VqCg==</data>\n\
+                 <key>Count</key>\n\
+                 <integer>1</integer>\n\
+               </dict>\n",
+        );
+    }
+
+    let kernel_patch_xml = if patch_entries.is_empty() {
+        String::new()
     } else {
-        ""
+        format!(
+            "  <key>Kernel</key>\n\
+               <dict>\n\
+                 <key>Patch</key>\n\
+                 <array>\n\
+                 {patch_entries}\
+                 </array>\n\
+               </dict>\n"
+        )
     };
     let plist = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\

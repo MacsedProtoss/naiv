@@ -64,6 +64,14 @@ impl IrqSink for NullIrqSink {
     fn send_msi(&self, _address: u64, _intid: u32) {}
 }
 
+/// Pluggable host physical memory discard/reuse sink for `virtio-balloon`.
+pub trait MemoryDiscardSink: Send + Sync {
+    /// Discard a batch of 16 KiB-aligned guest `(gpa, len)` ranges, returning reclaimed private bytes.
+    fn discard_guest_batch(&self, ranges: &mut Vec<(u64, u64)>) -> u64;
+    /// Notify the host that deflated 16 KiB anonymous guest pages are back in use (`MADV_FREE_REUSE`).
+    fn reuse_guest_pages(&self, _gpas_16k: &[u64]) {}
+}
+
 /// Pluggable Ethernet frame channel between `VirtioNet` and `nai-net`'s `smoltcp` NAT.
 pub trait NetFrameChannel: Send + Sync {
     /// Guest transmitted an Ethernet frame (without virtio_net_hdr).
@@ -161,4 +169,10 @@ pub struct DeviceStates {
     pub virtio_fs: Vec<crate::virtio_fs::VirtioFsSnapshot>,
     #[serde(default)]
     pub xhci: Option<crate::usb::XhciSnapshot>,
+    #[serde(default)]
+    pub balloon: Option<crate::virtio::VirtioBalloonSnapshot>,
+    /// Whether custom naiOS XNU `hvc #0x4e42` was observed before snapshotting
+    /// (preserves `Auto` -> `Hvc` arbitration across COW forks).
+    #[serde(default)]
+    pub hvc_observed: bool,
 }

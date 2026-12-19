@@ -2783,6 +2783,7 @@ mod tests {
                 ports: Vec::new(),
                 camera: None,
                 camera_label: None,
+                memory_reclaim: Default::default(),
             };
             state
                 .vms

@@ -2,17 +2,27 @@ use super::{
     Descriptor, VirtioBackend, VIRTIO_NET_F_MAC, VIRTIO_NET_F_STATUS, VIRTIO_PCI_DEVICE_NET,
 };
 use crate::bus::{GuestMemory, NetFrameChannel};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// `virtio-net` backend — strictly omits `VIRTIO_NET_F_CTRL_VQ` for macOS compatibility.
 pub struct VirtioNetBackend {
     mac: [u8; 6],
     channel: Arc<dyn NetFrameChannel>,
+    io_frames: AtomicU64,
 }
 
 impl VirtioNetBackend {
     pub fn new(mac: [u8; 6], channel: Arc<dyn NetFrameChannel>) -> Self {
-        Self { mac, channel }
+        Self {
+            mac,
+            channel,
+            io_frames: AtomicU64::new(0),
+        }
+    }
+
+    pub fn io_frames(&self) -> u64 {
+        self.io_frames.load(Ordering::Relaxed)
     }
 }
 
@@ -62,6 +72,7 @@ impl VirtioBackend for VirtioNetBackend {
                 }
             }
             if full.len() > NET_HDR_LEN {
+                self.io_frames.fetch_add(1, Ordering::Relaxed);
                 tracing::trace!(len = full.len() - NET_HDR_LEN, "virtio-net TX frame from guest");
                 self.channel.send_from_guest(&full[NET_HDR_LEN..]);
             }
@@ -70,6 +81,7 @@ impl VirtioBackend for VirtioNetBackend {
             // RX: host smoltcp NAT -> guest
             // Return None if no frame is available so guest RX descriptor stays posted!
             let frame = self.channel.recv_for_guest()?;
+            self.io_frames.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(len = frame.len(), "virtio-net RX frame to guest");
             let mut full = vec![0u8; NET_HDR_LEN + frame.len()];
             full[NET_HDR_LEN..].copy_from_slice(&frame);

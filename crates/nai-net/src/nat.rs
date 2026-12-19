@@ -87,6 +87,9 @@ pub struct VmUserspaceNat {
     dial_sock_path: PathBuf,
     /// Optional local TCP loopback target used in mock/test mode when no guest kernel is running.
     loopback_override: Arc<Mutex<HashMap<u16, SocketAddr>>>,
+    /// Optional callback invoked on external `DIAL` connections (`exec`, `cp`, `proxy`, port-forwards)
+    /// so `nai-vmm`'s memory reclaim controller can trigger proactive balloon deflate.
+    on_dial_activity: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 impl VmUserspaceNat {
@@ -95,7 +98,12 @@ impl VmUserspaceNat {
             queues: Arc::new(Mutex::new(SharedQueues::default())),
             dial_sock_path: dial_sock_path.as_ref().to_path_buf(),
             loopback_override: Arc::new(Mutex::new(HashMap::new())),
+            on_dial_activity: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn set_on_dial_activity(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_dial_activity.lock() = Some(cb);
     }
 
     pub fn dial_sock_path(&self) -> &Path {
@@ -123,6 +131,7 @@ impl VmUserspaceNat {
 
         // Task 1: accept `DIAL tcp <port>\n` on `vm-<id>.dial.sock`
         let overrides = Arc::clone(&nat.loopback_override);
+        let on_activity = Arc::clone(&nat.on_dial_activity);
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -130,8 +139,9 @@ impl VmUserspaceNat {
                 };
                 let tx = dial_tx.clone();
                 let ov = Arc::clone(&overrides);
+                let act = Arc::clone(&on_activity);
                 tokio::spawn(async move {
-                    if let Err(e) = handle_dial_client(stream, tx, ov).await {
+                    if let Err(e) = handle_dial_client(stream, tx, ov, act).await {
                         tracing::debug!(error = %e, "dial socket client ended");
                     }
                 });
@@ -385,15 +395,23 @@ async fn handle_dial_client(
     stream: UnixStream,
     dial_tx: tokio::sync::mpsc::Sender<InboundDialReq>,
     overrides: Arc<Mutex<HashMap<u16, SocketAddr>>>,
+    on_activity: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).await?;
     let parts: Vec<&str> = line.trim().split_whitespace().collect();
-    if parts.len() != 3 || parts[0] != "DIAL" || parts[1] != "tcp" {
+    let is_quiet = parts.len() == 3 && parts[0] == "DIAL_QUIET" && parts[1] == "tcp";
+    if parts.len() != 3 || (!is_quiet && parts[0] != "DIAL") || parts[1] != "tcp" {
         let mut s = reader.into_inner();
         let _ = s.write_all(b"ERR invalid command\n").await;
         bail!("invalid dial command: {line:?}");
+    }
+    if !is_quiet {
+        let cb = on_activity.lock().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
     }
     let port: u16 = parts[2].parse().context("invalid port")?;
     let mut s = reader.into_inner();
@@ -427,11 +445,25 @@ async fn handle_dial_client(
 
 /// Dial a guest TCP port via internal `vm-<id>.dial.sock` (`DIAL tcp <port>\n` -> `OK\n`).
 pub async fn dial_guest_tcp(dial_sock_path: &Path, guest_port: u16) -> Result<UnixStream> {
+    dial_guest_tcp_with_cmd(dial_sock_path, guest_port, "DIAL").await
+}
+
+/// Dial a guest TCP port quietly without triggering VM activity hints (used by internal VMM
+/// telemetry pollers such as `ActiveBalloonController` querying `nai-agent` `mem_stats`).
+pub async fn dial_guest_tcp_quiet(dial_sock_path: &Path, guest_port: u16) -> Result<UnixStream> {
+    dial_guest_tcp_with_cmd(dial_sock_path, guest_port, "DIAL_QUIET").await
+}
+
+async fn dial_guest_tcp_with_cmd(
+    dial_sock_path: &Path,
+    guest_port: u16,
+    cmd: &str,
+) -> Result<UnixStream> {
     let mut stream = UnixStream::connect(dial_sock_path)
         .await
         .with_context(|| format!("connect dial socket {}", dial_sock_path.display()))?;
     stream
-        .write_all(format!("DIAL tcp {guest_port}\n").as_bytes())
+        .write_all(format!("{cmd} tcp {guest_port}\n").as_bytes())
         .await?;
     let mut resp = Vec::new();
     let mut byte = [0u8; 1];
