@@ -134,6 +134,7 @@ fn build_and_builder_prune_e2e() {
         startup_manifest_digest: None,
         ecid: Some(7),
         kernel_path: None,
+        lineage: Default::default(),
         boot_args: None,
         oci_reference: None,
         oci_digest: None,
@@ -276,6 +277,7 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
         startup_manifest_digest: None,
         ecid: None,
         kernel_path: None,
+        lineage: Default::default(),
         boot_args: None,
         oci_reference: None,
         oci_digest: None,
@@ -544,7 +546,28 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     assert!(from_dir_json["size_bytes"].as_u64().unwrap() > 0);
     assert!(std::path::Path::new(from_dir_json["path"].as_str().unwrap()).is_file());
 
-    // Attach named multi-layer remote volume + direct one-shot `oci://` URI + packaged local-obd!
+    // Remote URI in `-v` must be rejected with clear guidance toward `--mount type=image` / `--image-mount`!
+    let bad_remote_v = run_nai(
+        &data_dir,
+        &[
+            "create",
+            "base:vol",
+            "--name",
+            "vm-bad-v",
+            "-v",
+            "oci://hub.internal:5000/org/repo:head:/Volumes/repo",
+        ],
+    );
+    assert!(!bad_remote_v.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad_remote_v.stderr);
+    assert!(bad_stderr.contains("type=image") && bad_stderr.contains("--image-mount"));
+
+    // Attach:
+    //  - named multi-layer remote volume (`-v remote-repo:/Volumes/repo`)
+    //  - Docker/Podman `--mount type=image,src=...,dst=...,rw=true`
+    //  - AgentENV `--image-mount /Volumes/pinned=oci://...` (COW)
+    //  - AgentENV `--image-mount-ro /Volumes/models=hub.internal/nai/models:v1` (bare OCI ref -> oci://..., RO)
+    //  - packaged local-obd (`-v local-obd:/Volumes/local-repo`)
     let cr_rem = run_nai(
         &data_dir,
         &[
@@ -555,30 +578,44 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
             "-v",
             "remote-repo:/Volumes/repo",
             "-v",
-            "oci://hub.internal:5000/org/repo:2026-12-18:/Volumes/pinned",
-            "-v",
             "local-obd:/Volumes/local-repo",
+            "--mount",
+            "type=image,src=s3://bucket/repos/base.zstd.obd,dst=/Volumes/s3-img,rw=true",
+            "--image-mount",
+            "/Volumes/pinned=oci://hub.internal:5000/org/repo:2026-12-18",
+            "--image-mount-ro",
+            "/Volumes/models=hub.internal/nai/models:v1",
         ],
     );
     assert!(
         cr_rem.status.success(),
-        "create VM with remote + from-dir volumes failed: {}",
+        "create VM with image-mounts + volumes failed: {}",
         String::from_utf8_lossy(&cr_rem.stderr)
     );
     let insp_rem = run_nai(&data_dir, &["inspect", "vm-remote-vol", "-o", "json"]);
     assert!(insp_rem.status.success());
     let vm_rem: Value = serde_json::from_slice(&insp_rem.stdout).unwrap();
     let rem_mounts = vm_rem["config"]["mounts"].as_array().unwrap();
-    assert_eq!(rem_mounts.len(), 3);
+    assert_eq!(rem_mounts.len(), 5, "mounts: {rem_mounts:?}");
     assert_eq!(rem_mounts[0]["type"], "disk");
     assert_eq!(rem_mounts[0]["mode"], "cow");
     assert_eq!(rem_mounts[0]["overlaybd_lower_layers"].as_array().unwrap().len(), 2);
     assert!(rem_mounts[0]["fs_type"].is_null());
+    // `--mount type=image,...,rw=true` -> Cow
+    assert_eq!(rem_mounts[2]["source_path"], "s3://bucket/repos/base.zstd.obd");
+    assert_eq!(rem_mounts[2]["mode"], "cow");
+    // `--image-mount /Volumes/pinned=oci://...` -> Cow
     assert_eq!(
-        rem_mounts[1]["source_path"],
+        rem_mounts[3]["source_path"],
         "oci://hub.internal:5000/org/repo:2026-12-18"
     );
-    assert_eq!(rem_mounts[1]["mode"], "cow");
+    assert_eq!(rem_mounts[3]["mode"], "cow");
+    // `--image-mount-ro /Volumes/models=hub.internal/nai/models:v1` -> normalized to oci://..., ReadOnly
+    assert_eq!(
+        rem_mounts[4]["source_path"],
+        "oci://hub.internal/nai/models:v1"
+    );
+    assert_eq!(rem_mounts[4]["mode"], "read-only");
 
     // Cleanup VM and remote volume
     assert!(run_nai(&data_dir, &["rm", "-f", "vm-remote-vol"]).status.success());
@@ -1677,6 +1714,7 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         startup_manifest_path: None,
         startup_manifest_digest: None,
         kernel_path: None,
+        lineage: Default::default(),
         ecid: None,
         boot_args: None,
         oci_reference: Some("registry.example.com/nai/demo:v1".to_string()),
@@ -1976,6 +2014,7 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         data_disks: vec![],
         mount_slots: vec![],
         host_abi: Some(nai_protocol::current_host_abi()),
+        kernel_digest: None,
     };
     std::fs::write(
         snap_dir.join("manifest.json"),
@@ -2036,6 +2075,7 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         startup_manifest_digest: None,
         ecid: None,
         kernel_path: None,
+        lineage: Default::default(),
         boot_args: None,
         oci_reference: None,
         oci_digest: None,

@@ -334,6 +334,7 @@ impl ManagerState {
                     startup_manifest_digest: None,
                     ecid: None,
                     kernel_path: None,
+                    lineage: Default::default(),
                     boot_args: None,
                     oci_reference: None,
                     oci_digest: None,
@@ -785,6 +786,8 @@ impl ManagerState {
                         .transpose()
                         .context("parse fork `memory_reclaim`")?
                         .unwrap_or_default(),
+                    kernel_override: None,
+                    kernel_digest: manifest.kernel_digest.clone(),
                 };
                 let rec = VmRecord {
                     vm_id: new_vm_id.clone(),
@@ -1266,6 +1269,12 @@ impl ManagerState {
                     *boot_args = img.boot_args.clone();
                 }
             }
+            if persisted.config.kernel_override.is_none() && img.kernel_path.is_some() {
+                persisted.config.kernel_override = img.kernel_path.clone();
+                if persisted.config.kernel_digest.is_none() {
+                    persisted.config.kernel_digest = img.lineage.kernel_digest.clone();
+                }
+            }
         }
 
         let run_dir = self.data_dir.join("run").join(vm_id);
@@ -1478,7 +1487,25 @@ impl ManagerState {
     }
 
     /// Register or replace an `ImageRecord` atomically (used by `nai build`).
-    pub(crate) fn upsert_image(&self, rec: ImageRecord) -> Result<()> {
+    ///
+    /// Automatically invalidates `rec.warm_snapshot_id` if the snapshot's recorded `kernel_digest`
+    /// disagrees with `rec.lineage.kernel_digest` (preventing a kernel-swapped image from forking
+    /// a stale memory snapshot captured under an older kernel).
+    pub(crate) fn upsert_image(&self, mut rec: ImageRecord) -> Result<()> {
+        if let Some(ref snap_id) = rec.warm_snapshot_id {
+            if let Ok(m) = self.snapshots.load_manifest(snap_id) {
+                if m.kernel_digest != rec.lineage.kernel_digest {
+                    tracing::info!(
+                        image = %rec.name,
+                        snapshot_id = %snap_id,
+                        snapshot_kernel = ?m.kernel_digest,
+                        image_kernel = ?rec.lineage.kernel_digest,
+                        "invalidating stale warm_snapshot_id after kernel_digest change"
+                    );
+                    rec.warm_snapshot_id = None;
+                }
+            }
+        }
         let name = rec.name.clone();
         self.images.lock().insert(name.clone(), rec.clone());
         self.persist_images()?;
@@ -1714,6 +1741,46 @@ impl ManagerState {
             let replacement: Option<MountSpec> = match m {
                 MountSpec::Disk(d) => {
                     let Some(raw_vol) = d.volume_name.clone() else {
+                        // Support `--mount type=image` / `--image-mount` referencing either a
+                        // locally registered image name in `images.json` or a bare OCI reference
+                        // (e.g. `hub.example.com/org/repo:v1` -> `oci://hub.example.com/org/repo:v1`).
+                        if d.backend == Some(DiskBackendKind::OverlayBd)
+                            && d.overlaybd_lower_layers.is_empty()
+                        {
+                            let src_str = d.source_path.display().to_string();
+                            if !src_str.is_empty()
+                                && !nai_protocol::is_remote_uri(&src_str)
+                                && !d.source_path.is_file()
+                            {
+                                let local_img = {
+                                    let images = self.images.lock();
+                                    images.get(&src_str).cloned().or_else(|| {
+                                        images
+                                            .values()
+                                            .find(|r| r.oci_reference.as_deref() == Some(src_str.as_str()))
+                                            .cloned()
+                                    })
+                                };
+                                if let Some(img) = local_img {
+                                    let mut layers = Vec::new();
+                                    for lref in img.effective_layer_refs() {
+                                        let p = PathBuf::from(lref.storage_spec());
+                                        if lref.is_external() && layers.last() == Some(&p) {
+                                            continue;
+                                        }
+                                        layers.push(p);
+                                    }
+                                    if !layers.is_empty() {
+                                        d.source_path = layers[0].clone();
+                                        d.overlaybd_lower_layers = layers;
+                                    }
+                                } else if src_str.contains('/') && !src_str.starts_with('/') && !src_str.starts_with('.') {
+                                    let oci_uri = format!("oci://{src_str}");
+                                    d.source_path = PathBuf::from(&oci_uri);
+                                    d.overlaybd_lower_layers = vec![PathBuf::from(oci_uri)];
+                                }
+                            }
+                        }
                         continue;
                     };
                     let is_anon = raw_vol.is_empty();
@@ -2164,6 +2231,21 @@ pub(crate) fn evaluate_warm_snapshot_eligibility(
             ));
         }
     }
+    // Enforce kernel_digest consistency: swapping an image's detached `kernel` OCI layer or
+    // passing an explicit `--kernel-override` invalidates any warm snapshot from a different kernel.
+    if config.kernel_override.is_some() && config.kernel_override != img.kernel_path {
+        return Err("custom kernel_override requested".to_string());
+    }
+    let effective_kernel_digest = config
+        .kernel_digest
+        .as_deref()
+        .or(img.lineage.kernel_digest.as_deref());
+    if manifest.kernel_digest.as_deref() != effective_kernel_digest {
+        return Err(format!(
+            "kernel_digest mismatch (snapshot={:?}, effective={:?})",
+            manifest.kernel_digest, effective_kernel_digest
+        ));
+    }
     if opts.explicit_profile && config.profile != manifest.profile {
         return Err(format!(
             "profile mismatch (requested={:?}, snapshot={:?})",
@@ -2400,6 +2482,8 @@ mod tests {
             camera: None,
             camera_label: None,
             memory_reclaim: Default::default(),
+            kernel_override: None,
+            kernel_digest: None,
         }
     }
 
@@ -2427,6 +2511,7 @@ mod tests {
             startup_manifest_digest: None,
             ecid: None,
             kernel_path: None,
+            lineage: Default::default(),
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
@@ -2511,6 +2596,7 @@ mod tests {
             data_disks: vec![],
             mount_slots: vec![],
             host_abi: Some(nai_protocol::current_host_abi()),
+            kernel_digest: None,
         };
         st.snapshots
             .publish_snapshot(&manifest, SnapshotCommitMode::Sealed)
@@ -2577,6 +2663,7 @@ mod tests {
             startup_manifest_digest: None,
             ecid: None,
             kernel_path: None,
+            lineage: Default::default(),
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
@@ -2771,6 +2858,7 @@ mod tests {
                 xattr: nai_protocol::FsXattrMode::NoQuarantine,
             }],
             host_abi: Some(local_abi.to_string()),
+            kernel_digest: None,
         };
         let img = ImageRecord {
             name: "app:v1".to_string(),
@@ -2786,6 +2874,7 @@ mod tests {
             startup_manifest_digest: None,
             ecid: None,
             kernel_path: None,
+            lineage: Default::default(),
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
@@ -2951,6 +3040,31 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("mount_slots"), "got: {err}");
+        cfg.mounts.clear();
+
+        // 7. Kernel digest mismatch or custom `--kernel-override` invalidates warm snapshot!
+        manifest.kernel_digest = Some("sha256:oldkernel".to_string());
+        let err = evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            local_abi,
+            &cfg,
+            WarmForkOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("kernel_digest mismatch"), "got: {err}");
+        manifest.kernel_digest = None;
+
+        cfg.kernel_override = Some(PathBuf::from("/tmp/custom-xnu.im4p"));
+        let err = evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            local_abi,
+            &cfg,
+            WarmForkOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("kernel_override"), "got: {err}");
     }
 
     #[tokio::test]
@@ -2998,6 +3112,7 @@ mod tests {
                 data_disks: vec![],
                 mount_slots: vec![],
                 host_abi,
+                kernel_digest: None,
             };
             st.snapshots
                 .publish_snapshot(&manifest, SnapshotCommitMode::Sealed)
@@ -3035,6 +3150,7 @@ mod tests {
             startup_manifest_digest: None,
             ecid: None,
             kernel_path: None,
+            lineage: Default::default(),
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
@@ -3109,6 +3225,7 @@ mod tests {
             startup_manifest_digest: None,
             ecid: None,
             kernel_path: None,
+            lineage: Default::default(),
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
@@ -3129,6 +3246,16 @@ mod tests {
                 .await
                 .is_none(),
             "mismatched host_abi warm snapshot must fall back to cold boot"
+        );
+
+        // 4. Updating an image with a new `kernel_digest` automatically invalidates its stale warm_snapshot_id!
+        let mut swapped = st.find_image_record("warm-img:v1").unwrap();
+        swapped.lineage.kernel_digest = Some("sha256:newkernel0000".to_string());
+        st.upsert_image(swapped).unwrap();
+        let after_swap = st.find_image_record("warm-img:v1").unwrap();
+        assert!(
+            after_swap.warm_snapshot_id.is_none(),
+            "upsert_image must invalidate warm_snapshot_id when kernel_digest changes"
         );
     }
 }

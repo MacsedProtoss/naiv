@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use nai_protocol::{
-    parse_mount_flag, parse_volume_flag, DiskBackendKind, MachineProfile, MountSpec, PortMapping,
+    parse_image_mount_flag, parse_mount_flag, parse_volume_flag, DiskBackendKind, MachineProfile,
+    MountSpec, PortMapping,
 };
 use std::path::{Path, PathBuf};
 
@@ -14,14 +15,31 @@ pub fn parse_cli_ports(ports: &[String]) -> Result<Vec<PortMapping>> {
     Ok(out)
 }
 
-pub fn parse_cli_mounts(volumes: &[String], mounts: &[String]) -> Result<Vec<MountSpec>> {
-    let mut out = Vec::with_capacity(volumes.len() + mounts.len());
+pub fn parse_cli_mounts_all(
+    volumes: &[String],
+    mounts: &[String],
+    image_mounts: &[String],
+    image_mounts_ro: &[String],
+) -> Result<Vec<MountSpec>> {
+    let mut out = Vec::with_capacity(
+        volumes.len() + mounts.len() + image_mounts.len() + image_mounts_ro.len(),
+    );
     for v in volumes {
         let spec = parse_volume_flag(v).map_err(|e| anyhow::anyhow!("invalid -v '{v}': {e}"))?;
         out.push(spec);
     }
     for m in mounts {
         let spec = parse_mount_flag(m).map_err(|e| anyhow::anyhow!("invalid --mount '{m}': {e}"))?;
+        out.push(spec);
+    }
+    for im in image_mounts {
+        let spec = parse_image_mount_flag(im, false)
+            .map_err(|e| anyhow::anyhow!("invalid --image-mount '{im}': {e}"))?;
+        out.push(spec);
+    }
+    for im in image_mounts_ro {
+        let spec = parse_image_mount_flag(im, true)
+            .map_err(|e| anyhow::anyhow!("invalid --image-mount-ro '{im}': {e}"))?;
         out.push(spec);
     }
     Ok(out)

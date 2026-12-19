@@ -3,7 +3,7 @@ use crate::cmd::exec::{exec_stream_via_api, parse_env_flags};
 use crate::error::ExitCodeError;
 use crate::output::{format_mib, format_ports, format_profile, OutputCtx};
 use crate::parse::{
-    generate_id, looks_like_oci_ref, parse_cli_mounts, parse_cli_ports, parse_disk_backend,
+    generate_id, looks_like_oci_ref, parse_cli_mounts_all, parse_cli_ports, parse_disk_backend,
     parse_display, parse_memory_mib, parse_profile,
 };
 use anyhow::{bail, Result};
@@ -88,9 +88,15 @@ pub struct RunArgs {
     /// Docker-style volume mount: `<vol_name|host_path>:<guest>[:ro|rw|cow|direct]` or `<guest>` (anonymous volume).
     #[arg(short = 'v', long = "volume")]
     pub volumes: Vec<String>,
-    /// Structured mount: `type=volume|bind|disk,source=...,target=...,readonly`.
+    /// Structured mount: `type=image|volume|bind|disk,src=...,dst=...,readonly|rw|cow`.
     #[arg(long = "mount")]
     pub mounts: Vec<String>,
+    /// Mount an OCI/S3/HTTP OverlayBD image as an ephemeral COW data volume (`MOUNT_PATH=IMAGE`).
+    #[arg(long = "image-mount", value_name = "MOUNT_PATH=IMAGE")]
+    pub image_mounts: Vec<String>,
+    /// Mount an OCI/S3/HTTP OverlayBD image read-only (`MOUNT_PATH=IMAGE`).
+    #[arg(long = "image-mount-ro", value_name = "MOUNT_PATH=IMAGE")]
+    pub image_mounts_ro: Vec<String>,
     /// Pre-allocate `N` empty `virtio-fs` slots (`nai-slot-0..N-1`) for dynamic COW fork rebinding.
     #[arg(long, default_value_t = 0)]
     pub mount_slots: u8,
@@ -113,6 +119,10 @@ pub struct RunArgs {
     /// Optional direct kernel path (`DirectKernel` mode).
     #[arg(long, help_heading = "Advanced Boot Options")]
     pub kernel: Option<PathBuf>,
+    /// Optional detached kernelcache (`kernelcache.im4p` or raw Mach-O) injected into Ambrosia
+    /// `bundle.cpio` as `override-kernelcache.im4p` without mutating Preboot.
+    #[arg(long = "kernel-override", help_heading = "Advanced Boot Options")]
+    pub kernel_override: Option<PathBuf>,
     /// Kernel / firmware boot arguments.
     #[arg(long, help_heading = "Advanced Boot Options")]
     pub boot_args: Option<String>,
@@ -153,9 +163,15 @@ pub struct CreateArgs {
     /// Docker-style volume mount: `<vol_name|host_path>:<guest>[:ro|rw|cow|direct]` or `<guest>` (anonymous volume).
     #[arg(short = 'v', long = "volume")]
     pub volumes: Vec<String>,
-    /// Structured mount: `type=volume|bind|disk,source=...,target=...,readonly`.
+    /// Structured mount: `type=image|volume|bind|disk,src=...,dst=...,readonly|rw|cow`.
     #[arg(long = "mount")]
     pub mounts: Vec<String>,
+    /// Mount an OCI/S3/HTTP OverlayBD image as an ephemeral COW data volume (`MOUNT_PATH=IMAGE`).
+    #[arg(long = "image-mount", value_name = "MOUNT_PATH=IMAGE")]
+    pub image_mounts: Vec<String>,
+    /// Mount an OCI/S3/HTTP OverlayBD image read-only (`MOUNT_PATH=IMAGE`).
+    #[arg(long = "image-mount-ro", value_name = "MOUNT_PATH=IMAGE")]
+    pub image_mounts_ro: Vec<String>,
     /// Pre-allocate `N` empty `virtio-fs` slots (`nai-slot-0..N-1`) for dynamic COW fork rebinding.
     #[arg(long, default_value_t = 0)]
     pub mount_slots: u8,
@@ -178,6 +194,10 @@ pub struct CreateArgs {
     /// Optional direct kernel path (`DirectKernel` mode).
     #[arg(long, help_heading = "Advanced Boot Options")]
     pub kernel: Option<PathBuf>,
+    /// Optional detached kernelcache (`kernelcache.im4p` or raw Mach-O) injected into Ambrosia
+    /// `bundle.cpio` as `override-kernelcache.im4p`.
+    #[arg(long = "kernel-override", help_heading = "Advanced Boot Options")]
+    pub kernel_override: Option<PathBuf>,
     /// Kernel / firmware boot arguments.
     #[arg(long, help_heading = "Advanced Boot Options")]
     pub boot_args: Option<String>,
@@ -214,9 +234,15 @@ pub struct ForkArgs {
     /// Override or attach volume mounts into pre-allocated fork slots.
     #[arg(short = 'v', long = "volume")]
     pub volumes: Vec<String>,
-    /// Override or attach structured mounts on fork.
+    /// Override or attach structured mounts on fork (`type=image|volume|bind|disk,...`).
     #[arg(long = "mount")]
     pub mounts: Vec<String>,
+    /// Attach an OCI/S3/HTTP OverlayBD image as an ephemeral COW volume on fork (`MOUNT_PATH=IMAGE`).
+    #[arg(long = "image-mount", value_name = "MOUNT_PATH=IMAGE")]
+    pub image_mounts: Vec<String>,
+    /// Attach an OCI/S3/HTTP OverlayBD image read-only on fork (`MOUNT_PATH=IMAGE`).
+    #[arg(long = "image-mount-ro", value_name = "MOUNT_PATH=IMAGE")]
+    pub image_mounts_ro: Vec<String>,
     /// Docker-style port forward on fork.
     #[arg(short = 'p', long = "publish")]
     pub ports: Vec<String>,
@@ -319,9 +345,12 @@ fn build_vm_config(
     disk_backend_str: &str,
     firmware: Option<PathBuf>,
     kernel: Option<PathBuf>,
+    kernel_override: Option<PathBuf>,
     boot_args: Option<String>,
     volumes: &[String],
     mounts: &[String],
+    image_mounts: &[String],
+    image_mounts_ro: &[String],
     mount_slots: u8,
     ports: &[String],
     camera: Option<String>,
@@ -347,7 +376,7 @@ fn build_vm_config(
             ecid: None,
         }
     };
-    let parsed_mounts = parse_cli_mounts(volumes, mounts)?;
+    let parsed_mounts = parse_cli_mounts_all(volumes, mounts, image_mounts, image_mounts_ro)?;
     let parsed_ports = parse_cli_ports(ports)?;
     validate_mount_specs(profile, false, &parsed_mounts, mount_slots)
         .map_err(|e| anyhow::anyhow!(e))?;
@@ -382,6 +411,8 @@ fn build_vm_config(
         camera,
         camera_label,
         memory_reclaim: build_memory_reclaim_config(memory_reclaim_str, memory_min_str)?,
+        kernel_override,
+        kernel_digest: None,
     })
 }
 
@@ -399,9 +430,12 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
         &args.disk_backend,
         args.firmware,
         args.kernel,
+        args.kernel_override,
         args.boot_args,
         &args.volumes,
         &args.mounts,
+        &args.image_mounts,
+        &args.image_mounts_ro,
         args.mount_slots,
         &args.ports,
         args.camera,
@@ -456,7 +490,12 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
 
     let rec: VmRecord = match resolved {
         ResolvedTarget::Snapshot(snapshot_id) => {
-            let parsed_mounts = parse_cli_mounts(&args.volumes, &args.mounts)?;
+            let parsed_mounts = parse_cli_mounts_all(
+                &args.volumes,
+                &args.mounts,
+                &args.image_mounts,
+                &args.image_mounts_ro,
+            )?;
             let parsed_ports = parse_cli_ports(&args.ports)?;
             let memory_mib = args
                 .memory
@@ -539,7 +578,12 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                     .and_then(|m| m.as_array())
                     .map(|a| !a.is_empty())
             })
-            .unwrap_or(!args.volumes.is_empty() || !args.mounts.is_empty());
+            .unwrap_or(
+                !args.volumes.is_empty()
+                    || !args.mounts.is_empty()
+                    || !args.image_mounts.is_empty()
+                    || !args.image_mounts_ro.is_empty(),
+            );
         if has_mounts {
             wait_and_sync_mounts(client, &rec.vm_id, Duration::from_secs(120)).await?;
         }
@@ -674,9 +718,12 @@ async fn create_and_start_from_image(
         &args.disk_backend,
         args.firmware.clone(),
         args.kernel.clone(),
+        args.kernel_override.clone(),
         args.boot_args.clone(),
         &args.volumes,
         &args.mounts,
+        &args.image_mounts,
+        &args.image_mounts_ro,
         args.mount_slots,
         &args.ports,
         args.camera.clone(),
@@ -713,7 +760,12 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
     if args.view && args.count > 1 {
         bail!("--view is only supported when --count == 1");
     }
-    let parsed_mounts = parse_cli_mounts(&args.volumes, &args.mounts)?;
+    let parsed_mounts = parse_cli_mounts_all(
+        &args.volumes,
+        &args.mounts,
+        &args.image_mounts,
+        &args.image_mounts_ro,
+    )?;
     let parsed_ports = parse_cli_ports(&args.ports)?;
     let memory_mib = args
         .memory

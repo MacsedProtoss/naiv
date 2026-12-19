@@ -206,54 +206,26 @@ fn parse_backend_kind(s: &str) -> Result<DiskBackendKind, String> {
     }
 }
 
-/// Split `-v` spec into `(src, dst, opts)` while preserving `:` inside remote URIs such as
-/// `oci://hub.internal:5000/org/repo:main:/Volumes/repo:cow` or `s3://bucket/base.obd:/Volumes/repo`.
-fn split_volume_flag_parts(spec: &str) -> Result<(&str, &str, &str), String> {
-    if is_remote_uri(spec) {
-        let after_scheme = spec
-            .find("://")
-            .map(|i| i + 3)
-            .unwrap_or(0);
-        let rel_split = spec[after_scheme..].find(":/").ok_or_else(|| {
-            format!(
-                "invalid remote -v spec {:?}: expected <URI>:/guest/path[:OPTIONS]",
-                spec
-            )
-        })?;
-        let split_at = after_scheme + rel_split;
-        let src = &spec[..split_at];
-        let rest = &spec[split_at + 1..]; // starts with '/'
-        let (dst, opts) = match rest.split_once(':') {
-            Some((d, o)) => (d, o),
-            None => (rest, ""),
-        };
-        return Ok((src.trim(), dst.trim(), opts));
-    }
-    let parts: Vec<&str> = spec.splitn(3, ':').collect();
-    if parts.len() < 2 {
-        return Err(format!(
-            "invalid -v spec {:?}: expected SRC:DST[:OPTIONS]",
-            spec
-        ));
-    }
-    Ok((
-        parts[0].trim(),
-        parts[1].trim(),
-        parts.get(2).copied().unwrap_or(""),
-    ))
-}
-
 /// Parse Docker-style `-v [SRC:]DST[:OPT,OPT,...]` mount syntax.
 ///
 /// - `-v /guest/path` -> anonymous managed volume (auto-created by `nai-manager`)
 /// - `-v myvol:/guest/path[:ro|rw|cow|direct|snapshot|fs=...]` -> named managed volume (`myvol` has no `/` and is not a disk filename)
-/// - `-v s3://bucket/repo.obd:/guest/path[:cow|ro]` / `oci://...` / `http(s)://...` -> lazy remote OverlayBD data disk
 /// - `-v /host/dir:/guest/path[:ro|rw]` -> `virtio-fs` host bind mount (preserves spaces in `.app` paths)
 /// - `-v /host/disk.raw:/guest/path[:direct|cow|ro]` -> `virtio-blk` host disk mount
+///
+/// Remote OCI/S3/HTTP image mounts are intentionally disallowed in `-v` (matching Docker 28 / Podman);
+/// use `--mount type=image,src=<image>,dst=<path>` or `--image-mount <path>=<image>` instead.
 pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
-    if !is_remote_uri(spec) && !spec.contains(':') {
+    if is_remote_uri(spec) {
+        return Err(format!(
+            "remote OCI/S3/HTTP image mounts are not supported in `-v` ({:?}); use `--mount type=image,src=<image>,dst=<path>` or `--image-mount <path>=<image>` (or `--image-mount-ro <path>=<image>`)",
+            spec
+        ));
+    }
+    let parts: Vec<&str> = spec.splitn(3, ':').collect();
+    if parts.len() == 1 {
         // Docker anonymous volume: `-v /Volumes/data`
-        let dst_str = spec.trim();
+        let dst_str = parts[0].trim();
         if !dst_str.starts_with('/') {
             return Err(format!(
                 "invalid -v spec {:?}: expected SRC:DST[:OPTIONS] or absolute guest path for anonymous volume",
@@ -281,7 +253,9 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
             copy_up: true,
         }));
     }
-    let (src_str, dst_str, opts_str) = split_volume_flag_parts(spec)?;
+    let src_str = parts[0].trim();
+    let dst_str = parts[1].trim();
+    let opts_str = parts.get(2).copied().unwrap_or("");
     if src_str.is_empty() || dst_str.is_empty() {
         return Err(format!(
             "invalid -v spec {:?}: source and destination paths must be non-empty",
@@ -540,6 +514,15 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
                             disk_mode = Some(DiskMountMode::ReadOnly);
                         }
                     }
+                    "rw" | "readwrite" => {
+                        let b = matches!(v, "1" | "true" | "yes");
+                        read_only = !b;
+                        disk_mode = Some(if b {
+                            DiskMountMode::Cow
+                        } else {
+                            DiskMountMode::ReadOnly
+                        });
+                    }
                     "mode" => {
                         let m = parse_disk_mode(v)?;
                         disk_mode = Some(m);
@@ -568,7 +551,7 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
 
     let kind = mount_type
         .as_deref()
-        .ok_or_else(|| format!("--mount {:?} missing required type=bind|disk|volume", spec))?;
+        .ok_or_else(|| format!("--mount {:?} missing required type=bind|disk|volume|image", spec))?;
     if let Some(ref d) = dst {
         if !d.is_absolute() {
             return Err(format!(
@@ -580,6 +563,43 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
     }
 
     match kind {
+        "image" => {
+            let src = src.ok_or_else(|| {
+                format!("--mount {:?} type=image requires src=<image-or-uri>", spec)
+            })?;
+            let dst = dst.ok_or_else(|| {
+                format!("--mount {:?} type=image requires dst=/guest/path", spec)
+            })?;
+            // Aligned with Docker 28 & Podman: `type=image` defaults to ReadOnly unless `rw` /
+            // `rw=true` / `cow` / `mode=cow` is requested; writable mode always uses ephemeral COW
+            // (never Direct writes back to an immutable image!).
+            let mode = match disk_mode {
+                Some(DiskMountMode::Direct) | Some(DiskMountMode::Cow) => DiskMountMode::Cow,
+                Some(DiskMountMode::ReadOnly) | None => DiskMountMode::ReadOnly,
+            };
+            let src_str = src.to_string_lossy();
+            let id = id.unwrap_or_else(|| {
+                let stem = dst
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .or_else(|| src.file_stem().and_then(|s| s.to_str()))
+                    .unwrap_or("image");
+                sanitize_disk_id(stem, &format!("image:{src_str}:{}", dst.display()))
+            });
+            validate_disk_id(&id)?;
+            Ok(MountSpec::Disk(DiskMountSpec {
+                id,
+                volume_name: None,
+                source_path: src,
+                guest_path: Some(dst),
+                backend: Some(DiskBackendKind::OverlayBd),
+                mode,
+                snapshot,
+                fs_type: None,
+                overlaybd_lower_layers: Vec::new(),
+                copy_up: false,
+            }))
+        }
         "volume" | "vol" => {
             let dst = dst.ok_or_else(|| {
                 format!("--mount {:?} type=volume requires target=/guest/path", spec)
@@ -693,10 +713,61 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
             }))
         }
         other => Err(format!(
-            "unsupported --mount type {:?} (expected bind|disk|volume)",
+            "unsupported --mount type {:?} (expected bind|disk|volume|image)",
             other
         )),
     }
+}
+
+/// Parse AgentENV-compatible `--image-mount <MOUNT_PATH>=<IMAGE>` (ephemeral COW) and
+/// `--image-mount-ro <MOUNT_PATH>=<IMAGE>` (read-only) syntax.
+///
+/// Putting the absolute guest mount path on the left of `=` avoids all delimiter ambiguity with
+/// colons inside OCI references (`registry:5000/org/repo:tag`, `@sha256:...`) and S3/HTTP URIs.
+pub fn parse_image_mount_flag(spec: &str, read_only: bool) -> Result<MountSpec, String> {
+    let Some((dst_raw, img_raw)) = spec.split_once('=') else {
+        return Err(format!(
+            "invalid image mount {:?}: expected MOUNT_PATH=IMAGE (e.g. /Volumes/repo=oci://...)",
+            spec
+        ));
+    };
+    let dst_str = dst_raw.trim();
+    let img_str = img_raw.trim();
+    if !dst_str.starts_with('/') {
+        return Err(format!(
+            "invalid image mount {:?}: MOUNT_PATH must be an absolute guest path",
+            spec
+        ));
+    }
+    if img_str.is_empty() {
+        return Err(format!(
+            "invalid image mount {:?}: IMAGE reference must be non-empty",
+            spec
+        ));
+    }
+    let dst = PathBuf::from(dst_str);
+    let stem = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image");
+    let id = sanitize_disk_id(stem, &format!("image:{img_str}:{dst_str}"));
+    validate_disk_id(&id)?;
+    Ok(MountSpec::Disk(DiskMountSpec {
+        id,
+        volume_name: None,
+        source_path: PathBuf::from(img_str),
+        guest_path: Some(dst),
+        backend: Some(DiskBackendKind::OverlayBd),
+        mode: if read_only {
+            DiskMountMode::ReadOnly
+        } else {
+            DiskMountMode::Cow
+        },
+        snapshot: false,
+        fs_type: None,
+        overlaybd_lower_layers: Vec::new(),
+        copy_up: false,
+    }))
 }
 
 /// Convert `MountSpec` list into `nai-agent` mount directives.
@@ -986,33 +1057,68 @@ mod tests {
             other => panic!("expected Disk, got {other:?}"),
         }
 
-        // Direct remote S3 / OCI URIs in `-v` (including colons in :port and :tag!)
-        match parse_volume_flag("s3://my-bucket/repos/base.zstd.obd:/Volumes/repo").unwrap() {
-            MountSpec::Disk(d) => {
-                assert!(d.volume_name.is_none());
-                assert_eq!(
-                    d.source_path,
-                    PathBuf::from("s3://my-bucket/repos/base.zstd.obd")
-                );
-                assert_eq!(d.guest_path, Some(PathBuf::from("/Volumes/repo")));
-                assert_eq!(d.effective_backend(), DiskBackendKind::OverlayBd);
-                assert_eq!(d.mode, DiskMountMode::Cow);
-            }
-            other => panic!("expected Disk, got {other:?}"),
-        }
+        // Remote OCI/S3 URIs are explicitly rejected in `-v` (must use `--mount type=image` or `--image-mount`).
+        let bad_v = parse_volume_flag("s3://my-bucket/repos/base.zstd.obd:/Volumes/repo")
+            .unwrap_err();
+        assert!(bad_v.contains("type=image") && bad_v.contains("--image-mount"));
 
-        match parse_volume_flag(
-            "oci://hub.internal:5000/org/repo:2026-12-18:/Volumes/repo:ro",
+        // Docker 28 / Podman `--mount type=image` (defaults to ReadOnly; `rw` / `cow` -> Cow)
+        match parse_mount_flag(
+            "type=image,src=oci://hub.internal:5000/org/repo:2026-12-18,dst=/Volumes/repo",
         )
         .unwrap()
         {
             MountSpec::Disk(d) => {
+                assert!(d.volume_name.is_none());
                 assert_eq!(
                     d.source_path,
                     PathBuf::from("oci://hub.internal:5000/org/repo:2026-12-18")
                 );
                 assert_eq!(d.guest_path, Some(PathBuf::from("/Volumes/repo")));
                 assert_eq!(d.effective_backend(), DiskBackendKind::OverlayBd);
+                assert_eq!(d.mode, DiskMountMode::ReadOnly);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        match parse_mount_flag(
+            "type=image,source=s3://my-bucket/repos/base.zstd.obd,destination=/Volumes/repo,rw=true",
+        )
+        .unwrap()
+        {
+            MountSpec::Disk(d) => {
+                assert_eq!(
+                    d.source_path,
+                    PathBuf::from("s3://my-bucket/repos/base.zstd.obd")
+                );
+                assert_eq!(d.guest_path, Some(PathBuf::from("/Volumes/repo")));
+                assert_eq!(d.mode, DiskMountMode::Cow);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // AgentENV-style `--image-mount MOUNT_PATH=IMAGE` (Cow) and `--image-mount-ro` (ReadOnly)
+        match parse_image_mount_flag(
+            "/Volumes/repo=oci+http://10.0.0.1:15000/nai/some-repo:head",
+            false,
+        )
+        .unwrap()
+        {
+            MountSpec::Disk(d) => {
+                assert_eq!(
+                    d.source_path,
+                    PathBuf::from("oci+http://10.0.0.1:15000/nai/some-repo:head")
+                );
+                assert_eq!(d.guest_path, Some(PathBuf::from("/Volumes/repo")));
+                assert_eq!(d.mode, DiskMountMode::Cow);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        match parse_image_mount_flag("/Volumes/models=hub.internal/nai/models:v1", true).unwrap() {
+            MountSpec::Disk(d) => {
+                assert_eq!(d.source_path, PathBuf::from("hub.internal/nai/models:v1"));
+                assert_eq!(d.guest_path, Some(PathBuf::from("/Volumes/models")));
                 assert_eq!(d.mode, DiskMountMode::ReadOnly);
             }
             other => panic!("expected Disk, got {other:?}"),
