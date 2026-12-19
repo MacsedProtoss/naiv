@@ -51,14 +51,32 @@ fn default_scale_factor() -> u32 {
 /// - When `hidpi == true` (2x): scaled by 2, clamped to `[1280..=5120] x [800..=3200]`,
 ///   width aligned down to a multiple of 16 and height even-aligned for macOS Retina modes.
 pub fn logical_to_physical_dims(logical_w: u32, logical_h: u32, hidpi: bool) -> (u32, u32) {
-    if hidpi {
-        let w = logical_w.saturating_mul(2).clamp(1280, 5120) & !15;
-        let h = logical_h.saturating_mul(2).clamp(800, 3200) & !1;
-        (w, h)
-    } else {
-        let w = logical_w.clamp(640, 3840) & !1;
-        let h = logical_h.clamp(400, 2400) & !1;
-        (w, h)
+    logical_to_physical_dims_scaled(logical_w, logical_h, if hidpi { 2 } else { 1 })
+}
+
+/// Convert logical display dimensions (points) to aligned physical framebuffer pixels
+/// for an explicit backing scale factor (`1..=3`).
+///
+/// - `1`: clamped to `[640..=3840] x [400..=2400]`, even-aligned.
+/// - `2`: scaled by 2, clamped to `[1280..=5120] x [800..=3200]`, 16px-aligned width, even height.
+/// - `3`: scaled by 3, clamped to `[320..=5120] x [320..=4096]`, even-aligned (supports portrait & foldable mobile layouts).
+pub fn logical_to_physical_dims_scaled(logical_w: u32, logical_h: u32, scale: u32) -> (u32, u32) {
+    match scale.clamp(1, 3) {
+        3 => {
+            let w = logical_w.saturating_mul(3).clamp(320, 5120) & !1;
+            let h = logical_h.saturating_mul(3).clamp(320, 4096) & !1;
+            (w, h)
+        }
+        2 => {
+            let w = logical_w.saturating_mul(2).clamp(1280, 5120) & !15;
+            let h = logical_h.saturating_mul(2).clamp(800, 3200) & !1;
+            (w, h)
+        }
+        _ => {
+            let w = logical_w.clamp(640, 3840) & !1;
+            let h = logical_h.clamp(400, 2400) & !1;
+            (w, h)
+        }
     }
 }
 
@@ -182,6 +200,7 @@ struct NaiPvgConfig {
     display_height: u32,
     display_refresh_hz: u32,
     display_hidpi: bool,
+    display_scale: u32,
     gfx_irq_cb: NaiIrqCallback,
     iosfc_irq_cb: NaiIrqCallback,
     irq_ctx: *mut c_void,
@@ -259,7 +278,7 @@ unsafe extern "C" {
         width: u32,
         height: u32,
         refresh_hz: u32,
-        hidpi_mode: i32,
+        scale_mode: u32,
         err_buf: *mut c_char,
         err_buf_len: usize,
     ) -> bool;
@@ -377,17 +396,61 @@ impl ParavirtGpuSubsystem {
         display_hidpi: bool,
         restore_state: Option<&GpuSnapshotState>,
     ) -> Result<Arc<Self>> {
+        let scale = if !display_hidpi {
+            1
+        } else if restore_state.is_some_and(|s| s.effective_display_scale() == 3) {
+            3
+        } else {
+            2
+        };
+        Self::new_with_scale(
+            ram_gpa,
+            ram_len,
+            ram_hva,
+            irq_sink,
+            gfx_spi_intid,
+            iosfc_spi_intid,
+            display_width,
+            display_height,
+            scale,
+            restore_state,
+        )
+    }
+
+    /// Create a `ParavirtGpuSubsystem` with an explicit backing scale factor (`1..=3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_scale(
+        ram_gpa: u64,
+        ram_len: u64,
+        ram_hva: *mut c_void,
+        irq_sink: Arc<dyn IrqSink>,
+        gfx_spi_intid: u32,
+        iosfc_spi_intid: u32,
+        display_width: u32,
+        display_height: u32,
+        display_scale: u32,
+        restore_state: Option<&GpuSnapshotState>,
+    ) -> Result<Arc<Self>> {
+        let scale_factor = display_scale.clamp(1, 3);
+        let display_hidpi = scale_factor >= 2;
         let width = if display_width == 0 {
-            if display_hidpi { 2560 } else { 1280 }
+            match scale_factor {
+                3 => 1178,
+                2 => 2560,
+                _ => 1280,
+            }
         } else {
             display_width
         };
         let height = if display_height == 0 {
-            if display_hidpi { 1600 } else { 800 }
+            match scale_factor {
+                3 => 2556,
+                2 => 1600,
+                _ => 800,
+            }
         } else {
             display_height
         };
-        let scale_factor = if display_hidpi { 2 } else { 1 };
         let irq_ctx = Box::into_raw(Box::new(IrqBridgeCtx {
             sink: irq_sink,
             gfx_spi_intid,
@@ -426,6 +489,7 @@ impl ParavirtGpuSubsystem {
             display_height: height,
             display_refresh_hz: 60,
             display_hidpi,
+            display_scale: scale_factor,
             gfx_irq_cb: on_gfx_irq,
             iosfc_irq_cb: on_iosfc_irq,
             irq_ctx: irq_ctx as *mut c_void,
@@ -584,11 +648,19 @@ impl ParavirtGpuSubsystem {
         refresh_hz: u32,
         hidpi: Option<bool>,
     ) -> Result<()> {
-        let hidpi_mode = match hidpi {
-            None => -1,
-            Some(false) => 0,
-            Some(true) => 1,
-        };
+        let scale = hidpi.map(|h| if h { 2 } else { 1 });
+        self.reconfigure_display_scaled(phys_width, phys_height, refresh_hz, scale)
+    }
+
+    /// Reconfigure guest display physical pixel dimensions and optionally change scale factor (`1..=3`).
+    pub fn reconfigure_display_scaled(
+        &self,
+        phys_width: u32,
+        phys_height: u32,
+        refresh_hz: u32,
+        scale: Option<u32>,
+    ) -> Result<()> {
+        let scale_mode = scale.map(|s| s.clamp(1, 3)).unwrap_or(0);
         let mut err_buf = [0 as c_char; 512];
         let ok = unsafe {
             nai_pvg_reconfigure_display(
@@ -596,7 +668,7 @@ impl ParavirtGpuSubsystem {
                 phys_width,
                 phys_height,
                 refresh_hz,
-                hidpi_mode,
+                scale_mode,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
@@ -604,15 +676,20 @@ impl ParavirtGpuSubsystem {
         if !ok {
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }.to_string_lossy();
             bail!(
-                "failed to reconfigure PGDisplay to {phys_width}x{phys_height}@{refresh_hz}Hz (hidpi={hidpi:?}): {msg}"
+                "failed to reconfigure PGDisplay to {phys_width}x{phys_height}@{refresh_hz}Hz (scale={scale:?}): {msg}"
             );
         }
         Ok(())
     }
 
-    /// Whether 2x Retina HiDPI scaling is currently enabled on the virtual display.
+    /// Current display backing scale factor (`1..=3`).
+    pub fn display_scale(&self) -> u32 {
+        self.stats().scale_factor.clamp(1, 3)
+    }
+
+    /// Whether HiDPI scaling (`>= 2x`) is currently enabled on the virtual display.
     pub fn display_hidpi(&self) -> bool {
-        self.stats().scale_factor >= 2
+        self.display_scale() >= 2
     }
 
     /// Capture serializable GPU + IOSurface state while all vCPUs are paused.
@@ -675,6 +752,7 @@ impl ParavirtGpuSubsystem {
                 self.display_height
             },
             display_hidpi: stats.scale_factor >= 2,
+            display_scale: stats.scale_factor.clamp(1, 3),
         })
     }
 
@@ -914,6 +992,88 @@ mod tests {
         assert_eq!(saved.display_height, 1600);
 
         drop(gpu);
+        unsafe {
+            libc::munmap(ram_hva, ram_len);
+        }
+    }
+
+    #[test]
+    fn pvg_3x_portrait_and_foldable_reconfigure_roundtrip() {
+        let ram_len: usize = 64 * 1024 * 1024;
+        let ram_hva = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                ram_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ram_hva, libc::MAP_FAILED);
+
+        // 3x portrait mobile display (393x852 pt -> 1178x2556 px even-aligned)
+        let (pw, ph) = logical_to_physical_dims_scaled(393, 852, 3);
+        assert_eq!((pw, ph), (1178, 2556));
+
+        let gpu = ParavirtGpuSubsystem::new_with_scale(
+            nai_protocol::RAM_BASE_GPA,
+            ram_len as u64,
+            ram_hva,
+            Arc::new(NullIrqSink),
+            32 + 0x11,
+            32 + 0x10,
+            pw,
+            ph,
+            3,
+            None,
+        )
+        .expect("create 3x portrait PGDevice");
+
+        let dinfo = gpu.display_info().expect("3x display_info");
+        assert_eq!(dinfo.width, 1178);
+        assert_eq!(dinfo.height, 2556);
+        assert_eq!(dinfo.scale_factor, 3);
+        assert_eq!(gpu.display_scale(), 3);
+        assert!(gpu.display_hidpi());
+
+        // Dynamic unfold to foldable 3x layout (466x678 pt -> 1398x2034 px)
+        let (fw, fh) = logical_to_physical_dims_scaled(466, 678, 3);
+        assert_eq!((fw, fh), (1398, 2034));
+        gpu.reconfigure_display_scaled(fw, fh, 60, None)
+            .expect("unfold to 1398x2034 @ 3x");
+        assert_eq!(gpu.display_scale(), 3);
+        assert_eq!(gpu.stats().width, 1398);
+        assert_eq!(gpu.stats().height, 2034);
+
+        // Snapshot preserves display_scale = 3
+        let saved = gpu.suspend_and_save(false).expect("suspend 3x");
+        assert_eq!(saved.display_scale, 3);
+        assert_eq!(saved.effective_display_scale(), 3);
+        assert!(saved.display_hidpi);
+
+        drop(gpu);
+
+        // Restore round-trip preserves 3x scale and foldable geometry.
+        let gpu_restored = ParavirtGpuSubsystem::new_with_scale(
+            nai_protocol::RAM_BASE_GPA,
+            ram_len as u64,
+            ram_hva,
+            Arc::new(NullIrqSink),
+            32 + 0x11,
+            32 + 0x10,
+            saved.display_width,
+            saved.display_height,
+            saved.effective_display_scale(),
+            Some(&saved),
+        )
+        .expect("restore 3x foldable PGDevice");
+        let rinfo = gpu_restored.display_info().expect("restored 3x display_info");
+        assert_eq!(rinfo.width, 1398);
+        assert_eq!(rinfo.height, 2034);
+        assert_eq!(rinfo.scale_factor, 3);
+        assert_eq!(gpu_restored.display_scale(), 3);
+        drop(gpu_restored);
         unsafe {
             libc::munmap(ram_hva, ram_len);
         }

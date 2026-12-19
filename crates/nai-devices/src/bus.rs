@@ -145,6 +145,22 @@ pub struct GpuSnapshotState {
     pub display_height: u32,
     #[serde(default)]
     pub display_hidpi: bool,
+    /// Display backing scale factor (0 = infer from `display_hidpi`, 1..=3 = explicit scale).
+    #[serde(default)]
+    pub display_scale: u32,
+}
+
+impl GpuSnapshotState {
+    /// Effective display scale factor (1..=3), preserving compatibility with snapshots that only set `display_hidpi`.
+    pub fn effective_display_scale(&self) -> u32 {
+        if self.display_scale >= 1 {
+            self.display_scale.clamp(1, 3)
+        } else if self.display_hidpi {
+            2
+        } else {
+            1
+        }
+    }
 }
 
 /// Aggregate deterministic device state serialized into `vmstate.bin`.

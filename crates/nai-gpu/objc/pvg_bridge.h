@@ -54,6 +54,7 @@ typedef struct NaiPvgConfig {
     uint32_t display_height;
     uint32_t display_refresh_hz;
     bool     display_hidpi;
+    uint32_t display_scale; /* 0 = infer from display_hidpi, 1..=3 = explicit scale */
     NaiIrqCallback    gfx_irq_cb;
     NaiIrqCallback    iosfc_irq_cb;
     void             *irq_ctx;
@@ -155,7 +156,7 @@ bool nai_pvg_set_display_mode(
 
 /*
  * Dynamically updates display resolution and optionally toggles HiDPI scaling.
- * `hidpi_mode`: -1 = keep current, 0 = 1x standard, 1 = 2x Retina HiDPI.
+ * `scale_mode`: 0 = keep current, 1 = 1x standard, 2 = 2x Retina HiDPI, 3 = 3x Retina.
  * When HiDPI state is unchanged, only PGDisplay.modeList is updated (flicker-free).
  * When HiDPI state changes, PGDisplay is hot-rebuilt with updated sizeInMillimeters
  * and scaleFactor.
@@ -165,7 +166,7 @@ bool nai_pvg_reconfigure_display(
     uint32_t      width,
     uint32_t      height,
     uint32_t      refresh_hz,
-    int32_t       hidpi_mode,
+    uint32_t      scale_mode,
     char         *err_buf,
     size_t        err_buf_len
 );
