@@ -1193,6 +1193,18 @@ impl BlockBackend for OverlayBdBackend {
         self.lower_layers.lock().clone()
     }
 
+    fn repoint_lower_layer(&self, old_path: &Path, new_path: &Path) -> Result<bool> {
+        let mut lowers = self.lower_layers.lock();
+        let mut changed = false;
+        for entry in lowers.iter_mut() {
+            if entry.as_path() == old_path {
+                *entry = new_path.to_path_buf();
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
     fn export_snapshot_layer(&self, dest_path: &Path) -> Result<()> {
         ensure!(!self.read_only, "cannot export upper layer from read-only OverlayBD disk");
         if let Some(parent) = dest_path.parent() {
@@ -1451,6 +1463,64 @@ fn compact_raw_mappings_to_layer(
             sync_dir(parent)?;
         }
         Ok(())
+    });
+    if res.is_err() {
+        let _ = std::fs::remove_file(dest_layer);
+    }
+    res
+}
+
+/// Compact/flatten an ordered stack of read-only OverlayBD layers (`lower_layers`, bottom-to-top)
+/// into a single standalone sealed OverlayBD layer at `dest_layer`.
+///
+/// Used for periodic compaction of long-lived OverlayBD cache volume delta chains so layer depth
+/// stays bounded.
+pub fn flatten_layers_to_layer(
+    lower_layers: &[PathBuf],
+    dest_layer: &Path,
+    compression: &str,
+) -> Result<u64> {
+    ensure!(
+        !lower_layers.is_empty(),
+        "flatten_layers_to_layer requires at least one input layer"
+    );
+    let codec = ObdCompression::parse(compression)?;
+    if let Some(parent) = dest_layer.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dest_layer)
+        .with_context(|| format!("create flattened OverlayBD layer {}", dest_layer.display()))?;
+
+    let rt_owner = OverlayBdBackend::make_rt(None)?;
+    let res: Result<u64> = rt_owner.block_on(async {
+        let mut ro_files: Vec<Arc<dyn VirtualFile>> = Vec::with_capacity(lower_layers.len());
+        for p in lower_layers {
+            ro_files.push(OverlayBdBackend::open_ro_layer(p).await?);
+        }
+        let ro_stack = open_files_ro(&ro_files)
+            .await
+            .context("open read-only OverlayBD stack for flattening")?;
+        let vsize = ro_stack.size().await?;
+        let src_layers = ro_stack.get_lower_files();
+        let ro_index = ro_stack
+            .index_view()
+            .context("OverlayBD read-only stack missing index view for compaction")?;
+        let out: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(dest_layer, false)?);
+        let commit_args = codec.make_commit_args(out.clone()).await?;
+        compact_to(&src_layers, ro_index.mappings(), vsize, commit_args)
+            .await
+            .context("compact OverlayBD layer stack")?;
+        out.sync().await?;
+        durable_path(dest_layer)?;
+        if let Some(parent) = dest_layer.parent() {
+            sync_dir(parent)?;
+        }
+        Ok(vsize)
     });
     if res.is_err() {
         let _ = std::fs::remove_file(dest_layer);
@@ -2161,6 +2231,16 @@ mod tests {
         assert_eq!(
             vm.lower_layers(),
             vec![base_layer.clone(), step1.clone(), step2.clone()]
+        );
+
+        // 3b. Simulate BlobStore::ingest_file moving `step2` to an immutable blob path and calling
+        // `repoint_lower_layer` so subsequent snapshots persist the durable blob path.
+        let step2_blob = dir.path().join("step2-ingested.zstd.obd");
+        std::fs::rename(&step2, &step2_blob).unwrap();
+        assert!(vm.repoint_lower_layer(&step2, &step2_blob).unwrap());
+        assert_eq!(
+            vm.lower_layers(),
+            vec![base_layer.clone(), step1.clone(), step2_blob.clone()]
         );
 
         // 4. Write live upper [0..4 KiB) = 0x44, verify live readback across all 4 layers!

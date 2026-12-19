@@ -74,6 +74,13 @@ pub trait BlockBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Update a recorded lower-layer path (e.g. after `BlobStore::ingest_file` atomically moves a
+    /// freshly sealed scratch layer into `<data_dir>/blobs/sha256/<hex>`) so subsequent snapshots
+    /// persist the durable immutable blob path instead of an ephemeral scratch path.
+    fn repoint_lower_layer(&self, _old_path: &Path, _new_path: &Path) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Export a read-only snapshot layer/clone to `dest_path` without resetting the active upper.
     fn export_snapshot_layer(&self, dest_path: &Path) -> Result<()>;
 
