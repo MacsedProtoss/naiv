@@ -69,6 +69,8 @@ const OP_EVICT: u8 = 0x08;
 const OP_PING: u8 = 0x09;
 const OP_NOTIFY_VM_READY: u8 = 0x0A;
 const OP_PROMOTE_LOCAL: u8 = 0x0B;
+const OP_START_TRACE: u8 = 0x0C;
+const OP_STOP_TRACE: u8 = 0x0D;
 const OP_READ_REQ: u8 = 0x10;
 const OP_READ_RESP: u8 = 0x11;
 const OP_ERROR: u8 = 0xFF;
@@ -85,6 +87,23 @@ struct OpenStackReq {
     layers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    startup_manifest: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StartTraceReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stack_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StopTraceReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stack_key: Option<String>,
+    output_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1091,6 +1110,41 @@ impl StorageDaemonClient {
         self.open_ro_stack_with_device(layers, None).await
     }
 
+    /// Start first-touch Startup Manifest tracing on `nai-storaged` (pass `None` to arm tracing
+    /// for the next newly opened stack from byte 0, plus all active stacks).
+    pub async fn start_trace(&self, stack_key: Option<&str>) -> Result<Vec<String>> {
+        let req = serde_json::to_vec(&StartTraceReq {
+            stack_key: stack_key.map(str::to_string),
+        })?;
+        let resp = self.call_raw(OP_START_TRACE, &req).await?;
+        ensure!(
+            resp.op == OP_JSON_OK,
+            "unexpected start_trace reply op {}",
+            resp.op
+        );
+        Ok(serde_json::from_slice(&resp.payload)?)
+    }
+
+    /// Stop first-touch Startup Manifest tracing on `nai-storaged` and write the resulting
+    /// `StartupManifestV1` JSON to `output_path`.
+    pub async fn stop_trace(
+        &self,
+        stack_key: Option<&str>,
+        output_path: &Path,
+    ) -> Result<crate::TraceStopReport> {
+        let req = serde_json::to_vec(&StopTraceReq {
+            stack_key: stack_key.map(str::to_string),
+            output_path: output_path.to_string_lossy().into_owned(),
+        })?;
+        let resp = self.call_raw(OP_STOP_TRACE, &req).await?;
+        ensure!(
+            resp.op == OP_JSON_OK,
+            "unexpected stop_trace reply op {}",
+            resp.op
+        );
+        Ok(serde_json::from_slice(&resp.payload)?)
+    }
+
     /// Open (or share) a read-only OverlayBD layer stack on `nai-storaged`, optionally tagging
     /// background prefetch with `device_key` so it waits for `notify_vm_ready(device_key)`.
     pub async fn open_ro_stack_with_device(
@@ -1101,6 +1155,8 @@ impl StorageDaemonClient {
         let req = serde_json::to_vec(&OpenStackReq {
             layers: layers.to_vec(),
             device_key: device_key.map(str::to_string),
+            block_size: None,
+            startup_manifest: None,
         })?;
         let resp = self.call_raw(OP_OPEN_STACK, &req).await?;
         ensure!(
@@ -1547,7 +1603,7 @@ pub async fn serve_storaged_connection(
                     let result = async {
                         let mut guard = shm_c.lock_slot(slot_id as usize)?;
                         let dst = guard.as_mut_slice(len as usize)?;
-                        let n = stack.file.read_at_into(offset, dst).await?;
+                        let n = stack.read_at_into_traced(offset, dst).await?;
                         Ok::<usize, anyhow::Error>(n)
                     }
                     .await;
@@ -1587,7 +1643,12 @@ pub async fn serve_storaged_connection(
                     }
                 };
                 match pool
-                    .acquire_stack_with_device(&req.layers, req.device_key.as_deref())
+                    .acquire_stack_with_options(
+                        &req.layers,
+                        req.device_key.as_deref(),
+                        req.block_size,
+                        req.startup_manifest.as_deref(),
+                    )
                     .await
                 {
                     Ok((stack, reused)) => {
@@ -1747,6 +1808,58 @@ pub async fn serve_storaged_connection(
                             },
                         };
                         let body = serde_json::to_vec(&resp)?;
+                        let _ = tx.send(encode_frame(OP_JSON_OK, req_id, &body)).await;
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(encode_frame(OP_ERROR, req_id, e.to_string().as_bytes()))
+                            .await;
+                    }
+                }
+            }
+            OP_START_TRACE => {
+                let req: StartTraceReq = match serde_json::from_slice(&frame.payload) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx
+                            .send(encode_frame(
+                                OP_ERROR,
+                                req_id,
+                                format!("invalid StartTraceReq: {e}").as_bytes(),
+                            ))
+                            .await;
+                        continue;
+                    }
+                };
+                match pool.start_trace(req.stack_key.as_deref()) {
+                    Ok(keys) => {
+                        let body = serde_json::to_vec(&keys)?;
+                        let _ = tx.send(encode_frame(OP_JSON_OK, req_id, &body)).await;
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(encode_frame(OP_ERROR, req_id, e.to_string().as_bytes()))
+                            .await;
+                    }
+                }
+            }
+            OP_STOP_TRACE => {
+                let req: StopTraceReq = match serde_json::from_slice(&frame.payload) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx
+                            .send(encode_frame(
+                                OP_ERROR,
+                                req_id,
+                                format!("invalid StopTraceReq: {e}").as_bytes(),
+                            ))
+                            .await;
+                        continue;
+                    }
+                };
+                match pool.stop_trace(req.stack_key.as_deref(), Path::new(&req.output_path)) {
+                    Ok(report) => {
+                        let body = serde_json::to_vec(&report)?;
                         let _ = tx.send(encode_frame(OP_JSON_OK, req_id, &body)).await;
                     }
                     Err(e) => {

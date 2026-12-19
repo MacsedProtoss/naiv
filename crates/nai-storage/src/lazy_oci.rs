@@ -287,7 +287,13 @@ async fn exchange_bearer_token(
         .ok_or_else(|| anyhow!("Bearer token JSON missing `token`"))
 }
 
-async fn resolve_oci_blobs(reference_uri: &str) -> Result<Vec<ResolvedBlob>> {
+struct ResolvedOciManifest {
+    blobs: Vec<ResolvedBlob>,
+    hints: crate::StorageHints,
+    auth_header: Option<String>,
+}
+
+async fn resolve_oci_manifest(reference_uri: &str) -> Result<ResolvedOciManifest> {
     let raw = reference_uri.trim();
     let (force_http, stripped) = if let Some(r) = raw.strip_prefix("oci+http://") {
         (true, r)
@@ -326,6 +332,7 @@ async fn resolve_oci_blobs(reference_uri: &str) -> Result<Vec<ResolvedBlob>> {
 
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static(OCI_MANIFEST_ACCEPT));
+    let mut auth_header: Option<String> = None;
     let mut resp = client
         .get(manifest_url.clone())
         .headers(headers.clone())
@@ -339,10 +346,9 @@ async fn resolve_oci_blobs(reference_uri: &str) -> Result<Vec<ResolvedBlob>> {
             .and_then(|v| v.to_str().ok())
         {
             let token = exchange_bearer_token(&client, www, auth.as_ref()).await?;
-            headers.insert(
-                AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {token}"))?,
-            );
+            let bearer = format!("Bearer {token}");
+            headers.insert(AUTHORIZATION, HeaderValue::from_str(&bearer)?);
+            auth_header = Some(bearer);
             resp = client
                 .get(manifest_url.clone())
                 .headers(headers)
@@ -355,16 +361,24 @@ async fn resolve_oci_blobs(reference_uri: &str) -> Result<Vec<ResolvedBlob>> {
     }
 
     let manifest: serde_json::Value = resp.json().await.context("parse OCI manifest")?;
+    let blob_base_url = manifest_url.join(&format!("/v2/{repo}/blobs"))?.to_string();
+    let hints =
+        crate::parse_storage_hints_from_oci_manifest(&manifest, Some(&blob_base_url));
+
     let all_layers = manifest
         .get("layers")
         .and_then(|v| v.as_array())
         .filter(|a| !a.is_empty())
         .ok_or_else(|| anyhow!("OCI manifest has no layers"))?;
 
-    // Exclude auxiliary raw disks (`aux.img`) and require a single OverlayBD layer.
+    // Exclude auxiliary raw disks (`aux.img`) and Startup Manifest JSON metadata blobs.
     let non_aux: Vec<&serde_json::Value> = all_layers
         .iter()
-        .filter(|l| l.get("mediaType").and_then(|v| v.as_str()) != Some(NAI_AUX_DISK_MEDIA_TYPE))
+        .filter(|l| {
+            let mt = l.get("mediaType").and_then(|v| v.as_str());
+            mt != Some(NAI_AUX_DISK_MEDIA_TYPE)
+                && mt != Some(crate::NAI_STARTUP_MANIFEST_MEDIA_TYPE)
+        })
         .collect();
     let typed_obd: Vec<&serde_json::Value> = non_aux
         .iter()
@@ -403,7 +417,15 @@ async fn resolve_oci_blobs(reference_uri: &str) -> Result<Vec<ResolvedBlob>> {
         });
     }
 
-    Ok(blobs)
+    Ok(ResolvedOciManifest {
+        blobs,
+        hints,
+        auth_header,
+    })
+}
+
+pub(crate) async fn resolve_oci_storage_hints(reference_uri: &str) -> Result<crate::StorageHints> {
+    Ok(resolve_oci_manifest(reference_uri).await?.hints)
 }
 
 struct ReadOnlyRemoteFile(Arc<dyn VirtualFile>);
@@ -451,12 +473,19 @@ impl CachedFsSource for RegistryBlobSource {
     }
 }
 
-pub(crate) async fn open_lazy_oci_layers_with_pool(
+pub(crate) async fn open_lazy_oci_layers_with_pool_and_hints(
     cfg: LazyOciConfig,
     shared_pool: Option<&::overlaybd::backend::cache::FileCacheBackend>,
     device_key: Option<&str>,
-) -> Result<Vec<crate::lazy_remote::OpenedRemoteLayer>> {
-    let resolved_blobs = resolve_oci_blobs(&cfg.reference).await?;
+) -> Result<(
+    Vec<crate::lazy_remote::OpenedRemoteLayer>,
+    crate::StorageHints,
+    Option<String>,
+)> {
+    let resolved_manifest = resolve_oci_manifest(&cfg.reference).await?;
+    let hints = resolved_manifest.hints;
+    let auth_header = resolved_manifest.auth_header;
+    let resolved_blobs = resolved_manifest.blobs;
     let stripped = cfg
         .reference
         .trim()
@@ -505,8 +534,15 @@ pub(crate) async fn open_lazy_oci_layers_with_pool(
                 .await?
             }
             None => {
-                let block_size = crate::lazy_remote::lazy_cache_block_size();
-                let layer_cache_dir = cfg.cache_dir.join(resolved.digest.replace(':', "_"));
+                let block_size = crate::resolve_effective_block_size(
+                    hints.block_size,
+                    crate::lazy_remote::lazy_cache_block_size(),
+                );
+                let layer_cache_dir = cfg.cache_dir.join(format!(
+                    "{}-bs{}",
+                    resolved.digest.replace(':', "_"),
+                    block_size
+                ));
                 let pool = ::overlaybd::backend::cache::FileCacheBackend::with_options(
                     ::overlaybd::backend::cache::FileCacheBackendOptions {
                         cache_dir: layer_cache_dir,
@@ -527,7 +563,16 @@ pub(crate) async fn open_lazy_oci_layers_with_pool(
         };
         opened_layers.push(opened);
     }
-    Ok(opened_layers)
+    Ok((opened_layers, hints, auth_header))
+}
+
+pub(crate) async fn open_lazy_oci_layers_with_pool(
+    cfg: LazyOciConfig,
+    shared_pool: Option<&::overlaybd::backend::cache::FileCacheBackend>,
+    device_key: Option<&str>,
+) -> Result<Vec<crate::lazy_remote::OpenedRemoteLayer>> {
+    let (layers, _, _) = open_lazy_oci_layers_with_pool_and_hints(cfg, shared_pool, device_key).await?;
+    Ok(layers)
 }
 
 pub(crate) async fn open_lazy_oci_layers(

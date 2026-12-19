@@ -296,6 +296,8 @@ fn build_router(state: Arc<ManagerState>) -> Router {
             get(image_layer_bitmap),
         )
         .route("/v1/storage/cached", get(storage_cached))
+        .route("/v1/storage/trace/start", post(storage_trace_start))
+        .route("/v1/storage/trace/stop", post(storage_trace_stop))
         .route("/v1/storage/cache/prune", post(storage_cache_prune))
         // VMs: Lifecycle, Fork, Snapshots, Metrics, Ports, Mounts, Logs
         .route("/v1/vms", get(vms_list).post(vms_create))
@@ -719,6 +721,71 @@ async fn storage_cached(State(state): State<Arc<ManagerState>>) -> ApiResult<Jso
     let sock = state.effective_storaged_sock();
     let res = crate::cluster::query_storaged_details(sock.as_deref()).await;
     Ok(Json(res))
+}
+
+async fn storage_trace_start(
+    State(state): State<Arc<ManagerState>>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let val = parse_optional_json(&body)?;
+    let stack_key = val
+        .get("stack_key")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let sock = state.effective_storaged_sock().ok_or_else(|| {
+        ApiErr::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storaged_unavailable",
+            "node-level nai-storaged socket is not configured or not running",
+        )
+    })?;
+    let client = nai_storage::StorageDaemonClient::connect(&sock)
+        .await
+        .map_err(ApiErr::from_anyhow)?;
+    let keys = client
+        .start_trace(stack_key.as_deref())
+        .await
+        .map_err(ApiErr::from_anyhow)?;
+    Ok(Json(json!({ "ok": true, "armed": stack_key.is_none(), "active_stacks": keys })))
+}
+
+async fn storage_trace_stop(
+    State(state): State<Arc<ManagerState>>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let val = parse_optional_json(&body)?;
+    let stack_key = val
+        .get("stack_key")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let output_path = val
+        .get("output_path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            ApiErr::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "missing required `output_path` for Startup Manifest output",
+            )
+        })?;
+    let sock = state.effective_storaged_sock().ok_or_else(|| {
+        ApiErr::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storaged_unavailable",
+            "node-level nai-storaged socket is not configured or not running",
+        )
+    })?;
+    let client = nai_storage::StorageDaemonClient::connect(&sock)
+        .await
+        .map_err(ApiErr::from_anyhow)?;
+    let report = client
+        .stop_trace(stack_key.as_deref(), std::path::Path::new(output_path))
+        .await
+        .map_err(ApiErr::from_anyhow)?;
+    Ok(Json(serde_json::to_value(&report).map_err(|e| {
+        ApiErr::from_anyhow(anyhow::anyhow!("{e}"))
+    })?))
 }
 
 async fn storage_cache_prune(

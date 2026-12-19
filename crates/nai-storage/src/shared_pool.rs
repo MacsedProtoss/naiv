@@ -10,10 +10,16 @@
 //!   LSMT stack once and share a single `Arc<SharedRoStack>`.
 //! - Persists merged multi-layer LSMT indices via upstream `PremergedIndexCache`.
 
-use crate::lazy_oci::{is_oci_uri, open_lazy_oci_layers_with_pool, LazyOciConfig};
+use crate::lazy_oci::{
+    is_oci_uri, open_lazy_oci_layers_with_pool_and_hints, resolve_oci_storage_hints, LazyOciConfig,
+};
 use crate::lazy_remote::{
     is_http_uri, is_s3_uri, lazy_cache_block_size, open_lazy_http_layers_with_pool,
     open_lazy_s3_layers_with_pool, LazyHttpConfig, LazyS3Config, OpenedRemoteLayer,
+};
+use crate::startup_manifest::{
+    fetch_startup_manifest, resolve_effective_block_size, spawn_startup_manifest_prefetch,
+    StartupPrefetchHandle, StartupTraceRecorder,
 };
 use ::overlaybd::{
     backend::{
@@ -112,9 +118,23 @@ pub(crate) enum StackLayerBacking {
         switch_file: Arc<SwitchFile>,
         cache_key: String,
         source_size: u64,
+        pool_block_size: u64,
+        pool_cache_dir: PathBuf,
         promoted: AtomicBool,
         sealed_path: Mutex<Option<PathBuf>>,
     },
+}
+
+/// Summary returned when `stop_trace` flushes a recorded `StartupManifestV1` to disk.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceStopReport {
+    pub stack_key: String,
+    pub output_path: PathBuf,
+    pub digest: String,
+    pub manifest_bytes: u64,
+    pub ranges_count: usize,
+    pub covered_bytes: u64,
+    pub block_size: u64,
 }
 
 /// Metadata returned when every layer in a `SharedRoStack` is 100% materialized locally and safe
@@ -143,10 +163,23 @@ pub struct SharedRoStack {
     pub layers: Vec<String>,
     pub cache_keys: Vec<String>,
     pub virtual_size: u64,
+    pub block_size: u64,
     pub file: Arc<LSMTReadOnlyFile>,
     pub cached_files: Vec<Arc<CachedFile>>,
+    pub trace_recorder: Arc<StartupTraceRecorder>,
+    #[allow(dead_code)]
+    pub(crate) startup_prefetch: Mutex<Option<StartupPrefetchHandle>>,
     pub(crate) backings: Vec<StackLayerBacking>,
     pub(crate) stack_promoted: AtomicBool,
+}
+
+impl SharedRoStack {
+    /// Read from the shared read-only stack while recording first-touch byte ranges whenever
+    /// Startup Manifest tracing is active (single relaxed atomic check when idle).
+    pub async fn read_at_into_traced(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.trace_recorder.record_read(offset, dst.len());
+        self.file.read_at_into(offset, dst).await
+    }
 }
 
 /// Snapshot of node-level shared cache statistics.
@@ -192,6 +225,7 @@ pub struct CachedKeyInfo {
 struct KnownKeyMeta {
     digest: Option<String>,
     source_size: u64,
+    block_size: u64,
 }
 
 struct ActiveStackEntry {
@@ -339,7 +373,12 @@ fn materialize_sealed_clone(src_data: &Path, dst_sealed: &Path, expected_size: u
 /// table of merged read-only OverlayBD lower stacks.
 pub struct SharedRemotePool {
     config: SharedRemotePoolConfig,
-    cache_pool: FileCacheBackend,
+    cache_pool: Arc<FileCacheBackend>,
+    /// Additional per-`block_size` `FileCacheBackend` pools for images whose OCI manifest requests
+    /// a non-default `org.naios.storage.block-size` (isolated in `<cache_dir>-bs<block_size>` to
+    /// guarantee chunk bitmap safety).
+    sized_pools: tokio::sync::Mutex<HashMap<u64, (PathBuf, Arc<FileCacheBackend>)>>,
+    sized_pools_snap: Mutex<HashMap<u64, (PathBuf, Arc<FileCacheBackend>)>>,
     premerged_policy: PremergedIndexCachePolicy,
     active_stacks: Mutex<HashMap<String, ActiveStackEntry>>,
     /// Per-stack-key async mutex ensuring concurrent opens of the same image stack are
@@ -347,6 +386,8 @@ pub struct SharedRemotePool {
     open_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// All known cache keys opened during this daemon's lifetime (for `list_cached_keys`).
     known_keys: Mutex<BTreeMap<String, KnownKeyMeta>>,
+    /// When true, the next opened stack automatically begins Startup Manifest tracing from byte 0.
+    armed_trace_next_open: AtomicBool,
     stack_opens: AtomicU64,
     stack_reuses: AtomicU64,
     vm_ready_notifications: AtomicU64,
@@ -402,17 +443,78 @@ impl SharedRemotePool {
 
         Ok(Arc::new(Self {
             config,
-            cache_pool,
+            cache_pool: Arc::new(cache_pool),
+            sized_pools: tokio::sync::Mutex::new(HashMap::new()),
+            sized_pools_snap: Mutex::new(HashMap::new()),
             premerged_policy,
             active_stacks: Mutex::new(HashMap::new()),
             open_locks: Mutex::new(HashMap::new()),
             known_keys: Mutex::new(BTreeMap::new()),
+            armed_trace_next_open: AtomicBool::new(false),
             stack_opens: AtomicU64::new(0),
             stack_reuses: AtomicU64::new(0),
             vm_ready_notifications: AtomicU64::new(0),
             local_promotions: AtomicU64::new(0),
             layer_promotions: AtomicU64::new(0),
         }))
+    }
+
+    async fn pool_for_block_size(&self, block_size: u64) -> Result<(PathBuf, Arc<FileCacheBackend>)> {
+        if block_size == self.config.block_size {
+            return Ok((self.config.cache_dir.clone(), Arc::clone(&self.cache_pool)));
+        }
+        let mut guard = self.sized_pools.lock().await;
+        if let Some((dir, pool)) = guard.get(&block_size) {
+            return Ok((dir.clone(), Arc::clone(pool)));
+        }
+        let name = self
+            .config
+            .cache_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("storaged-cache");
+        let dir = match self.config.cache_dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                parent.join(format!("{name}-bs{block_size}"))
+            }
+            _ => PathBuf::from(format!("{name}-bs{block_size}")),
+        };
+        std::fs::create_dir_all(&dir)?;
+        let pool = Arc::new(
+            FileCacheBackend::with_options(FileCacheBackendOptions {
+                cache_dir: dir.clone(),
+                capacity_bytes: self.config.capacity_bytes,
+                block_size,
+                ..Default::default()
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "initialize block_size={block_size} FileCacheBackend at `{}`",
+                    dir.display()
+                )
+            })?,
+        );
+        guard.insert(block_size, (dir.clone(), Arc::clone(&pool)));
+        self.sized_pools_snap
+            .lock()
+            .insert(block_size, (dir.clone(), Arc::clone(&pool)));
+        tracing::info!(
+            block_size = block_size,
+            cache_dir = %dir.display(),
+            "initialized per-block-size FileCacheBackend pool for manifest storage hint"
+        );
+        Ok((dir, pool))
+    }
+
+    fn pool_for_block_size_sync(&self, block_size: u64) -> Option<Arc<FileCacheBackend>> {
+        if block_size == self.config.block_size {
+            return Some(Arc::clone(&self.cache_pool));
+        }
+        self.sized_pools_snap
+            .lock()
+            .get(&block_size)
+            .map(|(_, p)| Arc::clone(p))
     }
 
     pub fn cache_dir(&self) -> &Path {
@@ -475,9 +577,27 @@ impl SharedRemotePool {
         layers: &[String],
         device_key: Option<&str>,
     ) -> Result<(Arc<SharedRoStack>, bool)> {
+        self.acquire_stack_with_options(layers, device_key, None, None)
+            .await
+    }
+
+    /// Acquire a refcounted shared read-only stack with optional explicit `block_size_override`
+    /// and/or `startup_manifest_override` (file path or HTTP(S) URL). When omitted, OCI manifest
+    /// `org.naios.storage.*` annotations are honored automatically.
+    pub async fn acquire_stack_with_options(
+        &self,
+        layers: &[String],
+        device_key: Option<&str>,
+        block_size_override: Option<u64>,
+        startup_manifest_override: Option<&str>,
+    ) -> Result<(Arc<SharedRoStack>, bool)> {
         ensure!(!layers.is_empty(), "acquire_stack requires at least one layer");
         let normalized: Vec<String> = layers.iter().map(|s| s.trim().to_string()).collect();
-        let stack_key = Self::canonical_stack_key(&normalized);
+        let base_key = Self::canonical_stack_key(&normalized);
+        let stack_key = match block_size_override {
+            Some(bs) => format!("{base_key}-bs{bs}"),
+            None => base_key,
+        };
 
         // Fast path: already open in active_stacks.
         {
@@ -511,7 +631,13 @@ impl SharedRemotePool {
         }
 
         let (stack, key_metas) = self
-            .open_stack_fresh(&stack_key, &normalized, device_key)
+            .open_stack_fresh(
+                &stack_key,
+                &normalized,
+                device_key,
+                block_size_override,
+                startup_manifest_override,
+            )
             .await?;
         let stack = Arc::new(stack);
         {
@@ -535,9 +661,77 @@ impl SharedRemotePool {
             stack_key = %stack.stack_key,
             layers = stack.layers.len(),
             virtual_size = stack.virtual_size,
+            block_size = stack.block_size,
             "opened new shared read-only OverlayBD stack"
         );
         Ok((stack, false))
+    }
+
+    /// Start first-touch Startup Manifest tracing.
+    /// - If `stack_key` is `Some(k)`, starts tracing on that active stack immediately.
+    /// - If `stack_key` is `None`, starts tracing on all currently active stacks AND arms tracing
+    ///   for the next newly opened stack so byte-0 cold-boot reads are captured automatically!
+    pub fn start_trace(&self, stack_key: Option<&str>) -> Result<Vec<String>> {
+        let map = self.active_stacks.lock();
+        let mut started = Vec::new();
+        if let Some(k) = stack_key {
+            let entry = map
+                .get(k)
+                .with_context(|| format!("unknown active stack_key `{k}`"))?;
+            entry
+                .stack
+                .trace_recorder
+                .start(Some(entry.stack.block_size), entry.stack.cache_keys.clone());
+            started.push(k.to_string());
+        } else {
+            self.armed_trace_next_open.store(true, Ordering::Release);
+            for (k, entry) in map.iter() {
+                entry
+                    .stack
+                    .trace_recorder
+                    .start(Some(entry.stack.block_size), entry.stack.cache_keys.clone());
+                started.push(k.clone());
+            }
+        }
+        Ok(started)
+    }
+
+    /// Stop first-touch Startup Manifest tracing and write the resulting `StartupManifestV1` JSON
+    /// to `output_path`. When `stack_key` is `None`, picks the first active stack currently tracing
+    /// (preferring the largest virtual_size, i.e. rootfs over small data disks).
+    pub fn stop_trace(
+        &self,
+        stack_key: Option<&str>,
+        output_path: &Path,
+    ) -> Result<TraceStopReport> {
+        self.armed_trace_next_open.store(false, Ordering::Release);
+        let stack = {
+            let map = self.active_stacks.lock();
+            if let Some(k) = stack_key {
+                map.get(k)
+                    .map(|e| Arc::clone(&e.stack))
+                    .with_context(|| format!("unknown active stack_key `{k}`"))?
+            } else {
+                map.values()
+                    .filter(|e| e.stack.trace_recorder.is_active())
+                    .max_by_key(|e| e.stack.virtual_size)
+                    .map(|e| Arc::clone(&e.stack))
+                    .ok_or_else(|| anyhow::anyhow!("no active stack is currently tracing"))?
+            }
+        };
+        let manifest = stack.trace_recorder.stop();
+        let ranges_count = manifest.ranges.len();
+        let covered_bytes = manifest.total_covered_bytes();
+        let (digest, manifest_bytes) = manifest.write_to_file(output_path)?;
+        Ok(TraceStopReport {
+            stack_key: stack.stack_key.clone(),
+            output_path: output_path.to_path_buf(),
+            digest,
+            manifest_bytes,
+            ranges_count,
+            covered_bytes,
+            block_size: stack.block_size,
+        })
     }
 
     /// Release one reference to `stack_key`. Drops the `LSMTReadOnlyFile` when refcount reaches 0
@@ -568,23 +762,38 @@ impl SharedRemotePool {
         remaining
     }
 
-    /// Return current node-level cache & stack pool statistics.
+    /// Return current node-level cache & stack pool statistics (aggregated across default + per-block-size pools).
     pub fn stats(&self) -> SharedPoolStats {
         let cs = self.cache_pool.stats();
+        let mut cache_entries = cs.entries;
+        let mut bytes_used = cs.bytes_used;
+        let mut mmap_bytes = cs.mmap_bytes;
+        let mut cache_hits = cs.hits;
+        let mut cache_misses = cs.misses;
+        let mut cache_refills = cs.refills;
+        for (_, pool) in self.sized_pools_snap.lock().values() {
+            let s = pool.stats();
+            cache_entries += s.entries;
+            bytes_used = bytes_used.saturating_add(s.bytes_used);
+            mmap_bytes = mmap_bytes.saturating_add(s.mmap_bytes);
+            cache_hits = cache_hits.saturating_add(s.hits);
+            cache_misses = cache_misses.saturating_add(s.misses);
+            cache_refills = cache_refills.saturating_add(s.refills);
+        }
         let (active_stacks, total_stack_refs) = {
             let map = self.active_stacks.lock();
             let refs: usize = map.values().map(|e| e.refcount).sum();
             (map.len(), refs)
         };
         SharedPoolStats {
-            cache_entries: cs.entries,
-            bytes_used: cs.bytes_used,
+            cache_entries,
+            bytes_used,
             capacity_bytes: self.cache_pool.capacity_bytes(),
-            mmap_bytes: cs.mmap_bytes,
+            mmap_bytes,
             block_size: self.config.block_size,
-            cache_hits: cs.hits,
-            cache_misses: cs.misses,
-            cache_refills: cs.refills,
+            cache_hits,
+            cache_misses,
+            cache_refills,
             active_stacks,
             total_stack_refs,
             stack_opens: self.stack_opens.load(Ordering::Relaxed),
@@ -606,7 +815,10 @@ impl SharedRemotePool {
             .collect();
         let mut out = Vec::new();
         for (key, meta) in entries {
-            if let Some(st) = self.cache_pool.file_stats_by_src_name(&key) {
+            let Some(pool) = self.pool_for_block_size_sync(meta.block_size) else {
+                continue;
+            };
+            if let Some(st) = pool.file_stats_by_src_name(&key) {
                 let total_bytes = meta.source_size;
                 let complete = total_bytes > 0 && st.bytes_used >= total_bytes;
                 out.push(CachedKeyInfo {
@@ -660,6 +872,8 @@ impl SharedRemotePool {
                     switch_file,
                     cache_key,
                     source_size,
+                    pool_block_size,
+                    pool_cache_dir,
                     promoted,
                     sealed_path,
                 } => {
@@ -678,7 +892,11 @@ impl SharedRemotePool {
                         all_ready = false;
                         continue;
                     }
-                    let Some(st) = self.cache_pool.file_stats_by_src_name(cache_key) else {
+                    let Some(pool) = self.pool_for_block_size_sync(*pool_block_size) else {
+                        all_ready = false;
+                        continue;
+                    };
+                    let Some(st) = pool.file_stats_by_src_name(cache_key) else {
                         all_ready = false;
                         continue;
                     };
@@ -688,7 +906,7 @@ impl SharedRemotePool {
                     }
 
                     let store_hash = sha256_hex(&st.key);
-                    let data_path = self.config.cache_dir.join(&store_hash).join("data");
+                    let data_path = pool_cache_dir.join(&store_hash).join("data");
                     let Ok(md) = std::fs::metadata(&data_path) else {
                         all_ready = false;
                         continue;
@@ -869,27 +1087,54 @@ impl SharedRemotePool {
         stack_key: &str,
         layers: &[String],
         device_key: Option<&str>,
+        block_size_override: Option<u64>,
+        startup_manifest_override: Option<&str>,
     ) -> Result<(SharedRoStack, Vec<(String, KnownKeyMeta)>)> {
+        // Resolve per-image OCI storage hints (`org.naios.storage.block-size`, `prefetch`,
+        // `startup-manifest.digest`) from the first OCI layer spec (if any) before selecting the
+        // block-size-isolated `FileCacheBackend` pool.
+        let mut manifest_hint_block_size: Option<u64> = block_size_override;
+        if manifest_hint_block_size.is_none() {
+            if let Some(first_oci) = layers.iter().find(|s| is_oci_uri(s)) {
+                if let Ok(hints) = resolve_oci_storage_hints(first_oci).await {
+                    manifest_hint_block_size = hints.block_size;
+                }
+            }
+        }
+        let effective_block_size =
+            resolve_effective_block_size(manifest_hint_block_size, self.config.block_size);
+        let (pool_cache_dir, pool) = self.pool_for_block_size(effective_block_size).await?;
+
         let mut layer_vfs: Vec<Arc<dyn VirtualFile>> = Vec::with_capacity(layers.len());
         let mut cached_files: Vec<Arc<CachedFile>> = Vec::new();
         let mut cache_keys: Vec<String> = Vec::new();
         let mut backings: Vec<StackLayerBacking> = Vec::with_capacity(layers.len());
         let mut key_metas: Vec<(String, KnownKeyMeta)> = Vec::new();
+        let mut discovered_startup_manifest: Option<(String, Option<String>, Option<String>)> =
+            startup_manifest_override.map(|u| (u.to_string(), None, None));
 
         for spec in layers {
             let opened: Option<Vec<OpenedRemoteLayer>> = if is_oci_uri(spec) {
-                let oci_cfg = LazyOciConfig::new(spec.clone(), self.config.cache_dir.clone());
-                Some(
-                    open_lazy_oci_layers_with_pool(oci_cfg, Some(&self.cache_pool), device_key)
-                        .await?,
-                )
+                let oci_cfg = LazyOciConfig::new(spec.clone(), pool_cache_dir.clone());
+                let (oci_layers, oci_hints, oci_auth) =
+                    open_lazy_oci_layers_with_pool_and_hints(oci_cfg, Some(pool.as_ref()), device_key)
+                        .await?;
+                if discovered_startup_manifest.is_none()
+                    && oci_hints.prefetch.as_deref() != Some("on-demand")
+                {
+                    if let Some(url) = oci_hints.startup_manifest_url {
+                        discovered_startup_manifest =
+                            Some((url, oci_hints.startup_manifest_digest, oci_auth));
+                    }
+                }
+                Some(oci_layers)
             } else if is_s3_uri(spec) {
                 let one = [spec.clone()];
                 Some(
                     open_lazy_s3_layers_with_pool(
                         &one,
                         &self.config.s3,
-                        Some(&self.cache_pool),
+                        Some(pool.as_ref()),
                         device_key,
                     )
                     .await?,
@@ -900,7 +1145,7 @@ impl SharedRemotePool {
                     open_lazy_http_layers_with_pool(
                         &one,
                         &self.config.http,
-                        Some(&self.cache_pool),
+                        Some(pool.as_ref()),
                         device_key,
                     )
                     .await?,
@@ -919,12 +1164,15 @@ impl SharedRemotePool {
                         KnownKeyMeta {
                             digest: layer.digest,
                             source_size: layer.source_size,
+                            block_size: effective_block_size,
                         },
                     ));
                     backings.push(StackLayerBacking::Remote {
                         switch_file: layer.switch_file,
                         cache_key: layer.cache_key,
                         source_size: layer.source_size,
+                        pool_block_size: effective_block_size,
+                        pool_cache_dir: pool_cache_dir.clone(),
                         promoted: AtomicBool::new(false),
                         sealed_path: Mutex::new(None),
                     });
@@ -964,14 +1212,60 @@ impl SharedRemotePool {
         .with_context(|| format!("open shared read-only LSMT stack `{stack_key}`"))?;
 
         let virtual_size = ro_file.size().await?;
+        let ro_arc = Arc::new(ro_file);
+        let trace_recorder = Arc::new(StartupTraceRecorder::new(virtual_size));
+        if self.armed_trace_next_open.load(Ordering::Acquire) {
+            trace_recorder.start(Some(effective_block_size), cache_keys.clone());
+            tracing::info!(
+                stack_key = %stack_key,
+                virtual_size = virtual_size,
+                "armed Startup Manifest first-touch trace from byte 0"
+            );
+        }
+
+        // Launch asynchronous 8-worker Startup Manifest prefetch if configured (without blocking open).
+        let startup_prefetch = Mutex::new(None);
+        if let Some((manifest_loc, expected_digest, auth_hdr)) = discovered_startup_manifest {
+            let ro_for_pref = Arc::clone(&ro_arc);
+            match fetch_startup_manifest(
+                &manifest_loc,
+                expected_digest.as_deref(),
+                auth_hdr.as_deref(),
+            )
+            .await
+            {
+                Ok(sm) => {
+                    tracing::info!(
+                        stack_key = %stack_key,
+                        ranges = sm.ranges.len(),
+                        covered_bytes = sm.total_covered_bytes(),
+                        "starting 8-worker Startup Manifest prefetch"
+                    );
+                    *startup_prefetch.lock() =
+                        Some(spawn_startup_manifest_prefetch(ro_for_pref, sm));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        stack_key = %stack_key,
+                        manifest = %manifest_loc,
+                        error = %err,
+                        "failed to fetch Startup Manifest; falling back to on-demand lazy reads"
+                    );
+                }
+            }
+        }
+
         Ok((
             SharedRoStack {
                 stack_key: stack_key.to_string(),
                 layers: layers.to_vec(),
                 cache_keys,
                 virtual_size,
-                file: Arc::new(ro_file),
+                block_size: effective_block_size,
+                file: ro_arc,
                 cached_files,
+                trace_recorder,
+                startup_prefetch,
                 backings,
                 stack_promoted: AtomicBool::new(false),
             },

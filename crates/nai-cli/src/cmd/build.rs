@@ -376,6 +376,9 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
                         .profile
                         .clone()
                         .unwrap_or_else(|| "macos-headless".to_string()),
+                    block_size: None,
+                    prefetch: None,
+                    startup_manifest: None,
                     username: None,
                     password: None,
                 },

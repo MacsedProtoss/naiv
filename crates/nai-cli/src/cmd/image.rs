@@ -54,6 +54,15 @@ pub struct PushCmdArgs {
     /// Machine profile recorded in the OCI image config.
     #[arg(long, default_value = "macos-gui")]
     pub profile: String,
+    /// Recommended per-image lazy cache block size (`org.naios.storage.block-size`, e.g. `256k`, `1m`, `4m`).
+    #[arg(long = "block-size")]
+    pub block_size: Option<String>,
+    /// Recommended prefetch policy (`org.naios.storage.prefetch`: `on-demand`, `startup-manifest`, `background`).
+    #[arg(long)]
+    pub prefetch: Option<String>,
+    /// Path to a recorded Startup Manifest JSON file uploaded alongside the image layers.
+    #[arg(long = "startup-manifest")]
+    pub startup_manifest: Option<PathBuf>,
     /// Optional registry username.
     #[arg(long)]
     pub username: Option<String>,
@@ -261,6 +270,25 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
         )
     };
 
+    let block_size_hint = args
+        .block_size
+        .as_deref()
+        .map(|raw| {
+            let sz = crate::parse::parse_byte_size(raw)?;
+            if !(4096..=16 * 1024 * 1024).contains(&sz) || !sz.is_power_of_two() {
+                anyhow::bail!(
+                    "invalid --block-size '{raw}' ({sz} bytes): must be a power of two between 4K and 16M"
+                );
+            }
+            Ok::<u64, anyhow::Error>(sz)
+        })
+        .transpose()?;
+    let startup_manifest_path = args
+        .startup_manifest
+        .as_deref()
+        .map(crate::parse::absolutize_path)
+        .transpose()?;
+
     let res = oci::push_oci_image(
         client.data_dir(),
         PushArgs {
@@ -276,6 +304,9 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             image_kind,
             rootfs_fs,
             boot_contract,
+            block_size_hint,
+            prefetch_hint: args.prefetch,
+            startup_manifest_path,
             username: args.username,
             password: args.password,
         },

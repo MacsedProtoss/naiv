@@ -10,6 +10,7 @@ pub mod lazy_remote;
 mod overlaybd;
 mod raw_apfs;
 pub mod shared_pool;
+pub mod startup_manifest;
 pub mod storaged_proto;
 
 pub use data_disk::*;
@@ -18,6 +19,7 @@ pub use lazy_remote::*;
 pub use overlaybd::*;
 pub use raw_apfs::*;
 pub use shared_pool::*;
+pub use startup_manifest::*;
 pub use storaged_proto::*;
 
 use anyhow::{bail, Context, Result};

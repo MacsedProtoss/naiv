@@ -23,6 +23,11 @@ pub const DOCKER_MANIFEST_MEDIA_TYPE: &str = "application/vnd.docker.distributio
 pub const NAI_CONFIG_MEDIA_TYPE: &str = "application/vnd.nai.image.config.v1+json";
 pub const NAI_LAYER_MEDIA_TYPE: &str = "application/vnd.nai.overlaybd.layer.v1+zstd";
 pub const NAI_AUX_DISK_MEDIA_TYPE: &str = "application/vnd.nai.aux-disk.v1+raw";
+pub const NAI_STARTUP_MANIFEST_MEDIA_TYPE: &str = "application/vnd.nai.startup-manifest.v1+json";
+pub const NAI_ANNOTATION_STORAGE_BLOCK_SIZE: &str = "org.naios.storage.block-size";
+pub const NAI_ANNOTATION_STORAGE_PREFETCH: &str = "org.naios.storage.prefetch";
+pub const NAI_ANNOTATION_STARTUP_MANIFEST_DIGEST: &str =
+    "org.naios.storage.startup-manifest.digest";
 
 const UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (resilient over office Wi-Fi/VPN)
 
@@ -656,6 +661,8 @@ pub struct OciManifest {
     pub media_type: Option<String>,
     pub config: OciDescriptor,
     pub layers: Vec<OciDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<BTreeMap<String, String>>,
 }
 
 pub struct OciClient {
@@ -1114,6 +1121,13 @@ pub struct PushArgs {
     pub image_kind: ImageKind,
     pub rootfs_fs: RootfsFsKind,
     pub boot_contract: BootContractKind,
+    /// Optional per-image recommended lazy cache block size in bytes (`org.naios.storage.block-size`).
+    pub block_size_hint: Option<u64>,
+    /// Optional prefetch policy hint (`org.naios.storage.prefetch`: `on-demand`, `startup-manifest`, `background`).
+    pub prefetch_hint: Option<String>,
+    /// Optional path to a recorded `StartupManifestV1` JSON file uploaded alongside the layers
+    /// (`org.naios.storage.startup-manifest.digest`).
+    pub startup_manifest_path: Option<PathBuf>,
     pub username: Option<String>,
     pub password: Option<String>,
 }
@@ -1296,6 +1310,47 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
     let cfg_bytes = serde_json::to_vec_pretty(&cfg)?;
     let (cfg_digest, cfg_size) = client.upload_small_blob(&cfg_bytes, "config").await?;
 
+    let mut manifest_annotations: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(bs) = args.block_size_hint {
+        manifest_annotations.insert(NAI_ANNOTATION_STORAGE_BLOCK_SIZE.to_string(), bs.to_string());
+    }
+    if let Some(ref sm_path) = args.startup_manifest_path {
+        let sm_bytes = tokio::fs::read(sm_path)
+            .await
+            .with_context(|| format!("read startup manifest `{}`", sm_path.display()))?;
+        let (sm_digest, sm_size) = client
+            .upload_small_blob(&sm_bytes, "startup-manifest.json")
+            .await?;
+        let mut ann = BTreeMap::new();
+        ann.insert(
+            "org.opencontainers.image.title".to_string(),
+            "startup-manifest.json".to_string(),
+        );
+        ann.insert(
+            "io.nai.layer.role".to_string(),
+            "startup-manifest".to_string(),
+        );
+        layer_descs.push(OciDescriptor {
+            media_type: NAI_STARTUP_MANIFEST_MEDIA_TYPE.to_string(),
+            digest: sm_digest.clone(),
+            size: sm_size,
+            annotations: Some(ann),
+        });
+        manifest_annotations.insert(
+            NAI_ANNOTATION_STARTUP_MANIFEST_DIGEST.to_string(),
+            sm_digest,
+        );
+        if args.prefetch_hint.is_none() {
+            manifest_annotations.insert(
+                NAI_ANNOTATION_STORAGE_PREFETCH.to_string(),
+                "startup-manifest".to_string(),
+            );
+        }
+    }
+    if let Some(ref pref) = args.prefetch_hint {
+        manifest_annotations.insert(NAI_ANNOTATION_STORAGE_PREFETCH.to_string(), pref.clone());
+    }
+
     let manifest = OciManifest {
         schema_version: 2,
         media_type: Some(OCI_MANIFEST_MEDIA_TYPE.to_string()),
@@ -1306,6 +1361,7 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
             annotations: None,
         },
         layers: layer_descs,
+        annotations: (!manifest_annotations.is_empty()).then_some(manifest_annotations),
     };
     let manifest_bytes = serde_json::to_vec(&manifest)?;
 
@@ -1424,6 +1480,16 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
     let mut aux_path: Option<PathBuf> = None;
     let mut total_size: u64 = 0;
     for (idx, layer) in manifest.layers.iter().enumerate() {
+        let is_startup_manifest = layer.media_type == NAI_STARTUP_MANIFEST_MEDIA_TYPE
+            || layer
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get("io.nai.layer.role"))
+                .map(|r| r == "startup-manifest")
+                .unwrap_or(false);
+        if is_startup_manifest {
+            continue;
+        }
         let is_aux = layer.media_type == NAI_AUX_DISK_MEDIA_TYPE
             || layer
                 .annotations
@@ -1923,6 +1989,9 @@ mod tests {
                 rootfs_fs: RootfsFsKind::Apfs,
                 boot_contract: BootContractKind::VmappleDirect,
                 runtime_config: Some(rc.clone()),
+                block_size_hint: Some(262_144),
+                prefetch_hint: Some("on-demand".to_string()),
+                startup_manifest_path: None,
                 username: None,
                 password: None,
             },
