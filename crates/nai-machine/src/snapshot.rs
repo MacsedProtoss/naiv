@@ -141,6 +141,12 @@ impl VmMachine {
             .filter_map(|s| s.clone())
             .collect();
         let gic_state = self.vm.save_gic_state().unwrap_or_default();
+        let hvc_observed = self.reclaim.hvc_observed();
+        let balloon_snap = self
+            .balloon_backend
+            .as_ref()
+            .zip(self.balloon_dev.as_ref())
+            .map(|(b, d)| b.save_snapshot(d.dev_index, hvc_observed));
         let devices = DeviceStates {
             pl011: Some(self.uart.save_state()),
             avp_rtc_offset_secs: self.avp_rtc.offset_secs(),
@@ -153,6 +159,8 @@ impl VmMachine {
                 .map(|fs| fs.backend.snapshot())
                 .collect(),
             xhci: self.xhci.as_ref().map(|x| x.save_state()),
+            balloon: balloon_snap,
+            hvc_observed,
         };
         let vmstate = VmStateBlob {
             vcpus,
@@ -227,6 +235,11 @@ impl VmMachine {
         }
         if let (Some(ref xhci_dev), Some(ref xhci_snap)) = (&self.xhci, &blob.devices.xhci) {
             xhci_dev.restore_state(xhci_snap);
+        }
+        if let (Some(ref balloon), Some(ref balloon_snap)) =
+            (&self.balloon_backend, &blob.devices.balloon)
+        {
+            balloon.restore_snapshot(balloon_snap);
         }
     }
 

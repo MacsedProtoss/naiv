@@ -537,9 +537,17 @@ async fn async_main(args: Args) -> Result<()> {
         nat.clone(),
         Some(Box::new(serial_file)),
         has_parent,
-        restored_blob.as_ref().and_then(|b| b.devices.gpu.as_ref()),
+        restored_blob.as_ref().map(|b| &b.devices),
         attachments,
     )?);
+
+    // Wire `dial.sock` external activity (`exec`, `cp`, `proxy`, port-forwards) into proactive deflate.
+    {
+        let reclaim = Arc::clone(&machine.reclaim);
+        nat.set_on_dial_activity(Arc::new(move || {
+            reclaim.note_activity();
+        }));
+    }
 
     // Always populate firmware & config block (Ambrosia/macOS expects config block readable)
     let _ = machine.load_boot_payload();
@@ -602,6 +610,45 @@ async fn async_main(args: Args) -> Result<()> {
     } else {
         None
     };
+
+    // 6c. Background ActiveBalloonController closed-loop task (3 s tick; 0 agent wakeups when idle/unballooned)
+    {
+        let rec_machine = Arc::clone(&machine);
+        let rec_dial_sock = dial_sock.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(3));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if rec_machine.shutdown_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                if rec_machine.control.is_paused() {
+                    continue;
+                }
+                if rec_machine.reclaim.active_mode() != nai_protocol::MemoryReclaimMode::Balloon {
+                    continue;
+                }
+                let agent_stats = if rec_machine.reclaim.needs_agent_poll() {
+                    control_rpc::query_agent_mem_stats_quiet(&rec_dial_sock).await
+                } else {
+                    None
+                };
+                let blk_ops = rec_machine.root_blk_backend.io_ops();
+                let net_frames = rec_machine.net_backend.io_frames();
+                let gpu_frames = rec_machine
+                    .gpu_stats()
+                    .map(|s| s.guest_present_count)
+                    .unwrap_or(0);
+                rec_machine.reclaim.evaluate_tick(
+                    agent_stats.as_ref(),
+                    blk_ops,
+                    net_frames,
+                    gpu_frames,
+                );
+            }
+        });
+    }
 
     // 7. Live Control Socket (`status`, `snapshot`, `shutdown`)
     let control_sock = if config.control_sock.as_os_str().is_empty() {

@@ -323,6 +323,7 @@ impl VmRuntimeProvider for ManagerVmProvider {
             control_sock: PathBuf::new(),
             snapshot_parent_id: None,
             image_id: None,
+            memory_reclaim: Default::default(),
         };
 
         let _ = self

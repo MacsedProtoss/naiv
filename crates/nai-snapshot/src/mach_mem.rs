@@ -854,6 +854,40 @@ impl CanonicalMemory {
         }
     }
 
+    /// Mark previously `MADV_FREE_REUSABLE` anonymous 16 KiB guest pages back in use via
+    /// `MADV_FREE_REUSE` (paired with `virtio-balloon` `deflateq` completion).
+    pub fn reuse_guest_pages_madv_reuse(&self, gpas_16k: &[u64]) {
+        #[cfg(target_os = "macos")]
+        {
+            for &gpa in gpas_16k {
+                if (gpa & (PAGE_SIZE - 1)) != 0 {
+                    continue;
+                }
+                let Some(offset) = gpa.checked_sub(self.guest_base) else {
+                    continue;
+                };
+                if offset.checked_add(PAGE_SIZE).is_none_or(|end| end > self.size) {
+                    continue;
+                }
+                if self.has_any_cow_bit(offset, PAGE_SIZE) {
+                    continue;
+                }
+                let hva = self.hva_base + offset;
+                unsafe {
+                    let _ = libc::madvise(
+                        hva as *mut libc::c_void,
+                        PAGE_SIZE as usize,
+                        libc::MADV_FREE_REUSE,
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = gpas_16k;
+        }
+    }
+
     /// Reclaim a 16 KiB-aligned guest physical memory range back to host macOS
     /// (non-HVF / fallback helper using `MADV_FREE_REUSABLE` then `MADV_FREE`).
     pub fn discard_guest_range(&self, gpa: u64, len: u64) -> Option<u64> {

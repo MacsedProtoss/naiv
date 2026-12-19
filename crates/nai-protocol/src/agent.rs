@@ -188,6 +188,27 @@ pub struct AgentQuiesceFsParams {
     /// Reserved hint to request free-space trim before sealing.
     #[serde(default)]
     pub trim: bool,
+    /// When true, proactively evict clean UBC file cache (`sysctl vm.naios_reclaim_now=1`
+    /// on custom XNU, or `purge` on Stock macOS) before live snapshot pause.
+    #[serde(default)]
+    pub trim_ubc: bool,
+}
+
+/// 64-bit guest memory & pressure telemetry returned by `op: "mem_stats"` on `nai-agent`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMemStats {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub external_bytes: u64,
+    pub inactive_bytes: u64,
+    pub active_bytes: u64,
+    pub wire_bytes: u64,
+    pub compressor_bytes: u64,
+    pub swapouts: u64,
+    /// `kern.memorystatus_level` (0..=100, percentage of boot `max_mem` available).
+    pub memorystatus_level: u32,
+    /// `kern.memorystatus_vm_pressure_level` (1=normal, 2=warn, 4=critical).
+    pub vm_pressure_level: u32,
 }
 
 /// Metadata returned by `op: "stat_path"` and `op: "cp_download"` on `nai-agent`.

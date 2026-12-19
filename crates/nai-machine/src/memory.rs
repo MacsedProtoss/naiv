@@ -1,7 +1,7 @@
 //! Guest physical memory composite, HVF IRQ sink, and multi-vCPU live pause/resume barrier.
 
 use anyhow::{Context, Result};
-use nai_devices::{GuestMemory, IrqSink};
+use nai_devices::{GuestMemory, IrqSink, MemoryDiscardSink};
 use nai_hvf::ffi::{hv_vcpu_t, HV_MEMORY_EXEC, HV_MEMORY_READ, HV_MEMORY_WRITE};
 use nai_hvf::{GuestPhysReader, HvfVcpu, HvfVm, PacKeys, VcpuState};
 use nai_protocol::{CONFIG_BLOCK_BASE, CONFIG_BLOCK_SIZE, FIRMWARE_BASE, FIRMWARE_SIZE};
@@ -23,6 +23,22 @@ impl IrqSink for HvfIrqSink {
 
     fn send_msi(&self, address: u64, intid: u32) {
         let _ = self.vm.send_msi(address, intid);
+    }
+}
+
+/// Host physical memory discard/reuse sink connecting `VirtioBalloonBackend` to `MachineMemory`.
+pub(crate) struct HvfMemoryDiscardSink {
+    pub(crate) memory: Arc<MachineMemory>,
+    pub(crate) vm: Arc<HvfVm>,
+}
+
+impl MemoryDiscardSink for HvfMemoryDiscardSink {
+    fn discard_guest_batch(&self, ranges: &mut Vec<(u64, u64)>) -> u64 {
+        self.memory.discard_guest_batch(&self.vm, ranges)
+    }
+
+    fn reuse_guest_pages(&self, gpas_16k: &[u64]) {
+        self.memory.ram.reuse_guest_pages_madv_reuse(gpas_16k);
     }
 }
 

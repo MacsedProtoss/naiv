@@ -49,6 +49,12 @@ pub enum SnapshotCmd {
         /// Commit mode: `sealed` (fast local hot-fork) or `committed` (SHA-256 + F_FULLFSYNC).
         #[arg(long, default_value = "sealed")]
         mode: String,
+        /// Proactively reclaim idle guest memory before pausing vCPUs for snapshot.
+        #[arg(long, conflicts_with = "no_reclaim_before_save")]
+        reclaim_before_save: bool,
+        /// Disable proactive pre-snapshot memory reclaim.
+        #[arg(long, conflicts_with = "reclaim_before_save")]
+        no_reclaim_before_save: bool,
         #[arg(long, hide = true)]
         ctrl_sock: Option<PathBuf>,
     },
@@ -88,13 +94,19 @@ pub async fn handle(client: &NaiClient, sub: SnapshotCmd, out: OutputCtx) -> Res
             vm_id,
             name,
             mode,
+            reclaim_before_save,
+            no_reclaim_before_save,
             ctrl_sock: _,
         } => {
             let snapshot_id = name.unwrap_or_else(|| generate_id("snap"));
             let url = format!("/v1/vms/{}/snapshot", percent_encode(&vm_id));
-            let val = client
-                .post_json(&url, &json!({ "snapshot_id": snapshot_id, "mode": mode }))
-                .await?;
+            let mut body = json!({ "snapshot_id": snapshot_id, "mode": mode });
+            if reclaim_before_save {
+                body["reclaim_before_save"] = json!(true);
+            } else if no_reclaim_before_save {
+                body["reclaim_before_save"] = json!(false);
+            }
+            let val = client.post_json(&url, &body).await?;
             if out.quiet || !out.is_json() {
                 out.print_id(&snapshot_id);
             } else {

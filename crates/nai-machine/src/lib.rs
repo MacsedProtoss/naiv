@@ -3,19 +3,22 @@
 
 mod boot;
 mod memory;
+pub mod reclaim;
 mod snapshot;
 mod vcpu;
 
 pub use memory::{LiveControl, MachineMemory};
+pub use reclaim::{HostPressureLevel, MemoryReclaimCoordinator};
 
 use anyhow::{ensure, Context, Result};
-use memory::{HvfIrqSink, SecondaryStart};
+use memory::{HvfIrqSink, HvfMemoryDiscardSink, SecondaryStart};
 use nai_devices::{
     Aes2Device, AesDevice, AppleBlkVariant, AvpHidKeyboardBackend, AvpRtc, AvpSealedRegs,
-    BdifDevice, DmaConfigDoorbell, GicV2m, GpioDevice, GpuSnapshotState, IrqSink, MmioBus,
-    NetFrameChannel, PciDevice, PciEcam, PciMmioWindow, Pl011Uart, Pl031Rtc, PvPanic,
-    VirtioBlkBackend, VirtioFsBackend, VirtioInputBackend, VirtioInputHandle, VirtioInputKind,
-    VirtioNetBackend, VirtioPciDevice, VirtioVsockBackend, XhciPciDevice, XHCI_BAR0_SIZE,
+    BdifDevice, DeviceStates, DmaConfigDoorbell, GicV2m, GpioDevice, IrqSink, MemoryDiscardSink,
+    MmioBus, NetFrameChannel, PciDevice, PciEcam, PciMmioWindow, Pl011Uart, Pl031Rtc, PvPanic,
+    VirtioBalloonBackend, VirtioBlkBackend, VirtioFsBackend, VirtioInputBackend, VirtioInputHandle,
+    VirtioInputKind, VirtioNetBackend, VirtioPciDevice, VirtioVsockBackend, XhciPciDevice,
+    XHCI_BAR0_SIZE,
 };
 use nai_gpu::{GpuDisplayStats, ParavirtGpuSubsystem};
 use nai_hvf::{GicConfig, HvfVm, VcpuState};
@@ -109,7 +112,12 @@ pub struct VmMachine {
     pub gpu: Option<Arc<ParavirtGpuSubsystem>>,
     pub pvpanic: Arc<PvPanic>,
     pub vsock: Arc<VirtioVsockBackend>,
+    pub root_blk_backend: Arc<VirtioBlkBackend>,
+    pub net_backend: Arc<VirtioNetBackend>,
     pub net_dev: Arc<VirtioPciDevice>,
+    pub balloon_backend: Option<Arc<VirtioBalloonBackend>>,
+    pub balloon_dev: Option<Arc<VirtioPciDevice>>,
+    pub reclaim: Arc<MemoryReclaimCoordinator>,
     pub input_kbd: Option<VirtioInputHandle>,
     pub input_ptr: Option<VirtioInputHandle>,
     pub root_disk: Arc<dyn BlockBackend>,
@@ -138,9 +146,24 @@ impl VmMachine {
         net_channel: Arc<dyn NetFrameChannel>,
         serial_sink: Option<Box<dyn Write + Send>>,
         has_parent_snapshot: bool,
-        restored_gpu: Option<&GpuSnapshotState>,
+        restored_devices: Option<&DeviceStates>,
         attachments: MachineAttachments,
     ) -> Result<Self> {
+        let restored_gpu = restored_devices.and_then(|d| d.gpu.as_ref());
+        let attach_balloon = if has_parent_snapshot {
+            let has_b = restored_devices.is_some_and(|d| d.balloon.is_some());
+            if !has_b && config.memory_reclaim.mode == nai_protocol::MemoryReclaimMode::Balloon {
+                anyhow::bail!(
+                    "cannot force --memory-reclaim balloon when restoring a legacy snapshot without a VirtIO Balloon PCI device"
+                );
+            }
+            has_b
+        } else {
+            config.memory_reclaim.mode.attaches_balloon_on_cold_boot()
+        };
+        let restored_hvc_observed = restored_devices.is_some_and(|d| {
+            d.hvc_observed || d.balloon.as_ref().is_some_and(|b| b.hvc_observed)
+        });
         let mut hvf_vm = HvfVm::create().context("hv_vm_create")?;
         hvf_vm
             .init_gic(GicConfig {
@@ -305,14 +328,38 @@ impl VmMachine {
         }
 
         // 2. Root virtio-blk (variant=root -> apple_type=1)
-        add_virtio(Arc::new(VirtioBlkBackend::new(
+        let root_blk_backend = Arc::new(VirtioBlkBackend::new(
             Arc::clone(&root_disk),
             AppleBlkVariant::Root,
             "nai-root",
-        )));
+        ));
+        add_virtio(root_blk_backend.clone());
 
         // 3. virtio-net (NO VIRTIO_NET_F_CTRL_VQ!)
-        let net_dev = add_virtio(Arc::new(VirtioNetBackend::new(GUEST_FIXED_MAC, net_channel)));
+        let net_backend = Arc::new(VirtioNetBackend::new(GUEST_FIXED_MAC, net_channel));
+        let net_dev = add_virtio(net_backend.clone());
+
+        // 3b. Optional 2-queue virtio-balloon (0x1af4:0x1045) for Stock macOS memory reclaim
+        let (balloon_backend, balloon_dev) = if attach_balloon {
+            let discard_sink: Arc<dyn MemoryDiscardSink> = Arc::new(HvfMemoryDiscardSink {
+                memory: Arc::clone(&memory),
+                vm: Arc::clone(&vm),
+            });
+            let backend = Arc::new(VirtioBalloonBackend::new(
+                memory.ram.guest_base(),
+                memory.ram.size(),
+                discard_sink,
+            ));
+            let dev = add_virtio(backend.clone());
+            tracing::info!(
+                balloon_slot = dev.dev_index,
+                mode = config.memory_reclaim.mode.as_str(),
+                "registered 2-queue virtio-balloon (0x1af4:0x1045)"
+            );
+            (Some(backend), Some(dev))
+        } else {
+            (None, None)
+        };
 
         // 4. Guest HID input for `macos-gui`:
         //    - Slot 4: `AppleVirtualPlatformHIDBridge` (`0x106b:0x1a04`) multiplexing Virtual
@@ -525,6 +572,19 @@ impl VmMachine {
         let control = Arc::new(LiveControl::new(vcpu_count, Arc::clone(&shutdown_flag)));
         let aux_disk_path = config.aux_disk.clone();
 
+        let balloon_pair = balloon_backend
+            .as_ref()
+            .zip(balloon_dev.as_ref())
+            .map(|(b, d)| (Arc::clone(b), Arc::clone(d)));
+        let reclaim = MemoryReclaimCoordinator::new(
+            config.profile,
+            memory.ram.size(),
+            &config.memory_reclaim,
+            has_parent_snapshot,
+            restored_hvc_observed,
+            balloon_pair,
+        );
+
         Ok(Self {
             config,
             vm,
@@ -536,7 +596,12 @@ impl VmMachine {
             gpu,
             pvpanic,
             vsock,
+            root_blk_backend,
+            net_backend,
             net_dev,
+            balloon_backend,
+            balloon_dev,
+            reclaim,
             input_kbd,
             input_ptr,
             root_disk,

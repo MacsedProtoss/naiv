@@ -5,7 +5,7 @@ pub mod nat;
 pub mod proxy;
 pub mod tunnel;
 
-pub use nat::{dial_guest_tcp, VmUserspaceNat};
+pub use nat::{dial_guest_tcp, dial_guest_tcp_quiet, VmUserspaceNat};
 pub use proxy::{
     parse_proxy_route, parse_subdomain_host, DynamicProxyServer, ProxyRoute, VmDialRegistry,
 };

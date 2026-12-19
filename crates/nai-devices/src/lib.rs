@@ -18,8 +18,8 @@ pub use avp_hid::{
 };
 pub use bdif::BdifDevice;
 pub use bus::{
-    DeviceStates, GpuSnapshotState, GuestMemory, IrqSink, MmioBus, MmioDevice, NetFrameChannel,
-    NullIrqSink,
+    DeviceStates, GpuSnapshotState, GuestMemory, IrqSink, MemoryDiscardSink, MmioBus, MmioDevice,
+    NetFrameChannel, NullIrqSink,
 };
 pub use input::{
     ascii_char_to_evdev, key_name_to_evdev, macos_vk_to_evdev, pixels_to_abs, MouseButton,
@@ -35,9 +35,11 @@ pub use usb::{
     ShmCameraWriter, TestPatternSource, UvcCamera, XhciPciDevice, XhciSnapshot, XHCI_BAR0_SIZE,
 };
 pub use virtio::{
-    AppleBlkVariant, BlkDeviceKind, PciDevice, PciEcam, PciMmioWindow, VirtioBackend,
-    VirtioBlkBackend, VirtioNetBackend, VirtioPciDevice, VirtioPciSnapshot, VirtioRngBackend,
-    VirtioVsockBackend, VIRTIO_BLK_APPLE_SUBSYS_ID, VIRTIO_NET_F_CTRL_VQ, VIRTIO_PCI_DEVICE_FS,
+    AppleBlkVariant, BalloonStatsSnapshot, BlkDeviceKind, PciDevice, PciEcam, PciMmioWindow,
+    VirtioBackend, VirtioBalloonBackend, VirtioBalloonSnapshot, VirtioBlkBackend, VirtioNetBackend,
+    VirtioPciDevice, VirtioPciSnapshot, VirtioRngBackend, VirtioVsockBackend,
+    VIRTIO_BLK_APPLE_SUBSYS_ID, VIRTIO_NET_F_CTRL_VQ, VIRTIO_PCI_DEVICE_BALLOON,
+    VIRTIO_PCI_DEVICE_FS,
 };
 pub use virtio_fs::{SnapshotInode, VirtioFsBackend, VirtioFsSnapshot};
 

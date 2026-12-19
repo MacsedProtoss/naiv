@@ -980,6 +980,7 @@ impl BuildSession for Stage1VmSession {
                 paths: vec!["/System/Volumes/Data".to_string()],
                 clean_caches: opts.final_clean,
                 trim: opts.final_clean,
+                trim_ubc: false,
             })
             .await?;
 

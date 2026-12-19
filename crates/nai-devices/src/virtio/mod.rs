@@ -10,12 +10,14 @@
 //!    asynchronously until `smoltcp` delivers an Ethernet frame.
 //! 4. `PciMmioWindow` dynamically tracks macOS `IOPCIFamily` BAR0 reprogramming across `0x5000_0000..4GiB`.
 
+mod balloon;
 mod blk;
 mod net;
 mod pci;
 mod rng;
 mod vsock;
 
+pub use balloon::*;
 pub use blk::*;
 pub use net::*;
 pub use pci::*;
@@ -34,8 +36,11 @@ pub const VIRTIO_PCI_DEVICE_BLK: u16 = 0x1042;
 pub const VIRTIO_PCI_DEVICE_APPLE_BLK: u16 = 0x1a00;
 pub const VIRTIO_PCI_DEVICE_APPLE_HID: u16 = 0x1a04;
 pub const VIRTIO_PCI_DEVICE_RNG: u16 = 0x1044;
+pub const VIRTIO_PCI_DEVICE_BALLOON: u16 = 0x1045;
 pub const VIRTIO_PCI_DEVICE_VSOCK: u16 = 0x1053;
 pub const VIRTIO_PCI_DEVICE_FS: u16 = 0x105a;
+
+pub const VIRTIO_BALLOON_F_MUST_TELL_HOST: u64 = 1 << 0;
 
 pub const VIRTIO_BLK_APPLE_SUBSYS_ID: u16 = 0x1a00;
 
@@ -85,6 +90,10 @@ pub struct MsixTableEntry {
     pub vec_ctrl: u32,
 }
 
+fn default_msix_no_vector() -> u16 {
+    0xffff
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VirtioPciSnapshot {
     pub dev_index: u8,
@@ -96,6 +105,10 @@ pub struct VirtioPciSnapshot {
     pub msix_func_mask: bool,
     #[serde(default)]
     pub msix_pba: u64,
+    #[serde(default = "default_msix_no_vector")]
+    pub msix_config_vector: u16,
+    #[serde(default)]
+    pub config_generation: u8,
     pub msix_table: Vec<MsixTableEntry>,
     pub queues: Vec<VirtQueueState>,
 }
@@ -138,6 +151,8 @@ pub trait VirtioBackend: Send + Sync {
         chain: &[Descriptor],
         mem: &dyn GuestMemory,
     ) -> Option<u32>;
+    /// Called when the guest sets `DRIVER_OK` (status bit 2).
+    fn on_driver_ok(&self, _driver_features: u64) {}
     /// Called when the guest writes `status = 0` to reset the VirtIO device.
     fn on_reset(&self) {}
     /// Called after snapshot restore when the restored device already had `DRIVER_OK` set.

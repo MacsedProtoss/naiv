@@ -27,6 +27,7 @@ pub struct VirtioBlkBackend {
     disk: Arc<dyn BlockBackend>,
     kind: BlkDeviceKind,
     serial: String,
+    io_ops: AtomicU64,
     discard_ops: AtomicU64,
     discard_bytes: AtomicU64,
     write_zeroes_ops: AtomicU64,
@@ -43,6 +44,7 @@ impl VirtioBlkBackend {
             disk,
             kind: BlkDeviceKind::Apple(variant),
             serial: serial.into(),
+            io_ops: AtomicU64::new(0),
             discard_ops: AtomicU64::new(0),
             discard_bytes: AtomicU64::new(0),
             write_zeroes_ops: AtomicU64::new(0),
@@ -62,10 +64,15 @@ impl VirtioBlkBackend {
                 read_only: effective_ro,
             },
             serial: serial.into(),
+            io_ops: AtomicU64::new(0),
             discard_ops: AtomicU64::new(0),
             discard_bytes: AtomicU64::new(0),
             write_zeroes_ops: AtomicU64::new(0),
         }
+    }
+
+    pub fn io_ops(&self) -> u64 {
+        self.io_ops.load(Ordering::Relaxed)
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -225,6 +232,7 @@ impl VirtioBackend for VirtioBlkBackend {
         let status: u8 = match req_type {
             0 => {
                 // VIRTIO_BLK_T_IN (read)
+                self.io_ops.fetch_add(1, Ordering::Relaxed);
                 let mut byte_off = sector.saturating_mul(512);
                 let mut ok = true;
                 for d in data_descs {
@@ -242,6 +250,7 @@ impl VirtioBackend for VirtioBlkBackend {
             }
             1 => {
                 // VIRTIO_BLK_T_OUT (write)
+                self.io_ops.fetch_add(1, Ordering::Relaxed);
                 if ro {
                     1 // VIRTIO_BLK_S_IOERR
                 } else {

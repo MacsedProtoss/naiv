@@ -10,8 +10,8 @@ use anyhow::Result;
 use clap::Parser;
 use mounts::{reconcile_mounts, MountResultItem};
 use nai_protocol::{
-    AgentCopyFromPathParams, AgentExecStreamParams, AgentMountDirective, AgentPathStat,
-    AgentQuiesceFsParams, ResumeContext, NAI_AGENT_PROTOCOL_VERSION,
+    AgentCopyFromPathParams, AgentExecStreamParams, AgentMemStats, AgentMountDirective,
+    AgentPathStat, AgentQuiesceFsParams, ResumeContext, NAI_AGENT_PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -94,6 +94,8 @@ enum AgentReq {
         #[serde(flatten)]
         params: AgentCopyFromPathParams,
     },
+    /// Query 64-bit guest memory statistics and XNU memorystatus pressure level.
+    MemStats,
     /// Upgrade this TCP connection into a raw bidirectional stream to `host:port` inside the guest
     /// (defaults to `127.0.0.1:<port>` so loopback-only services like Electron CDP are reachable).
     Tunnel {
@@ -115,6 +117,8 @@ pub(crate) struct AgentResp {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stat: Option<AgentPathStat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_stats: Option<AgentMemStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
@@ -128,6 +132,7 @@ impl AgentResp {
             error: None,
             mounts: None,
             stat: None,
+            mem_stats: None,
             protocol_version: None,
             capabilities: None,
         }
@@ -140,6 +145,7 @@ impl AgentResp {
             error: None,
             mounts: None,
             stat: None,
+            mem_stats: None,
             protocol_version: None,
             capabilities: None,
         }
@@ -152,6 +158,7 @@ impl AgentResp {
             error: Some(msg.into()),
             mounts: None,
             stat: None,
+            mem_stats: None,
             protocol_version: None,
             capabilities: None,
         }
@@ -279,9 +286,18 @@ fn handle_sync_req(req: AgentReq) -> AgentResp {
                 "copy_from_path".to_string(),
                 "settimeofday".to_string(),
                 "poweroff_sync".to_string(),
+                "mem_stats".to_string(),
             ]);
             resp
         }
+        AgentReq::MemStats => match query_guest_mem_stats() {
+            Ok(stats) => {
+                let mut resp = AgentResp::ok_empty();
+                resp.mem_stats = Some(stats);
+                resp
+            }
+            Err(e) => AgentResp::err(format!("mem_stats failed: {e:#}")),
+        },
         AgentReq::ApplyResume { ctx } => apply_resume_context(&ctx),
         AgentReq::ApplyMounts {
             mounts,
@@ -354,7 +370,128 @@ fn quiesce_fs(params: &AgentQuiesceFsParams) -> AgentResp {
             }
         }
     }
-    AgentResp::ok_msg(format!("quiesced (fsynced={fsynced})"))
+    let mut trimmed_ubc = false;
+    if params.trim_ubc {
+        // Custom nai-vm/xnu exposes `vm.naios_reclaim_now`; Stock macOS falls back to `/usr/sbin/purge`.
+        let custom_ok = Command::new("/usr/sbin/sysctl")
+            .args(["-w", "vm.naios_reclaim_now=1"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if custom_ok {
+            trimmed_ubc = true;
+        } else if Command::new("/usr/sbin/purge")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            trimmed_ubc = true;
+        }
+    }
+    AgentResp::ok_msg(format!(
+        "quiesced (fsynced={fsynced}, trim_ubc={trimmed_ubc})"
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_u64(name: &str) -> Option<u64> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let mut val64: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            &mut val64 as *mut u64 as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 {
+        if len == 4 {
+            return Some((val64 & 0xffff_ffff) as u64);
+        }
+        return Some(val64);
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn query_guest_mem_stats() -> Result<AgentMemStats> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct VmStatistics64 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        total_uncompressed_pages_in_compressor: u32,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+    }
+    extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics64(
+            host_priv: u32,
+            flavor: i32,
+            host_info_out: *mut i32,
+            host_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+    const HOST_VM_INFO64: i32 = 4;
+    let mut stat = VmStatistics64::default();
+    let mut count = (std::mem::size_of::<VmStatistics64>() / std::mem::size_of::<i32>()) as u32;
+    let kr = unsafe {
+        host_statistics64(
+            mach_host_self(),
+            HOST_VM_INFO64,
+            &mut stat as *mut VmStatistics64 as *mut i32,
+            &mut count,
+        )
+    };
+    if kr != 0 {
+        anyhow::bail!("host_statistics64(HOST_VM_INFO64) failed: kr={kr}");
+    }
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    let total_bytes = sysctl_u64("hw.memsize").unwrap_or(0);
+    let memorystatus_level = sysctl_u64("kern.memorystatus_level")
+        .unwrap_or(0)
+        .min(100) as u32;
+    let vm_pressure_level = sysctl_u64("kern.memorystatus_vm_pressure_level").unwrap_or(1) as u32;
+    Ok(AgentMemStats {
+        total_bytes,
+        free_bytes: (stat.free_count as u64).saturating_mul(page_size),
+        external_bytes: (stat.external_page_count as u64).saturating_mul(page_size),
+        inactive_bytes: (stat.inactive_count as u64).saturating_mul(page_size),
+        active_bytes: (stat.active_count as u64).saturating_mul(page_size),
+        wire_bytes: (stat.wire_count as u64).saturating_mul(page_size),
+        compressor_bytes: (stat.compressor_page_count as u64).saturating_mul(page_size),
+        swapouts: stat.swapouts,
+        memorystatus_level,
+        vm_pressure_level,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn query_guest_mem_stats() -> Result<AgentMemStats> {
+    Ok(AgentMemStats::default())
 }
 
 pub(crate) fn host_time_ns_to_timeval(host_time_ns: u64) -> Option<nix::libc::timeval> {
@@ -439,6 +576,7 @@ fn apply_resume_context(ctx: &ResumeContext) -> AgentResp {
             Some(mount_items)
         },
         stat: None,
+        mem_stats: None,
         protocol_version: None,
         capabilities: None,
     }
@@ -455,6 +593,7 @@ fn apply_mounts_request(
         error,
         mounts: Some(items),
         stat: None,
+        mem_stats: None,
         protocol_version: None,
         capabilities: None,
     }
@@ -478,6 +617,7 @@ fn run_exec(cmd: &str, args: &[String]) -> AgentResp {
                 },
                 mounts: None,
                 stat: None,
+                mem_stats: None,
                 protocol_version: None,
                 capabilities: None,
             }
