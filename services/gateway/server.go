@@ -63,6 +63,7 @@ type Server struct {
 	apiKey                 string
 	nodeAPIKey             string
 	clusterListNodeTimeout time.Duration
+	buildAffinity          *buildAffinityStore
 }
 
 func NewServer(schedClient SchedulerClient, cfg ServerConfig) *Server {
@@ -98,6 +99,7 @@ func NewServer(schedClient SchedulerClient, cfg ServerConfig) *Server {
 		apiKey:                 apiKey,
 		nodeAPIKey:             nodeAPIKey,
 		clusterListNodeTimeout: listTimeout,
+		buildAffinity:          newBuildAffinityStore(),
 	}
 }
 
@@ -174,6 +176,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 7. Snapshots cluster catalog (`/v1/snapshots*`).
 	if r.URL.Path == "/v1/snapshots" || strings.HasPrefix(r.URL.Path, "/v1/snapshots/") {
 		s.handleSnapshots(rec, r)
+		return
+	}
+
+	// 7b. Image builder APIs (`/v1/build`, `/v1/build/contexts`, `/v1/builds/{id}`, `/v1/builder/prune`).
+	if r.URL.Path == "/v1/build" ||
+		strings.HasPrefix(r.URL.Path, "/v1/build/") ||
+		strings.HasPrefix(r.URL.Path, "/v1/builds/") ||
+		strings.HasPrefix(r.URL.Path, "/v1/builder/") {
+		s.handleBuild(rec, r)
 		return
 	}
 
