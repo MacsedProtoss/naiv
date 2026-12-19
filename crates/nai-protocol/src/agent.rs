@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const NAI_AGENT_GUEST_PORT: u16 = 9900;
 
 /// Current guest agent wire protocol version reported by `Ping`.
-pub const NAI_AGENT_PROTOCOL_VERSION: u32 = 2;
+pub const NAI_AGENT_PROTOCOL_VERSION: u32 = 1;
 
 /// Maximum binary frame payload length for `ExecStream` (4 MiB).
 pub const AGENT_FRAME_MAX_LEN: usize = 4 * 1024 * 1024;

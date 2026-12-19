@@ -273,7 +273,7 @@ fn handle_sync_req(req: AgentReq) -> AgentResp {
             let mut resp = AgentResp::ok_msg("pong");
             resp.protocol_version = Some(NAI_AGENT_PROTOCOL_VERSION);
             resp.capabilities = Some(vec![
-                "exec_stream_v2".to_string(),
+                "exec_stream".to_string(),
                 "pgrp_kill".to_string(),
                 "quiesce_fs".to_string(),
                 "copy_from_path".to_string(),
@@ -717,7 +717,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ping_v2_and_quiesce_fs_and_timeval() {
+    async fn ping_protocol_v1_and_quiesce_fs_and_timeval() {
         assert!(host_time_ns_to_timeval(0).is_none());
         let tv = host_time_ns_to_timeval(1_700_000_001_234_567_890).unwrap();
         assert_eq!(tv.tv_sec, 1_700_000_001);
@@ -825,7 +825,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exec_stream_v2_timeout_disconnect_pgrp_kill_and_isolation_guard() {
+    async fn exec_stream_timeout_disconnect_pgrp_kill_and_isolation_guard() {
         let addr = spawn_test_agent().await;
 
         // 1. Reject unsupported isolation value
