@@ -69,6 +69,7 @@ func main() {
 		Addr:              *listenAddr,
 		Handler:           svc,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       90 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

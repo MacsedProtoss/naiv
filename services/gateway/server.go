@@ -501,10 +501,15 @@ func (s *Server) handleVms(w http.ResponseWriter, r *http.Request, prefix string
 		return
 	}
 
-	// Translate `/sandboxes/{id}...` compatibility path to `/v1/vms/{id}...` on nai-manager.
+	// Translate `/sandboxes/{id}...` compatibility path to `/v1/vms/{id}...` on nai-manager,
+	// preserving percent-encoded path segments via RawPath.
 	upstreamPath := r.URL.Path
+	upstreamRawPath := r.URL.RawPath
 	if prefix == "/sandboxes" {
 		upstreamPath = "/v1/vms/" + tail
+		if r.URL.RawPath != "" && strings.HasPrefix(r.URL.RawPath, "/sandboxes/") {
+			upstreamRawPath = "/v1/vms/" + strings.TrimPrefix(r.URL.RawPath, "/sandboxes/")
+		}
 	}
 
 	deleteAfterSuccess := len(parts) == 1 && r.Method == http.MethodDelete
@@ -521,8 +526,9 @@ func (s *Server) handleVms(w http.ResponseWriter, r *http.Request, prefix string
 	}
 
 	s.proxyToNode(w, r, targetBase, upstreamPath, placement.NodeID, proxyOpts{
-		injectNodeAuth: true,
-		relayAddr:      relayAddr,
+		injectNodeAuth:  true,
+		relayAddr:       relayAddr,
+		upstreamRawPath: upstreamRawPath,
 		onStatus: func(status int) {
 			if deleteAfterSuccess && (status < 300 || status == http.StatusNotFound) {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -771,23 +777,44 @@ func (s *Server) handleDataPlaneProxy(w http.ResponseWriter, r *http.Request, ro
 		return
 	}
 
-	upstreamPath := fmt.Sprintf("/v1/vms/%s/proxy/%d%s", route.VmID, route.TargetPort, r.URL.Path)
-	r.Header.Set(HeaderTargetPort, fmt.Sprintf("%d", route.TargetPort))
-	if r.Header.Get("X-Forwarded-Host") == "" {
-		r.Header.Set("X-Forwarded-Host", r.Host)
+	prefix := fmt.Sprintf("/v1/vms/%s/proxy/%d", route.VmID, route.TargetPort)
+	upstreamPath := prefix + r.URL.Path
+	upstreamRawPath := ""
+	if r.URL.RawPath != "" {
+		upstreamRawPath = prefix + r.URL.RawPath
+	}
+	extraHeaders := map[string]string{
+		HeaderTargetPort: fmt.Sprintf("%d", route.TargetPort),
+	}
+	if r.Header.Get("X-Forwarded-Host") == "" && strings.TrimSpace(r.Host) != "" {
+		extraHeaders["X-Forwarded-Host"] = r.Host
 	}
 	s.proxyToNode(w, r, targetBase, upstreamPath, placement.NodeID, proxyOpts{
-		injectNodeAuth: false, // Data-plane requests never receive gateway management credentials.
-		relayAddr:      relayAddr,
+		injectNodeAuth:  false, // Data-plane requests never receive gateway management credentials.
+		relayAddr:       relayAddr,
+		upstreamRawPath: upstreamRawPath,
+		extraHeaders:    extraHeaders,
 	})
 }
 
 func (s *Server) handleDataPlaneConnect(w http.ResponseWriter, r *http.Request, placement model.VmPlacement, route *HostRoute) {
+	if r.ProtoMajor != 1 || r.ProtoMinor != 1 {
+		writeJSONError(w, http.StatusNotImplemented, "CONNECT requires HTTP/1.1")
+		return
+	}
+
+	proxyStart := time.Now()
+	proxyStatus := http.StatusOK
+	defer func() {
+		s.metrics.observeUpstreamProxy(fmt.Sprintf("/v1/vms/%s/proxy/%d", route.VmID, route.TargetPort), proxyStatus, proxyStart)
+	}()
+
 	setupCtx, cancel := context.WithTimeout(r.Context(), defaultConnectSetupTimeout)
 	defer cancel()
 
 	nodeConn, err := s.dialNodeRaw(setupCtx, placement)
 	if err != nil {
+		proxyStatus = http.StatusBadGateway
 		writeJSONError(w, http.StatusBadGateway, "dial node for CONNECT: "+err.Error())
 		return
 	}
@@ -795,26 +822,54 @@ func (s *Server) handleDataPlaneConnect(w http.ResponseWriter, r *http.Request, 
 		_ = nodeConn.SetDeadline(deadline)
 	}
 
-	// Send an HTTP CONNECT request to the node's nai-manager for `<vm_id>:<port>`.
-	connectReq := fmt.Sprintf("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n%s: %d\r\n\r\n",
-		route.VmID, route.TargetPort, route.VmID, route.TargetPort, HeaderTargetPort, route.TargetPort)
-	if _, err := io.WriteString(nodeConn, connectReq); err != nil {
+	// Replay the client's CONNECT request to the node's nai-manager for `<vm_id>:<port>`,
+	// preserving all custom client headers while stripping hop-by-hop headers (aligned with AgentENV connect.go).
+	var reqBuf bytes.Buffer
+	fmt.Fprintf(&reqBuf, "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n",
+		route.VmID, route.TargetPort, route.VmID, route.TargetPort)
+	hdr := r.Header.Clone()
+	removeConnectHopByHopHeaders(hdr)
+	hdr.Del("Host")
+	hdr.Set(HeaderTargetPort, strconv.Itoa(route.TargetPort))
+	if hdr.Get("X-Forwarded-Host") == "" && strings.TrimSpace(r.Host) != "" {
+		hdr.Set("X-Forwarded-Host", r.Host)
+	}
+	if err := hdr.Write(&reqBuf); err != nil {
 		_ = nodeConn.Close()
+		proxyStatus = http.StatusBadGateway
+		writeJSONError(w, http.StatusBadGateway, "encode upstream CONNECT headers: "+err.Error())
+		return
+	}
+	reqBuf.WriteString("\r\n")
+	if _, err := nodeConn.Write(reqBuf.Bytes()); err != nil {
+		_ = nodeConn.Close()
+		proxyStatus = http.StatusBadGateway
 		writeJSONError(w, http.StatusBadGateway, "write upstream CONNECT: "+err.Error())
 		return
 	}
 
 	br := bufio.NewReader(nodeConn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
-	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if err != nil {
 		_ = nodeConn.Close()
-		msg := "upstream CONNECT rejected"
-		if err != nil {
-			msg = err.Error()
-		} else {
-			msg = fmt.Sprintf("upstream CONNECT status %d", resp.StatusCode)
+		proxyStatus = http.StatusBadGateway
+		writeJSONError(w, http.StatusBadGateway, "read upstream CONNECT response: "+err.Error())
+		return
+	}
+	proxyStatus = resp.StatusCode
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Preserve upstream node rejection status, headers, and bounded body verbatim (aligned with AgentENV connect.go).
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+		_ = nodeConn.Close()
+		removeConnectHopByHopHeaders(resp.Header)
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
 		}
-		writeJSONError(w, http.StatusBadGateway, msg)
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(body)
 		return
 	}
 
@@ -838,13 +893,24 @@ func (s *Server) handleDataPlaneConnect(w http.ResponseWriter, r *http.Request, 
 	}()
 	_ = clientConn.SetDeadline(time.Time{})
 
-	// Strip hop-by-hop / framing headers per RFC 9110 §9.3.6 before confirming establishment.
-	resp.Header.Del("Content-Length")
-	resp.Header.Del("Transfer-Encoding")
-	resp.Header.Del("Connection")
-
-	_, _ = clientRW.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
-	if err := clientRW.Flush(); err != nil {
+	// Strip hop-by-hop / framing headers per RFC 9110 §9.3.6 before confirming establishment,
+	// while preserving any custom upstream response headers.
+	removeConnectHopByHopHeaders(resp.Header)
+	statusLine := strings.TrimSpace(resp.Status)
+	if statusLine == "" {
+		statusLine = "200 Connection Established"
+	}
+	_, err = fmt.Fprintf(clientRW, "HTTP/1.1 %s\r\n", statusLine)
+	if err == nil {
+		err = resp.Header.Write(clientRW)
+	}
+	if err == nil {
+		_, err = clientRW.WriteString("\r\n")
+	}
+	if err == nil {
+		err = clientRW.Flush()
+	}
+	if err != nil {
 		return
 	}
 
@@ -874,6 +940,32 @@ func (s *Server) handleDataPlaneConnect(w http.ResponseWriter, r *http.Request, 
 	}()
 	<-done
 	<-done
+}
+
+// removeConnectHopByHopHeaders strips connection-scoped headers (including Connection-nominated
+// ones) before replaying CONNECT requests or responses, aligned with AgentENV connect.go.
+func removeConnectHopByHopHeaders(header http.Header) {
+	for _, value := range header.Values("Connection") {
+		for _, token := range strings.Split(value, ",") {
+			if token = strings.TrimSpace(token); token != "" {
+				header.Del(token)
+			}
+		}
+	}
+	for _, name := range []string{
+		"Connection",
+		"Proxy-Connection",
+		"Keep-Alive",
+		"Proxy-Authenticate",
+		"Proxy-Authorization",
+		"Te",
+		"Trailer",
+		"Transfer-Encoding",
+		"Content-Length",
+		"Upgrade",
+	} {
+		header.Del(name)
+	}
 }
 
 func (s *Server) dialNodeRaw(ctx context.Context, p model.VmPlacement) (net.Conn, error) {
@@ -915,10 +1007,12 @@ type creationRecordHint struct {
 }
 
 type proxyOpts struct {
-	injectNodeAuth bool
-	relayAddr      string
-	recordCreation *creationRecordHint
-	onStatus       func(status int)
+	injectNodeAuth  bool
+	relayAddr       string
+	upstreamRawPath string
+	extraHeaders    map[string]string
+	recordCreation  *creationRecordHint
+	onStatus        func(status int)
 }
 
 func (s *Server) proxyToNode(
@@ -941,8 +1035,18 @@ func (s *Server) proxyToNode(
 			out.URL.Scheme = targetBase.Scheme
 			out.URL.Host = targetBase.Host
 			out.URL.Path = upstreamPath
+			if opts.upstreamRawPath != "" {
+				out.URL.RawPath = opts.upstreamRawPath
+			} else if upstreamPath == r.URL.Path {
+				out.URL.RawPath = r.URL.RawPath
+			} else {
+				out.URL.RawPath = ""
+			}
 			out.URL.RawQuery = r.URL.RawQuery
 			out.Host = targetBase.Host
+			for k, v := range opts.extraHeaders {
+				out.Header.Set(k, v)
+			}
 			if opts.injectNodeAuth {
 				s.applyNodeAuth(out)
 			}

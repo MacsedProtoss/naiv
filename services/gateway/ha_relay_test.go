@@ -516,3 +516,202 @@ func connectMockOfficeMacToRelay(t *testing.T, ctx context.Context, relayAddr, n
 	}()
 	return internalAddr
 }
+
+func TestDataPlaneConnectPreservesCustomHeadersAndUpstreamRejections(t *testing.T) {
+	nodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Method != http.MethodConnect {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("X-Access-Token") != "guest-tok-123" {
+			w.Header().Set("X-Reject-Reason", "missing-access-token")
+			http.Error(w, "forbidden guest token", http.StatusForbidden)
+			return
+		}
+		if r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("X-Hop-Secret") != "" {
+			http.Error(w, "hop-by-hop header leaked", http.StatusBadRequest)
+			return
+		}
+		hj, _ := w.(http.Hijacker)
+		c, brw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = fmt.Fprintf(brw, "HTTP/1.1 200 Connection Established\r\nX-Node-Trace: %s\r\n\r\n", r.Header.Get("X-Request-Id"))
+		_ = brw.Flush()
+		payload, _ := io.ReadAll(brw)
+		_, _ = c.Write([]byte("ok:" + string(payload)))
+	}))
+	defer nodeSrv.Close()
+
+	reg := sched.NewNodeRegistry(sched.RegistryConfig{}, nil)
+	svc := sched.NewService(reg, nil)
+	_, err := reg.RegisterNode(model.RegisterNodeRequest{
+		NodeID:   "mac-hdr-1",
+		Endpoint: nodeSrv.URL,
+		Capacity: model.NodeCapacity{TotalVcpus: 8, TotalMemoryMB: 16384, FreeMemoryMB: 12000},
+	})
+	if err != nil {
+		t.Fatalf("register node: %v", err)
+	}
+	reg.Placements().Put(model.VmPlacement{VmID: "vm-hdr-1", NodeID: "mac-hdr-1", Endpoint: nodeSrv.URL})
+
+	gw := NewServer(NewDirectSchedulerClient(svc), ServerConfig{ProxyDomains: []string{"vm.nai.local"}})
+	defer gw.Close()
+	gwHTTP := httptest.NewServer(gw)
+	defer gwHTTP.Close()
+	gwAddr := strings.TrimPrefix(gwHTTP.URL, "http://")
+
+	// 1. Valid custom headers are preserved end-to-end while hop-by-hop headers are stripped; 2xx response headers returned.
+	c1, err := net.DialTimeout("tcp", gwAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial gw: %v", err)
+	}
+	defer c1.Close()
+	_, _ = io.WriteString(c1,
+		"CONNECT 22-vm-hdr-1.vm.nai.local:443 HTTP/1.1\r\n"+
+			"Host: 22-vm-hdr-1.vm.nai.local:443\r\n"+
+			"X-Access-Token: guest-tok-123\r\n"+
+			"X-Request-Id: trace-777\r\n"+
+			"Connection: X-Hop-Secret\r\n"+
+			"X-Hop-Secret: must-strip\r\n"+
+			"Proxy-Authorization: Basic secret\r\n\r\n")
+	br1 := bufio.NewReader(c1)
+	resp1, err := http.ReadResponse(br1, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 CONNECT with custom headers, got resp=%+v err=%v", resp1, err)
+	}
+	if got := resp1.Header.Get("X-Node-Trace"); got != "trace-777" {
+		t.Fatalf("expected upstream 2xx header X-Node-Trace=trace-777, got %q", got)
+	}
+	_, _ = io.WriteString(c1, "hello")
+	if cw, ok := c1.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+	body1, _ := io.ReadAll(br1)
+	if string(body1) != "ok:hello" {
+		t.Fatalf("unexpected tunnel echo: %q", string(body1))
+	}
+
+	// 2. Non-2xx upstream rejection (403) is preserved verbatim rather than collapsed to 502.
+	c2, err := net.DialTimeout("tcp", gwAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial gw 2: %v", err)
+	}
+	defer c2.Close()
+	_, _ = io.WriteString(c2, "CONNECT 22-vm-hdr-1.vm.nai.local:443 HTTP/1.1\r\nHost: 22-vm-hdr-1.vm.nai.local:443\r\n\r\n")
+	br2 := bufio.NewReader(c2)
+	resp2, err := http.ReadResponse(br2, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("read 403 CONNECT response: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden preserved from node, got %d", resp2.StatusCode)
+	}
+	if got := resp2.Header.Get("X-Reject-Reason"); got != "missing-access-token" {
+		t.Fatalf("expected rejection header X-Reject-Reason=missing-access-token, got %q", got)
+	}
+
+	// 3. CONNECT records upstream proxy duration metrics for both 200 and 403 outcomes.
+	recM := httptest.NewRecorder()
+	gw.ServeHTTP(recM, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	mBody := recM.Body.String()
+	for _, want := range []string{
+		`nai_gateway_upstream_proxy_duration_seconds_count{route="/v1/vms/{id}/proxy",status="200"} 1`,
+		`nai_gateway_upstream_proxy_duration_seconds_count{route="/v1/vms/{id}/proxy",status="403"} 1`,
+	} {
+		if !strings.Contains(mBody, want) {
+			t.Fatalf("missing CONNECT upstream metric %q in:\n%s", want, mBody)
+		}
+	}
+}
+
+func TestGatewayProxyPreservesEncodedPathsConnectAuthorityAndEscapedSchedulerKeys(t *testing.T) {
+	// 1. Mode A HTTP proxy preserves percent-encoded `%2F` in RawPath and does not mutate caller r.Header.
+	var gotRequestURI string
+	nodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		gotRequestURI = r.RequestURI
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer nodeSrv.Close()
+
+	reg := sched.NewNodeRegistry(sched.RegistryConfig{}, nil)
+	schedSvc := sched.NewService(reg, nil)
+	schedHTTP := httptest.NewServer(schedSvc)
+	defer schedHTTP.Close()
+
+	schedClient := NewHTTPSchedulerClient(schedHTTP.URL, "")
+	_, err := schedClient.RegisterNode(context.Background(), model.RegisterNodeRequest{
+		NodeID:   "mac-enc-1",
+		Endpoint: nodeSrv.URL,
+		Capacity: model.NodeCapacity{TotalVcpus: 8, TotalMemoryMB: 16384, FreeMemoryMB: 12000},
+	})
+	if err != nil {
+		t.Fatalf("register node: %v", err)
+	}
+	if err := schedClient.PutPlacement(context.Background(), model.VmPlacement{
+		VmID:     "vm-enc-1",
+		NodeID:   "mac-enc-1",
+		Endpoint: nodeSrv.URL,
+	}); err != nil {
+		t.Fatalf("put placement: %v", err)
+	}
+
+	gw := NewServer(schedClient, ServerConfig{ProxyDomains: []string{"vm.nai.local"}})
+	defer gw.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "http://8080-vm-enc-1.vm.nai.local/api/files/foo%2Fbar?x=1", nil)
+	rec := httptest.NewRecorder()
+	gw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 encoded proxy, got %d %s", rec.Code, rec.Body.String())
+	}
+	if gotRequestURI != "/v1/vms/vm-enc-1/proxy/8080/api/files/foo%2Fbar?x=1" {
+		t.Fatalf("expected preserved %%2F in upstream RequestURI, got %q", gotRequestURI)
+	}
+	if req.Header.Get(HeaderTargetPort) != "" {
+		t.Fatalf("expected incoming request headers not to be mutated, got %q", req.Header.Get(HeaderTargetPort))
+	}
+
+	// 2. ParseRequestHostRoute on CONNECT prefers r.URL.Host over r.Host.
+	cReq := httptest.NewRequest(http.MethodConnect, "22-vm-enc-1.vm.nai.local:443", nil)
+	cReq.Host = "proxy.corp.local:8080"
+	route, err := ParseRequestHostRoute(cReq, []string{"vm.nai.local"})
+	if err != nil || route == nil || route.VmID != "vm-enc-1" || route.TargetPort != 22 {
+		t.Fatalf("expected CONNECT route parsed from r.URL.Host, got (%+v, %v)", route, err)
+	}
+
+	// 3. HTTP/2 CONNECT returns 501 Not Implemented.
+	h2Req := httptest.NewRequest(http.MethodConnect, "22-vm-enc-1.vm.nai.local:443", nil)
+	h2Req.ProtoMajor = 2
+	h2Req.ProtoMinor = 0
+	recH2 := httptest.NewRecorder()
+	gw.ServeHTTP(recH2, h2Req)
+	if recH2.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501 for HTTP/2 CONNECT, got %d", recH2.Code)
+	}
+
+	// 4. HTTPSchedulerClient safely escapes special characters (`/`, `%`) in affinity keys.
+	specialKey := "ctx:team/sub%20key"
+	if err := schedClient.PutAffinity(context.Background(), specialKey, model.BuildAffinity{
+		NodeID:   "mac-enc-1",
+		Endpoint: nodeSrv.URL,
+	}, 5*time.Minute); err != nil {
+		t.Fatalf("PutAffinity special key: %v", err)
+	}
+	gotAff, ok, err := schedClient.GetAffinity(context.Background(), specialKey)
+	if err != nil || !ok || gotAff.NodeID != "mac-enc-1" {
+		t.Fatalf("GetAffinity special key failed: (%+v, %v, %v)", gotAff, ok, err)
+	}
+}

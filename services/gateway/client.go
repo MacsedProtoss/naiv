@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -224,7 +225,7 @@ func (c *HTTPSchedulerClient) ListNodes(ctx context.Context) ([]model.NodeInfo, 
 
 func (c *HTTPSchedulerClient) GetNode(ctx context.Context, nodeID string) (model.NodeInfo, bool, error) {
 	var out model.NodeInfo
-	code, err := c.doJSON(ctx, http.MethodGet, "/internal/v1/nodes/"+nodeID, nil, &out)
+	code, err := c.doJSON(ctx, http.MethodGet, "/internal/v1/nodes/"+url.PathEscape(nodeID), nil, &out)
 	if code == http.StatusNotFound {
 		return model.NodeInfo{}, false, nil
 	}
@@ -233,7 +234,7 @@ func (c *HTTPSchedulerClient) GetNode(ctx context.Context, nodeID string) (model
 
 func (c *HTTPSchedulerClient) SetDraining(ctx context.Context, nodeID string, draining bool) (model.NodeInfo, error) {
 	var out model.NodeInfo
-	_, err := c.doJSON(ctx, http.MethodPost, "/internal/v1/nodes/"+nodeID+"/drain", model.DrainNodeRequest{Draining: draining}, &out)
+	_, err := c.doJSON(ctx, http.MethodPost, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/drain", model.DrainNodeRequest{Draining: draining}, &out)
 	return out, err
 }
 
@@ -250,12 +251,12 @@ func (c *HTTPSchedulerClient) PutPlacement(ctx context.Context, p model.VmPlacem
 
 func (c *HTTPSchedulerClient) GetPlacement(ctx context.Context, vmID string) (model.VmPlacement, error) {
 	var out model.VmPlacement
-	_, err := c.doJSON(ctx, http.MethodGet, "/internal/v1/placements/"+vmID, nil, &out)
+	_, err := c.doJSON(ctx, http.MethodGet, "/internal/v1/placements/"+url.PathEscape(vmID), nil, &out)
 	return out, err
 }
 
 func (c *HTTPSchedulerClient) DeletePlacement(ctx context.Context, vmID string) error {
-	_, err := c.doJSON(ctx, http.MethodDelete, "/internal/v1/placements/"+vmID, nil, nil)
+	_, err := c.doJSON(ctx, http.MethodDelete, "/internal/v1/placements/"+url.PathEscape(vmID), nil, nil)
 	return err
 }
 
@@ -277,7 +278,7 @@ func (c *HTTPSchedulerClient) ListSnapshots(ctx context.Context) ([]model.Snapsh
 
 func (c *HTTPSchedulerClient) GetAffinity(ctx context.Context, key string) (model.BuildAffinity, bool, error) {
 	var out model.BuildAffinity
-	code, err := c.doJSON(ctx, http.MethodGet, "/internal/v1/affinities/"+key, nil, &out)
+	code, err := c.doJSON(ctx, http.MethodGet, "/internal/v1/affinities/"+url.PathEscape(key), nil, &out)
 	if code == http.StatusNotFound {
 		return model.BuildAffinity{}, false, nil
 	}
@@ -289,6 +290,6 @@ func (c *HTTPSchedulerClient) PutAffinity(ctx context.Context, key string, entry
 	if ttl > 0 {
 		entry.TTLSeconds = int(ttl.Seconds())
 	}
-	_, err := c.doJSON(ctx, http.MethodPut, "/internal/v1/affinities/"+key, entry, nil)
+	_, err := c.doJSON(ctx, http.MethodPut, "/internal/v1/affinities/"+url.PathEscape(key), entry, nil)
 	return err
 }

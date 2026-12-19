@@ -55,9 +55,13 @@ func ParseRequestHostRoute(r *http.Request, domains []string) (*HostRoute, error
 		return nil, nil
 	}
 	if r.Method == http.MethodConnect {
-		authority := strings.TrimSpace(r.Host)
-		if authority == "" && r.URL != nil {
+		// Per RFC 9110 and AgentENV connect.go, prefer r.URL.Host (the literal CONNECT request-target).
+		authority := ""
+		if r.URL != nil {
 			authority = strings.TrimSpace(r.URL.Host)
+		}
+		if authority == "" {
+			authority = strings.TrimSpace(r.Host)
 		}
 		return parseHostRoute(authority, domains)
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -192,13 +193,17 @@ func (s *Service) handleListNodes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleNodeSubpath(w http.ResponseWriter, r *http.Request) {
-	tail := strings.TrimPrefix(r.URL.Path, "/internal/v1/nodes/")
+	tail := strings.TrimPrefix(r.URL.EscapedPath(), "/internal/v1/nodes/")
 	parts := strings.Split(strings.Trim(tail, "/"), "/")
 	if len(parts) == 0 || parts[0] == "" {
 		writeError(w, http.StatusNotFound, "node id required")
 		return
 	}
-	nodeID := parts[0]
+	nodeID, err := url.PathUnescape(parts[0])
+	if err != nil || strings.TrimSpace(nodeID) == "" {
+		writeError(w, http.StatusBadRequest, "invalid node id")
+		return
+	}
 
 	if len(parts) == 1 && r.Method == http.MethodGet {
 		n, ok, err := s.registry.GetNodeErr(nodeID)
@@ -309,8 +314,9 @@ func (s *Service) handlePlacements(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handlePlacementByID(w http.ResponseWriter, r *http.Request) {
-	vmID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/internal/v1/placements/"), "/")
-	if vmID == "" {
+	rawID := strings.Trim(strings.TrimPrefix(r.URL.EscapedPath(), "/internal/v1/placements/"), "/")
+	vmID, err := url.PathUnescape(rawID)
+	if err != nil || vmID == "" {
 		writeError(w, http.StatusBadRequest, "vm_id is required")
 		return
 	}
@@ -344,8 +350,9 @@ func (s *Service) handlePlacementByID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleAffinityByKey(w http.ResponseWriter, r *http.Request) {
-	key := strings.Trim(strings.TrimPrefix(r.URL.Path, "/internal/v1/affinities/"), "/")
-	if key == "" {
+	rawKey := strings.Trim(strings.TrimPrefix(r.URL.EscapedPath(), "/internal/v1/affinities/"), "/")
+	key, err := url.PathUnescape(rawKey)
+	if err != nil || key == "" {
 		writeError(w, http.StatusBadRequest, "affinity key is required")
 		return
 	}
