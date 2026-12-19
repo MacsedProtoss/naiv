@@ -1,17 +1,16 @@
 //! `nai cp`: Docker-aligned bidirectional file and directory copy between host and running VMs
-//! over `nai-agent` (`stat_path`, `cp_upload`, `cp_download`).
+//! via streaming HTTP/1.1 tar over `~/.nai/nai.sock` (`GET/PUT /v1/vms/{id}/cp`, `GET /cp/stat`).
 
-use crate::client::NaiClient;
+use crate::client::{percent_encode, HttpBodyReader, NaiClient};
 use crate::cmd::exec::resolve_running_vm;
 use crate::output::OutputCtx;
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use nai_net::dial_guest_tcp;
-use nai_protocol::{AgentPathStat, NAI_AGENT_GUEST_PORT};
-use serde_json::{json, Value};
+use nai_protocol::AgentPathStat;
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncReadExt;
 
 #[derive(Args, Debug)]
 pub struct CpArgs {
@@ -71,7 +70,8 @@ pub async fn handle_cp(client: &NaiClient, args: CpArgs, out: OutputCtx) -> Resu
         (CpEndpoint::Host(host_src), CpEndpoint::Vm { vm_id, path: guest_dst }) => {
             let rec = resolve_running_vm(client, &vm_id).await?;
             upload_to_vm(
-                &rec.dial_sock,
+                client,
+                &rec.vm_id,
                 &host_src,
                 &guest_dst,
                 args.archive,
@@ -93,7 +93,8 @@ pub async fn handle_cp(client: &NaiClient, args: CpArgs, out: OutputCtx) -> Resu
         (CpEndpoint::Vm { vm_id, path: guest_src }, CpEndpoint::Host(host_dst)) => {
             let rec = resolve_running_vm(client, &vm_id).await?;
             download_from_vm(
-                &rec.dial_sock,
+                client,
+                &rec.vm_id,
                 &guest_src,
                 &host_dst,
                 args.archive,
@@ -121,38 +122,22 @@ pub async fn handle_cp(client: &NaiClient, args: CpArgs, out: OutputCtx) -> Resu
     }
 }
 
-async fn stat_guest(dial_sock: &Path, path: &str, follow_link: bool) -> Result<AgentPathStat> {
-    let stream = dial_guest_tcp(dial_sock, NAI_AGENT_GUEST_PORT)
-        .await
-        .with_context(|| format!("connect to nai-agent via {}", dial_sock.display()))?;
-    let mut br = BufReader::new(stream);
-    let mut req = serde_json::to_vec(&json!({
-        "op": "stat_path",
-        "path": path,
-        "follow_link": follow_link,
-    }))?;
-    req.push(b'\n');
-    br.get_mut().write_all(&req).await?;
-    br.get_mut().flush().await?;
-
-    let mut line = String::new();
-    let n = br.read_line(&mut line).await?;
-    if n == 0 {
-        bail!("nai-agent closed connection on stat_path");
-    }
-    let val: Value = serde_json::from_str(line.trim())?;
-    if !val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let err = val
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("stat_path failed");
-        bail!("{err}");
-    }
-    let stat: AgentPathStat = serde_json::from_value(
-        val.get("stat")
-            .cloned()
-            .context("stat_path response missing stat field")?,
-    )?;
+async fn stat_guest(
+    client: &NaiClient,
+    vm_id: &str,
+    path: &str,
+    follow_link: bool,
+) -> Result<AgentPathStat> {
+    let url = format!(
+        "/v1/vms/{}/cp/stat?path={}&follow_link={}",
+        percent_encode(vm_id),
+        percent_encode(path),
+        follow_link
+    );
+    let val = client.get_json(&url).await?;
+    let stat_val = val.get("stat").cloned().unwrap_or(val);
+    let stat: AgentPathStat =
+        serde_json::from_value(stat_val).context("parse guest stat_path response")?;
     Ok(stat)
 }
 
@@ -204,7 +189,8 @@ fn split_guest_parent_and_name(path: &str) -> Result<(String, String)> {
 }
 
 async fn upload_to_vm(
-    dial_sock: &Path,
+    client: &NaiClient,
+    vm_id: &str,
     host_src: &Path,
     guest_dst: &str,
     archive: bool,
@@ -222,13 +208,16 @@ async fn upload_to_vm(
     }
     .with_context(|| format!("stat host source '{}'", effective_src.display()))?;
 
-    let dst_stat = stat_guest(dial_sock, guest_dst, true).await?;
+    let dst_stat = stat_guest(client, vm_id, guest_dst, true).await?;
 
     // Resolve (guest_extract_dir, tar_cwd, tar_entry, optional_rename_to)
     let (guest_dir, tar_cwd, tar_entry, rename_to): (String, PathBuf, String, Option<String>) =
         if md.is_dir() {
             if dst_stat.exists && !dst_stat.is_dir {
-                bail!("cannot copy directory '{}' onto existing guest file '{guest_dst}'", host_src.display());
+                bail!(
+                    "cannot copy directory '{}' onto existing guest file '{guest_dst}'",
+                    host_src.display()
+                );
             }
             if dst_stat.exists && dst_stat.is_dir {
                 if copy_contents_only {
@@ -251,7 +240,7 @@ async fn upload_to_vm(
             } else {
                 // Guest destination does not exist -> copy into guest parent renamed to guest basename
                 let (guest_parent, guest_name) = split_guest_parent_and_name(guest_dst)?;
-                let parent_stat = stat_guest(dial_sock, &guest_parent, true).await?;
+                let parent_stat = stat_guest(client, vm_id, &guest_parent, true).await?;
                 if !parent_stat.exists || !parent_stat.is_dir {
                     bail!("guest destination parent directory '{guest_parent}' does not exist");
                 }
@@ -285,7 +274,7 @@ async fn upload_to_vm(
                 (guest_dst.to_string(), parent, src_name, None)
             } else {
                 let (guest_parent, guest_name) = split_guest_parent_and_name(guest_dst)?;
-                let parent_stat = stat_guest(dial_sock, &guest_parent, true).await?;
+                let parent_stat = stat_guest(client, vm_id, &guest_parent, true).await?;
                 if !parent_stat.exists || !parent_stat.is_dir {
                     bail!("guest destination parent directory '{guest_parent}' does not exist");
                 }
@@ -298,35 +287,7 @@ async fn upload_to_vm(
             }
         };
 
-    // Connect to nai-agent cp_upload
-    let stream = dial_guest_tcp(dial_sock, NAI_AGENT_GUEST_PORT)
-        .await
-        .with_context(|| format!("connect to nai-agent via {}", dial_sock.display()))?;
-    let mut br = BufReader::new(stream);
-    let mut req = serde_json::to_vec(&json!({
-        "op": "cp_upload",
-        "dest_dir": guest_dir,
-        "archive": archive,
-        "user": user,
-    }))?;
-    req.push(b'\n');
-    br.get_mut().write_all(&req).await?;
-    br.get_mut().flush().await?;
-
-    let mut ready_line = String::new();
-    if br.read_line(&mut ready_line).await? == 0 {
-        bail!("nai-agent closed connection before accepting cp_upload");
-    }
-    let ready: Value = serde_json::from_str(ready_line.trim())?;
-    if !ready.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let err = ready
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("cp_upload rejected");
-        bail!("{err}");
-    }
-
-    // Spawn host tar -cf -
+    // Spawn host tar -cf - and stream directly into `PUT /v1/vms/{id}/cp`
     let mut tar_cmd = tokio::process::Command::new("/usr/bin/tar");
     tar_cmd.arg("-C").arg(&tar_cwd);
     if follow_link {
@@ -350,7 +311,7 @@ async fn upload_to_vm(
         .stderr(Stdio::piped());
 
     let mut tar_child = tar_cmd.spawn().context("spawn local /usr/bin/tar")?;
-    let mut tar_out = tar_child.stdout.take().expect("piped tar stdout");
+    let tar_out = tar_child.stdout.take().expect("piped tar stdout");
     let mut tar_err = tar_child.stderr.take().expect("piped tar stderr");
 
     let err_task = tokio::spawn(async move {
@@ -359,35 +320,33 @@ async fn upload_to_vm(
         String::from_utf8_lossy(&buf).trim().to_string()
     });
 
-    let mut sock = br.into_inner();
-    tokio::io::copy(&mut tar_out, &mut sock).await?;
-    sock.shutdown().await?;
+    let mut put_url = format!(
+        "/v1/vms/{}/cp?path={}&archive={}",
+        percent_encode(vm_id),
+        percent_encode(&guest_dir),
+        archive
+    );
+    if let Some(u) = user {
+        put_url.push_str("&user=");
+        put_url.push_str(&percent_encode(u));
+    }
+
+    let upload_res = client
+        .upload_stream(&put_url, "application/x-tar", tar_out)
+        .await;
 
     let tar_status = tar_child.wait().await?;
     let tar_stderr = err_task.await.unwrap_or_default();
     if !tar_status.success() {
         bail!("local tar pack failed: {tar_stderr}");
     }
-
-    // Read final JSON status from nai-agent
-    let mut final_br = BufReader::new(sock);
-    let mut done_line = String::new();
-    if final_br.read_line(&mut done_line).await? == 0 {
-        bail!("nai-agent closed connection without confirming cp_upload completion");
-    }
-    let done: Value = serde_json::from_str(done_line.trim())?;
-    if !done.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let err = done
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("guest cp_upload extract failed");
-        bail!("{err}");
-    }
+    upload_res?;
     Ok(())
 }
 
 async fn download_from_vm(
-    dial_sock: &Path,
+    client: &NaiClient,
+    vm_id: &str,
     guest_src: &str,
     host_dst: &Path,
     archive: bool,
@@ -406,45 +365,33 @@ async fn download_from_vm(
         effective_guest_src
     };
 
-    // Request download stream from nai-agent
-    let stream = dial_guest_tcp(dial_sock, NAI_AGENT_GUEST_PORT)
-        .await
-        .with_context(|| format!("connect to nai-agent via {}", dial_sock.display()))?;
-    let mut br = BufReader::new(stream);
-    let mut req = serde_json::to_vec(&json!({
-        "op": "cp_download",
-        "path": effective_guest_src,
-        "follow_link": follow_link,
-        "user": user,
-    }))?;
-    req.push(b'\n');
-    br.get_mut().write_all(&req).await?;
-    br.get_mut().flush().await?;
+    let mut get_url = format!(
+        "/v1/vms/{}/cp?path={}&follow_link={}",
+        percent_encode(vm_id),
+        percent_encode(effective_guest_src),
+        follow_link
+    );
+    if let Some(u) = user {
+        get_url.push_str("&user=");
+        get_url.push_str(&percent_encode(u));
+    }
 
-    let mut hdr_line = String::new();
-    if br.read_line(&mut hdr_line).await? == 0 {
-        bail!("nai-agent closed connection on cp_download");
-    }
-    let hdr: Value = serde_json::from_str(hdr_line.trim())?;
-    if !hdr.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let err = hdr
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("cp_download failed");
-        bail!("{err}");
-    }
-    let src_stat: AgentPathStat = serde_json::from_value(
-        hdr.get("stat")
-            .cloned()
-            .context("cp_download response missing stat")?,
-    )?;
+    let (headers, body_reader) = client.open_download_stream(&get_url).await?;
+    let src_stat: AgentPathStat = match headers.get("x-nai-path-stat") {
+        Some(raw) => serde_json::from_str(raw).context("parse X-Nai-Path-Stat header")?,
+        None => stat_guest(client, vm_id, effective_guest_src, follow_link).await?,
+    };
 
     let host_dst_exists = host_dst.exists();
     let host_dst_is_dir = host_dst.is_dir();
 
     enum ExtractPlan {
         Direct { dir: PathBuf, strip_one: bool },
-        RenameFile { staging_parent: PathBuf, expected_name: String, final_path: PathBuf },
+        RenameFile {
+            staging_parent: PathBuf,
+            expected_name: String,
+            final_path: PathBuf,
+        },
     }
 
     let plan = if src_stat.is_dir {
@@ -510,13 +457,9 @@ async fn download_from_vm(
         }
     };
 
-    let buffered = br.buffer().to_vec();
-    let sock = br.into_inner();
-    let mut tar_stream = std::io::Cursor::new(buffered).chain(sock);
-
     match plan {
         ExtractPlan::Direct { dir, strip_one } => {
-            extract_tar_stream(&mut tar_stream, &dir, archive, strip_one).await
+            extract_tar_stream(body_reader, &dir, archive, strip_one).await
         }
         ExtractPlan::RenameFile {
             staging_parent,
@@ -527,7 +470,7 @@ async fn download_from_vm(
                 .prefix(".nai-cp-")
                 .tempdir_in(&staging_parent)
                 .context("create staging dir for rename")?;
-            extract_tar_stream(&mut tar_stream, tmp.path(), archive, false).await?;
+            extract_tar_stream(body_reader, tmp.path(), archive, false).await?;
             let extracted = tmp.path().join(&expected_name);
             if !extracted.exists() && extracted.symlink_metadata().is_err() {
                 bail!(
@@ -547,8 +490,8 @@ async fn download_from_vm(
     }
 }
 
-async fn extract_tar_stream<R: tokio::io::AsyncRead + Unpin>(
-    reader: &mut R,
+async fn extract_tar_stream(
+    body_reader: HttpBodyReader,
     dest_dir: &Path,
     archive: bool,
     strip_one: bool,
@@ -578,7 +521,7 @@ async fn extract_tar_stream<R: tokio::io::AsyncRead + Unpin>(
         String::from_utf8_lossy(&buf).trim().to_string()
     });
 
-    tokio::io::copy(reader, &mut tar_in).await?;
+    body_reader.copy_to(&mut tar_in).await?;
     drop(tar_in);
     let status = child.wait().await?;
     let stderr_text = err_task.await.unwrap_or_default();

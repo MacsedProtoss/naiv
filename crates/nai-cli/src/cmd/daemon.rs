@@ -37,11 +37,11 @@ pub async fn handle(client: &NaiClient, sub: DaemonCmd, out: OutputCtx) -> Resul
             if out.is_json() {
                 return out.print_value(&json!({
                     "running": true,
-                    "sock": client.manager_sock(),
+                    "sock": client.api_sock(),
                     "manager": ping,
                 }));
             }
-            println!("nai-manager is running at {}", client.manager_sock().display());
+            println!("nai-manager is running at {}", client.api_sock().display());
             Ok(())
         }
         DaemonCmd::Stop => {
@@ -52,15 +52,23 @@ pub async fn handle(client: &NaiClient, sub: DaemonCmd, out: OutputCtx) -> Resul
                 println!("nai-manager is not running.");
                 return Ok(());
             };
-            let Some(pid) = ping["pid"].as_u64() else {
-                bail!("running nai-manager did not report a PID; stop it manually");
-            };
-            let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-            if rc != 0 {
-                bail!(
-                    "failed to send SIGTERM to nai-manager (pid {pid}): {}",
-                    std::io::Error::last_os_error()
-                );
+            let pid = ping["pid"].as_u64();
+            // Request graceful shutdown via HTTP API first, falling back to SIGTERM if needed.
+            if client
+                .post_json("/v1/daemon/shutdown", &json!({}))
+                .await
+                .is_err()
+            {
+                let Some(pid) = pid else {
+                    bail!("running nai-manager did not report a PID; stop it manually");
+                };
+                let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+                if rc != 0 {
+                    bail!(
+                        "failed to send SIGTERM to nai-manager (pid {pid}): {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
             }
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {
@@ -72,7 +80,11 @@ pub async fn handle(client: &NaiClient, sub: DaemonCmd, out: OutputCtx) -> Resul
             if out.is_json() {
                 return out.print_value(&json!({ "stopped": true, "pid": pid }));
             }
-            println!("Stopped nai-manager (pid {pid}).");
+            if let Some(pid) = pid {
+                println!("Stopped nai-manager (pid {pid}).");
+            } else {
+                println!("Stopped nai-manager.");
+            }
             Ok(())
         }
         DaemonCmd::Status => {
@@ -80,7 +92,7 @@ pub async fn handle(client: &NaiClient, sub: DaemonCmd, out: OutputCtx) -> Resul
             if out.is_json() {
                 return out.print_value(&json!({
                     "running": running.is_some(),
-                    "sock": client.manager_sock(),
+                    "sock": client.api_sock(),
                     "manager": running,
                     "launch_agent_installed": plist.exists(),
                     "launch_agent_path": plist,
@@ -92,9 +104,9 @@ pub async fn handle(client: &NaiClient, sub: DaemonCmd, out: OutputCtx) -> Resul
                     res["version"].as_str().unwrap_or("?"),
                     res["pid"].as_u64().unwrap_or(0),
                     res["proxy_addr"].as_str().unwrap_or("?"),
-                    client.manager_sock().display()
+                    client.api_sock().display()
                 ),
-                None => println!("nai-manager : STOPPED (sock={})", client.manager_sock().display()),
+                None => println!("nai-manager : STOPPED (sock={})", client.api_sock().display()),
             }
             println!(
                 "LaunchAgent : {} ({})",

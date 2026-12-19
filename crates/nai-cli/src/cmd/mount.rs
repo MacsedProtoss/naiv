@@ -1,4 +1,4 @@
-use crate::client::NaiClient;
+use crate::client::{percent_encode, NaiClient};
 use crate::output::OutputCtx;
 use anyhow::Result;
 use clap::Subcommand;
@@ -20,22 +20,17 @@ pub enum MountCmd {
 
 pub async fn handle(client: &NaiClient, sub: MountCmd, out: OutputCtx) -> Result<()> {
     match sub {
-        MountCmd::Ls { vm_id, ctrl_sock } => {
-            let val = if let Some(cs) = ctrl_sock {
-                client
-                    .call_vmm(&vm_id, Some(&cs), "mounts", json!({}))
-                    .await?
-            } else {
-                client
-                    .call_manager("list_mounts", json!({ "vm_id": vm_id }))
-                    .await?
-            };
+        MountCmd::Ls {
+            vm_id,
+            ctrl_sock: _,
+        } => {
+            let url = format!("/v1/vms/{}/mounts", percent_encode(&vm_id));
+            let val = client.get_json(&url).await?;
             out.print_value(&val)
         }
         MountCmd::Sync { vm_id } => {
-            let val = client
-                .call_manager("sync_mounts", json!({ "vm_id": vm_id }))
-                .await?;
+            let url = format!("/v1/vms/{}/mounts/sync", percent_encode(&vm_id));
+            let val = client.post_json(&url, &json!({})).await?;
             out.print_value(&val)
         }
     }

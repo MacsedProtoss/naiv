@@ -1,7 +1,10 @@
+use crate::events::EventBus;
+use crate::metrics::MetricsStore;
 use crate::mounts::{
     build_agent_directives, create_host_data_disk, push_agent_request, push_agent_with_retry,
     reconcile_fork_mounts,
 };
+use crate::tasks::TaskManager;
 use crate::{load_json_map, now_unix_ms, now_unix_ns, req_str, save_json_map, send_uds_rpc};
 use anyhow::{bail, Context, Result};
 use nai_net::{default_dial_sock_path, VmDialRegistry};
@@ -22,9 +25,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct PersistedVm {
-    record: VmRecord,
-    config: VmConfig,
+pub(crate) struct PersistedVm {
+    pub(crate) record: VmRecord,
+    pub(crate) config: VmConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,15 +41,19 @@ pub(crate) struct VolumeRecord {
 }
 
 pub(crate) struct ManagerState {
-    data_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
     vmm_bin: PathBuf,
-    proxy_bind: SocketAddr,
-    snapshots: SnapshotStore,
+    pub(crate) proxy_bind: SocketAddr,
+    pub(crate) snapshots: SnapshotStore,
     pub(crate) dial_registry: Arc<VmDialRegistry>,
-    images: Mutex<HashMap<String, ImageRecord>>,
-    vms: Mutex<HashMap<String, PersistedVm>>,
-    volumes: Mutex<HashMap<String, VolumeRecord>>,
-    children: Mutex<HashMap<String, Child>>,
+    pub(crate) images: Mutex<HashMap<String, ImageRecord>>,
+    pub(crate) vms: Mutex<HashMap<String, PersistedVm>>,
+    pub(crate) volumes: Mutex<HashMap<String, VolumeRecord>>,
+    pub(crate) children: Mutex<HashMap<String, Child>>,
+    pub(crate) events: Arc<EventBus>,
+    pub(crate) tasks: Arc<TaskManager>,
+    pub(crate) metrics: Arc<MetricsStore>,
+    pub(crate) shutdown: Arc<tokio::sync::Notify>,
 }
 
 impl ManagerState {
@@ -62,6 +69,9 @@ impl ManagerState {
         let images = load_json_map(&data_dir.join("images.json"))?;
         let vms = load_json_map(&data_dir.join("vms.json"))?;
         let volumes = load_json_map(&data_dir.join("volumes.json"))?;
+        let events = Arc::new(EventBus::new());
+        let tasks = Arc::new(TaskManager::new(Arc::clone(&events)));
+        let metrics = Arc::new(MetricsStore::new());
         Ok(Arc::new(Self {
             data_dir,
             vmm_bin,
@@ -72,22 +82,26 @@ impl ManagerState {
             vms: Mutex::new(vms),
             volumes: Mutex::new(volumes),
             children: Mutex::new(HashMap::new()),
+            events,
+            tasks,
+            metrics,
+            shutdown: Arc::new(tokio::sync::Notify::new()),
         }))
     }
 
-    fn persist_images(&self) -> Result<()> {
+    pub(crate) fn persist_images(&self) -> Result<()> {
         save_json_map(&self.data_dir.join("images.json"), &self.images.lock())
     }
 
-    fn persist_vms(&self) -> Result<()> {
+    pub(crate) fn persist_vms(&self) -> Result<()> {
         save_json_map(&self.data_dir.join("vms.json"), &self.vms.lock())
     }
 
-    fn persist_volumes(&self) -> Result<()> {
+    pub(crate) fn persist_volumes(&self) -> Result<()> {
         save_json_map(&self.data_dir.join("volumes.json"), &self.volumes.lock())
     }
 
-    fn reap_exited_children(&self) {
+    pub(crate) fn reap_exited_children(&self) {
         let mut exited: Vec<(String, bool)> = Vec::new();
         {
             let mut children = self.children.lock();
@@ -104,24 +118,35 @@ impl ManagerState {
         if exited.is_empty() {
             return;
         }
+        let mut changed: Vec<(String, VmState)> = Vec::new();
         {
             let mut vms = self.vms.lock();
             for (id, ok) in &exited {
                 self.dial_registry.unregister(id);
                 if let Some(entry) = vms.get_mut(id) {
-                    entry.record.state = if *ok {
+                    let new_state = if *ok {
                         VmState::Stopped
                     } else {
                         VmState::Failed
                     };
+                    entry.record.state = new_state;
                     entry.record.pid = None;
+                    changed.push((id.clone(), new_state));
                 }
             }
         }
         let _ = self.persist_vms();
+        for (id, state) in changed {
+            self.events.emit(
+                "vm.state_changed",
+                "vm",
+                &id,
+                json!({ "vm_id": id, "state": state }),
+            );
+        }
     }
 
-    fn normalized_vm_record(p: &PersistedVm) -> VmRecord {
+    pub(crate) fn normalized_vm_record(p: &PersistedVm) -> VmRecord {
         let mut rec = p.record.clone();
         if rec.image_id.is_none() {
             rec.image_id = p.config.image_id.clone();
@@ -140,7 +165,7 @@ impl ManagerState {
         }
     }
 
-    async fn dispatch_rpc(&self, method: &str, params: Value) -> Result<Value> {
+    pub(crate) async fn dispatch_rpc(&self, method: &str, params: Value) -> Result<Value> {
         match method {
             "ping" => Ok(json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -208,10 +233,12 @@ impl ManagerState {
                         }
                     }
                 }
-                Ok(json!({
+                let out = json!({
                     "image_id": image_id,
                     "deleted": true,
-                }))
+                });
+                self.events.emit("image.deleted", "image", image_id, out.clone());
+                Ok(out)
             }
             "tag_image" => {
                 let source = req_str(&params, "source")?;
@@ -236,7 +263,9 @@ impl ManagerState {
                 cloned.created_at_unix_ms = now_unix_ms();
                 self.images.lock().insert(target.to_string(), cloned.clone());
                 self.persist_images()?;
-                Ok(serde_json::to_value(cloned)?)
+                let val = serde_json::to_value(&cloned)?;
+                self.events.emit("image.updated", "image", target, val.clone());
+                Ok(val)
             }
             "import_raw_image" => {
                 let image_id = req_str(&params, "image_id")?;
@@ -265,15 +294,20 @@ impl ManagerState {
                 };
                 self.images.lock().insert(image_id.to_string(), rec.clone());
                 self.persist_images()?;
-                Ok(serde_json::to_value(rec)?)
+                let val = serde_json::to_value(&rec)?;
+                self.events.emit("image.updated", "image", image_id, val.clone());
+                Ok(val)
             }
             "register_image" => {
                 let rec: ImageRecord = serde_json::from_value(
                     params.get("record").cloned().context("missing record")?,
                 )?;
-                self.images.lock().insert(rec.name.clone(), rec.clone());
+                let name = rec.name.clone();
+                self.images.lock().insert(name.clone(), rec.clone());
                 self.persist_images()?;
-                Ok(serde_json::to_value(rec)?)
+                let val = serde_json::to_value(&rec)?;
+                self.events.emit("image.updated", "image", &name, val.clone());
+                Ok(val)
             }
             "list_vms" => {
                 self.reap_exited_children();
@@ -332,16 +366,19 @@ impl ManagerState {
                     self.stop_vm(vm_id, 5, true).await?;
                 }
                 self.vms.lock().remove(vm_id);
+                self.metrics.remove(vm_id);
                 self.persist_vms()?;
                 if let Some(run_dir) = safe_child_path(&self.data_dir.join("run"), vm_id) {
                     if run_dir.exists() {
                         let _ = std::fs::remove_dir_all(&run_dir);
                     }
                 }
-                Ok(json!({
+                let out = json!({
                     "vm_id": vm_id,
                     "deleted": true,
-                }))
+                });
+                self.events.emit("vm.deleted", "vm", vm_id, out.clone());
+                Ok(out)
             }
             "create_vm" => {
                 let mut config: VmConfig = serde_json::from_value(
@@ -383,6 +420,7 @@ impl ManagerState {
                     ports: config.ports.clone(),
                     created_at_unix_ms: now_unix_ms(),
                 };
+                let vm_id = rec.vm_id.clone();
                 self.vms.lock().insert(
                     config.vm_id.clone(),
                     PersistedVm {
@@ -391,7 +429,9 @@ impl ManagerState {
                     },
                 );
                 self.persist_vms()?;
-                Ok(serde_json::to_value(rec)?)
+                let val = serde_json::to_value(&rec)?;
+                self.events.emit("vm.created", "vm", &vm_id, val.clone());
+                Ok(val)
             }
             "start_vm" => {
                 let vm_id = req_str(&params, "vm_id")?;
@@ -662,11 +702,14 @@ impl ManagerState {
                     );
                 }
                 let bytes = self.snapshots.delete_snapshot(snapshot_id)?;
-                Ok(json!({
+                let out = json!({
                     "snapshot_id": snapshot_id,
                     "deleted": true,
                     "bytes_reclaimed": bytes,
-                }))
+                });
+                self.events
+                    .emit("snapshot.deleted", "snapshot", snapshot_id, out.clone());
+                Ok(out)
             }
             "gc_snapshots" => {
                 let dry_run = params
@@ -676,7 +719,12 @@ impl ManagerState {
                 let report = self
                     .snapshots
                     .run_gc_with_options(&std::collections::HashSet::new(), dry_run)?;
-                Ok(serde_json::to_value(report)?)
+                let val = serde_json::to_value(&report)?;
+                if !dry_run && !report.reclaimed.is_empty() {
+                    self.events
+                        .emit("snapshot.pruned", "snapshot", "*", val.clone());
+                }
+                Ok(val)
             }
             "list_volumes" => {
                 let mut list: Vec<VolumeRecord> = self.volumes.lock().values().cloned().collect();
@@ -739,7 +787,9 @@ impl ManagerState {
                 };
                 self.volumes.lock().insert(name.to_string(), rec.clone());
                 self.persist_volumes()?;
-                Ok(serde_json::to_value(rec)?)
+                let val = serde_json::to_value(&rec)?;
+                self.events.emit("volume.created", "volume", name, val.clone());
+                Ok(val)
             }
             "delete_volume" => {
                 self.reap_exited_children();
@@ -776,10 +826,12 @@ impl ManagerState {
                 if rec.path.exists() {
                     let _ = std::fs::remove_file(&rec.path);
                 }
-                Ok(json!({
+                let out = json!({
                     "name": name,
                     "deleted": true,
-                }))
+                });
+                self.events.emit("volume.deleted", "volume", name, out.clone());
+                Ok(out)
             }
             "system_df" => {
                 self.reap_exited_children();
@@ -970,6 +1022,12 @@ impl ManagerState {
             });
         }
 
+        self.events.emit(
+            "vm.state_changed",
+            "vm",
+            &out.vm_id,
+            json!({ "vm_id": out.vm_id, "state": out.state, "pid": out.pid }),
+        );
         Ok(out)
     }
 
@@ -1037,6 +1095,12 @@ impl ManagerState {
         let out = Self::normalized_vm_record(entry);
         drop(vms);
         self.persist_vms()?;
+        self.events.emit(
+            "vm.state_changed",
+            "vm",
+            vm_id,
+            json!({ "vm_id": vm_id, "state": VmState::Paused }),
+        );
         Ok(out)
     }
 
@@ -1073,6 +1137,12 @@ impl ManagerState {
         let out = Self::normalized_vm_record(entry);
         drop(vms);
         self.persist_vms()?;
+        self.events.emit(
+            "vm.state_changed",
+            "vm",
+            vm_id,
+            json!({ "vm_id": vm_id, "state": VmState::Running }),
+        );
         Ok(out)
     }
 
@@ -1164,6 +1234,12 @@ impl ManagerState {
         let out = Self::normalized_vm_record(entry);
         drop(vms);
         self.persist_vms()?;
+        self.events.emit(
+            "vm.state_changed",
+            "vm",
+            vm_id,
+            json!({ "vm_id": vm_id, "state": VmState::Stopped }),
+        );
         Ok(out)
     }
 }
@@ -1181,7 +1257,7 @@ fn safe_child_path(base: &std::path::Path, name: &str) -> Option<PathBuf> {
     Some(base.join(first.as_os_str()))
 }
 
-fn dir_size_recursive(dir: &std::path::Path) -> u64 {
+pub(crate) fn dir_size_recursive(dir: &std::path::Path) -> u64 {
     let mut total = 0u64;
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {

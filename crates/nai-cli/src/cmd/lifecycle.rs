@@ -1,14 +1,13 @@
-use crate::client::NaiClient;
+use crate::client::{percent_encode, NaiClient};
 use crate::output::{format_profile, format_vm_state, render_vms, OutputCtx};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
-use nai_net::{default_dial_sock_path, run_local_tunnel};
+use nai_protocol::ws::WsMessage;
 use nai_protocol::{VmRecord, VmState};
 use serde_json::{json, Value};
-use std::io::{BufRead, Seek, SeekFrom};
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 #[derive(Args, Debug)]
 pub struct PsArgs {
@@ -109,7 +108,7 @@ pub struct TunnelArgs {
 }
 
 pub async fn handle_ps(client: &NaiClient, args: PsArgs, out: OutputCtx) -> Result<()> {
-    let mut vms: Vec<VmRecord> = client.call_manager_typed("list_vms", json!({})).await?;
+    let mut vms: Vec<VmRecord> = client.get_typed("/v1/vms").await?;
 
     let mut has_status_filter = false;
     let mut parsed_filters = Vec::new();
@@ -152,10 +151,8 @@ pub async fn handle_start(client: &NaiClient, args: StartArgs, out: OutputCtx) -
     let mut results: Vec<VmRecord> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for vm_id in args.vms {
-        match client
-            .call_manager_typed::<VmRecord>("start_vm", json!({ "vm_id": vm_id }))
-            .await
-        {
+        let url = format!("/v1/vms/{}/start", percent_encode(&vm_id));
+        match client.post_typed::<VmRecord>(&url, &json!({})).await {
             Ok(rec) => {
                 if !out.is_json() {
                     out.print_id(&rec.vm_id);
@@ -182,11 +179,11 @@ pub async fn handle_stop(client: &NaiClient, args: StopArgs, out: OutputCtx) -> 
     let mut results: Vec<VmRecord> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for vm_id in args.vms {
+        let url = format!("/v1/vms/{}/stop", percent_encode(&vm_id));
         match client
-            .call_manager_typed::<VmRecord>(
-                "stop_vm",
-                json!({
-                    "vm_id": vm_id,
+            .post_typed::<VmRecord>(
+                &url,
+                &json!({
                     "timeout_secs": args.time,
                     "force": args.force,
                 }),
@@ -219,10 +216,8 @@ pub async fn handle_pause(client: &NaiClient, args: PauseArgs, out: OutputCtx) -
     let mut results: Vec<VmRecord> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for vm_id in args.vms {
-        match client
-            .call_manager_typed::<VmRecord>("pause_vm", json!({ "vm_id": vm_id }))
-            .await
-        {
+        let url = format!("/v1/vms/{}/pause", percent_encode(&vm_id));
+        match client.post_typed::<VmRecord>(&url, &json!({})).await {
             Ok(rec) => {
                 if !out.is_json() {
                     out.print_id(&rec.vm_id);
@@ -249,10 +244,8 @@ pub async fn handle_resume(client: &NaiClient, args: ResumeArgs, out: OutputCtx)
     let mut results: Vec<VmRecord> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for vm_id in args.vms {
-        match client
-            .call_manager_typed::<VmRecord>("resume_vm", json!({ "vm_id": vm_id }))
-            .await
-        {
+        let url = format!("/v1/vms/{}/resume", percent_encode(&vm_id));
+        match client.post_typed::<VmRecord>(&url, &json!({})).await {
             Ok(rec) => {
                 if !out.is_json() {
                     out.print_id(&rec.vm_id);
@@ -279,13 +272,8 @@ pub async fn handle_rm(client: &NaiClient, args: RmArgs, out: OutputCtx) -> Resu
     let mut results: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for vm_id in args.vms {
-        match client
-            .call_manager(
-                "delete_vm",
-                json!({ "vm_id": vm_id, "force": args.force }),
-            )
-            .await
-        {
+        let url = format!("/v1/vms/{}?force={}", percent_encode(&vm_id), args.force);
+        match client.delete_json(&url).await {
             Ok(val) => {
                 if !out.is_json() {
                     out.print_id(&vm_id);
@@ -309,86 +297,44 @@ pub async fn handle_rm(client: &NaiClient, args: RmArgs, out: OutputCtx) -> Resu
 }
 
 pub async fn handle_logs(client: &NaiClient, args: LogsArgs) -> Result<()> {
-    let log_path = match client
-        .call_manager("inspect_vm", json!({ "vm_id": args.vm }))
-        .await
-    {
-        Ok(val) => val["config"]["serial_log"]
-            .as_str()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                client
-                    .data_dir()
-                    .join("run")
-                    .join(&args.vm)
-                    .join("serial.log")
-            }),
-        Err(e) => {
-            let fallback = client
-                .data_dir()
-                .join("run")
-                .join(&args.vm)
-                .join("serial.log");
-            if fallback.exists() {
-                fallback
-            } else {
-                return Err(e);
-            }
-        }
+    let mut params = Vec::new();
+    if let Some(n) = args.tail {
+        params.push(format!("tail={n}"));
+    }
+    if args.follow {
+        params.push("follow=true".to_string());
+    }
+    let query = if params.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", params.join("&"))
     };
-
-    if !log_path.exists() {
-        bail!(
-            "serial log for VM '{}' not found at {} (has the VM been started?)",
-            args.vm,
-            log_path.display()
-        );
-    }
-
-    let file = std::fs::File::open(&log_path)
-        .with_context(|| format!("open {}", log_path.display()))?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut all_lines = Vec::new();
-    let mut buf = String::new();
-    while reader.read_line(&mut buf)? > 0 {
-        all_lines.push(buf.clone());
-        buf.clear();
-    }
-    let pos = reader.stream_position()?;
-
-    let start = match args.tail {
-        Some(n) if n < all_lines.len() => all_lines.len() - n,
-        _ => 0,
-    };
-    for line in &all_lines[start..] {
-        print_log_line(line, args.timestamps);
-    }
+    let url = format!("/v1/vms/{}/logs{query}", percent_encode(&args.vm));
 
     if !args.follow {
+        let (_, bytes) = client.get_bytes(&url).await?;
+        let text = String::from_utf8_lossy(&bytes);
+        if args.timestamps {
+            for line in text.lines() {
+                print_log_line(&format!("{line}\n"), true);
+            }
+        } else {
+            print!("{text}");
+        }
         return Ok(());
     }
 
-    let mut offset = pos;
+    let mut sse = client.open_sse(&url).await?;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
-            _ = tokio::time::sleep(Duration::from_millis(200)) => {
-                if let Ok(mut f) = std::fs::File::open(&log_path) {
-                    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                    if len < offset {
-                        offset = 0;
+            ev = sse.next_event() => {
+                match ev? {
+                    Some(e) if e.event == "log" => {
+                        print_log_line(&format!("{}\n", e.data), args.timestamps);
                     }
-                    if len > offset && f.seek(SeekFrom::Start(offset)).is_ok() {
-                        let mut r = std::io::BufReader::new(f);
-                        let mut line = String::new();
-                        while r.read_line(&mut line).unwrap_or(0) > 0 {
-                            print_log_line(&line, args.timestamps);
-                            line.clear();
-                        }
-                        if let Ok(new_pos) = r.stream_position() {
-                            offset = new_pos;
-                        }
-                    }
+                    Some(_) => {}
+                    None => break,
                 }
             }
         }
@@ -439,50 +385,23 @@ async fn inspect_one(
     target: &str,
     kind: Option<InspectType>,
 ) -> Result<Value> {
+    let enc = percent_encode(target);
     match kind {
-        Some(InspectType::Vm) => {
-            client
-                .call_manager("inspect_vm", json!({ "vm_id": target }))
-                .await
-        }
-        Some(InspectType::Image) => {
-            client
-                .call_manager("inspect_image", json!({ "image_id": target }))
-                .await
-        }
-        Some(InspectType::Snapshot) => {
-            client
-                .call_manager("inspect_snapshot", json!({ "snapshot_id": target }))
-                .await
-        }
-        Some(InspectType::Volume) => {
-            client
-                .call_manager("inspect_volume", json!({ "name": target }))
-                .await
-        }
+        Some(InspectType::Vm) => client.get_json(&format!("/v1/vms/{enc}")).await,
+        Some(InspectType::Image) => client.get_json(&format!("/v1/images/{enc}")).await,
+        Some(InspectType::Snapshot) => client.get_json(&format!("/v1/snapshots/{enc}")).await,
+        Some(InspectType::Volume) => client.get_json(&format!("/v1/volumes/{enc}")).await,
         None => {
-            if let Ok(v) = client
-                .call_manager("inspect_vm", json!({ "vm_id": target }))
-                .await
-            {
+            if let Ok(v) = client.get_json(&format!("/v1/vms/{enc}")).await {
                 return Ok(v);
             }
-            if let Ok(v) = client
-                .call_manager("inspect_image", json!({ "image_id": target }))
-                .await
-            {
+            if let Ok(v) = client.get_json(&format!("/v1/images/{enc}")).await {
                 return Ok(v);
             }
-            if let Ok(v) = client
-                .call_manager("inspect_snapshot", json!({ "snapshot_id": target }))
-                .await
-            {
+            if let Ok(v) = client.get_json(&format!("/v1/snapshots/{enc}")).await {
                 return Ok(v);
             }
-            if let Ok(v) = client
-                .call_manager("inspect_volume", json!({ "name": target }))
-                .await
-            {
+            if let Ok(v) = client.get_json(&format!("/v1/volumes/{enc}")).await {
                 return Ok(v);
             }
             bail!("no vm, image, snapshot, or volume found with id/name '{target}'")
@@ -491,13 +410,73 @@ async fn inspect_one(
 }
 
 pub async fn handle_tunnel(client: &NaiClient, args: TunnelArgs) -> Result<()> {
-    let run_dir = client.data_dir().join("run").join(&args.vm);
-    let dial_sock = default_dial_sock_path(&run_dir, &args.vm);
-    let (addr, handle) = run_local_tunnel(args.listen, dial_sock, args.guest_port).await?;
+    // Verify VM exists & is running first via `~/.nai/nai.sock`.
+    let _ = crate::cmd::exec::resolve_running_vm(client, &args.vm).await?;
+    let listener = TcpListener::bind(args.listen).await?;
+    let addr = listener.local_addr()?;
     eprintln!(
-        "Tunnel listening on {addr} -> {}:{}",
-        args.vm, args.guest_port
+        "Tunnel listening on {addr} -> {}:{} (via {})",
+        args.vm,
+        args.guest_port,
+        client.api_sock().display()
     );
-    handle.await?;
+
+    let ws_path = format!(
+        "/v1/vms/{}/tunnel?port={}",
+        percent_encode(&args.vm),
+        args.guest_port
+    );
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            accepted = listener.accept() => {
+                let (tcp, _) = accepted?;
+                let cli = client.clone();
+                let path = ws_path.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = cli.open_ws(&path).await else {
+                        return;
+                    };
+                    let (mut tcp_r, mut tcp_w) = tcp.into_split();
+                    let mut buf = vec![0u8; 32 * 1024];
+                    loop {
+                        tokio::select! {
+                            n = tcp_r.read(&mut buf) => {
+                                match n {
+                                    Ok(0) | Err(_) => {
+                                        let _ = ws.write_close(1000, "tcp eof").await;
+                                        break;
+                                    }
+                                    Ok(k) => {
+                                        if ws.write_binary(&buf[..k]).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            msg = ws.read_message() => {
+                                match msg {
+                                    Ok(Some(WsMessage::Binary(data))) => {
+                                        if tcp_w.write_all(&data).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Ok(Some(WsMessage::Ping(p))) => {
+                                        let _ = ws.write_message(&WsMessage::Pong(p)).await;
+                                    }
+                                    Ok(Some(WsMessage::Close(_))) | Ok(None) | Err(_) => {
+                                        let _ = tcp_w.shutdown().await;
+                                        break;
+                                    }
+                                    Ok(Some(_)) => {}
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
     Ok(())
 }

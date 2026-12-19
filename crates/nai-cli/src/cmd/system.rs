@@ -1,4 +1,4 @@
-use crate::client::{find_internal_bin, NaiClient};
+use crate::client::{find_internal_bin, percent_encode, NaiClient};
 use crate::output::{render_gc_report, render_system_df, OutputCtx};
 use anyhow::Result;
 use clap::Subcommand;
@@ -18,6 +18,15 @@ pub enum SystemCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Stream real-time daemon events via SSE (`GET /v1/events`) until Ctrl-C.
+    Events {
+        /// Optional starting sequence number for backlog replay.
+        #[arg(long)]
+        since_seq: Option<u64>,
+        /// Optional resource type filter (`vm`, `image`, `snapshot`, `volume`, `task`, `system`).
+        #[arg(long)]
+        resource_type: Option<String>,
+    },
 }
 
 pub async fn handle(client: &NaiClient, sub: SystemCmd, out: OutputCtx) -> Result<()> {
@@ -30,7 +39,7 @@ pub async fn handle(client: &NaiClient, sub: SystemCmd, out: OutputCtx) -> Resul
                 "os": std::env::consts::OS,
                 "page_size": 16384,
                 "data_dir": client.data_dir(),
-                "manager_sock": client.manager_sock(),
+                "api_sock": client.api_sock(),
                 "manager_running": manager.is_some(),
                 "manager": manager,
             });
@@ -38,9 +47,13 @@ pub async fn handle(client: &NaiClient, sub: SystemCmd, out: OutputCtx) -> Resul
                 return out.print_value(&payload);
             }
             println!("CLI Version  : {}", env!("CARGO_PKG_VERSION"));
-            println!("Architecture : {} ({})", std::env::consts::ARCH, std::env::consts::OS);
+            println!(
+                "Architecture : {} ({})",
+                std::env::consts::ARCH,
+                std::env::consts::OS
+            );
             println!("Data Dir     : {}", client.data_dir().display());
-            println!("Socket       : {}", client.manager_sock().display());
+            println!("API Socket   : {}", client.api_sock().display());
             if let Some(m) = payload["manager"].as_object() {
                 println!(
                     "Manager      : RUNNING (v{}, pid={}, proxy={})",
@@ -54,14 +67,55 @@ pub async fn handle(client: &NaiClient, sub: SystemCmd, out: OutputCtx) -> Resul
             Ok(())
         }
         SystemCmd::Df => {
-            let val = client.call_manager("system_df", json!({})).await?;
+            let val = client.get_json("/v1/system/df").await?;
             render_system_df(out, &val)
         }
         SystemCmd::Prune { dry_run } => {
             let report: GcReport = client
-                .call_manager_typed("gc_snapshots", json!({ "dry_run": dry_run }))
+                .post_typed("/v1/snapshots/prune", &json!({ "dry_run": dry_run }))
                 .await?;
             render_gc_report(out, &report)
+        }
+        SystemCmd::Events {
+            since_seq,
+            resource_type,
+        } => {
+            let mut params = Vec::new();
+            if let Some(seq) = since_seq {
+                params.push(format!("since_seq={seq}"));
+            }
+            if let Some(rt) = resource_type {
+                params.push(format!("resource_type={}", percent_encode(&rt)));
+            }
+            let url = if params.is_empty() {
+                "/v1/events".to_string()
+            } else {
+                format!("/v1/events?{}", params.join("&"))
+            };
+            let mut sse = client.open_sse(&url).await?;
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break,
+                    ev = sse.next_event() => {
+                        match ev? {
+                            Some(e) => {
+                                if out.is_json() {
+                                    println!("{}", e.data);
+                                } else {
+                                    println!(
+                                        "[#{}] {} {}",
+                                        e.id.as_deref().unwrap_or("-"),
+                                        e.event,
+                                        e.data
+                                    );
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -70,7 +124,12 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
     let sw_vers = Command::new("sw_vers")
         .output()
         .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).replace('\n', "  ").trim().to_string());
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .replace('\n', "  ")
+                .trim()
+                .to_string()
+        });
     let hv_support = Command::new("sysctl")
         .args(["-n", "kern.hv_support"])
         .output()
@@ -89,9 +148,7 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
             .args(["-d", "--entitlements", ":-"])
             .arg(&vmm_path)
             .output()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout).contains("com.apple.security.hypervisor")
-            })
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("com.apple.security.hypervisor"))
             .unwrap_or(false)
     } else {
         false
@@ -104,6 +161,7 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
             "arch": std::env::consts::ARCH,
             "os": std::env::consts::OS,
             "data_dir": client.data_dir(),
+            "api_sock": client.api_sock(),
             "page_size": 16384,
             "macos_version": sw_vers,
             "hv_support": hv_support.as_deref() == Some("1"),
@@ -120,6 +178,7 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
     println!("Architecture     : {}", std::env::consts::ARCH);
     println!("OS               : {}", std::env::consts::OS);
     println!("Data directory   : {}", client.data_dir().display());
+    println!("API socket       : {}", client.api_sock().display());
     println!("Page size        : 16384 bytes (Apple Silicon 16 KiB)");
     if let Some(ver) = sw_vers {
         println!("macOS version    : {ver}");

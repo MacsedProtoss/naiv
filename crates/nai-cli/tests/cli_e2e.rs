@@ -832,3 +832,718 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
         "graceful stop should invoke nai-agent poweroff before falling back to VMM shutdown"
     );
 }
+
+/// Create a fake VMM supporting GUI control RPCs (`display_*`, `screenshot`, `input_*`,
+/// `camera_*`, `record_*`), live `serial.log`, and `dial.sock` forwarding to a local echo port.
+fn create_milestone3a_fake_vmm(dir: &Path, echo_port: u16) -> PathBuf {
+    let path = dir.join("fake-vmm-m3a.py");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import base64, json, os, signal, socket, sys, threading, time
+
+args = sys.argv[1:]
+run_dir = ""
+i = 0
+while i < len(args):
+    if args[i] == "--run-dir" and i + 1 < len(args):
+        run_dir = args[i + 1]
+        i += 2
+    else:
+        i += 1
+
+os.makedirs(run_dir, exist_ok=True)
+vm_id = os.path.basename(run_dir.rstrip("/"))
+serial_path = os.path.join(run_dir, "serial.log")
+with open(serial_path, "wb") as f:
+    f.write(b"m3a-boot-line-1\n")
+
+ctrl_path = os.path.join(run_dir, f"vm-{{vm_id}}.ctrl.sock")
+dial_path = os.path.join(run_dir, f"vm-{{vm_id}}.dial.sock")
+for p in (ctrl_path, dial_path):
+    try:
+        os.unlink(p)
+    except FileNotFoundError:
+        pass
+
+stop_evt = threading.Event()
+def on_term(_sig, _frm):
+    stop_evt.set()
+signal.signal(signal.SIGTERM, on_term)
+signal.signal(signal.SIGINT, on_term)
+
+state = {{
+    "paused": False,
+    "width": 1920,
+    "height": 1080,
+    "camera": None,
+    "recording": False,
+    "record_output": None,
+    "inputs": [],
+}}
+FAKE_PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\nFAKE_PNG_DATA").decode()
+
+def pump(src, dst):
+    try:
+        while True:
+            buf = src.recv(16384)
+            if not buf:
+                break
+            dst.sendall(buf)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+def handle_dial(conn):
+    try:
+        data = b""
+        while b"\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            data += chunk
+        line, rest = data.split(b"\n", 1)
+        if not line.decode().strip():
+            conn.sendall(b"ERR bad syntax\n")
+            return
+        upstream = socket.create_connection(("127.0.0.1", {echo_port}), timeout=5.0)
+        conn.sendall(b"OK\n")
+        if rest:
+            upstream.sendall(rest)
+        t1 = threading.Thread(target=pump, args=(conn, upstream), daemon=True)
+        t2 = threading.Thread(target=pump, args=(upstream, conn), daemon=True)
+        t1.start(); t2.start()
+        t1.join(); t2.join()
+    except OSError:
+        try:
+            conn.sendall(b"ERR dial failed\n")
+        except OSError:
+            pass
+    finally:
+        conn.close()
+
+def serve_dial():
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(dial_path)
+    srv.listen(32)
+    srv.settimeout(0.2)
+    while not stop_evt.is_set():
+        try:
+            c, _ = srv.accept()
+            threading.Thread(target=handle_dial, args=(c,), daemon=True).start()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+    srv.close()
+
+def serve_ctrl():
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(ctrl_path)
+    srv.listen(16)
+    srv.settimeout(0.2)
+    while not stop_evt.is_set():
+        try:
+            c, _ = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        try:
+            raw = c.makefile("r").readline()
+            req = json.loads(raw)
+            m = req.get("method")
+            p = req.get("params") or {{}}
+            rid = req.get("id", 1)
+            if m == "status":
+                res = {{"id": rid, "result": {{"running": True, "paused": state["paused"]}}}}
+            elif m == "display_info":
+                res = {{"id": rid, "result": {{"width": state["width"], "height": state["height"], "scale": 2}}}}
+            elif m == "display_resize":
+                state["width"] = p.get("width", state["width"])
+                state["height"] = p.get("height", state["height"])
+                res = {{"id": rid, "result": {{"width": state["width"], "height": state["height"]}}}}
+            elif m == "screenshot":
+                out_path = p.get("path")
+                if out_path:
+                    with open(out_path, "wb") as f:
+                        f.write(base64.b64decode(FAKE_PNG_B64))
+                res = {{"id": rid, "result": {{"width": state["width"], "height": state["height"], "path": out_path}}}}
+            elif m and m.startswith("input_"):
+                state["inputs"].append({{"method": m, "params": p}})
+                res = {{"id": rid, "result": {{"ok": True, "method": m}}}}
+            elif m == "camera_status":
+                res = {{"id": rid, "result": {{"active": state["camera"] is not None, "source": state["camera"]}}}}
+            elif m in ("camera_attach", "camera_set", "camera_set_label"):
+                state["camera"] = p
+                res = {{"id": rid, "result": {{"active": True, "source": p}}}}
+            elif m in ("camera_detach", "camera_clear"):
+                state["camera"] = None
+                res = {{"id": rid, "result": {{"active": False}}}}
+            elif m == "record_start":
+                state["recording"] = True
+                state["record_output"] = p.get("output")
+                res = {{"id": rid, "result": {{"recording": True, "output": state["record_output"]}}}}
+            elif m == "record_status":
+                res = {{"id": rid, "result": {{"recording": state["recording"], "output": state["record_output"]}}}}
+            elif m == "record_stop":
+                state["recording"] = False
+                res = {{"id": rid, "result": {{"recording": False, "output": state["record_output"]}}}}
+            elif m == "shutdown":
+                res = {{"id": rid, "result": {{"ok": True}}}}
+                stop_evt.set()
+            else:
+                res = {{"id": rid, "error": {{"code": -32601, "message": f"unknown {{m}}"}}}}
+            c.sendall((json.dumps(res) + "\n").encode())
+        except Exception:
+            pass
+        finally:
+            c.close()
+    srv.close()
+
+threading.Thread(target=serve_dial, daemon=True).start()
+threading.Thread(target=serve_ctrl, daemon=True).start()
+
+while not stop_evt.is_set():
+    time.sleep(0.05)
+"#,
+        echo_port = echo_port,
+    );
+    std::fs::write(&path, script).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+    path
+}
+
+async fn http_request_uds(
+    sock: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(sock).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    if let Some(b) = body {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            b.len()
+        ));
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.write_all(b).await.unwrap();
+    } else {
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+    }
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body_part) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, body_part.to_string())
+}
+
+async fn open_ws_uds(sock: &Path, path: &str) -> nai_protocol::ws::WsConn<tokio::net::UnixStream> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(sock).await.unwrap();
+    let key = nai_protocol::ws::generate_ws_key();
+    let expected = nai_protocol::ws::compute_ws_accept_key(&key);
+    let req = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {key}\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        let n = stream.read(&mut byte).await.unwrap();
+        assert!(n > 0, "unexpected EOF during WS handshake");
+        buf.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&buf);
+    assert!(head.starts_with("HTTP/1.1 101"), "expected 101, got: {head}");
+    assert!(head.contains(&expected), "Sec-WebSocket-Accept mismatch in: {head}");
+    nai_protocol::ws::WsConn::client(stream)
+}
+
+#[test]
+fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Start local TCP echo server that our fake VMM's dial.sock proxies to.
+    let echo_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in echo_listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = s.write_all(&buf[..n]);
+                }
+            });
+        }
+    });
+
+    let fake_vmm = create_milestone3a_fake_vmm(tmp.path(), echo_port);
+    let _mgr = spawn_manager(&data_dir, &fake_vmm);
+
+    // 1. Verify `~/.nai/nai.sock` exists with strict 0600 permissions.
+    let api_sock = data_dir.join("nai.sock");
+    assert!(api_sock.exists(), "nai.sock must exist");
+    let mode = std::fs::metadata(&api_sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "nai.sock must be mode 0600, got {:o}", mode);
+
+    // 2. REMOVE legacy `manager.sock` to prove CLI converges 100% onto `nai.sock`!
+    let legacy_sock = data_dir.join("manager.sock");
+    let _ = std::fs::remove_file(&legacy_sock);
+    assert!(!legacy_sock.exists());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 3. System endpoints via HTTP/1.1 & CLI (`--socket` flag tested too!).
+    let (status, info_body) = rt.block_on(http_request_uds(&api_sock, "GET", "/v1/system/info", None));
+    assert_eq!(status, 200);
+    let info_json: Value = serde_json::from_str(&info_body).unwrap();
+    assert!(info_json["pid"].as_u64().unwrap() > 0);
+
+    let (status, doc_body) = rt.block_on(http_request_uds(&api_sock, "GET", "/v1/system/doctor", None));
+    assert_eq!(status, 200);
+    let doc_json: Value = serde_json::from_str(&doc_body).unwrap();
+    assert!(doc_json["checks"].as_array().unwrap().len() >= 2);
+
+    let cli_info = Command::new(nai_bin())
+        .env("NAI_NO_AUTOSTART", "1")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--socket")
+        .arg(&api_sock)
+        .args(["system", "info", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(cli_info.status.success());
+    let cli_info_json: Value = serde_json::from_slice(&cli_info.stdout).unwrap();
+    assert_eq!(cli_info_json["manager_running"], true);
+
+    // 4. SSE event bus (`GET /v1/events`) receives live `volume.created` event with monotonic seq.
+    rt.block_on(async {
+        let mut sse_stream = tokio::net::UnixStream::connect(&api_sock).await.unwrap();
+        sse_stream
+            .write_all(
+                b"GET /v1/events?resource_type=volume HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(sse_stream);
+        let mut line = String::new();
+        // Skip HTTP response headers until blank line
+        loop {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+        }
+        // Trigger a volume creation through the CLI (over nai.sock!)
+        let data_dir_clone = data_dir.clone();
+        let create_task = tokio::task::spawn_blocking(move || {
+            let out = run_nai(
+                &data_dir_clone,
+                &["volume", "create", "ev-vol", "--size", "4K", "--format", "raw", "-o", "json"],
+            );
+            assert!(out.status.success(), "volume create stderr: {}", String::from_utf8_lossy(&out.stderr));
+        });
+
+        let mut saw_volume_event = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            line.clear();
+            let n = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+                .await
+                .expect("timed out waiting for SSE volume event")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            if let Some(payload) = line.strip_prefix("data: ") {
+                if let Ok(ev) = serde_json::from_str::<Value>(payload.trim()) {
+                    if ev["resource_type"] == "volume" && ev["resource_id"] == "ev-vol" {
+                        assert!(ev["seq"].as_u64().unwrap() >= 1);
+                        saw_volume_event = true;
+                        break;
+                    }
+                }
+            }
+        }
+        create_task.await.unwrap();
+        assert!(saw_volume_event, "expected real-time volume event over GET /v1/events SSE");
+    });
+
+    // 5. Percent-encoded OCI image names (`registry.example.com/nai/demo:v1`) via POST /v1/images/register & CLI.
+    let img_dir = data_dir.join("images").join("demo");
+    std::fs::create_dir_all(&img_dir).unwrap();
+    let base_obd = img_dir.join("base.obd");
+    std::fs::write(&base_obd, b"mock-obd-3a").unwrap();
+    let reg_rec = nai_protocol::ImageRecord {
+        name: "registry.example.com/nai/demo:v1".to_string(),
+        backend: nai_protocol::DiskBackendKind::OverlayBd,
+        root_path: base_obd.clone(),
+        layers: vec![base_obd.clone()],
+        aux_path: None,
+        kernel_path: None,
+        ecid: None,
+        boot_args: None,
+        oci_reference: Some("registry.example.com/nai/demo:v1".to_string()),
+        oci_digest: None,
+        virtual_size: 4096,
+        created_at_unix_ms: 1_700_000_000_000,
+    };
+    let reg_body = serde_json::to_vec(&reg_rec).unwrap();
+    let (status, reg_resp) = rt.block_on(http_request_uds(
+        &api_sock,
+        "POST",
+        "/v1/images/register",
+        Some(&reg_body),
+    ));
+    assert!(status == 200 || status == 201, "register status={status} body={reg_resp}");
+
+    let img_insp = run_nai(&data_dir, &["image", "inspect", "registry.example.com/nai/demo:v1", "-o", "json"]);
+    assert!(
+        img_insp.status.success(),
+        "image inspect stderr: {}",
+        String::from_utf8_lossy(&img_insp.stderr)
+    );
+    let img_insp_json: Value = serde_json::from_slice(&img_insp.stdout).unwrap();
+    assert_eq!(img_insp_json["image_id"], "registry.example.com/nai/demo:v1");
+
+    // 6. Async background task + SSE (`nai image import-raw` -> 202 TaskAccepted -> SSE -> Completed -> `nai task ls`).
+    let raw_file = tmp.path().join("tiny.raw");
+    std::fs::write(&raw_file, vec![0u8; 64 * 1024]).unwrap();
+    let imp_out = run_nai(
+        &data_dir,
+        &[
+            "image",
+            "import-raw",
+            "imported-raw",
+            raw_file.to_str().unwrap(),
+            "-o",
+            "json",
+        ],
+    );
+    assert!(
+        imp_out.status.success(),
+        "import-raw stderr: {}",
+        String::from_utf8_lossy(&imp_out.stderr)
+    );
+    let tasks_out = run_nai(&data_dir, &["task", "ls", "-o", "json"]);
+    assert!(tasks_out.status.success());
+    let tasks_json: Value = serde_json::from_slice(&tasks_out.stdout).unwrap();
+    let arr = tasks_json.as_array().unwrap();
+    assert!(!arr.is_empty(), "expected at least one completed task in `nai task ls`");
+    let task_id = arr[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(arr[0]["status"], "completed");
+
+    let task_insp = run_nai(&data_dir, &["task", "inspect", &task_id, "-o", "json"]);
+    assert!(task_insp.status.success());
+    let task_insp_json: Value = serde_json::from_slice(&task_insp.stdout).unwrap();
+    assert_eq!(task_insp_json["task_id"], task_id);
+
+    // 7. Start VM `dev3a` via `nai run -d` and verify:
+    //    (a) GUI proxy endpoints via `nai gui ...`
+    //    (b) SSE live logs (`GET /v1/vms/dev3a/logs?follow=true`)
+    //    (c) SSE live stats (`GET /v1/vms/dev3a/stats`)
+    //    (d) WS `/v1/vms/dev3a/console`
+    //    (e) WS `/v1/vms/dev3a/tunnel?port=<echo_port>`
+    let run_out = run_nai(
+        &data_dir,
+        &["run", "-d", "--name", "dev3a", "registry.example.com/nai/demo:v1", "-o", "json"],
+    );
+    assert!(run_out.status.success(), "run stderr: {}", String::from_utf8_lossy(&run_out.stderr));
+
+    // Wait for fake VMM sockets to be ready
+    let ctrl_sock = data_dir.join("run/dev3a/vm-dev3a.ctrl.sock");
+    let dial_sock = data_dir.join("run/dev3a/vm-dev3a.dial.sock");
+    let serial_log = data_dir.join("run/dev3a/serial.log");
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_deadline {
+        if ctrl_sock.exists() && dial_sock.exists() && serial_log.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(ctrl_sock.exists() && dial_sock.exists());
+
+    // (a) GUI proxy routes via CLI
+    let disp = run_nai(&data_dir, &["gui", "display", "dev3a", "-o", "json"]);
+    assert!(disp.status.success(), "display stderr: {}", String::from_utf8_lossy(&disp.stderr));
+    let disp_json: Value = serde_json::from_slice(&disp.stdout).unwrap();
+    assert_eq!(disp_json["width"], 1920);
+
+    let resz = run_nai(
+        &data_dir,
+        &["gui", "resize", "dev3a", "--width", "1280", "--height", "720", "-o", "json"],
+    );
+    assert!(resz.status.success(), "resize stderr: {}", String::from_utf8_lossy(&resz.stderr));
+    let resz_json: Value = serde_json::from_slice(&resz.stdout).unwrap();
+    assert_eq!(resz_json["width"], 1280);
+    assert_eq!(resz_json["height"], 720);
+
+    let shot_path = tmp.path().join("shot.png");
+    let shot = run_nai(
+        &data_dir,
+        &["gui", "screenshot", "dev3a", shot_path.to_str().unwrap()],
+    );
+    assert!(shot.status.success(), "screenshot stderr: {}", String::from_utf8_lossy(&shot.stderr));
+    let shot_bytes = std::fs::read(&shot_path).unwrap();
+    assert!(shot_bytes.starts_with(b"\x89PNG"), "expected PNG header, got {:?}", &shot_bytes[..shot_bytes.len().min(8)]);
+
+    let inp = run_nai(&data_dir, &["gui", "input", "dev3a", "text", "hello-gui", "-o", "json"]);
+    assert!(inp.status.success(), "input stderr: {}", String::from_utf8_lossy(&inp.stderr));
+
+    let cam_set = run_nai(&data_dir, &["gui", "camera", "dev3a", "attach", "test-pattern", "-o", "json"]);
+    assert!(cam_set.status.success(), "camera attach stderr: {}", String::from_utf8_lossy(&cam_set.stderr));
+    let cam_st = run_nai(&data_dir, &["gui", "camera", "dev3a", "status", "-o", "json"]);
+    assert!(cam_st.status.success());
+    let cam_st_json: Value = serde_json::from_slice(&cam_st.stdout).unwrap();
+    assert_eq!(cam_st_json["active"], true);
+    let cam_clr = run_nai(&data_dir, &["gui", "camera", "dev3a", "detach", "-o", "json"]);
+    assert!(cam_clr.status.success());
+
+    let rec_path = tmp.path().join("rec.mp4");
+    let rec_start = run_nai(
+        &data_dir,
+        &["gui", "record", "dev3a", rec_path.to_str().unwrap(), "-d"],
+    );
+    assert!(rec_start.status.success(), "record start stderr: {}", String::from_utf8_lossy(&rec_start.stderr));
+    let rec_st = run_nai(&data_dir, &["gui", "record", "status", "dev3a", "-o", "json"]);
+    assert!(rec_st.status.success());
+    let rec_st_json: Value = serde_json::from_slice(&rec_st.stdout).unwrap();
+    assert_eq!(rec_st_json["recording"], true);
+    let rec_stop = run_nai(&data_dir, &["gui", "record", "stop", "dev3a", "-o", "json"]);
+    assert!(rec_stop.status.success());
+
+    // (b) SSE live logs + (c) SSE live stats + (d) WS console + (e) WS tunnel
+    rt.block_on(async {
+        // (b) SSE live logs
+        let mut log_stream = tokio::net::UnixStream::connect(&api_sock).await.unwrap();
+        log_stream
+            .write_all(b"GET /v1/vms/dev3a/logs?follow=true HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut log_reader = BufReader::new(log_stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            log_reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+        }
+        // Append a new live line to serial.log
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&serial_log).unwrap();
+            writeln!(f, "live-sse-line-3a").unwrap();
+        }
+        let mut saw_live_log = false;
+        let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < dl {
+            line.clear();
+            let n = tokio::time::timeout(Duration::from_secs(2), log_reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            if line.contains("live-sse-line-3a") {
+                saw_live_log = true;
+                break;
+            }
+        }
+        assert!(saw_live_log, "expected live SSE log line");
+
+        // (c) SSE live stats (`GET /v1/vms/dev3a/stats`)
+        let mut stats_stream = tokio::net::UnixStream::connect(&api_sock).await.unwrap();
+        stats_stream
+            .write_all(b"GET /v1/vms/dev3a/stats HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut stats_reader = BufReader::new(stats_stream);
+        loop {
+            line.clear();
+            stats_reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+        }
+        let mut saw_stats = false;
+        let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < dl {
+            line.clear();
+            let n = tokio::time::timeout(Duration::from_secs(3), stats_reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            if let Some(payload) = line.strip_prefix("data: ") {
+                if let Ok(sample) = serde_json::from_str::<Value>(payload.trim()) {
+                    if sample["memory"]["allocated_bytes"].as_u64().unwrap_or(0) > 0 {
+                        saw_stats = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_stats, "expected VmMetricsSample from GET /v1/vms/dev3a/stats");
+
+        // (d) WebSocket `/v1/vms/dev3a/console`
+        let mut ws_console = open_ws_uds(&api_sock, "/v1/vms/dev3a/console").await;
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&serial_log).unwrap();
+            writeln!(f, "ws-console-marker").unwrap();
+        }
+        let mut collected = String::new();
+        let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < dl && !collected.contains("ws-console-marker") {
+            match tokio::time::timeout(Duration::from_secs(2), ws_console.read_message()).await {
+                Ok(Ok(Some(nai_protocol::ws::WsMessage::Binary(b)))) => {
+                    collected.push_str(&String::from_utf8_lossy(&b));
+                }
+                Ok(Ok(Some(nai_protocol::ws::WsMessage::Text(t)))) => {
+                    collected.push_str(&t);
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            collected.contains("ws-console-marker"),
+            "expected ws-console-marker from WS /console, got: {collected:?}"
+        );
+
+        // (e) WebSocket `/v1/vms/dev3a/tunnel?port=<echo_port>`
+        let mut ws_tunnel = open_ws_uds(
+            &api_sock,
+            &format!("/v1/vms/dev3a/tunnel?port={echo_port}"),
+        )
+        .await;
+        ws_tunnel
+            .write_message(&nai_protocol::ws::WsMessage::Binary(b"ping-tunnel-3a".to_vec()))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(4), ws_tunnel.read_message())
+            .await
+            .expect("WS tunnel reply timeout")
+            .unwrap()
+            .expect("WS tunnel closed early");
+        assert_eq!(
+            reply,
+            nai_protocol::ws::WsMessage::Binary(b"ping-tunnel-3a".to_vec())
+        );
+    });
+
+    // 8. Snapshot DAG (`nai snapshot ls`, `nai snapshot tree`) & async promote (`Sealed` -> `Committed`).
+    let snap_dir = data_dir.join("snapshots").join("snap-3a");
+    std::fs::create_dir_all(&snap_dir).unwrap();
+    std::fs::write(snap_dir.join("ram.base"), vec![0x42u8; 4096]).unwrap();
+    std::fs::write(snap_dir.join("disk.obd"), b"mock-disk-layer").unwrap();
+    std::fs::write(snap_dir.join("vmstate.bin"), b"NAIVMS01mock").unwrap();
+    let manifest = nai_protocol::SnapshotManifest {
+        schema_version: nai_protocol::SNAPSHOT_SCHEMA_VERSION,
+        snapshot_id: "snap-3a".to_string(),
+        name: "snap-3a".to_string(),
+        parent_id: None,
+        layer_depth: 0,
+        commit_state: nai_protocol::SnapshotCommitMode::Sealed,
+        published: true,
+        durable: false,
+        boot_session_uuid: "00000000-0000-0000-0000-000000000001".to_string(),
+        created_at_unix_ms: 1_700_000_000_000,
+        profile: nai_protocol::MachineProfile::MacosGui,
+        cpus: 4,
+        memory_bytes: 4096,
+        page_size: nai_protocol::APPLE_SILICON_PAGE_SIZE,
+        ram_file: "ram.base".to_string(),
+        ranges_file: None,
+        aux_file: None,
+        vmstate_file: "vmstate.bin".to_string(),
+        disk_artifact: nai_protocol::DiskSnapshotArtifact {
+            backend: nai_protocol::DiskBackendKind::OverlayBd,
+            relative_path: "disk.obd".to_string(),
+            virtual_size: 4096,
+            logical_block_size: 4096,
+            sha256: None,
+            base_lower_layers: vec![],
+        },
+        sha256_digests: std::collections::BTreeMap::new(),
+        data_disks: vec![],
+        mount_slots: vec![],
+    };
+    std::fs::write(
+        snap_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        snap_dir.join("state.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "mode": "sealed",
+            "published_at_unix": 1_700_000_000u64,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let snap_ls = run_nai(&data_dir, &["snapshot", "ls", "-o", "json"]);
+    assert!(snap_ls.status.success(), "snapshot ls stderr: {}", String::from_utf8_lossy(&snap_ls.stderr));
+    let snap_ls_json: Value = serde_json::from_slice(&snap_ls.stdout).unwrap();
+    assert_eq!(snap_ls_json[0]["snapshot_id"], "snap-3a");
+    assert_eq!(snap_ls_json[0]["commit_state"], "sealed");
+    assert_eq!(snap_ls_json[0]["durable"], false);
+
+    let snap_tree = run_nai(&data_dir, &["snapshot", "tree", "-o", "json"]);
+    assert!(snap_tree.status.success());
+    let snap_tree_json: Value = serde_json::from_slice(&snap_tree.stdout).unwrap();
+    assert_eq!(snap_tree_json["snapshots"].as_array().unwrap().len(), 1);
+
+    let snap_prom = run_nai(&data_dir, &["snapshot", "promote", "snap-3a", "-o", "json"]);
+    assert!(snap_prom.status.success(), "snapshot promote stderr: {}", String::from_utf8_lossy(&snap_prom.stderr));
+
+    let snap_ls2 = run_nai(&data_dir, &["snapshot", "ls", "-o", "json"]);
+    assert!(snap_ls2.status.success());
+    let snap_ls2_json: Value = serde_json::from_slice(&snap_ls2.stdout).unwrap();
+    assert_eq!(snap_ls2_json[0]["commit_state"], "committed");
+    assert_eq!(snap_ls2_json[0]["durable"], true);
+
+    // 9. Graceful daemon shutdown via `POST /v1/daemon/shutdown` over `nai.sock` (still without `manager.sock`!).
+    let d_stop = run_nai(&data_dir, &["daemon", "stop", "-o", "json"]);
+    assert!(d_stop.status.success(), "daemon stop stderr: {}", String::from_utf8_lossy(&d_stop.stderr));
+    let d_stop_json: Value = serde_json::from_slice(&d_stop.stdout).unwrap();
+    assert_eq!(d_stop_json["stopped"], true);
+}

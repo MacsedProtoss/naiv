@@ -1,8 +1,8 @@
 use anyhow::Result;
 use clap::ValueEnum;
+use nai_protocol::api::{ImageDetail, SnapshotSummary, SnapshotTree, TaskInfo, TaskStatus};
 use nai_protocol::{
-    GcReport, ImageRecord, MachineProfile, PortMapping, SnapshotCommitMode, SnapshotManifest,
-    VmRecord, VmState,
+    GcReport, MachineProfile, PortMapping, SnapshotCommitMode, VmRecord, VmState,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -120,6 +120,8 @@ struct ImageTableRow {
     mode: String,
     #[tabled(rename = "LAYERS")]
     layers: usize,
+    #[tabled(rename = "CACHED")]
+    cached: String,
     #[tabled(rename = "VIRTUAL")]
     virtual_size: String,
     #[tabled(rename = "OCI REF")]
@@ -128,10 +130,10 @@ struct ImageTableRow {
     created: String,
 }
 
-pub fn render_images(out: OutputCtx, images: &[ImageRecord]) -> Result<()> {
+pub fn render_images(out: OutputCtx, images: &[ImageDetail]) -> Result<()> {
     if out.quiet {
         for img in images {
-            out.print_id(&img.name);
+            out.print_id(&img.image_id);
         }
         return Ok(());
     }
@@ -141,17 +143,18 @@ pub fn render_images(out: OutputCtx, images: &[ImageRecord]) -> Result<()> {
     let rows: Vec<ImageTableRow> = images
         .iter()
         .map(|img| {
-            let is_lazy = img
-                .layers
-                .iter()
-                .any(|p| p.to_string_lossy().contains("lazy") || p.extension().is_some_and(|e| e == "json"));
-            let mode = if is_lazy { "lazy" } else { "full" };
-            let layer_count = if img.layers.is_empty() { 1 } else { img.layers.len() };
+            let mode = if img.is_lazy {
+                format!("lazy ({:.0}%)", img.cache_ratio * 100.0)
+            } else {
+                "full".to_string()
+            };
+            let layer_count = img.layers.len().max(1);
             ImageTableRow {
-                name: img.name.clone(),
-                mode: mode.to_string(),
+                name: img.image_id.clone(),
+                mode,
                 layers: layer_count,
-                virtual_size: format_bytes(img.virtual_size),
+                cached: format_bytes(img.local_cached_bytes),
+                virtual_size: format_bytes(img.virtual_size_bytes),
                 oci_ref: img
                     .oci_reference
                     .clone()
@@ -176,13 +179,15 @@ struct SnapshotTableRow {
     depth: u32,
     #[tabled(rename = "PROFILE")]
     profile: String,
-    #[tabled(rename = "MEMORY")]
-    memory: String,
+    #[tabled(rename = "SIZE")]
+    size: String,
+    #[tabled(rename = "LEASED")]
+    leased: String,
     #[tabled(rename = "CREATED")]
     created: String,
 }
 
-pub fn render_snapshots(out: OutputCtx, snaps: &[SnapshotManifest]) -> Result<()> {
+pub fn render_snapshots(out: OutputCtx, snaps: &[SnapshotSummary]) -> Result<()> {
     if out.quiet {
         for s in snaps {
             out.print_id(&s.snapshot_id);
@@ -203,8 +208,158 @@ pub fn render_snapshots(out: OutputCtx, snaps: &[SnapshotManifest]) -> Result<()
             parent: s.parent_id.clone().unwrap_or_else(|| "-".to_string()),
             depth: s.layer_depth,
             profile: format_profile(s.profile).to_string(),
-            memory: format_bytes(s.memory_bytes),
+            size: format_bytes(s.total_size_bytes),
+            leased: if s.leased {
+                format!("yes ({})", s.lease_holders.len())
+            } else {
+                "no".to_string()
+            },
             created: format_age_ms(s.created_at_unix_ms),
+        })
+        .collect();
+    out.print_table(&rows);
+    Ok(())
+}
+
+pub fn render_snapshot_tree(out: OutputCtx, tree: &SnapshotTree) -> Result<()> {
+    if out.is_json() {
+        return out.print_json(tree);
+    }
+    if tree.snapshots.is_empty() {
+        println!("(no snapshots)");
+        return Ok(());
+    }
+    use std::collections::{HashMap, HashSet};
+    let snap_ids: HashSet<&str> = tree
+        .snapshots
+        .iter()
+        .map(|s| s.snapshot_id.as_str())
+        .collect();
+    let mut children: HashMap<Option<&str>, Vec<&SnapshotSummary>> = HashMap::new();
+    for s in &tree.snapshots {
+        let key = s
+            .parent_id
+            .as_deref()
+            .filter(|p| snap_ids.contains(p));
+        children.entry(key).or_default().push(s);
+    }
+    let mut vms_by_snap: HashMap<&str, Vec<&nai_protocol::api::SnapshotTreeVmNode>> =
+        HashMap::new();
+    for vm in &tree.vms {
+        vms_by_snap
+            .entry(vm.parent_snapshot.as_str())
+            .or_default()
+            .push(vm);
+    }
+
+    fn print_node(
+        snap: &SnapshotSummary,
+        prefix: &str,
+        is_last: bool,
+        children: &HashMap<Option<&str>, Vec<&SnapshotSummary>>,
+        vms_by_snap: &HashMap<&str, Vec<&nai_protocol::api::SnapshotTreeVmNode>>,
+    ) {
+        let branch = if is_last { "└── " } else { "├── " };
+        let mode = match snap.commit_state {
+            SnapshotCommitMode::Sealed => "sealed",
+            SnapshotCommitMode::Committed => "committed",
+        };
+        let leased = if snap.leased { " [leased]" } else { "" };
+        println!(
+            "{prefix}{branch}{} ({mode}, {}, depth={}){leased}",
+            snap.snapshot_id,
+            format_bytes(snap.total_size_bytes),
+            snap.layer_depth
+        );
+        let child_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
+        let child_snaps = children
+            .get(&Some(snap.snapshot_id.as_str()))
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let child_vms = vms_by_snap
+            .get(snap.snapshot_id.as_str())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let total = child_snaps.len() + child_vms.len();
+        for (i, c) in child_snaps.iter().enumerate() {
+            print_node(c, &child_prefix, i + 1 == total, children, vms_by_snap);
+        }
+        for (j, vm) in child_vms.iter().enumerate() {
+            let vbranch = if child_snaps.len() + j + 1 == total {
+                "└── "
+            } else {
+                "├── "
+            };
+            println!(
+                "{child_prefix}{vbranch}vm:{} [{}]",
+                vm.vm_id,
+                format_vm_state(vm.state)
+            );
+        }
+    }
+
+    let roots = children.get(&None).map(|v| v.as_slice()).unwrap_or(&[]);
+    for (i, root) in roots.iter().enumerate() {
+        print_node(root, "", i + 1 == roots.len(), &children, &vms_by_snap);
+    }
+    Ok(())
+}
+
+#[derive(Tabled)]
+struct TaskTableRow {
+    #[tabled(rename = "ID")]
+    id: String,
+    #[tabled(rename = "KIND")]
+    kind: String,
+    #[tabled(rename = "STATUS")]
+    status: String,
+    #[tabled(rename = "PROGRESS")]
+    progress: String,
+    #[tabled(rename = "BYTES")]
+    bytes: String,
+    #[tabled(rename = "MESSAGE")]
+    message: String,
+}
+
+pub fn render_tasks(out: OutputCtx, tasks: &[TaskInfo]) -> Result<()> {
+    if out.quiet {
+        for t in tasks {
+            out.print_id(&t.task_id);
+        }
+        return Ok(());
+    }
+    if out.is_json() {
+        return out.print_json(&tasks);
+    }
+    let rows: Vec<TaskTableRow> = tasks
+        .iter()
+        .map(|t| {
+            let bytes = match (t.bytes_done, t.bytes_total) {
+                (Some(done), Some(total)) if total > 0 => {
+                    format!("{} / {}", format_bytes(done), format_bytes(total))
+                }
+                (Some(done), _) => format_bytes(done),
+                _ => "-".to_string(),
+            };
+            TaskTableRow {
+                id: t.task_id.clone(),
+                kind: format!("{:?}", t.kind).to_ascii_lowercase(),
+                status: match t.status {
+                    TaskStatus::Queued => "queued",
+                    TaskStatus::Running => "running",
+                    TaskStatus::Completed => "completed",
+                    TaskStatus::Failed => "failed",
+                    TaskStatus::Cancelled => "cancelled",
+                }
+                .to_string(),
+                progress: format!("{:.0}%", t.progress * 100.0),
+                bytes,
+                message: t
+                    .error
+                    .clone()
+                    .or_else(|| t.message.clone())
+                    .unwrap_or_else(|| "-".to_string()),
+            }
         })
         .collect();
     out.print_table(&rows);

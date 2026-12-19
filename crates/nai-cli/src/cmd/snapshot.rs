@@ -1,9 +1,10 @@
-use crate::client::NaiClient;
-use crate::output::{render_gc_report, render_snapshots, OutputCtx};
+use crate::client::{percent_encode, NaiClient};
+use crate::output::{render_gc_report, render_snapshot_tree, render_snapshots, OutputCtx};
 use crate::parse::generate_id;
 use anyhow::{bail, Result};
 use clap::Subcommand;
-use nai_protocol::{GcReport, SnapshotManifest};
+use nai_protocol::api::{SnapshotSummary, SnapshotTree, TaskAccepted};
+use nai_protocol::GcReport;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -24,10 +25,14 @@ pub enum SnapshotCmd {
     /// List published snapshots.
     #[command(visible_alias = "list")]
     Ls {
-        /// Filter snapshots associated with a specific VM (reserved / substring match on id).
+        /// Filter snapshots associated with a specific VM (substring match on id/name).
         #[arg(long)]
         vm: Option<String>,
     },
+    /// Display snapshot lineage tree (snapshots + forked VMs).
+    Tree,
+    /// Promote a `sealed` snapshot to `committed` (computes SHA-256 checksums + F_FULLFSYNC).
+    Promote { snapshot_id: String },
     /// Inspect detailed metadata and lease state of a snapshot.
     Inspect { snapshot_id: String },
     /// Remove one or more unleased snapshots.
@@ -53,16 +58,12 @@ pub async fn handle(client: &NaiClient, sub: SnapshotCmd, out: OutputCtx) -> Res
             vm_id,
             name,
             mode,
-            ctrl_sock,
+            ctrl_sock: _,
         } => {
             let snapshot_id = name.unwrap_or_else(|| generate_id("snap"));
+            let url = format!("/v1/vms/{}/snapshot", percent_encode(&vm_id));
             let val = client
-                .call_vmm(
-                    &vm_id,
-                    ctrl_sock.as_deref(),
-                    "snapshot",
-                    json!({ "snapshot_id": snapshot_id, "mode": mode }),
-                )
+                .post_json(&url, &json!({ "snapshot_id": snapshot_id, "mode": mode }))
                 .await?;
             if out.quiet || !out.is_json() {
                 out.print_id(&snapshot_id);
@@ -72,31 +73,46 @@ pub async fn handle(client: &NaiClient, sub: SnapshotCmd, out: OutputCtx) -> Res
             Ok(())
         }
         SnapshotCmd::Ls { vm } => {
-            let mut snaps: Vec<SnapshotManifest> = client
-                .call_manager_typed("list_snapshots", json!({}))
-                .await?;
+            let mut snaps: Vec<SnapshotSummary> = client.get_typed("/v1/snapshots").await?;
             if let Some(ref vm_filter) = vm {
                 snaps.retain(|s| s.snapshot_id.contains(vm_filter) || s.name.contains(vm_filter));
             }
             render_snapshots(out, &snaps)
         }
-        SnapshotCmd::Inspect { snapshot_id } => {
-            let val = client
-                .call_manager("inspect_snapshot", json!({ "snapshot_id": snapshot_id }))
+        SnapshotCmd::Tree => {
+            let tree: SnapshotTree = client.get_typed("/v1/snapshots/tree").await?;
+            render_snapshot_tree(out, &tree)
+        }
+        SnapshotCmd::Promote { snapshot_id } => {
+            let url = format!("/v1/snapshots/{}/promote", percent_encode(&snapshot_id));
+            let accepted: TaskAccepted = client.post_typed(&url, &json!({})).await?;
+            let task = client
+                .wait_for_task(&accepted.task_id, !out.is_json())
                 .await?;
+            if out.quiet || !out.is_json() {
+                out.print_id(&snapshot_id);
+            } else if let Some(ref res) = task.result {
+                out.print_value(res)?;
+            } else {
+                out.print_json(&task)?;
+            }
+            Ok(())
+        }
+        SnapshotCmd::Inspect { snapshot_id } => {
+            let url = format!("/v1/snapshots/{}", percent_encode(&snapshot_id));
+            let val = client.get_json(&url).await?;
             out.print_value(&val)
         }
         SnapshotCmd::Rm { snapshots, force } => {
             let mut results: Vec<Value> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
             for snap_id in snapshots {
-                match client
-                    .call_manager(
-                        "delete_snapshot",
-                        json!({ "snapshot_id": snap_id, "force": force }),
-                    )
-                    .await
-                {
+                let url = format!(
+                    "/v1/snapshots/{}?force={}",
+                    percent_encode(&snap_id),
+                    force
+                );
+                match client.delete_json(&url).await {
                     Ok(v) => {
                         if !out.is_json() {
                             out.print_id(&snap_id);
@@ -120,7 +136,7 @@ pub async fn handle(client: &NaiClient, sub: SnapshotCmd, out: OutputCtx) -> Res
         }
         SnapshotCmd::Prune { dry_run } => {
             let report: GcReport = client
-                .call_manager_typed("gc_snapshots", json!({ "dry_run": dry_run }))
+                .post_typed("/v1/snapshots/prune", &json!({ "dry_run": dry_run }))
                 .await?;
             render_gc_report(out, &report)
         }

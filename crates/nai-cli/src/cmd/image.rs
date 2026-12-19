@@ -1,10 +1,10 @@
-use crate::client::NaiClient;
+use crate::client::{percent_encode, NaiClient};
 use crate::output::{render_images, OutputCtx};
 use crate::parse::absolutize_path;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use nai_oci::{self as oci, PullArgs, PushArgs};
-use nai_protocol::ImageRecord;
+use nai_protocol::api::{ImageDetail, ImagePullRequest, TaskAccepted};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Command;
@@ -19,7 +19,7 @@ pub struct PullCmdArgs {
     /// Register for on-demand partial pull via RegistryFS v2 (downloads only manifest/config/aux.img).
     #[arg(long)]
     pub lazy: bool,
-    /// Skip registering the pulled image with `nai-manager`.
+    /// Skip registering the pulled image with `nai-manager` (performs direct local pull).
     #[arg(long)]
     pub no_register: bool,
     /// Optional registry username (defaults to `$NAI_REGISTRY_USER` or `~/.docker/config.json`).
@@ -94,8 +94,15 @@ pub enum ImageCmd {
     /// Remove one or more local images.
     #[command(visible_alias = "delete")]
     Rm(RmiArgs),
-    /// Inspect detailed metadata of a local image.
+    /// Inspect detailed metadata and lazy-cache ratio of a local image.
     Inspect { image: String },
+    /// Prefetch all remote chunks of a lazy image into local storage.
+    Materialize { image: String },
+    /// Prune the lazy chunk cache (optionally keeping up to `--max-bytes`).
+    CachePrune {
+        #[arg(long, default_value_t = 0)]
+        max_bytes: u64,
+    },
     /// Import an existing raw disk image into an OverlayBD base layer.
     ImportRaw {
         image_id: String,
@@ -113,47 +120,68 @@ pub enum ImageCmd {
 }
 
 pub async fn handle_images(client: &NaiClient, out: OutputCtx) -> Result<()> {
-    let imgs: Vec<ImageRecord> = client.call_manager_typed("list_images", json!({})).await?;
+    let imgs: Vec<ImageDetail> = client.get_typed("/v1/images").await?;
     render_images(out, &imgs)
 }
 
 pub async fn handle_pull(client: &NaiClient, args: PullCmdArgs, out: OutputCtx) -> Result<()> {
-    let rec = oci::pull_oci_image(
-        client.data_dir(),
-        PullArgs {
-            reference: args.reference,
-            local_name: args.name,
-            username: args.username,
-            password: args.password,
-            lazy: args.lazy,
-        },
-    )
-    .await?;
-    if !args.no_register {
-        if let Err(err) = client
-            .call_manager("register_image", json!({ "record": &rec }))
-            .await
-        {
-            eprintln!(
-                "warning: failed to register with nai-manager ({err}); image files are ready under {}",
-                client.data_dir().join("images").join(&rec.name).display()
-            );
+    if args.no_register {
+        let rec = oci::pull_oci_image(
+            client.data_dir(),
+            PullArgs {
+                reference: args.reference,
+                local_name: args.name,
+                username: args.username,
+                password: args.password,
+                lazy: args.lazy,
+            },
+        )
+        .await?;
+        if out.quiet || !out.is_json() {
+            out.print_id(&rec.name);
+        } else {
+            out.print_json(&rec)?;
         }
+        return Ok(());
     }
+
+    let req = ImagePullRequest {
+        reference: args.reference.clone(),
+        name: args.name,
+        lazy: args.lazy,
+        username: args.username,
+        password: args.password,
+    };
+    let accepted: TaskAccepted = client
+        .post_typed("/v1/images/pull", &serde_json::to_value(&req)?)
+        .await?;
+    let task = client
+        .wait_for_task(&accepted.task_id, !out.is_json())
+        .await?;
+    let name = task
+        .result
+        .as_ref()
+        .and_then(|v| v.get("name"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or(args.reference);
     if out.quiet || !out.is_json() {
-        out.print_id(&rec.name);
+        out.print_id(&name);
+    } else if let Some(ref res) = task.result {
+        out.print_value(res)?;
     } else {
-        out.print_json(&rec)?;
+        out.print_json(&task)?;
     }
     Ok(())
 }
 
 pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) -> Result<()> {
     let (push_ref, layers, aux_disk, parsed_ecid, boot_args) = if args.layers.is_empty() {
-        // Resolve local image metadata when --layer is omitted.
+        // Resolve local image metadata via `~/.nai/nai.sock` when `--layer` is omitted.
         let local_name = &args.reference;
-        let rec: ImageRecord = client
-            .call_manager_typed("inspect_image", json!({ "image_id": local_name }))
+        let url = format!("/v1/images/{}", percent_encode(local_name));
+        let detail: ImageDetail = client
+            .get_typed(&url)
             .await
             .with_context(|| {
                 format!(
@@ -162,27 +190,31 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             })?;
         let push_ref = args
             .target
-            .or(rec.oci_reference.clone())
+            .or(detail.oci_reference.clone())
             .with_context(|| {
                 format!(
                     "no remote OCI reference known for local image '{local_name}'; pass `nai push {local_name} <registry/repo:tag>`"
                 )
             })?;
-        let layers = if rec.layers.is_empty() {
-            vec![rec.root_path]
+        let layers: Vec<PathBuf> = if detail.layers.is_empty() {
+            vec![PathBuf::from(detail.root_path)]
         } else {
-            rec.layers
+            detail
+                .layers
+                .into_iter()
+                .map(|l| PathBuf::from(l.path))
+                .collect()
         };
         let ecid = match args.ecid.as_deref() {
             Some(s) => Some(oci::parse_ecid(s)?),
-            None => rec.ecid,
+            None => detail.ecid,
         };
         (
             push_ref,
             layers,
-            args.aux_disk.or(rec.aux_path),
+            args.aux_disk.or_else(|| detail.aux_path.map(PathBuf::from)),
             ecid,
-            args.boot_args.or(rec.boot_args),
+            args.boot_args.or(detail.boot_args),
         )
     } else {
         let ecid = args.ecid.as_deref().map(oci::parse_ecid).transpose()?;
@@ -225,13 +257,8 @@ pub async fn handle_rmi(client: &NaiClient, args: RmiArgs, out: OutputCtx) -> Re
     let mut results: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for img in args.images {
-        match client
-            .call_manager(
-                "delete_image",
-                json!({ "image_id": img, "force": args.force }),
-            )
-            .await
-        {
+        let url = format!("/v1/images/{}?force={}", percent_encode(&img), args.force);
+        match client.delete_json(&url).await {
             Ok(v) => {
                 if !out.is_json() {
                     out.print_id(&img);
@@ -255,21 +282,21 @@ pub async fn handle_rmi(client: &NaiClient, args: RmiArgs, out: OutputCtx) -> Re
 }
 
 pub async fn handle_tag(client: &NaiClient, args: TagArgs, out: OutputCtx) -> Result<()> {
-    let rec: ImageRecord = client
-        .call_manager_typed(
-            "tag_image",
-            json!({
+    let detail: ImageDetail = client
+        .post_typed(
+            "/v1/images/tag",
+            &json!({
                 "source": args.source,
                 "target": args.target,
             }),
         )
         .await?;
     if out.is_json() {
-        out.print_json(&rec)?;
+        out.print_json(&detail)?;
     } else if out.quiet {
-        out.print_id(&rec.name);
+        out.print_id(&detail.image_id);
     } else {
-        println!("Tagged {} -> {}", args.source, rec.name);
+        println!("Tagged {} -> {}", args.source, detail.image_id);
     }
     Ok(())
 }
@@ -282,8 +309,31 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
         ImageCmd::Tag(args) => handle_tag(client, args, out).await,
         ImageCmd::Rm(args) => handle_rmi(client, args, out).await,
         ImageCmd::Inspect { image } => {
+            let url = format!("/v1/images/{}", percent_encode(&image));
+            let val = client.get_json(&url).await?;
+            out.print_value(&val)
+        }
+        ImageCmd::Materialize { image } => {
+            let url = format!("/v1/images/{}/materialize", percent_encode(&image));
+            let accepted: TaskAccepted = client.post_typed(&url, &json!({})).await?;
+            let task = client
+                .wait_for_task(&accepted.task_id, !out.is_json())
+                .await?;
+            if out.quiet || !out.is_json() {
+                out.print_id(&image);
+            } else if let Some(ref res) = task.result {
+                out.print_value(res)?;
+            } else {
+                out.print_json(&task)?;
+            }
+            Ok(())
+        }
+        ImageCmd::CachePrune { max_bytes } => {
             let val = client
-                .call_manager("inspect_image", json!({ "image_id": image }))
+                .post_json(
+                    "/v1/storage/cache/prune",
+                    &json!({ "max_bytes": max_bytes }),
+                )
                 .await?;
             out.print_value(&val)
         }
@@ -293,20 +343,25 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
             compression,
         } => {
             let abs_raw = absolutize_path(&raw_path)?;
-            let val = client
-                .call_manager(
-                    "import_raw_image",
-                    json!({
+            let accepted: TaskAccepted = client
+                .post_typed(
+                    "/v1/images/import-raw",
+                    &json!({
                         "image_id": image_id,
                         "raw_path": abs_raw,
                         "compression": compression,
                     }),
                 )
                 .await?;
+            let task = client
+                .wait_for_task(&accepted.task_id, !out.is_json())
+                .await?;
             if out.quiet || !out.is_json() {
                 out.print_id(&image_id);
+            } else if let Some(ref res) = task.result {
+                out.print_value(res)?;
             } else {
-                out.print_value(&val)?;
+                out.print_json(&task)?;
             }
             Ok(())
         }
@@ -337,20 +392,25 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
                 bail!("import-ipsw-vz.swift exited with {status}");
             }
             let raw_path = staging.join("Disk.img");
-            let val = client
-                .call_manager(
-                    "import_raw_image",
-                    json!({
+            let accepted: TaskAccepted = client
+                .post_typed(
+                    "/v1/images/import-raw",
+                    &json!({
                         "image_id": image_id,
                         "raw_path": raw_path,
                         "compression": "zstd",
                     }),
                 )
                 .await?;
+            let task = client
+                .wait_for_task(&accepted.task_id, !out.is_json())
+                .await?;
             if out.quiet || !out.is_json() {
                 out.print_id(&image_id);
+            } else if let Some(ref res) = task.result {
+                out.print_value(res)?;
             } else {
-                out.print_value(&val)?;
+                out.print_json(&task)?;
             }
             Ok(())
         }

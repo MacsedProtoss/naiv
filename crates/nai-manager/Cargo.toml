@@ -10,10 +10,14 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
 clap.workspace = true
+http.workspace = true
+httparse.workspace = true
 libc.workspace = true
 nai-net.workspace = true
-nai-protocol.workspace = true
+nai-oci.workspace = true
+nai-protocol = { path = "../nai-protocol", features = ["ws-tokio"] }
 nai-snapshot.workspace = true
 nai-storage.workspace = true
 parking_lot.workspace = true

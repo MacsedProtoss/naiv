@@ -243,6 +243,73 @@ impl SnapshotStore {
         Ok(GcExclusiveLock::try_acquire(&dir)?.is_none())
     }
 
+    /// Read `state.json` publish metadata for snapshot `id`.
+    pub fn load_publish_state(&self, id: &str) -> Result<SnapshotPublishState> {
+        let dir = self.snapshot_dir(id);
+        let bytes = fs::read(dir.join("state.json"))
+            .with_context(|| format!("read state.json for snapshot '{id}'"))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Upgrade a `Sealed` snapshot to durable `Committed` state:
+    /// computes SHA-256 digests for all artifact files, marks `commit_state = Committed`
+    /// and `durable = true`, and atomically re-publishes with `F_FULLFSYNC`.
+    pub fn promote_snapshot(&self, id: &str) -> Result<SnapshotManifest> {
+        use sha2::{Digest, Sha256};
+
+        let mut manifest = self.load_manifest(id)?;
+        let dir = self.snapshot_dir(id);
+        if manifest.commit_state == SnapshotCommitMode::Committed && manifest.durable {
+            return Ok(manifest);
+        }
+
+        let mut digests = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if matches!(
+                fname.as_str(),
+                "manifest.json" | "manifest.json.tmp" | "state.json" | "state.json.tmp" | "lease.lock"
+            ) {
+                continue;
+            }
+            let mut file = File::open(entry.path())
+                .with_context(|| format!("open artifact {} for SHA-256", entry.path().display()))?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = std::io::Read::read(&mut file, &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let digest_bytes = hasher.finalize();
+            let mut hex = String::with_capacity(digest_bytes.len() * 2);
+            for b in digest_bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            if let Some(prev) = manifest.sha256_digests.get(&fname) {
+                ensure!(
+                    prev == &hex,
+                    "snapshot '{id}' artifact '{fname}' failed SHA-256 verification (expected {prev}, got {hex})"
+                );
+            }
+            digests.insert(fname, hex);
+        }
+
+        manifest.sha256_digests = digests;
+        manifest.commit_state = SnapshotCommitMode::Committed;
+        manifest.durable = true;
+        manifest.published = true;
+        self.publish_snapshot(&manifest, SnapshotCommitMode::Committed)?;
+        Ok(manifest)
+    }
+
     /// Delete a single snapshot directory safely:
     /// - Refuses if the snapshot does not exist.
     /// - Refuses if another published snapshot depends on it as `parent_id`.
@@ -471,5 +538,32 @@ mod tests {
         assert!(!real.dry_run);
         assert_eq!(real.reclaimed, vec!["snap-a".to_string()]);
         assert!(!store.snapshot_dir("snap-a").exists());
+    }
+
+    #[test]
+    fn promote_sealed_snapshot_computes_sha256_and_marks_committed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(tmp.path()).unwrap();
+        let mut m = sample_manifest("snap-promote", None);
+        m.commit_state = SnapshotCommitMode::Sealed;
+        m.durable = false;
+        let dir = store
+            .publish_snapshot(&m, SnapshotCommitMode::Sealed)
+            .unwrap();
+        fs::write(dir.join("ram.base"), b"fake-ram-payload").unwrap();
+        fs::write(dir.join("vmstate.bin"), b"fake-vmstate").unwrap();
+
+        let promoted = store.promote_snapshot("snap-promote").unwrap();
+        assert_eq!(promoted.commit_state, SnapshotCommitMode::Committed);
+        assert!(promoted.durable);
+        assert!(promoted.sha256_digests.contains_key("ram.base"));
+        assert!(promoted.sha256_digests.contains_key("vmstate.bin"));
+
+        let state = store.load_publish_state("snap-promote").unwrap();
+        assert_eq!(state.mode, SnapshotCommitMode::Committed);
+
+        // Idempotent second call
+        let promoted2 = store.promote_snapshot("snap-promote").unwrap();
+        assert_eq!(promoted2, promoted);
     }
 }

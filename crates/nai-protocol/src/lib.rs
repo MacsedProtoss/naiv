@@ -1,10 +1,13 @@
 //! Shared protocol, configuration, manifest, and JSON-RPC types for `nai`.
 
 mod agent;
+pub mod api;
 mod mount_parse;
 mod mounts;
+pub mod ws;
 
 pub use agent::*;
+pub use api::*;
 pub use mount_parse::*;
 pub use mounts::*;
 

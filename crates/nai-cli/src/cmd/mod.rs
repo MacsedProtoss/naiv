@@ -11,4 +11,5 @@ pub mod mount;
 pub mod run;
 pub mod snapshot;
 pub mod system;
+pub mod tasks;
 pub mod volume;

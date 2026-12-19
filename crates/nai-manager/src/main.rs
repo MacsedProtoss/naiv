@@ -1,12 +1,18 @@
 //! `nai-manager`: Control-plane daemon for `nai`.
 //!
-//! - Serves JSON-line RPC (`RpcRequest` / `RpcResponse`) over `<data_dir>/manager.sock`.
+//! - Serves unified HTTP/1.1 + SSE + RFC 6455 WebSocket OpenAPI v1 over `<data_dir>/nai.sock` (`0600`).
+//! - Retains legacy JSON-line RPC (`RpcRequest` / `RpcResponse`) over `<data_dir>/manager.sock` during transition.
 //! - Hosts the rootless `agentenv`-compatible `DynamicProxyServer` (`127.0.0.1:8000`).
 //! - Manages base images (OverlayBD / raw APFS), VM lifecycles, COW snapshot forks,
-//!   ancestor `flock(LOCK_SH)` lease inheritance into `nai-vmm`, and crash-safe GC.
+//!   ancestor `flock(LOCK_SH)` lease inheritance into `nai-vmm`, async tasks, events, metrics, and GC.
 
+mod events;
+mod http_api;
+mod metrics;
 mod mounts;
+mod services;
 mod state;
+mod tasks;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -56,22 +62,71 @@ async fn main() -> Result<()> {
     let (proxy_addr, _proxy_handle) = proxy.start().await?;
     tracing::info!(%proxy_addr, "nai-manager dynamic proxy ready (Mode A, rootless)");
 
-    // Start JSON-line RPC UDS server
+    // Start background child reaper (250ms) and per-VM metrics sampler (1Hz)
+    let _reaper = state.spawn_child_reaper();
+    let _sampler = state.spawn_metrics_sampler();
+
+    // Start unified HTTP/1.1 + SSE + WebSocket API server on `<data_dir>/nai.sock` (mode 0600)
+    let api_sock = data_dir.join("nai.sock");
+    let api_listener = http_api::bind_api_socket(&api_sock)?;
+    tracing::info!(socket = %api_sock.display(), "nai-manager HTTP/SSE/WS API v1 ready");
+    let api_state = Arc::clone(&state);
+    let api_task = tokio::spawn(async move {
+        http_api::serve_http_listener(api_listener, api_state).await;
+    });
+
+    // Keep legacy JSON-line RPC server on `<data_dir>/manager.sock` during transition
     let rpc_sock = data_dir.join("manager.sock");
     let _ = std::fs::remove_file(&rpc_sock);
-    let listener = UnixListener::bind(&rpc_sock)
+    let rpc_listener = UnixListener::bind(&rpc_sock)
         .with_context(|| format!("bind manager.sock at {}", rpc_sock.display()))?;
-    tracing::info!(socket = %rpc_sock.display(), "nai-manager RPC ready");
+    tracing::info!(socket = %rpc_sock.display(), "nai-manager legacy RPC ready");
 
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let st = Arc::clone(&state);
-        tokio::spawn(async move {
-            if let Err(e) = handle_rpc_client(stream, st).await {
-                tracing::debug!(error = %e, "rpc client disconnected");
+    let rpc_state = Arc::clone(&state);
+    let rpc_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = rpc_state.shutdown.notified() => break,
+                res = rpc_listener.accept() => {
+                    let Ok((stream, _)) = res else {
+                        continue;
+                    };
+                    let st = Arc::clone(&rpc_state);
+                    tokio::spawn(async move {
+                        if let Err(e) = handle_rpc_client(stream, st).await {
+                            tracing::debug!(error = %e, "rpc client disconnected");
+                        }
+                    });
+                }
             }
-        });
+        }
+    });
+
+    // Wait for graceful shutdown via POST /v1/daemon/shutdown or SIGINT/SIGTERM
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = state.shutdown.notified() => {
+            tracing::info!("shutdown requested via /v1/daemon/shutdown");
+        }
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("shutdown requested via SIGINT");
+            state.shutdown.notify_waiters();
+        }
+        _ = sigterm.recv() => {
+            tracing::info!("shutdown requested via SIGTERM");
+            state.shutdown.notify_waiters();
+        }
     }
+
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let _ = api_task.await;
+        let _ = rpc_task.await;
+    })
+    .await;
+    let _ = std::fs::remove_file(&api_sock);
+    let _ = std::fs::remove_file(&rpc_sock);
+    Ok(())
 }
 
 async fn handle_rpc_client(stream: UnixStream, state: Arc<ManagerState>) -> Result<()> {

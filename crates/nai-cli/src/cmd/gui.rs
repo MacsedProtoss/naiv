@@ -1,4 +1,4 @@
-use crate::client::{resolve_ctrl_sock, NaiClient};
+use crate::client::{percent_encode, resolve_ctrl_sock, NaiClient};
 use crate::output::OutputCtx;
 use crate::parse::absolutize_path;
 use anyhow::{bail, Result};
@@ -306,12 +306,22 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
         GuiCmd::Screenshot {
             vm_id,
             path,
-            ctrl_sock,
+            ctrl_sock: _,
         } => {
             let abs = absolutize_path(&path)?;
-            let val = client
-                .call_vmm(&vm_id, ctrl_sock.as_deref(), "screenshot", json!({ "path": abs }))
-                .await?;
+            if let Some(parent) = abs.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let url = format!("/v1/vms/{}/screenshot", percent_encode(&vm_id));
+            let (_, png_bytes) = client.get_bytes(&url).await?;
+            std::fs::write(&abs, &png_bytes)?;
+            let val = json!({
+                "vm_id": vm_id,
+                "path": abs,
+                "bytes": png_bytes.len(),
+            });
             if out.quiet {
                 out.print_id(&abs.display().to_string());
             } else {
@@ -319,10 +329,12 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
             }
             Ok(())
         }
-        GuiCmd::Display { vm_id, ctrl_sock } => {
-            let val = client
-                .call_vmm(&vm_id, ctrl_sock.as_deref(), "display_info", json!({}))
-                .await?;
+        GuiCmd::Display {
+            vm_id,
+            ctrl_sock: _,
+        } => {
+            let url = format!("/v1/vms/{}/display", percent_encode(&vm_id));
+            let val = client.get_json(&url).await?;
             out.print_value(&val)
         }
         GuiCmd::Resize {
@@ -331,7 +343,7 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
             height,
             hidpi,
             refresh_hz,
-            ctrl_sock,
+            ctrl_sock: _,
         } => {
             if (width.is_some() != height.is_some()) || (width.is_none() && hidpi.is_none()) {
                 bail!(
@@ -347,27 +359,27 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
                 params.insert("hidpi".to_string(), json!(hd));
             }
             params.insert("refresh_hz".to_string(), json!(refresh_hz));
+            let url = format!("/v1/vms/{}/display", percent_encode(&vm_id));
             let val = client
-                .call_vmm(
-                    &vm_id,
-                    ctrl_sock.as_deref(),
-                    "display_resize",
-                    serde_json::Value::Object(params),
-                )
+                .patch_json(&url, &serde_json::Value::Object(params))
                 .await?;
             out.print_value(&val)
         }
         GuiCmd::Record(args) => match args.action {
-            Some(RecordSubCmd::Stop { vm_id, ctrl_sock }) => {
-                let val = client
-                    .call_vmm(&vm_id, ctrl_sock.as_deref(), "record_stop", json!({}))
-                    .await?;
+            Some(RecordSubCmd::Stop {
+                vm_id,
+                ctrl_sock: _,
+            }) => {
+                let url = format!("/v1/vms/{}/recording", percent_encode(&vm_id));
+                let val = client.delete_json(&url).await?;
                 out.print_value(&val)
             }
-            Some(RecordSubCmd::Status { vm_id, ctrl_sock }) => {
-                let val = client
-                    .call_vmm(&vm_id, ctrl_sock.as_deref(), "record_status", json!({}))
-                    .await?;
+            Some(RecordSubCmd::Status {
+                vm_id,
+                ctrl_sock: _,
+            }) => {
+                let url = format!("/v1/vms/{}/recording", percent_encode(&vm_id));
+                let val = client.get_json(&url).await?;
                 out.print_value(&val)
             }
             None => {
@@ -395,9 +407,8 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
                 if let Some(secs) = args.duration.filter(|&s| s > 0) {
                     params["max_duration_secs"] = json!(secs);
                 }
-                let val = client
-                    .call_vmm(vm_id, args.ctrl_sock.as_deref(), "record_start", params)
-                    .await?;
+                let url = format!("/v1/vms/{}/recording", percent_encode(vm_id));
+                let val = client.post_json(&url, &params).await?;
                 if out.quiet {
                     out.print_id(&abs_output.display().to_string());
                 } else {
@@ -408,52 +419,29 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
         },
         GuiCmd::Input {
             vm_id,
-            ctrl_sock,
+            ctrl_sock: _,
             action,
         } => {
-            let cs = ctrl_sock.as_deref();
-            let val = match action {
+            let url = format!("/v1/vms/{}/input", percent_encode(&vm_id));
+            let (method, params) = match action {
                 InputCmd::Key { key, pressed } => {
-                    let mut params = json!({ "key": key });
-                    if let Some(p) = pressed {
-                        params["pressed"] = json!(p);
+                    let mut p = json!({ "key": key });
+                    if let Some(pr) = pressed {
+                        p["pressed"] = json!(pr);
                     }
-                    client.call_vmm(&vm_id, cs, "input_key", params).await?
+                    ("input_key", p)
                 }
-                InputCmd::Text { text, delay_ms } => {
-                    client
-                        .call_vmm(
-                            &vm_id,
-                            cs,
-                            "input_text",
-                            json!({ "text": text, "delay_ms": delay_ms }),
-                        )
-                        .await?
-                }
-                InputCmd::Move { x, y } => {
-                    client
-                        .call_vmm(&vm_id, cs, "input_mouse_move", json!({ "x": x, "y": y }))
-                        .await?
-                }
-                InputCmd::Click { x, y, button } => {
-                    client
-                        .call_vmm(
-                            &vm_id,
-                            cs,
-                            "input_mouse_button",
-                            json!({ "x": x, "y": y, "button": button }),
-                        )
-                        .await?
-                }
+                InputCmd::Text { text, delay_ms } => (
+                    "input_text",
+                    json!({ "text": text, "delay_ms": delay_ms }),
+                ),
+                InputCmd::Move { x, y } => ("input_mouse_move", json!({ "x": x, "y": y })),
+                InputCmd::Click { x, y, button } => (
+                    "input_mouse_button",
+                    json!({ "x": x, "y": y, "button": button }),
+                ),
                 InputCmd::Scroll { dx, dy } => {
-                    client
-                        .call_vmm(
-                            &vm_id,
-                            cs,
-                            "input_mouse_scroll",
-                            json!({ "dx": dx, "dy": dy }),
-                        )
-                        .await?
+                    ("input_mouse_scroll", json!({ "dx": dx, "dy": dy }))
                 }
                 InputCmd::ScrollPrecise {
                     dx_pixels,
@@ -462,86 +450,76 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
                     momentum,
                     steps,
                 } => {
-                    let mut params = json!({
+                    let mut p = json!({
                         "dx_pixels": dx_pixels,
                         "dy_pixels": dy_pixels,
                         "steps": steps,
                     });
-                    if let Some(p) = phase {
-                        params["phase"] = json!(p);
+                    if let Some(ph) = phase {
+                        p["phase"] = json!(ph);
                     }
                     if let Some(m) = momentum {
-                        params["momentum"] = json!(m);
+                        p["momentum"] = json!(m);
                     }
-                    client
-                        .call_vmm(&vm_id, cs, "input_scroll_precise", params)
-                        .await?
+                    ("input_scroll_precise", p)
                 }
                 InputCmd::Magnify {
                     magnification,
                     phase,
                 } => {
-                    let mut params = json!({ "magnification": magnification });
-                    if let Some(p) = phase {
-                        params["phase"] = json!(p);
+                    let mut p = json!({ "magnification": magnification });
+                    if let Some(ph) = phase {
+                        p["phase"] = json!(ph);
                     }
-                    client.call_vmm(&vm_id, cs, "input_magnify", params).await?
+                    ("input_magnify", p)
                 }
                 InputCmd::Rotate { degrees, phase } => {
-                    let mut params = json!({ "rotation": degrees });
-                    if let Some(p) = phase {
-                        params["phase"] = json!(p);
+                    let mut p = json!({ "rotation": degrees });
+                    if let Some(ph) = phase {
+                        p["phase"] = json!(ph);
                     }
-                    client.call_vmm(&vm_id, cs, "input_rotate", params).await?
+                    ("input_rotate", p)
                 }
-                InputCmd::SmartMagnify => {
-                    client
-                        .call_vmm(&vm_id, cs, "input_smart_magnify", json!({}))
-                        .await?
-                }
+                InputCmd::SmartMagnify => ("input_smart_magnify", json!({})),
                 InputCmd::Swipe {
                     direction,
                     kind,
                     phase,
                     progress,
                 } => {
-                    let mut params = json!({
+                    let mut p = json!({
                         "direction": direction,
                         "kind": kind,
                         "progress": progress,
                     });
-                    if let Some(p) = phase {
-                        params["phase"] = json!(p);
+                    if let Some(ph) = phase {
+                        p["phase"] = json!(ph);
                     }
-                    client.call_vmm(&vm_id, cs, "input_swipe", params).await?
+                    ("input_swipe", p)
                 }
             };
+            let val = client
+                .post_json(&url, &json!({ "method": method, "params": params }))
+                .await?;
             out.print_value(&val)
         }
         GuiCmd::Camera {
             vm_id,
-            ctrl_sock,
+            ctrl_sock: _,
             action,
         } => {
-            let cs = ctrl_sock.as_deref();
+            let url = format!("/v1/vms/{}/camera", percent_encode(&vm_id));
             let val = match action {
-                CameraCmd::Status => client.call_vmm(&vm_id, cs, "camera_status", json!({})).await?,
+                CameraCmd::Status => client.get_json(&url).await?,
                 CameraCmd::Attach { source, label } => {
                     client
-                        .call_vmm(
-                            &vm_id,
-                            cs,
-                            "camera_attach",
-                            json!({ "source": source, "label": label }),
-                        )
+                        .put_json(&url, &json!({ "source": source, "label": label }))
                         .await?
                 }
                 CameraCmd::SetLabel { label } => {
-                    client
-                        .call_vmm(&vm_id, cs, "camera_set_label", json!({ "label": label }))
-                        .await?
+                    client.put_json(&url, &json!({ "label": label })).await?
                 }
-                CameraCmd::Detach => client.call_vmm(&vm_id, cs, "camera_detach", json!({})).await?,
+                CameraCmd::Detach => client.delete_json(&url).await?,
             };
             out.print_value(&val)
         }

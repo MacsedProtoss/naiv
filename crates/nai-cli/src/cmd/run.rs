@@ -1,5 +1,5 @@
-use crate::client::NaiClient;
-use crate::cmd::exec::{exec_stream_on_dial_sock, parse_env_flags};
+use crate::client::{percent_encode, NaiClient};
+use crate::cmd::exec::{exec_stream_via_api, parse_env_flags};
 use crate::error::ExitCodeError;
 use crate::output::{format_mib, format_ports, format_profile, OutputCtx};
 use crate::parse::{
@@ -9,10 +9,9 @@ use crate::parse::{
 use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
 use nai_net::default_dial_sock_path;
-use nai_oci::{self as oci, PullArgs};
+use nai_protocol::api::{ImageDetail, ImagePullRequest, SnapshotSummary, TaskAccepted};
 use nai_protocol::{
-    validate_mount_specs, AgentExecStreamParams, BootMode, ImageRecord, NetworkMode,
-    SnapshotManifest, VmConfig, VmRecord,
+    validate_mount_specs, AgentExecStreamParams, BootMode, NetworkMode, VmConfig, VmRecord,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -369,7 +368,7 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
         args.camera_label,
     )?;
     let rec: VmRecord = client
-        .call_manager_typed("create_vm", json!({ "config": cfg }))
+        .post_typed("/v1/vms", &json!({ "config": cfg }))
         .await?;
     if out.quiet || !out.is_json() {
         out.print_id(&rec.vm_id);
@@ -382,12 +381,10 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
 /// Start a VM via `nai run`, returning the started `VmRecord` (so `main.rs` can optionally
 /// launch the native Metal desktop viewer on the OS main thread when `--view` was set).
 pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Result<VmRecord> {
-    let snaps: Vec<SnapshotManifest> = client
-        .call_manager_typed("list_snapshots", json!({}))
-        .await?;
-    let imgs: Vec<ImageRecord> = client.call_manager_typed("list_images", json!({})).await?;
+    let snaps: Vec<SnapshotSummary> = client.get_typed("/v1/snapshots").await?;
+    let imgs: Vec<ImageDetail> = client.get_typed("/v1/images").await?;
     let snap_ids: Vec<String> = snaps.iter().map(|s| s.snapshot_id.clone()).collect();
-    let img_names: Vec<String> = imgs.iter().map(|i| i.name.clone()).collect();
+    let img_names: Vec<String> = imgs.iter().map(|i| i.image_id.clone()).collect();
 
     let resolved = resolve_run_target(
         &args.target,
@@ -408,11 +405,11 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                 .map(parse_memory_mib)
                 .transpose()?;
             let vm_id = args.name.unwrap_or_else(|| generate_id("fork"));
+            let url = format!("/v1/snapshots/{}/fork", percent_encode(&snapshot_id));
             client
-                .call_manager_typed(
-                    "fork_vm",
-                    json!({
-                        "snapshot_id": snapshot_id,
+                .post_typed(
+                    &url,
+                    &json!({
                         "vm_id": vm_id,
                         "cpus": args.cpus,
                         "memory_mib": memory_mib,
@@ -428,22 +425,30 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
             create_and_start_from_image(client, &args, image_name).await?
         }
         ResolvedTarget::PullOciImage(reference) => {
-            eprintln!("Pulling OCI image {reference}...");
-            let pulled = oci::pull_oci_image(
-                client.data_dir(),
-                PullArgs {
-                    reference,
-                    local_name: None,
-                    username: None,
-                    password: None,
-                    lazy: args.lazy,
-                },
-            )
-            .await?;
-            let _ = client
-                .call_manager("register_image", json!({ "record": &pulled }))
+            if !out.is_json() {
+                eprintln!("Pulling OCI image {reference}...");
+            }
+            let pull_req = ImagePullRequest {
+                reference: reference.clone(),
+                name: None,
+                lazy: args.lazy,
+                username: None,
+                password: None,
+            };
+            let accepted: TaskAccepted = client
+                .post_typed("/v1/images/pull", &serde_json::to_value(&pull_req)?)
                 .await?;
-            create_and_start_from_image(client, &args, pulled.name).await?
+            let task = client
+                .wait_for_task(&accepted.task_id, !out.is_json())
+                .await?;
+            let image_name = task
+                .result
+                .as_ref()
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or(reference);
+            create_and_start_from_image(client, &args, image_name).await?
         }
     };
 
@@ -469,10 +474,13 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
             detach: false,
         };
         let exec_res =
-            exec_stream_on_dial_sock(&rec.dial_sock, params, Duration::from_secs(30)).await;
+            exec_stream_via_api(client, &rec.vm_id, params, Duration::from_secs(30)).await;
         if args.rm {
             let _ = client
-                .call_manager("delete_vm", json!({ "vm_id": rec.vm_id, "force": true }))
+                .delete_json(&format!(
+                    "/v1/vms/{}?force=true",
+                    percent_encode(&rec.vm_id)
+                ))
                 .await;
         }
         let outcome = exec_res?;
@@ -524,17 +532,15 @@ async fn create_and_start_from_image(
         args.camera_label.clone(),
     )?;
     let _created: VmRecord = client
-        .call_manager_typed("create_vm", json!({ "config": cfg }))
+        .post_typed("/v1/vms", &json!({ "config": cfg }))
         .await?;
-    match client
-        .call_manager_typed::<VmRecord>("start_vm", json!({ "vm_id": vm_id }))
-        .await
-    {
+    let start_url = format!("/v1/vms/{}/start", percent_encode(&vm_id));
+    match client.post_typed::<VmRecord>(&start_url, &json!({})).await {
         Ok(started) => Ok(started),
         Err(err) => {
             if args.rm {
                 let _ = client
-                    .call_manager("delete_vm", json!({ "vm_id": vm_id, "force": true }))
+                    .delete_json(&format!("/v1/vms/{}?force=true", percent_encode(&vm_id)))
                     .await;
             }
             Err(err)
@@ -557,6 +563,10 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
         .map(parse_memory_mib)
         .transpose()?;
 
+    // Support forking either from a published snapshot ID or directly from a running VM ID.
+    let snaps: Vec<SnapshotSummary> = client.get_typed("/v1/snapshots").await.unwrap_or_default();
+    let is_snapshot = snaps.iter().any(|s| s.snapshot_id == args.snapshot);
+
     let mut started = Vec::with_capacity(args.count);
     for idx in 0..args.count {
         let vm_id = match (&args.name, args.count) {
@@ -564,21 +574,21 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
             (Some(base), _) => format!("{base}-{}", idx + 1),
             (None, _) => generate_id("fork"),
         };
-        let rec: VmRecord = client
-            .call_manager_typed(
-                "fork_vm",
-                json!({
-                    "snapshot_id": args.snapshot,
-                    "vm_id": vm_id,
-                    "cpus": args.cpus,
-                    "memory_mib": memory_mib,
-                    "mounts": parsed_mounts,
-                    "ports": parsed_ports,
-                    "camera": args.camera,
-                    "camera_label": args.camera_label,
-                }),
-            )
-            .await?;
+        let body = json!({
+            "vm_id": vm_id,
+            "cpus": args.cpus,
+            "memory_mib": memory_mib,
+            "mounts": parsed_mounts,
+            "ports": parsed_ports,
+            "camera": args.camera,
+            "camera_label": args.camera_label,
+        });
+        let url = if is_snapshot {
+            format!("/v1/snapshots/{}/fork", percent_encode(&args.snapshot))
+        } else {
+            format!("/v1/vms/{}/fork", percent_encode(&args.snapshot))
+        };
+        let rec: VmRecord = client.post_typed(&url, &body).await?;
         started.push(rec);
     }
 

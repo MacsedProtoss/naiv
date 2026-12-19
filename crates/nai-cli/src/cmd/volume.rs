@@ -1,4 +1,4 @@
-use crate::client::NaiClient;
+use crate::client::{percent_encode, NaiClient};
 use crate::output::{render_volumes, OutputCtx, VolumeRecordView};
 use crate::parse::{absolutize_path, parse_byte_size};
 use anyhow::{bail, Result};
@@ -64,9 +64,7 @@ pub async fn handle(client: &NaiClient, sub: VolumeCmd, out: OutputCtx) -> Resul
             if let Some(p) = abs_path {
                 params["path"] = json!(p);
             }
-            let rec: VolumeRecordView = client
-                .call_manager_typed("create_volume", params)
-                .await?;
+            let rec: VolumeRecordView = client.post_typed("/v1/volumes", &params).await?;
             if out.quiet || !out.is_json() {
                 out.print_id(&rec.name);
             } else {
@@ -75,25 +73,20 @@ pub async fn handle(client: &NaiClient, sub: VolumeCmd, out: OutputCtx) -> Resul
             Ok(())
         }
         VolumeCmd::Ls => {
-            let vols: Vec<VolumeRecordView> = client
-                .call_manager_typed("list_volumes", json!({}))
-                .await?;
+            let vols: Vec<VolumeRecordView> = client.get_typed("/v1/volumes").await?;
             render_volumes(out, &vols)
         }
         VolumeCmd::Inspect { name } => {
-            let val = client
-                .call_manager("inspect_volume", json!({ "name": name }))
-                .await?;
+            let url = format!("/v1/volumes/{}", percent_encode(&name));
+            let val = client.get_json(&url).await?;
             out.print_value(&val)
         }
         VolumeCmd::Rm { names, force } => {
             let mut results: Vec<Value> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
             for name in names {
-                match client
-                    .call_manager("delete_volume", json!({ "name": name, "force": force }))
-                    .await
-                {
+                let url = format!("/v1/volumes/{}?force={}", percent_encode(&name), force);
+                match client.delete_json(&url).await {
                     Ok(v) => {
                         if !out.is_json() {
                             out.print_id(&name);

@@ -6,7 +6,7 @@ mod error;
 mod output;
 mod parse;
 
-use crate::client::{default_data_dir, NaiClient};
+use crate::client::{default_data_dir, percent_encode, NaiClient};
 use crate::cmd::{
     auth::{LoginArgs, LogoutArgs},
     build::BuildArgs,
@@ -24,6 +24,7 @@ use crate::cmd::{
     run::{CreateArgs, ForkArgs, RunArgs},
     snapshot::SnapshotCmd,
     system::SystemCmd,
+    tasks::TaskCmd,
     volume::VolumeCmd,
 };
 use crate::error::ExitCodeError;
@@ -45,6 +46,10 @@ struct Cli {
     /// Persistent nai data directory (defaults to `~/.nai` or `$NAI_DATA_DIR`).
     #[arg(long, env = "NAI_DATA_DIR", global = true, help_heading = "Global Options")]
     data_dir: Option<PathBuf>,
+
+    /// Control-plane UNIX socket path (defaults to `<data-dir>/nai.sock` or `$NAI_SOCKET`).
+    #[arg(long, env = "NAI_SOCKET", global = true, help_heading = "Global Options")]
+    socket: Option<PathBuf>,
 
     /// Output format (`auto`: table on TTY / JSON when piped; `table`; `json`).
     #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputMode::Auto, global = true, help_heading = "Global Options")]
@@ -155,6 +160,12 @@ enum Cmd {
         #[command(subcommand)]
         sub: DaemonCmd,
     },
+    /// Inspect, watch, or cancel background daemon tasks (pull, import, materialize, promote).
+    #[command(visible_alias = "tasks")]
+    Task {
+        #[command(subcommand)]
+        sub: TaskCmd,
+    },
     /// Check host readiness (Apple Silicon, Hypervisor.framework entitlement, APFS, manager).
     Doctor,
     /// Generate shell completion scripts (`bash`, `zsh`, `fish`).
@@ -232,7 +243,10 @@ fn run_cli() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let client = NaiClient::new(data_dir.clone());
+    let client = match cli.socket {
+        Some(sock) => NaiClient::with_socket(data_dir.clone(), sock),
+        None => NaiClient::new(data_dir.clone()),
+    };
 
     // Handle `nai run --view` and `nai fork --view`: start VM via Tokio, then run AppKit viewer on OS main thread.
     match cli.cmd {
@@ -249,10 +263,10 @@ fn run_cli() -> Result<()> {
                     None,
                 );
                 if auto_rm {
-                    let _ = rt.block_on(client.call_manager(
-                        "delete_vm",
-                        serde_json::json!({ "vm_id": rec.vm_id, "force": true }),
-                    ));
+                    let _ = rt.block_on(client.delete_json(&format!(
+                        "/v1/vms/{}?force=true",
+                        percent_encode(&rec.vm_id)
+                    )));
                 }
                 return view_res;
             }
@@ -307,6 +321,7 @@ async fn async_dispatch(client: &NaiClient, cmd: Cmd, out: OutputCtx) -> Result<
         Cmd::Gui { sub } => cmd::gui::handle(client, sub, out).await,
         Cmd::System { sub } => cmd::system::handle(client, sub, out).await,
         Cmd::Daemon { sub } => cmd::daemon::handle(client, sub, out).await,
+        Cmd::Task { sub } => cmd::tasks::handle(client, sub, out).await,
         Cmd::Doctor => cmd::system::run_doctor(client, out).await,
         Cmd::Run(_)
         | Cmd::Fork(_)
@@ -592,5 +607,62 @@ mod tests {
         assert_eq!(r.env, vec!["A=1"]);
         assert_eq!(r.target, "demo:v1");
         assert_eq!(r.command, vec!["/bin/sh", "-c", "exit 7"]);
+    }
+
+    #[test]
+    fn parse_milestone3a_commands() {
+        // `--socket` global flag
+        let c = Cli::try_parse_from(["nai", "--socket", "/tmp/custom.sock", "ps"]).unwrap();
+        assert_eq!(c.socket.as_deref(), Some(Path::new("/tmp/custom.sock")));
+
+        // `nai task ls / inspect / watch / cancel` and alias `nai tasks ls`
+        let c = Cli::try_parse_from(["nai", "tasks", "ls"]).unwrap();
+        assert!(matches!(c.cmd, Cmd::Task { sub: TaskCmd::Ls }));
+        let c = Cli::try_parse_from(["nai", "task", "watch", "t-123"]).unwrap();
+        assert!(matches!(c.cmd, Cmd::Task { sub: TaskCmd::Watch { task_id } } if task_id == "t-123"));
+        let c = Cli::try_parse_from(["nai", "task", "cancel", "t-123"]).unwrap();
+        assert!(matches!(c.cmd, Cmd::Task { sub: TaskCmd::Cancel { task_id } } if task_id == "t-123"));
+
+        // `nai snapshot tree` & `nai snapshot promote`
+        let c = Cli::try_parse_from(["nai", "snapshot", "tree"]).unwrap();
+        assert!(matches!(c.cmd, Cmd::Snapshot { sub: SnapshotCmd::Tree }));
+        let c = Cli::try_parse_from(["nai", "snapshot", "promote", "snap1"]).unwrap();
+        assert!(
+            matches!(c.cmd, Cmd::Snapshot { sub: SnapshotCmd::Promote { snapshot_id } } if snapshot_id == "snap1")
+        );
+
+        // `nai image materialize` & `nai image cache-prune`
+        let c = Cli::try_parse_from(["nai", "image", "materialize", "base:v1"]).unwrap();
+        assert!(
+            matches!(c.cmd, Cmd::Image { sub: ImageCmd::Materialize { image } } if image == "base:v1")
+        );
+        let c = Cli::try_parse_from(["nai", "image", "cache-prune", "--max-bytes", "1024"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Image {
+                sub: ImageCmd::CachePrune { max_bytes: 1024 }
+            }
+        ));
+
+        // `nai system events --since-seq 5 --resource-type vm`
+        let c = Cli::try_parse_from([
+            "nai",
+            "system",
+            "events",
+            "--since-seq",
+            "5",
+            "--resource-type",
+            "vm",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::System {
+                sub: SystemCmd::Events {
+                    since_seq: Some(5),
+                    resource_type: Some(ref rt),
+                }
+            } if rt == "vm"
+        ));
     }
 }
