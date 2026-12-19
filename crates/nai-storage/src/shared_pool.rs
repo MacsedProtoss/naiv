@@ -13,13 +13,15 @@
 use crate::lazy_oci::{is_oci_uri, open_lazy_oci_layers_with_pool, LazyOciConfig};
 use crate::lazy_remote::{
     is_http_uri, is_s3_uri, lazy_cache_block_size, open_lazy_http_layers_with_pool,
-    open_lazy_s3_layers_with_pool, LazyHttpConfig, LazyS3Config,
+    open_lazy_s3_layers_with_pool, LazyHttpConfig, LazyS3Config, OpenedRemoteLayer,
 };
 use ::overlaybd::{
     backend::{
         cache::{CachedFile, FileCacheBackend, FileCacheBackendOptions},
         local::LocalFile,
+        switch::SwitchFile,
     },
+    download_gate::notify_sandbox_ready,
     index_file::{
         open_files_ro_with_premerged_cache, LSMTReadOnlyFile, PremergedIndexCachePolicy,
     },
@@ -30,9 +32,9 @@ use anyhow::{bail, ensure, Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 const DEFAULT_POOL_CAPACITY_GIB: u64 = 64;
@@ -76,6 +78,28 @@ impl SharedRemotePoolConfig {
     }
 }
 
+/// Per-layer local materialization handle tracked inside `SharedRoStack` for Phase 2
+/// `SwitchFile` + zero-IPC local hot-swap.
+pub(crate) enum StackLayerBacking {
+    /// Already an immutable local `.obd`/`.zstd.obd` file.
+    Local(PathBuf),
+    /// Remote layer backed by `FileCacheBackend` + `SwitchFile`.
+    Remote {
+        switch_file: Arc<SwitchFile>,
+        cache_key: String,
+        source_size: u64,
+        promoted: AtomicBool,
+    },
+}
+
+/// Metadata returned when every layer in a `SharedRoStack` is 100% materialized locally and safe
+/// for direct zero-IPC `LocalFile` reads inside `nai-vmm`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PromotedLocalStack {
+    pub layer_paths: Vec<PathBuf>,
+    pub premerged_index_dir: PathBuf,
+}
+
 /// Shared read-only OverlayBD lower-layer stack managed by `SharedRemotePool`.
 pub struct SharedRoStack {
     pub stack_key: String,
@@ -84,6 +108,8 @@ pub struct SharedRoStack {
     pub virtual_size: u64,
     pub file: Arc<LSMTReadOnlyFile>,
     pub cached_files: Vec<Arc<CachedFile>>,
+    pub(crate) backings: Vec<StackLayerBacking>,
+    pub(crate) stack_promoted: AtomicBool,
 }
 
 /// Snapshot of node-level shared cache statistics.
@@ -101,21 +127,43 @@ pub struct SharedPoolStats {
     pub total_stack_refs: usize,
     pub stack_opens: u64,
     pub stack_reuses: u64,
+    #[serde(default)]
+    pub vm_ready_notifications: u64,
+    #[serde(default)]
+    pub local_promotions: u64,
 }
 
 /// Per-layer cache summary returned for observability and cache-aware cluster scheduling.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CachedKeyInfo {
     pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
     pub bytes_used: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub complete: bool,
     pub hits: u64,
     pub misses: u64,
     pub refills: u64,
 }
 
+#[derive(Clone, Debug)]
+struct KnownKeyMeta {
+    digest: Option<String>,
+    source_size: u64,
+}
+
 struct ActiveStackEntry {
     stack: Arc<SharedRoStack>,
     refcount: usize,
+}
+
+fn sha256_hex(s: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    format!("{:x}", h.finalize())
 }
 
 /// Node-level singleton storage pool hosting one shared `FileCacheBackend` and a refcounted
@@ -129,9 +177,11 @@ pub struct SharedRemotePool {
     /// single-flight deduplicated (first caller opens/merges, concurrent callers reuse).
     open_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// All known cache keys opened during this daemon's lifetime (for `list_cached_keys`).
-    known_keys: Mutex<BTreeSet<String>>,
+    known_keys: Mutex<BTreeMap<String, KnownKeyMeta>>,
     stack_opens: AtomicU64,
     stack_reuses: AtomicU64,
+    vm_ready_notifications: AtomicU64,
+    local_promotions: AtomicU64,
 }
 
 impl SharedRemotePool {
@@ -180,14 +230,32 @@ impl SharedRemotePool {
             premerged_policy,
             active_stacks: Mutex::new(HashMap::new()),
             open_locks: Mutex::new(HashMap::new()),
-            known_keys: Mutex::new(BTreeSet::new()),
+            known_keys: Mutex::new(BTreeMap::new()),
             stack_opens: AtomicU64::new(0),
             stack_reuses: AtomicU64::new(0),
+            vm_ready_notifications: AtomicU64::new(0),
+            local_promotions: AtomicU64::new(0),
         }))
     }
 
     pub fn cache_dir(&self) -> &Path {
         &self.config.cache_dir
+    }
+
+    pub fn premerged_index_dir(&self) -> &Path {
+        &self.config.premerged_index_dir
+    }
+
+    /// Release held background downloads (`bk_download`) for `device_key` once its VM has booted
+    /// and reached `nai-agent` readiness.
+    pub fn notify_vm_ready(&self, device_key: &str) {
+        let key = device_key.trim();
+        if key.is_empty() {
+            return;
+        }
+        notify_sandbox_ready(key);
+        self.vm_ready_notifications.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(device_key = %key, "released QoS background download gate for ready VM");
     }
 
     /// Compute canonical deterministic stack key for an ordered list of lower layer specs.
@@ -208,6 +276,16 @@ impl SharedRemotePool {
     /// Returns `(stack, reused)` where `reused == true` when an existing active stack was shared
     /// (including when a concurrent cold-boot open finished while this caller waited).
     pub async fn acquire_stack(&self, layers: &[String]) -> Result<(Arc<SharedRoStack>, bool)> {
+        self.acquire_stack_with_device(layers, None).await
+    }
+
+    /// Acquire a refcounted shared read-only stack for `layers`, tagging any background download
+    /// tasks with `device_key` so `QosDomain` holds them until `notify_vm_ready(device_key)`.
+    pub async fn acquire_stack_with_device(
+        &self,
+        layers: &[String],
+        device_key: Option<&str>,
+    ) -> Result<(Arc<SharedRoStack>, bool)> {
         ensure!(!layers.is_empty(), "acquire_stack requires at least one layer");
         let normalized: Vec<String> = layers.iter().map(|s| s.trim().to_string()).collect();
         let stack_key = Self::canonical_stack_key(&normalized);
@@ -243,11 +321,14 @@ impl SharedRemotePool {
             }
         }
 
-        let stack = Arc::new(self.open_stack_fresh(&stack_key, &normalized).await?);
+        let (stack, key_metas) = self
+            .open_stack_fresh(&stack_key, &normalized, device_key)
+            .await?;
+        let stack = Arc::new(stack);
         {
             let mut keys = self.known_keys.lock();
-            for k in &stack.cache_keys {
-                keys.insert(k.clone());
+            for (k, meta) in key_metas {
+                keys.insert(k, meta);
             }
         }
         {
@@ -319,18 +400,31 @@ impl SharedRemotePool {
             total_stack_refs,
             stack_opens: self.stack_opens.load(Ordering::Relaxed),
             stack_reuses: self.stack_reuses.load(Ordering::Relaxed),
+            vm_ready_notifications: self.vm_ready_notifications.load(Ordering::Relaxed),
+            local_promotions: self.local_promotions.load(Ordering::Relaxed),
         }
     }
 
     /// Return per-key cache statistics for all known layer keys currently tracked in the pool.
+    /// Includes exact `total_bytes` and `complete` status for cache-aware cluster scheduling.
     pub fn list_cached_keys(&self) -> Vec<CachedKeyInfo> {
-        let keys: Vec<String> = self.known_keys.lock().iter().cloned().collect();
+        let entries: Vec<(String, KnownKeyMeta)> = self
+            .known_keys
+            .lock()
+            .iter()
+            .map(|(k, m)| (k.clone(), m.clone()))
+            .collect();
         let mut out = Vec::new();
-        for key in keys {
+        for (key, meta) in entries {
             if let Some(st) = self.cache_pool.file_stats_by_src_name(&key) {
+                let total_bytes = meta.source_size;
+                let complete = total_bytes > 0 && st.bytes_used >= total_bytes;
                 out.push(CachedKeyInfo {
                     key: st.key,
+                    digest: meta.digest,
                     bytes_used: st.bytes_used,
+                    total_bytes,
+                    complete,
                     hits: st.hits,
                     misses: st.misses,
                     refills: st.refills,
@@ -338,6 +432,77 @@ impl SharedRemotePool {
             }
         }
         out
+    }
+
+    /// Check whether every layer in `stack` is 100% materialized locally on disk.
+    ///
+    /// For each remote layer whose `FileCacheBackend` bitmap is 100% filled (`bytes_used == source_size`
+    /// and backing `<cache_dir>/<sha256(store_key)>/data` matches `source_size`), hot-swaps its
+    /// internal `SwitchFile` onto the local file (`set_switch_file`). Once all layers in `stack`
+    /// are locally backed, returns `Some(PromotedLocalStack)` so `nai-vmm` clients can switch to
+    /// direct zero-IPC local reads while retaining their crash-safe stack refcount.
+    pub async fn try_promote_stack_local(
+        &self,
+        stack: &SharedRoStack,
+    ) -> Result<Option<PromotedLocalStack>> {
+        let mut layer_paths = Vec::with_capacity(stack.backings.len());
+        for backing in &stack.backings {
+            match backing {
+                StackLayerBacking::Local(path) => {
+                    if !path.is_file() {
+                        return Ok(None);
+                    }
+                    layer_paths.push(path.clone());
+                }
+                StackLayerBacking::Remote {
+                    switch_file,
+                    cache_key,
+                    source_size,
+                    promoted,
+                } => {
+                    if *source_size == 0 {
+                        return Ok(None);
+                    }
+                    let Some(st) = self.cache_pool.file_stats_by_src_name(cache_key) else {
+                        return Ok(None);
+                    };
+                    if st.bytes_used < *source_size {
+                        return Ok(None);
+                    }
+                    let data_path = self.config.cache_dir.join(sha256_hex(&st.key)).join("data");
+                    let Ok(md) = std::fs::metadata(&data_path) else {
+                        return Ok(None);
+                    };
+                    if !md.is_file() || md.len() != *source_size {
+                        return Ok(None);
+                    }
+                    if !promoted.load(Ordering::Acquire) {
+                        switch_file.set_switch_file(&data_path).await.with_context(|| {
+                            format!(
+                                "hot-swap SwitchFile for cache_key `{cache_key}` onto `{}`",
+                                data_path.display()
+                            )
+                        })?;
+                        promoted.store(true, Ordering::Release);
+                        tracing::info!(
+                            cache_key = %cache_key,
+                            data_path = %data_path.display(),
+                            size_bytes = *source_size,
+                            "promoted remote layer SwitchFile onto materialized local cache file"
+                        );
+                    }
+                    layer_paths.push(data_path);
+                }
+            }
+        }
+
+        if !stack.stack_promoted.swap(true, Ordering::AcqRel) {
+            self.local_promotions.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Some(PromotedLocalStack {
+            layer_paths,
+            premerged_index_dir: self.config.premerged_index_dir.clone(),
+        }))
     }
 
     /// Request eviction of up to `target_bytes` from the shared cache pool.
@@ -349,41 +514,66 @@ impl SharedRemotePool {
         &self,
         stack_key: &str,
         layers: &[String],
-    ) -> Result<SharedRoStack> {
+        device_key: Option<&str>,
+    ) -> Result<(SharedRoStack, Vec<(String, KnownKeyMeta)>)> {
         let mut layer_vfs: Vec<Arc<dyn VirtualFile>> = Vec::with_capacity(layers.len());
         let mut cached_files: Vec<Arc<CachedFile>> = Vec::new();
         let mut cache_keys: Vec<String> = Vec::new();
+        let mut backings: Vec<StackLayerBacking> = Vec::with_capacity(layers.len());
+        let mut key_metas: Vec<(String, KnownKeyMeta)> = Vec::new();
 
         for spec in layers {
-            if is_oci_uri(spec) {
+            let opened: Option<Vec<OpenedRemoteLayer>> = if is_oci_uri(spec) {
                 let oci_cfg = LazyOciConfig::new(spec.clone(), self.config.cache_dir.clone());
-                let (mut vfs, mut cfs, mut keys) =
-                    open_lazy_oci_layers_with_pool(oci_cfg, Some(&self.cache_pool)).await?;
-                layer_vfs.append(&mut vfs);
-                cached_files.append(&mut cfs);
-                cache_keys.append(&mut keys);
+                Some(
+                    open_lazy_oci_layers_with_pool(oci_cfg, Some(&self.cache_pool), device_key)
+                        .await?,
+                )
             } else if is_s3_uri(spec) {
                 let one = [spec.clone()];
-                let (mut vfs, mut cfs, mut keys) = open_lazy_s3_layers_with_pool(
-                    &one,
-                    &self.config.s3,
-                    Some(&self.cache_pool),
+                Some(
+                    open_lazy_s3_layers_with_pool(
+                        &one,
+                        &self.config.s3,
+                        Some(&self.cache_pool),
+                        device_key,
+                    )
+                    .await?,
                 )
-                .await?;
-                layer_vfs.append(&mut vfs);
-                cached_files.append(&mut cfs);
-                cache_keys.append(&mut keys);
             } else if is_http_uri(spec) {
                 let one = [spec.clone()];
-                let (mut vfs, mut cfs, mut keys) = open_lazy_http_layers_with_pool(
-                    &one,
-                    &self.config.http,
-                    Some(&self.cache_pool),
+                Some(
+                    open_lazy_http_layers_with_pool(
+                        &one,
+                        &self.config.http,
+                        Some(&self.cache_pool),
+                        device_key,
+                    )
+                    .await?,
                 )
-                .await?;
-                layer_vfs.append(&mut vfs);
-                cached_files.append(&mut cfs);
-                cache_keys.append(&mut keys);
+            } else {
+                None
+            };
+
+            if let Some(opened) = opened {
+                for layer in opened {
+                    layer_vfs.push(layer.vf);
+                    cached_files.push(layer.cached_file);
+                    cache_keys.push(layer.cache_key.clone());
+                    key_metas.push((
+                        layer.cache_key.clone(),
+                        KnownKeyMeta {
+                            digest: layer.digest,
+                            source_size: layer.source_size,
+                        },
+                    ));
+                    backings.push(StackLayerBacking::Remote {
+                        switch_file: layer.switch_file,
+                        cache_key: layer.cache_key,
+                        source_size: layer.source_size,
+                        promoted: AtomicBool::new(false),
+                    });
+                }
             } else {
                 // Local immutable `.obd` / `.zstd.obd` layer file.
                 let path = PathBuf::from(spec);
@@ -402,6 +592,7 @@ impl SharedRemotePool {
                     lf
                 };
                 layer_vfs.push(vf);
+                backings.push(StackLayerBacking::Local(path));
             }
         }
 
@@ -418,13 +609,18 @@ impl SharedRemotePool {
         .with_context(|| format!("open shared read-only LSMT stack `{stack_key}`"))?;
 
         let virtual_size = ro_file.size().await?;
-        Ok(SharedRoStack {
-            stack_key: stack_key.to_string(),
-            layers: layers.to_vec(),
-            cache_keys,
-            virtual_size,
-            file: Arc::new(ro_file),
-            cached_files,
-        })
+        Ok((
+            SharedRoStack {
+                stack_key: stack_key.to_string(),
+                layers: layers.to_vec(),
+                cache_keys,
+                virtual_size,
+                file: Arc::new(ro_file),
+                cached_files,
+                backings,
+                stack_promoted: AtomicBool::new(false),
+            },
+            key_metas,
+        ))
     }
 }

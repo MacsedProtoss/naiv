@@ -9,9 +9,10 @@ use ::overlaybd::{
     backend::{
         cache::{CachedFile, CachedFs, CachedFsSource, FileCacheBackend, FileCacheBackendOptions},
         oss::OssBackend,
-        switch::new_switch_file,
+        switch::{new_switch_file, SwitchFile},
     },
     config::{DownloadConfig, OssConfig},
+    download_gate::QosDomain,
     virtual_file::VirtualFile,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -21,7 +22,7 @@ use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, RANGE,
 };
 use reqwest::{Client, StatusCode};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::OnceCell;
@@ -242,53 +243,78 @@ pub(crate) fn lazy_bk_download_config() -> Option<DownloadConfig> {
     Some(cfg)
 }
 
+/// Result of opening a remote layer through `FileCacheBackend` + `SwitchFile`.
+/// Preserves the concrete `SwitchFile` handle so `nai-storaged` can hot-swap it onto a
+/// materialized local file (`set_switch_file`) once all blocks are cached.
+pub(crate) struct OpenedRemoteLayer {
+    pub vf: Arc<dyn VirtualFile>,
+    pub switch_file: Arc<SwitchFile>,
+    pub cached_file: Arc<CachedFile>,
+    pub cache_key: String,
+    pub digest: Option<String>,
+    pub source_size: u64,
+}
+
+/// Extract `host[:port]` from an `http(s)://` URL to classify its `QosDomain`.
+pub(crate) fn qos_domain_for_http_url(url: &str) -> QosDomain {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    // Strip optional userinfo (`user:pass@host:port`).
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority)
+        .to_ascii_lowercase();
+    if host_port.is_empty() {
+        QosDomain::Default
+    } else {
+        QosDomain::RegistryDirect(host_port)
+    }
+}
+
 /// Open a `CachedFsSource` against an existing shared `FileCacheBackend` pool, optionally submit
-/// background full-layer prefetch (`NAI_LAZY_BK_DOWNLOAD=1`), and wrap in upstream `SwitchFile`
-/// (which also transparently opens `zfile` layers and supports live `set_switch_file` hot-swap).
+/// background full-layer prefetch (`NAI_LAZY_BK_DOWNLOAD=1`, gated on `device_key` until
+/// `NotifyVmReady` fires), and wrap in upstream `SwitchFile` (which transparently opens `zfile`
+/// layers and supports live `set_switch_file` hot-swap).
 pub(crate) async fn open_cached_switch_layer_in_pool(
     source: Arc<dyn CachedFsSource>,
     cache_pool: &FileCacheBackend,
     cache_key: &str,
-) -> Result<(Arc<dyn VirtualFile>, Arc<CachedFile>)> {
+    digest: Option<String>,
+    device_key: Option<&str>,
+) -> Result<OpenedRemoteLayer> {
     let cached_fs = CachedFs::new(Some(source), cache_pool.clone());
     let cached_file = cached_fs.open(cache_key, 0).await?;
+    let source_size = cached_file.size().await?;
     let vf: Arc<dyn VirtualFile> = Arc::clone(&cached_file) as Arc<dyn VirtualFile>;
-    let switch_vf = new_switch_file(vf, false, Some(cache_key)).await?;
+    let switch_file = new_switch_file(vf, false, Some(cache_key)).await?;
     cached_file.sync().await?;
     if let Some(dl_cfg) = lazy_bk_download_config() {
-        if let Err(err) = cache_pool.submit_bk_download(Arc::clone(&cached_file), dl_cfg, None) {
+        let dev_key = device_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        if let Err(err) = cache_pool.submit_bk_download(Arc::clone(&cached_file), dl_cfg, dev_key) {
             tracing::warn!(cache_key, error = %err, "failed to submit background layer download");
         }
     }
-    Ok((switch_vf as Arc<dyn VirtualFile>, cached_file))
-}
-
-/// Shared helper: create an isolated per-layer `FileCacheBackend` and open a `CachedFsSource`
-/// through it (used by standalone in-process `OverlayBdBackend::open_remote`).
-pub(crate) async fn open_cached_switch_layer(
-    source: Arc<dyn CachedFsSource>,
-    layer_cache_dir: PathBuf,
-    cache_key: &str,
-) -> Result<(Arc<dyn VirtualFile>, Arc<CachedFile>)> {
-    let block_size = lazy_cache_block_size();
-    let cache_pool = FileCacheBackend::with_options(FileCacheBackendOptions {
-        cache_dir: layer_cache_dir,
-        block_size,
-        ..Default::default()
+    let layer_vf: Arc<dyn VirtualFile> = Arc::clone(&switch_file) as Arc<dyn VirtualFile>;
+    Ok(OpenedRemoteLayer {
+        vf: layer_vf,
+        switch_file,
+        cached_file,
+        cache_key: cache_key.to_string(),
+        digest,
+        source_size,
     })
-    .await?;
-    open_cached_switch_layer_in_pool(source, &cache_pool, cache_key).await
-}
-
-/// Wrap any remote `VirtualFile` in upstream `CachedFs` (`FileCacheBackend`) + `SwitchFile`
-/// (with transparent `zfile` decompression), returning `(layer_vf, cached_file)`.
-pub(crate) async fn wrap_cached_remote_layer(
-    remote_vf: Arc<dyn VirtualFile>,
-    cache_root: &Path,
-    cache_key: &str,
-) -> Result<(Arc<dyn VirtualFile>, Arc<CachedFile>)> {
-    let source: Arc<dyn CachedFsSource> = Arc::new(VirtualFileCacheSource { file: remote_vf });
-    open_cached_switch_layer(source, cache_root.join(cache_key), cache_key).await
 }
 
 /// Wrap any remote `VirtualFile` inside a node-shared `FileCacheBackend` pool.
@@ -296,23 +322,24 @@ pub(crate) async fn wrap_cached_remote_layer_in_pool(
     remote_vf: Arc<dyn VirtualFile>,
     cache_pool: &FileCacheBackend,
     cache_key: &str,
-) -> Result<(Arc<dyn VirtualFile>, Arc<CachedFile>)> {
+    digest: Option<String>,
+    device_key: Option<&str>,
+) -> Result<OpenedRemoteLayer> {
     let source: Arc<dyn CachedFsSource> = Arc::new(VirtualFileCacheSource { file: remote_vf });
-    open_cached_switch_layer_in_pool(source, cache_pool, cache_key).await
+    open_cached_switch_layer_in_pool(source, cache_pool, cache_key, digest, device_key).await
 }
 
 /// Open one or more `s3://` / `oss://` OverlayBD layers lazily inside an optional shared
-/// `FileCacheBackend` pool, returning `(layer_vfs, cached_files, cache_keys)`.
+/// `FileCacheBackend` pool.
 pub(crate) async fn open_lazy_s3_layers_with_pool(
     urls: &[String],
     cfg: &LazyS3Config,
     shared_pool: Option<&FileCacheBackend>,
-) -> Result<(Vec<Arc<dyn VirtualFile>>, Vec<Arc<CachedFile>>, Vec<String>)> {
+    device_key: Option<&str>,
+) -> Result<Vec<OpenedRemoteLayer>> {
     ensure!(!urls.is_empty(), "open_lazy_s3_layers requires at least one URI");
     let backend = OssBackend::new(&cfg.oss).context("initialize OverlayBD OssBackend")?;
-    let mut layer_vfs = Vec::with_capacity(urls.len());
-    let mut cached_files = Vec::with_capacity(urls.len());
-    let mut cache_keys = Vec::with_capacity(urls.len());
+    let mut opened_layers = Vec::with_capacity(urls.len());
 
     for url in urls {
         ensure!(is_s3_uri(url), "expected s3:// or oss:// URI, got `{url}`");
@@ -325,9 +352,20 @@ pub(crate) async fn open_lazy_s3_layers_with_pool(
             .open_with_size_hint(url, Some(size_hint))
             .with_context(|| format!("open S3/OSS layer `{url}`"))?;
         let key = stable_cache_key("s3", url);
-        let (layer_vf, cached_file) = match shared_pool {
-            Some(pool) => wrap_cached_remote_layer_in_pool(remote_vf, pool, &key).await?,
-            None => wrap_cached_remote_layer(remote_vf, &cfg.cache_dir, &key).await?,
+        let opened = match shared_pool {
+            Some(pool) => {
+                wrap_cached_remote_layer_in_pool(remote_vf, pool, &key, None, device_key).await?
+            }
+            None => {
+                let block_size = lazy_cache_block_size();
+                let pool = FileCacheBackend::with_options(FileCacheBackendOptions {
+                    cache_dir: cfg.cache_dir.join(&key),
+                    block_size,
+                    ..Default::default()
+                })
+                .await?;
+                wrap_cached_remote_layer_in_pool(remote_vf, &pool, &key, None, device_key).await?
+            }
         };
         tracing::info!(
             url = %url,
@@ -336,12 +374,10 @@ pub(crate) async fn open_lazy_s3_layers_with_pool(
             shared_pool = shared_pool.is_some(),
             "opened lazy S3/OSS OverlayBD layer"
         );
-        layer_vfs.push(layer_vf);
-        cached_files.push(cached_file);
-        cache_keys.push(key);
+        opened_layers.push(opened);
     }
 
-    Ok((layer_vfs, cached_files, cache_keys))
+    Ok(opened_layers)
 }
 
 /// Open one or more `s3://` / `oss://` OverlayBD layers lazily via upstream `OssBackend`
@@ -350,7 +386,9 @@ pub async fn open_lazy_s3_layers(
     urls: &[String],
     cfg: &LazyS3Config,
 ) -> Result<(Vec<Arc<dyn VirtualFile>>, Vec<Arc<CachedFile>>)> {
-    let (vfs, cached, _) = open_lazy_s3_layers_with_pool(urls, cfg, None).await?;
+    let layers = open_lazy_s3_layers_with_pool(urls, cfg, None, None).await?;
+    let vfs = layers.iter().map(|l| Arc::clone(&l.vf)).collect();
+    let cached = layers.iter().map(|l| Arc::clone(&l.cached_file)).collect();
     Ok((vfs, cached))
 }
 
@@ -538,22 +576,25 @@ impl VirtualFile for HttpRangeFile {
     async fn sync(&self) -> Result<()> {
         Ok(())
     }
+
+    fn remote_qos_domain(&self) -> Option<QosDomain> {
+        Some(qos_domain_for_http_url(&self.url))
+    }
 }
 
 /// Open one or more `http://` / `https://` OverlayBD layers lazily inside an optional shared
-/// `FileCacheBackend` pool, returning `(layer_vfs, cached_files, cache_keys)`.
+/// `FileCacheBackend` pool.
 pub(crate) async fn open_lazy_http_layers_with_pool(
     urls: &[String],
     cfg: &LazyHttpConfig,
     shared_pool: Option<&FileCacheBackend>,
-) -> Result<(Vec<Arc<dyn VirtualFile>>, Vec<Arc<CachedFile>>, Vec<String>)> {
+    device_key: Option<&str>,
+) -> Result<Vec<OpenedRemoteLayer>> {
     ensure!(
         !urls.is_empty(),
         "open_lazy_http_layers requires at least one URL"
     );
-    let mut layer_vfs = Vec::with_capacity(urls.len());
-    let mut cached_files = Vec::with_capacity(urls.len());
-    let mut cache_keys = Vec::with_capacity(urls.len());
+    let mut opened_layers = Vec::with_capacity(urls.len());
 
     for url in urls {
         let http_file = Arc::new(HttpRangeFile::new(url.clone(), cfg)?);
@@ -562,9 +603,20 @@ pub(crate) async fn open_lazy_http_layers_with_pool(
             .await
             .with_context(|| format!("probe HTTP layer `{url}`"))?;
         let key = stable_cache_key("http", url);
-        let (layer_vf, cached_file) = match shared_pool {
-            Some(pool) => wrap_cached_remote_layer_in_pool(http_file, pool, &key).await?,
-            None => wrap_cached_remote_layer(http_file, &cfg.cache_dir, &key).await?,
+        let opened = match shared_pool {
+            Some(pool) => {
+                wrap_cached_remote_layer_in_pool(http_file, pool, &key, None, device_key).await?
+            }
+            None => {
+                let block_size = lazy_cache_block_size();
+                let pool = FileCacheBackend::with_options(FileCacheBackendOptions {
+                    cache_dir: cfg.cache_dir.join(&key),
+                    block_size,
+                    ..Default::default()
+                })
+                .await?;
+                wrap_cached_remote_layer_in_pool(http_file, &pool, &key, None, device_key).await?
+            }
         };
         tracing::info!(
             url = %url,
@@ -573,12 +625,10 @@ pub(crate) async fn open_lazy_http_layers_with_pool(
             shared_pool = shared_pool.is_some(),
             "opened lazy HTTP Range OverlayBD layer"
         );
-        layer_vfs.push(layer_vf);
-        cached_files.push(cached_file);
-        cache_keys.push(key);
+        opened_layers.push(opened);
     }
 
-    Ok((layer_vfs, cached_files, cache_keys))
+    Ok(opened_layers)
 }
 
 /// Open one or more `http://` / `https://` OverlayBD layers lazily via HTTP `Range`
@@ -587,13 +637,16 @@ pub async fn open_lazy_http_layers(
     urls: &[String],
     cfg: &LazyHttpConfig,
 ) -> Result<(Vec<Arc<dyn VirtualFile>>, Vec<Arc<CachedFile>>)> {
-    let (vfs, cached, _) = open_lazy_http_layers_with_pool(urls, cfg, None).await?;
+    let layers = open_lazy_http_layers_with_pool(urls, cfg, None, None).await?;
+    let vfs = layers.iter().map(|l| Arc::clone(&l.vf)).collect();
+    let cached = layers.iter().map(|l| Arc::clone(&l.cached_file)).collect();
     Ok((vfs, cached))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use crate::{BlockBackend, OverlayBdBackend};
     use std::io::{Read, Write};
     use std::net::TcpListener;

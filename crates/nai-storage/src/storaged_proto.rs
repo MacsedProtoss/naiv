@@ -13,9 +13,16 @@
 //!     bulk data over the socket; decompressed block bytes are written directly into `shm[slot_id]`.
 
 use crate::shared_pool::{CachedKeyInfo, SharedPoolStats, SharedRemotePool, SharedRoStack};
-use ::overlaybd::virtual_file::VirtualFile;
+use ::overlaybd::{
+    backend::local::LocalFile,
+    index_file::{
+        open_files_ro_with_premerged_cache, LSMTReadOnlyFile, PremergedIndexCachePolicy,
+    },
+    virtual_file::VirtualFile,
+    zfile::{is_zfile, zfile_open_ro_vfile},
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -26,7 +33,7 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, Semaphore};
@@ -55,9 +62,14 @@ const OP_JSON_OK: u8 = 0x06;
 const OP_LIST_CACHED: u8 = 0x07;
 const OP_EVICT: u8 = 0x08;
 const OP_PING: u8 = 0x09;
+const OP_NOTIFY_VM_READY: u8 = 0x0A;
+const OP_PROMOTE_LOCAL: u8 = 0x0B;
 const OP_READ_REQ: u8 = 0x10;
 const OP_READ_RESP: u8 = 0x11;
 const OP_ERROR: u8 = 0xFF;
+
+/// Interval between opportunistic Phase 2 local-promotion checks on an unpromoted stack.
+const PROMOTE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
 // Control JSON payloads
@@ -66,6 +78,8 @@ const OP_ERROR: u8 = 0xFF;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OpenStackReq {
     layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +88,8 @@ pub struct OpenStackResp {
     pub virtual_size: u64,
     pub stack_key: String,
     pub reused: bool,
+    #[serde(default)]
+    pub local_ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +105,25 @@ struct EvictReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EvictResp {
     evicted_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NotifyVmReadyReq {
+    device_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PromoteLocalReq {
+    stack_id: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromoteLocalResp {
+    pub ready: bool,
+    #[serde(default)]
+    pub layer_paths: Vec<String>,
+    #[serde(default)]
+    pub premerged_index_dir: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -664,13 +699,52 @@ impl StorageDaemonClient {
         Ok(parsed.evicted_bytes)
     }
 
+    /// Notify `nai-storaged` that VM `device_key` has finished booting (`nai-agent` ready)
+    /// so held background layer downloads (`bk_download`) can start filling the shared cache.
+    pub async fn notify_vm_ready(&self, device_key: &str) -> Result<()> {
+        let req = serde_json::to_vec(&NotifyVmReadyReq {
+            device_key: device_key.to_string(),
+        })?;
+        let resp = self.call_raw(OP_NOTIFY_VM_READY, &req).await?;
+        ensure!(
+            resp.op == OP_OK,
+            "unexpected notify_vm_ready reply op {}",
+            resp.op
+        );
+        Ok(())
+    }
+
+    /// Ask `nai-storaged` whether `stack_id` has all layers 100% materialized locally for Phase 2
+    /// zero-IPC hot-swap.
+    pub async fn promote_local(&self, stack_id: u32) -> Result<PromoteLocalResp> {
+        let req = serde_json::to_vec(&PromoteLocalReq { stack_id })?;
+        let resp = self.call_raw(OP_PROMOTE_LOCAL, &req).await?;
+        ensure!(
+            resp.op == OP_JSON_OK,
+            "unexpected promote_local reply op {}",
+            resp.op
+        );
+        Ok(serde_json::from_slice(&resp.payload)?)
+    }
+
     /// Open (or share) a read-only OverlayBD layer stack on `nai-storaged`.
     pub async fn open_ro_stack(
         self: &Arc<Self>,
         layers: &[String],
     ) -> Result<StorageDaemonRoStack> {
+        self.open_ro_stack_with_device(layers, None).await
+    }
+
+    /// Open (or share) a read-only OverlayBD layer stack on `nai-storaged`, optionally tagging
+    /// background prefetch with `device_key` so it waits for `notify_vm_ready(device_key)`.
+    pub async fn open_ro_stack_with_device(
+        self: &Arc<Self>,
+        layers: &[String],
+        device_key: Option<&str>,
+    ) -> Result<StorageDaemonRoStack> {
         let req = serde_json::to_vec(&OpenStackReq {
             layers: layers.to_vec(),
+            device_key: device_key.map(str::to_string),
         })?;
         let resp = self.call_raw(OP_OPEN_STACK, &req).await?;
         ensure!(
@@ -679,13 +753,28 @@ impl StorageDaemonClient {
             resp.op
         );
         let info: OpenStackResp = serde_json::from_slice(&resp.payload)?;
-        Ok(StorageDaemonRoStack {
+        let stack = StorageDaemonRoStack {
             client: Arc::clone(self),
             stack_id: info.stack_id,
             virtual_size: info.virtual_size,
             stack_key: info.stack_key,
             reused: info.reused,
-        })
+            local_ro: Arc::new(RwLock::new(None)),
+            promote_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_promote_probe: Mutex::new(None),
+            ipc_reads: AtomicU64::new(0),
+            local_reads: AtomicU64::new(0),
+        };
+        if info.local_ready {
+            if let Err(err) = stack.try_promote_local().await {
+                tracing::debug!(
+                    stack_id = stack.stack_id,
+                    error = %err,
+                    "initial Phase 2 local promotion skipped; continuing on Phase 1 shm IPC"
+                );
+            }
+        }
+        Ok(stack)
     }
 
     async fn close_ro_stack(&self, stack_id: u32) -> Result<()> {
@@ -753,12 +842,51 @@ impl StorageDaemonClient {
 }
 
 /// Handle to one open shared read-only OverlayBD lower stack served by `nai-storaged`.
+///
+/// Starts on Phase 1 (`shm` slot IPC over UDS) while remote layers are cold/partial, and
+/// transparently promotes to Phase 2 (direct in-process `LocalFile` + premerged `LSMTReadOnlyFile`
+/// with ZERO steady-state UDS IPC) once all lower layers are 100% materialized locally.
 pub struct StorageDaemonRoStack {
     client: Arc<StorageDaemonClient>,
     stack_id: u32,
     virtual_size: u64,
     stack_key: String,
     reused: bool,
+    local_ro: Arc<RwLock<Option<Arc<LSMTReadOnlyFile>>>>,
+    promote_lock: Arc<tokio::sync::Mutex<()>>,
+    last_promote_probe: Mutex<Option<Instant>>,
+    ipc_reads: AtomicU64,
+    local_reads: AtomicU64,
+}
+
+async fn open_promoted_local_ro(resp: &PromoteLocalResp) -> Result<Arc<LSMTReadOnlyFile>> {
+    ensure!(
+        !resp.layer_paths.is_empty(),
+        "PromoteLocalResp returned empty layer_paths"
+    );
+    let mut layer_vfs: Vec<Arc<dyn VirtualFile>> = Vec::with_capacity(resp.layer_paths.len());
+    for raw_path in &resp.layer_paths {
+        let path = PathBuf::from(raw_path);
+        let lf: Arc<dyn VirtualFile> = Arc::new(
+            LocalFile::open_ro(&path)
+                .with_context(|| format!("open promoted local layer `{}`", path.display()))?,
+        );
+        let vf: Arc<dyn VirtualFile> = if is_zfile(Arc::clone(&lf)).await? == 1 {
+            zfile_open_ro_vfile(lf, false).await?
+        } else {
+            lf
+        };
+        layer_vfs.push(vf);
+    }
+    let premerged_dir = PathBuf::from(&resp.premerged_index_dir);
+    let ro = open_files_ro_with_premerged_cache(
+        &layer_vfs,
+        &premerged_dir,
+        PremergedIndexCachePolicy::hybrid(64),
+    )
+    .await
+    .context("open promoted local LSMTReadOnlyFile")?;
+    Ok(Arc::new(ro))
 }
 
 impl StorageDaemonRoStack {
@@ -782,17 +910,111 @@ impl StorageDaemonRoStack {
         &self.client
     }
 
-    /// Zero-copy read (over `shm` slots) of `[offset, offset + dst.len())` from the shared RO stack.
-    /// Automatically splits requests larger than one `shm` slot (`slot_bytes`).
+    /// Returns true once this handle has hot-swapped onto direct zero-IPC local reads.
+    pub fn is_local_promoted(&self) -> bool {
+        self.local_ro.read().is_some()
+    }
+
+    /// Number of chunk reads served via Phase 1 UDS + shm IPC.
+    pub fn ipc_reads(&self) -> u64 {
+        self.ipc_reads.load(Ordering::Relaxed)
+    }
+
+    /// Number of reads served directly via Phase 2 zero-IPC local `LSMTReadOnlyFile`.
+    pub fn local_reads(&self) -> u64 {
+        self.local_reads.load(Ordering::Relaxed)
+    }
+
+    /// Probe `nai-storaged` for 100% local layer materialization and, if ready, atomically
+    /// hot-swap this handle onto a direct local read-only `LSMTReadOnlyFile` (zero steady-state
+    /// UDS IPC). Keeps the `stack_id` refcount alive on `nai-storaged` so cached files remain
+    /// pinned against eviction until this handle closes.
+    pub async fn try_promote_local(&self) -> Result<bool> {
+        if self.is_local_promoted() {
+            return Ok(true);
+        }
+        let _guard = self.promote_lock.lock().await;
+        if self.is_local_promoted() {
+            return Ok(true);
+        }
+        *self.last_promote_probe.lock() = Some(Instant::now());
+        let resp = self.client.promote_local(self.stack_id).await?;
+        if !resp.ready {
+            return Ok(false);
+        }
+        let ro = open_promoted_local_ro(&resp).await?;
+        *self.local_ro.write() = Some(ro);
+        tracing::info!(
+            stack_id = self.stack_id,
+            stack_key = %self.stack_key,
+            layers = resp.layer_paths.len(),
+            "hot-swapped StorageDaemonRoStack to Phase 2 zero-IPC local reads"
+        );
+        Ok(true)
+    }
+
+    fn maybe_spawn_background_promote(&self) {
+        let should_probe = {
+            let mut last = self.last_promote_probe.lock();
+            match *last {
+                Some(t) if t.elapsed() < PROMOTE_PROBE_INTERVAL => false,
+                _ => {
+                    *last = Some(Instant::now());
+                    true
+                }
+            }
+        };
+        if !should_probe {
+            return;
+        }
+        let client = Arc::clone(&self.client);
+        let stack_id = self.stack_id;
+        let stack_key = self.stack_key.clone();
+        let local_ro = Arc::clone(&self.local_ro);
+        let promote_lock = Arc::clone(&self.promote_lock);
+        tokio::spawn(async move {
+            let Ok(_guard) = promote_lock.try_lock() else {
+                return;
+            };
+            if local_ro.read().is_some() {
+                return;
+            }
+            if let Ok(resp) = client.promote_local(stack_id).await {
+                if resp.ready {
+                    if let Ok(ro) = open_promoted_local_ro(&resp).await {
+                        *local_ro.write() = Some(ro);
+                        tracing::info!(
+                            stack_id,
+                            stack_key = %stack_key,
+                            layers = resp.layer_paths.len(),
+                            "background-promoted StorageDaemonRoStack to Phase 2 zero-IPC local reads"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    /// Read `[offset, offset + dst.len())` from the shared RO stack.
+    ///
+    /// Uses Phase 2 direct local `LSMTReadOnlyFile` (zero UDS IPC) once promoted; otherwise uses
+    /// Phase 1 zero-copy `shm` slots over UDS and periodically probes promotion asynchronously.
     pub async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
         if dst.is_empty() || offset >= self.virtual_size {
             return Ok(0);
         }
+        let local_opt = self.local_ro.read().as_ref().map(Arc::clone);
+        if let Some(local) = local_opt {
+            self.local_reads.fetch_add(1, Ordering::Relaxed);
+            return local.read_at_into(offset, dst).await;
+        }
+        self.maybe_spawn_background_promote();
         let max_readable = (self.virtual_size - offset).min(dst.len() as u64) as usize;
         let slot_bytes = self.client.shm.slot_bytes();
         let mut done = 0usize;
         while done < max_readable {
             let chunk = (max_readable - done).min(slot_bytes);
+            self.ipc_reads.fetch_add(1, Ordering::Relaxed);
             let n = self
                 .client
                 .read_chunk_into(self.stack_id, offset + done as u64, &mut dst[done..done + chunk])
@@ -807,6 +1029,7 @@ impl StorageDaemonRoStack {
 
     /// Explicitly close this stack handle on `nai-storaged`.
     pub async fn close(&self) -> Result<()> {
+        *self.local_ro.write() = None;
         self.client.close_ro_stack(self.stack_id).await
     }
 }
@@ -940,14 +1163,24 @@ pub async fn serve_storaged_connection(
                         continue;
                     }
                 };
-                match pool.acquire_stack(&req.layers).await {
+                match pool
+                    .acquire_stack_with_device(&req.layers, req.device_key.as_deref())
+                    .await
+                {
                     Ok((stack, reused)) => {
+                        let local_ready = pool
+                            .try_promote_stack_local(&stack)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some();
                         let stack_id = next_stack_id.fetch_add(1, Ordering::Relaxed);
                         let resp = OpenStackResp {
                             stack_id,
                             virtual_size: stack.virtual_size,
                             stack_key: stack.stack_key.clone(),
                             reused,
+                            local_ready,
                         };
                         owned_stacks
                             .lock()
@@ -1019,6 +1252,84 @@ pub async fn serve_storaged_connection(
             }
             OP_PING => {
                 let _ = tx.send(encode_frame(OP_OK, req_id, &[])).await;
+            }
+            OP_NOTIFY_VM_READY => {
+                let req: NotifyVmReadyReq = match serde_json::from_slice(&frame.payload) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx
+                            .send(encode_frame(
+                                OP_ERROR,
+                                req_id,
+                                format!("invalid NotifyVmReadyReq: {e}").as_bytes(),
+                            ))
+                            .await;
+                        continue;
+                    }
+                };
+                pool.notify_vm_ready(&req.device_key);
+                let _ = tx.send(encode_frame(OP_OK, req_id, &[])).await;
+            }
+            OP_PROMOTE_LOCAL => {
+                let req: PromoteLocalReq = match serde_json::from_slice(&frame.payload) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx
+                            .send(encode_frame(
+                                OP_ERROR,
+                                req_id,
+                                format!("invalid PromoteLocalReq: {e}").as_bytes(),
+                            ))
+                            .await;
+                        continue;
+                    }
+                };
+                let stack_opt = owned_stacks
+                    .lock()
+                    .get(&req.stack_id)
+                    .map(|e| Arc::clone(&e.stack));
+                let Some(stack) = stack_opt else {
+                    let _ = tx
+                        .send(encode_frame(
+                            OP_ERROR,
+                            req_id,
+                            format!("unknown stack_id {}", req.stack_id).as_bytes(),
+                        ))
+                        .await;
+                    continue;
+                };
+                match pool.try_promote_stack_local(&stack).await {
+                    Ok(Some(promoted)) => {
+                        let resp = PromoteLocalResp {
+                            ready: true,
+                            layer_paths: promoted
+                                .layer_paths
+                                .iter()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .collect(),
+                            premerged_index_dir: promoted
+                                .premerged_index_dir
+                                .to_string_lossy()
+                                .into_owned(),
+                        };
+                        let body = serde_json::to_vec(&resp)?;
+                        let _ = tx.send(encode_frame(OP_JSON_OK, req_id, &body)).await;
+                    }
+                    Ok(None) => {
+                        let resp = PromoteLocalResp {
+                            ready: false,
+                            layer_paths: Vec::new(),
+                            premerged_index_dir: String::new(),
+                        };
+                        let body = serde_json::to_vec(&resp)?;
+                        let _ = tx.send(encode_frame(OP_JSON_OK, req_id, &body)).await;
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(encode_frame(OP_ERROR, req_id, e.to_string().as_bytes()))
+                            .await;
+                    }
+                }
             }
             other => {
                 let _ = tx
@@ -1447,6 +1758,133 @@ mod tests {
             stack.close().await.unwrap();
             let stats2 = client.stats().await.unwrap();
             assert_eq!(stats2.active_stacks, 0);
+        });
+    }
+
+    #[test]
+    fn http_range_file_reports_qos_domain() {
+        use crate::lazy_remote::{HttpRangeFile, LazyHttpConfig};
+        use ::overlaybd::download_gate::QosDomain;
+
+        let cfg = LazyHttpConfig::from_env(PathBuf::from("/tmp/nai-qos-unit-test"));
+        let f = HttpRangeFile::new(
+            "https://user:secret@Registry.Example.COM:5000/layers/base.zstd.obd?sig=1".to_string(),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            f.remote_qos_domain(),
+            Some(QosDomain::RegistryDirect(
+                "registry.example.com:5000".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn storaged_notify_vm_ready_and_phase2_local_hotswap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vsize = 16 * 1024 * 1024u64;
+        let (base_bytes, delta_bytes, expected) = build_two_layer_obd(tmp.path(), vsize);
+
+        let mut files = HashMap::new();
+        files.insert("/base.zstd.obd".to_string(), base_bytes.clone());
+        files.insert("/delta.zstd.obd".to_string(), delta_bytes.clone());
+        let (base_url, get_count, _) = spawn_range_http_server(files);
+        let layers = vec![
+            format!("{base_url}/base.zstd.obd"),
+            format!("{base_url}/delta.zstd.obd"),
+        ];
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let sock_path = tmp.path().join("storaged-phase2.sock");
+        let _pool = spawn_test_storaged(&rt, tmp.path().join("pool-phase2"), sock_path.clone());
+
+        rt.block_on(async {
+            let client = StorageDaemonClient::connect(&sock_path).await.unwrap();
+            let stack = client
+                .open_ro_stack_with_device(&layers, Some("vm-phase2-01"))
+                .await
+                .unwrap();
+
+            // NotifyVmReady RPC succeeds and increments counter.
+            client.notify_vm_ready("vm-phase2-01").await.unwrap();
+            let st0 = client.stats().await.unwrap();
+            assert_eq!(st0.vm_ready_notifications, 1);
+
+            // Read the entire 4 MiB populated range over Phase 1 shm IPC so every block of both
+            // compressed layers is cached locally in FileCacheBackend.
+            let mut full_buf = vec![0u8; expected.len()];
+            let n = stack.read_at_into(0, &mut full_buf).await.unwrap();
+            assert_eq!(n, expected.len());
+            assert_eq!(full_buf, expected);
+
+            // Enriched ListCached reports exact total_bytes and complete=true once all blocks fit.
+            let cached = client.list_cached().await.unwrap();
+            assert_eq!(cached.len(), 2);
+            for c in &cached {
+                assert!(c.total_bytes > 0, "expected nonzero total_bytes for {}", c.key);
+                assert!(
+                    c.complete,
+                    "expected layer {} to be complete ({}/{})",
+                    c.key, c.bytes_used, c.total_bytes
+                );
+            }
+
+            // Promote stack to Phase 2 zero-IPC local reads (SwitchFile + direct LocalFile).
+            let promoted = stack.try_promote_local().await.unwrap();
+            assert!(promoted, "expected fully cached stack to promote to Phase 2");
+            assert!(stack.is_local_promoted());
+
+            let st1 = client.stats().await.unwrap();
+            assert!(
+                st1.local_promotions >= 1,
+                "expected local_promotions >= 1, got {}",
+                st1.local_promotions
+            );
+
+            // Verify subsequent reads incur ZERO UDS IPC and ZERO HTTP Range requests.
+            let ipc_before = stack.ipc_reads();
+            let gets_before = get_count.load(Ordering::Relaxed);
+            for iter in 0..8usize {
+                let offset = (iter * 128 * 1024) as u64;
+                let len = 256 * 1024usize;
+                let mut buf = vec![0u8; len];
+                let got = stack.read_at_into(offset, &mut buf).await.unwrap();
+                assert_eq!(got, len);
+                assert_eq!(buf, expected[offset as usize..offset as usize + len]);
+            }
+            assert_eq!(
+                stack.ipc_reads(),
+                ipc_before,
+                "Phase 2 reads must not issue UDS IPC"
+            );
+            assert!(stack.local_reads() >= 8);
+            assert_eq!(
+                get_count.load(Ordering::Relaxed),
+                gets_before,
+                "Phase 2 reads must not hit remote HTTP server"
+            );
+
+            // A second VM opening the already-hot stack should auto-promote on open!
+            let client2 = StorageDaemonClient::connect(&sock_path).await.unwrap();
+            let stack2 = client2.open_ro_stack(&layers).await.unwrap();
+            assert!(stack2.reused());
+            assert!(
+                stack2.is_local_promoted(),
+                "hot stack should auto-promote to Phase 2 on open"
+            );
+            let mut probe = vec![0u8; 64 * 1024];
+            stack2.read_at_into(64 * 1024, &mut probe).await.unwrap();
+            assert_eq!(probe, expected[64 * 1024..128 * 1024]);
+            assert_eq!(stack2.ipc_reads(), 0);
+            assert_eq!(stack2.local_reads(), 1);
+
+            stack2.close().await.unwrap();
+            stack.close().await.unwrap();
         });
     }
 }

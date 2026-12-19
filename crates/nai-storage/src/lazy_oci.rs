@@ -414,6 +414,10 @@ impl VirtualFile for ReadOnlyRemoteFile {
         self.0.read_at(offset, len).await
     }
 
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.0.read_at_into(offset, dst).await
+    }
+
     async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
         bail!("remote OCI blob is read-only")
     }
@@ -424,6 +428,10 @@ impl VirtualFile for ReadOnlyRemoteFile {
 
     async fn sync(&self) -> Result<()> {
         Ok(())
+    }
+
+    fn remote_qos_domain(&self) -> Option<::overlaybd::download_gate::QosDomain> {
+        self.0.remote_qos_domain()
     }
 }
 
@@ -446,7 +454,8 @@ impl CachedFsSource for RegistryBlobSource {
 pub(crate) async fn open_lazy_oci_layers_with_pool(
     cfg: LazyOciConfig,
     shared_pool: Option<&::overlaybd::backend::cache::FileCacheBackend>,
-) -> Result<(Vec<Arc<dyn VirtualFile>>, Vec<Arc<CachedFile>>, Vec<String>)> {
+    device_key: Option<&str>,
+) -> Result<Vec<crate::lazy_remote::OpenedRemoteLayer>> {
     let resolved_blobs = resolve_oci_blobs(&cfg.reference).await?;
     let stripped = cfg
         .reference
@@ -476,9 +485,7 @@ pub(crate) async fn open_lazy_oci_layers_with_pool(
         ..Default::default()
     })?);
 
-    let mut layer_vfs = Vec::with_capacity(resolved_blobs.len());
-    let mut cached_files = Vec::with_capacity(resolved_blobs.len());
-    let mut cache_keys = Vec::with_capacity(resolved_blobs.len());
+    let mut opened_layers = Vec::with_capacity(resolved_blobs.len());
     for resolved in resolved_blobs {
         let source: Arc<dyn CachedFsSource> = Arc::new(RegistryBlobSource {
             registry_fs: Arc::clone(&registry_fs),
@@ -486,32 +493,49 @@ pub(crate) async fn open_lazy_oci_layers_with_pool(
             blob_size: resolved.blob_size,
         });
         // Keying CachedFs by the resolved `sha256:...` digest isolates mutable tags automatically.
-        let (layer_vf, cached_file) = match shared_pool {
+        let opened = match shared_pool {
             Some(pool) => {
-                crate::lazy_remote::open_cached_switch_layer_in_pool(source, pool, &resolved.digest)
-                    .await?
+                crate::lazy_remote::open_cached_switch_layer_in_pool(
+                    source,
+                    pool,
+                    &resolved.digest,
+                    Some(resolved.digest.clone()),
+                    device_key,
+                )
+                .await?
             }
             None => {
+                let block_size = crate::lazy_remote::lazy_cache_block_size();
                 let layer_cache_dir = cfg.cache_dir.join(resolved.digest.replace(':', "_"));
-                crate::lazy_remote::open_cached_switch_layer(
+                let pool = ::overlaybd::backend::cache::FileCacheBackend::with_options(
+                    ::overlaybd::backend::cache::FileCacheBackendOptions {
+                        cache_dir: layer_cache_dir,
+                        block_size,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                crate::lazy_remote::open_cached_switch_layer_in_pool(
                     source,
-                    layer_cache_dir,
+                    &pool,
                     &resolved.digest,
+                    Some(resolved.digest.clone()),
+                    device_key,
                 )
                 .await?
             }
         };
-        layer_vfs.push(layer_vf);
-        cached_files.push(cached_file);
-        cache_keys.push(resolved.digest);
+        opened_layers.push(opened);
     }
-    Ok((layer_vfs, cached_files, cache_keys))
+    Ok(opened_layers)
 }
 
 pub(crate) async fn open_lazy_oci_layers(
     cfg: LazyOciConfig,
 ) -> Result<(Vec<Arc<dyn VirtualFile>>, Vec<Arc<CachedFile>>)> {
-    let (vfs, cached, _) = open_lazy_oci_layers_with_pool(cfg, None).await?;
+    let layers = open_lazy_oci_layers_with_pool(cfg, None, None).await?;
+    let vfs = layers.iter().map(|l| Arc::clone(&l.vf)).collect();
+    let cached = layers.iter().map(|l| Arc::clone(&l.cached_file)).collect();
     Ok((vfs, cached))
 }
 

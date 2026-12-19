@@ -54,6 +54,11 @@ enum Command {
         #[arg(long)]
         bytes: u64,
     },
+    /// Release held background downloads (`bk_download`) for a booted VM (`device_key`).
+    NotifyReady {
+        #[arg(long)]
+        device_key: String,
+    },
 }
 
 fn default_data_dir() -> PathBuf {
@@ -96,6 +101,16 @@ async fn main() -> Result<()> {
                     serde_json::to_string_pretty(&serde_json::json!({
                         "requested_bytes": bytes,
                         "evicted_bytes": evicted,
+                    }))?
+                );
+            }
+            Command::NotifyReady { device_key } => {
+                client.notify_vm_ready(&device_key).await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "device_key": device_key,
+                        "notified": true,
                     }))?
                 );
             }
