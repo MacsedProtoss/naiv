@@ -136,7 +136,8 @@ impl AgentV2Client {
         Ok(resp)
     }
 
-    /// Poll `ping` until ready or deadline expires.
+    /// Poll `ping` until ready or deadline expires, bounding each attempt to 2s so an early
+    /// `smoltcp` SYN dropped before guest `en0` comes up never stalls startup.
     pub async fn wait_ready(&self, timeout: Duration, cancel: &CancellationToken) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut last_err = None;
@@ -144,10 +145,17 @@ impl AgentV2Client {
             if cancel.is_cancelled() {
                 bail!("build cancelled while waiting for nai-agent readiness");
             }
-            match self.ping().await {
-                Ok(_) => return Ok(()),
-                Err(e) => {
+            match tokio::time::timeout(Duration::from_secs(2), self.ping()).await {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(e)) => {
                     last_err = Some(e);
+                    tokio::select! {
+                        _ = cancel.cancelled() => bail!("build cancelled while waiting for nai-agent readiness"),
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    }
+                }
+                Err(_) => {
+                    last_err = Some(anyhow!("nai-agent ping attempt timed out"));
                     tokio::select! {
                         _ = cancel.cancelled() => bail!("build cancelled while waiting for nai-agent readiness"),
                         _ = tokio::time::sleep(Duration::from_millis(250)) => {}
@@ -650,7 +658,7 @@ impl Stage1VmExecutor {
         Self {
             provider,
             agent_ready_timeout: Duration::from_secs(180),
-            poweroff_timeout: Duration::from_secs(30),
+            poweroff_timeout: Duration::from_secs(8),
         }
     }
 }
@@ -966,10 +974,10 @@ impl BuildSession for Stage1VmSession {
             .join(format!("step-{:03}.zstd.obd", self.step_counter));
         let _ = std::fs::remove_file(&scratch_layer);
 
-        // Flush guest filesystem buffers first!
+        // Flush guest filesystem buffers (including macOS writable `/System/Volumes/Data`) first!
         self.agent
             .quiesce_fs(&AgentQuiesceFsParams {
-                paths: Vec::new(),
+                paths: vec!["/System/Volumes/Data".to_string()],
                 clean_caches: opts.final_clean,
                 trim: opts.final_clean,
             })
