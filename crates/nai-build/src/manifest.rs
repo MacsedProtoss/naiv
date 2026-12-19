@@ -5,12 +5,14 @@
 use crate::cache::{sha256_file, BlobStore};
 use anyhow::{Context, Result};
 use nai_oci::{
-    NAI_ANNOTATION_STARTUP_MANIFEST_DIGEST, NAI_ANNOTATION_STORAGE_BLOCK_SIZE,
-    NAI_ANNOTATION_STORAGE_PREFETCH, NAI_AUX_DISK_MEDIA_TYPE, NAI_CONFIG_MEDIA_TYPE,
-    NAI_LAYER_MEDIA_TYPE, NAI_STARTUP_MANIFEST_MEDIA_TYPE,
+    NAI_ANNOTATION_DYLD_UUID, NAI_ANNOTATION_KERNEL_DIGEST, NAI_ANNOTATION_KERNEL_TYPE,
+    NAI_ANNOTATION_OS_BUILD, NAI_ANNOTATION_OS_VERSION, NAI_ANNOTATION_STARTUP_MANIFEST_DIGEST,
+    NAI_ANNOTATION_STORAGE_BLOCK_SIZE, NAI_ANNOTATION_STORAGE_PREFETCH, NAI_ANNOTATION_VARIANT,
+    NAI_AUX_DISK_MEDIA_TYPE, NAI_CONFIG_MEDIA_TYPE, NAI_KERNEL_MEDIA_TYPE, NAI_LAYER_MEDIA_TYPE,
+    NAI_STARTUP_MANIFEST_MEDIA_TYPE,
 };
 use nai_protocol::{
-    BootContractKind, DiskBackendKind, ImageBuildProvenance, ImageKind, ImageRecord,
+    BootContractKind, DiskBackendKind, ImageBuildProvenance, ImageKind, ImageLineage, ImageRecord,
     ImageRuntimeConfig, LayerRef, MachineProfile, RootfsFsKind,
 };
 use oci_spec::image::{
@@ -67,6 +69,8 @@ pub struct AssembleImageInput {
     pub boot_contract: BootContractKind,
     pub profile: MachineProfile,
     pub os_version: Option<String>,
+    pub lineage: ImageLineage,
+    pub kernel_path: Option<PathBuf>,
     pub virtual_size: u64,
     pub layer_refs: Vec<LayerRef>,
     pub aux_path: Option<PathBuf>,
@@ -281,6 +285,58 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
                 .build()
                 .context("build OCI aux layer descriptor")?;
             manifest_layers.push(desc);
+        }
+    }
+
+    // Handle optional detached `kernelcache.im4p` via content-addressed BlobStore symlink
+    // (`io.nai.layer.role = "kernel"`, decoupled from Layer 0 Preboot).
+    let mut final_kernel_path: Option<PathBuf> = None;
+    let mut final_lineage = input.lineage.clone();
+    if final_lineage.os_version.is_none() {
+        final_lineage.os_version = input.os_version.clone();
+    }
+    if let Some(ref src_kernel) = input.kernel_path {
+        if src_kernel.is_file() {
+            let (k_sha, k_sz, k_blob) = blob_store
+                .ingest_copy_or_existing(src_kernel, final_lineage.kernel_digest.as_deref())?;
+            let dst_k = image_dir.join("kernelcache.im4p");
+            if dst_k.exists() || dst_k.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&dst_k);
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&k_blob, &dst_k).with_context(|| {
+                    format!(
+                        "symlink kernelcache.im4p '{}' -> '{}'",
+                        dst_k.display(),
+                        k_blob.display()
+                    )
+                })?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::copy(&k_blob, &dst_k)?;
+            }
+            final_kernel_path = Some(dst_k);
+            final_lineage.kernel_digest = Some(k_sha.clone());
+            if final_lineage.kernel_type.is_none() {
+                final_lineage.kernel_type = Some("naios-xnu".to_string());
+            }
+            let mut k_ann = HashMap::new();
+            k_ann.insert(
+                "org.opencontainers.image.title".to_string(),
+                "kernelcache.im4p".to_string(),
+            );
+            k_ann.insert("io.nai.layer.role".to_string(), "kernel".to_string());
+            let oci_dig = OciDigest::from_str(&k_sha)?;
+            let k_desc = DescriptorBuilder::default()
+                .media_type(MediaType::from(NAI_KERNEL_MEDIA_TYPE))
+                .digest(oci_dig)
+                .size(k_sz)
+                .annotations(k_ann)
+                .build()
+                .context("build OCI kernel layer descriptor")?;
+            manifest_layers.push(k_desc);
         }
     }
 
@@ -502,6 +558,24 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
     if let Some(ref pref) = effective_prefetch {
         annotations.insert(NAI_ANNOTATION_STORAGE_PREFETCH.to_string(), pref.clone());
     }
+    if let Some(ref v) = final_lineage.os_version {
+        annotations.insert(NAI_ANNOTATION_OS_VERSION.to_string(), v.clone());
+    }
+    if let Some(ref v) = final_lineage.os_build {
+        annotations.insert(NAI_ANNOTATION_OS_BUILD.to_string(), v.clone());
+    }
+    if let Some(ref v) = final_lineage.dyld_uuid {
+        annotations.insert(NAI_ANNOTATION_DYLD_UUID.to_string(), v.clone());
+    }
+    if let Some(ref v) = final_lineage.variant {
+        annotations.insert(NAI_ANNOTATION_VARIANT.to_string(), v.clone());
+    }
+    if let Some(ref v) = final_lineage.kernel_type {
+        annotations.insert(NAI_ANNOTATION_KERNEL_TYPE.to_string(), v.clone());
+    }
+    if let Some(ref v) = final_lineage.kernel_digest {
+        annotations.insert(NAI_ANNOTATION_KERNEL_DIGEST.to_string(), v.clone());
+    }
 
     let manifest = ImageManifestBuilder::default()
         .schema_version(SCHEMA_VERSION)
@@ -540,7 +614,8 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
         startup_manifest_path: final_sm_path,
         startup_manifest_digest: final_sm_digest,
         ecid: input.ecid,
-        kernel_path: None,
+        kernel_path: final_kernel_path,
+        lineage: final_lineage,
         boot_args: input.boot_args,
         oci_reference: None,
         oci_digest: Some(manifest_digest.clone()),

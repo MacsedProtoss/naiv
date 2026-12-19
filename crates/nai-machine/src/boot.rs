@@ -31,12 +31,46 @@ impl VmMachine {
                 if !self.has_parent_snapshot {
                     let args_str = boot_args.as_deref().unwrap_or("");
                     let inject_balloon_patch = self.balloon_backend.is_some();
-                    if !args_str.is_empty() || inject_balloon_patch {
-                        let cpio = build_ambrosia_bundle_cpio(args_str, inject_balloon_patch);
+                    let override_kernel = if let Some(ref kpath) = self.config.kernel_override {
+                        let kbytes = std::fs::read(kpath).with_context(|| {
+                            format!("read override kernelcache {}", kpath.display())
+                        })?;
+                        ensure!(
+                            !kbytes.is_empty() && kbytes.len() <= 256 * 1024 * 1024,
+                            "override kernelcache '{}' size {} bytes out of valid range (1..=256 MiB)",
+                            kpath.display(),
+                            kbytes.len()
+                        );
+                        tracing::info!(
+                            kernel = %kpath.display(),
+                            bytes = kbytes.len(),
+                            "injecting override-kernelcache.im4p into Ambrosia bundle.cpio"
+                        );
+                        Some(kbytes)
+                    } else {
+                        None
+                    };
+                    if !args_str.is_empty() || inject_balloon_patch || override_kernel.is_some() {
+                        let cpio = build_ambrosia_bundle_cpio(
+                            args_str,
+                            inject_balloon_patch,
+                            override_kernel.as_deref(),
+                        );
                         let bundle_gpa = RAM_BASE_GPA + 0x2000_0000;
-                        if bundle_gpa + cpio.len() as u64 <= RAM_BASE_GPA + self.memory.ram.size() {
-                            self.memory.ram.write_bytes(bundle_gpa, &cpio)?;
-                        }
+                        let max_bundle_len: u64 = 512 << 20; // Ambrosia `bundle::MAX_LEN`
+                        ensure!(
+                            (cpio.len() as u64) <= max_bundle_len,
+                            "Ambrosia bundle.cpio ({} bytes) exceeds 512 MiB limit",
+                            cpio.len()
+                        );
+                        ensure!(
+                            bundle_gpa + cpio.len() as u64 <= RAM_BASE_GPA + self.memory.ram.size(),
+                            "Ambrosia bundle.cpio ({} bytes at {:#x}) does not fit in guest RAM ({} bytes)",
+                            cpio.len(),
+                            bundle_gpa,
+                            self.memory.ram.size()
+                        );
+                        self.memory.ram.write_bytes(bundle_gpa, &cpio)?;
                     }
                 }
                 Ok(())
@@ -120,7 +154,11 @@ impl VmMachine {
     }
 }
 
-fn build_ambrosia_bundle_cpio(boot_args: &str, inject_balloon_patch: bool) -> Vec<u8> {
+fn build_ambrosia_bundle_cpio(
+    boot_args: &str,
+    inject_balloon_patch: bool,
+    override_kernelcache: Option<&[u8]>,
+) -> Vec<u8> {
     let unsealed_ssv = boot_args.split_whitespace().any(|t| t == "naios.unsealed_ssv=1");
     // Preserve `naios.unsealed_ssv=1` in kernel boot-args so custom naiOS XNU handles
     // csr_check/csrctl/rootvp natively from source without brittle byte patches;
@@ -330,8 +368,56 @@ fn build_ambrosia_bundle_cpio(boot_args: &str, inject_balloon_patch: bool) -> Ve
     );
     let mut out = Vec::new();
     append_cpio_newc_entry(&mut out, "config.plist", 0o100644, plist.as_bytes());
+    if let Some(kc_bytes) = override_kernelcache {
+        append_cpio_newc_entry(&mut out, "override-kernelcache.im4p", 0o100644, kc_bytes);
+    }
     append_cpio_newc_entry(&mut out, "TRAILER!!!", 0, &[]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_cpio_entries(mut buf: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let mut entries = Vec::new();
+        while buf.len() >= 110 {
+            assert_eq!(&buf[0..6], b"070701");
+            let filesize = usize::from_str_radix(std::str::from_utf8(&buf[54..62]).unwrap(), 16).unwrap();
+            let namesize = usize::from_str_radix(std::str::from_utf8(&buf[94..102]).unwrap(), 16).unwrap();
+            let name_end = 110 + namesize;
+            let name = std::str::from_utf8(&buf[110..name_end - 1]).unwrap().to_string();
+            let data_start = name_end.next_multiple_of(4);
+            let data_end = data_start + filesize;
+            let data = buf[data_start..data_end].to_vec();
+            let next = data_end.next_multiple_of(4);
+            buf = &buf[next..];
+            if name == "TRAILER!!!" {
+                break;
+            }
+            entries.push((name, data));
+        }
+        entries
+    }
+
+    #[test]
+    fn bundle_cpio_carries_override_kernelcache_and_stock_patches_coexisting() {
+        let fake_kc = b"\xcf\xfa\xed\xfefake-custom-xnu-kernelcache";
+        let cpio = build_ambrosia_bundle_cpio(
+            "naios.unsealed_ssv=1 naios.free_page_report=1",
+            true,
+            Some(fake_kc),
+        );
+        let entries = parse_cpio_entries(&cpio);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "config.plist");
+        let plist = std::str::from_utf8(&entries[0].1).unwrap();
+        assert!(plist.contains("naios.unsealed_ssv=1"));
+        assert!(plist.contains("com.apple.filesystems.apfs"));
+        assert!(plist.contains("com.apple.driver.AppleVirtIO"));
+        assert_eq!(entries[1].0, "override-kernelcache.im4p");
+        assert_eq!(entries[1].1.as_slice(), fake_kc);
+    }
 }
 
 fn append_cpio_newc_entry(out: &mut Vec<u8>, name: &str, mode: u32, data: &[u8]) {

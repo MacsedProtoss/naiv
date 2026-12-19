@@ -776,5 +776,45 @@ mod tests {
                 }
             } if image == "demo:v1"
         ));
+
+        // Step 3 P0-Core CLI flags (`--kernel-override`, `push --kernel / --os-build / --dyld-uuid / --variant`)
+        let c = Cli::try_parse_from([
+            "nai", "run", "--kernel-override", "/tmp/kc.im4p", "demo:v1",
+        ])
+        .unwrap();
+        let Cmd::Run(r) = c.cmd else {
+            panic!("expected Run");
+        };
+        assert_eq!(r.kernel_override.as_deref(), Some(Path::new("/tmp/kc.im4p")));
+
+        let c = Cli::try_parse_from([
+            "nai",
+            "image",
+            "push",
+            "demo:v1",
+            "hub.internal/nai/demo:v1",
+            "--kernel",
+            "/tmp/kc.im4p",
+            "--os-version",
+            "26.5",
+            "--os-build",
+            "25F71",
+            "--dyld-uuid",
+            "E4F81234-5678-90AB-CDEF-1234567890AB",
+            "--variant",
+            "minimal",
+            "--kernel-type",
+            "naios-xnu",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Image {
+                sub: ImageCmd::Push(ref p)
+            } if p.kernel.as_deref() == Some(Path::new("/tmp/kc.im4p"))
+                && p.os_build.as_deref() == Some("25F71")
+                && p.dyld_uuid.as_deref() == Some("E4F81234-5678-90AB-CDEF-1234567890AB")
+                && p.variant.as_deref() == Some("minimal")
+        ));
     }
 }

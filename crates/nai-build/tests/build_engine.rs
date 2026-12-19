@@ -583,6 +583,8 @@ fn hybrid_base_image() -> ResolvedBaseImage {
         boot_contract: BootContractKind::VmappleDirect,
         profile: MachineProfile::MacosHeadless,
         os_version: Some("26.5".to_string()),
+        lineage: Default::default(),
+        kernel_path: None,
         virtual_size: 8 * 1024 * 1024 * 1024,
         layer_refs: vec![LayerRef::External {
             oci_ref: "oci://hub.internal/nai/base:26.5".to_string(),
@@ -1280,4 +1282,82 @@ RUN echo final
     assert!(out_optout.primary_image.startup_manifest_path.is_none());
     assert!(out_optout.primary_image.startup_manifest_digest.is_none());
     assert!(out_optout.primary_image.storage_prefetch.is_none());
+}
+
+#[tokio::test]
+async fn build_inherits_lineage_and_detached_kernel_layer_across_from() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let kc_src = data_dir.path().join("custom-naios.im4p");
+    std::fs::write(&kc_src, b"\xcf\xfa\xed\xfetest-detached-kernelcache").unwrap();
+
+    let mut base = hybrid_base_image();
+    base.kernel_path = Some(kc_src.clone());
+    base.lineage = nai_protocol::ImageLineage {
+        os_version: Some("26.5".to_string()),
+        os_build: Some("25F71".to_string()),
+        dyld_uuid: Some("E4F81234-5678-90AB-CDEF-1234567890AB".to_string()),
+        variant: Some("minimal".to_string()),
+        kernel_type: Some("naios-xnu".to_string()),
+        kernel_digest: None,
+    };
+
+    let (executor, _exec_state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(Arc::new(MockResolver { base }), Arc::new(executor));
+
+    let out = orch
+        .execute(
+            BuildJob {
+                build_id: "b-lineage".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some("FROM base:26.5\nRUN echo hi-lineage\n".to_string()),
+                    tags: vec!["derived:lineage".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let img = &out.primary_image;
+    assert_eq!(img.lineage.os_version.as_deref(), Some("26.5"));
+    assert_eq!(img.lineage.os_build.as_deref(), Some("25F71"));
+    assert_eq!(
+        img.lineage.dyld_uuid.as_deref(),
+        Some("E4F81234-5678-90AB-CDEF-1234567890AB")
+    );
+    assert_eq!(img.lineage.variant.as_deref(), Some("minimal"));
+    assert_eq!(img.lineage.kernel_type.as_deref(), Some("naios-xnu"));
+    assert!(img.lineage.kernel_digest.as_deref().is_some_and(|d| d.starts_with("sha256:")));
+    let kpath = img
+        .kernel_path
+        .as_ref()
+        .expect("detached kernelcache.im4p must be inherited");
+    assert!(std::fs::symlink_metadata(kpath).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(kpath).unwrap(), b"\xcf\xfa\xed\xfetest-detached-kernelcache");
+
+    let manifest_bytes = std::fs::read(
+        data_dir
+            .path()
+            .join("images")
+            .join("derived_lineage")
+            .join("manifest.json"),
+    )
+    .unwrap();
+    let manifest_json: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    assert_eq!(manifest_json["annotations"]["org.naios.os.build"], "25F71");
+    assert_eq!(
+        manifest_json["annotations"]["org.naios.dyld.uuid"],
+        "E4F81234-5678-90AB-CDEF-1234567890AB"
+    );
+    assert_eq!(manifest_json["annotations"]["org.naios.kernel.type"], "naios-xnu");
+    assert_eq!(
+        manifest_json["annotations"]["org.naios.kernel.digest"].as_str(),
+        img.lineage.kernel_digest.as_deref()
+    );
 }

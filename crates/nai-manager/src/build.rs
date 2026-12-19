@@ -129,10 +129,10 @@ fn image_record_to_resolved_base(rec: nai_protocol::ImageRecord) -> ResolvedBase
     });
 
     let os_version = rec
-        .runtime_config
-        .labels
-        .get("org.naios.os.version")
-        .cloned()
+        .lineage
+        .os_version
+        .clone()
+        .or_else(|| rec.runtime_config.labels.get("org.naios.os.version").cloned())
         .or_else(|| Some("26.5".to_string()));
 
     ResolvedBaseImage {
@@ -142,6 +142,8 @@ fn image_record_to_resolved_base(rec: nai_protocol::ImageRecord) -> ResolvedBase
         boot_contract: rec.boot_contract,
         profile: rec.profile,
         os_version,
+        lineage: rec.lineage,
+        kernel_path: rec.kernel_path,
         virtual_size: rec.virtual_size,
         layer_refs,
         aux_path: rec.aux_path,
@@ -473,6 +475,8 @@ impl VmRuntimeProvider for ManagerVmProvider {
             snapshot_parent_id: None,
             image_id: None,
             memory_reclaim: Default::default(),
+            kernel_override: req.kernel_path.clone(),
+            kernel_digest: req.kernel_digest.clone(),
         };
 
         let _ = self
@@ -1021,6 +1025,9 @@ pub(crate) async fn builder_prune(
             }
             if let Some(ref smd) = img.startup_manifest_digest {
                 blobs.insert(smd.clone());
+            }
+            if let Some(ref kd) = img.lineage.kernel_digest {
+                blobs.insert(kd.clone());
             }
             if let Some(ref sid) = img.warm_snapshot_id {
                 snaps.insert(sid.clone());

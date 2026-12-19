@@ -300,6 +300,8 @@ impl ManagerState {
                 .as_ref()
                 .map(|p| p.display().to_string()),
             startup_manifest_digest: rec.startup_manifest_digest.clone(),
+            kernel_path: rec.kernel_path.as_ref().map(|p| p.display().to_string()),
+            lineage: rec.lineage.clone(),
             ecid: rec.ecid,
             boot_args: rec.boot_args.clone(),
             profile: rec.profile,
@@ -593,6 +595,7 @@ impl ManagerState {
                     startup_manifest_digest: None,
                     ecid: None,
                     kernel_path: None,
+                    lineage: Default::default(),
                     boot_args: None,
                     oci_reference: None,
                     oci_digest: None,
@@ -879,9 +882,11 @@ impl ManagerState {
                     let files_ok = snap_dir.join(&m.vmstate_file).is_file()
                         && snap_dir.join(&m.ram_file).is_file();
                     let abi_ok = m.host_abi.as_deref().is_none_or(|a| a == local_abi);
+                    let kernel_ok = m.kernel_digest == rec.lineage.kernel_digest;
                     if m.published
                         && files_ok
                         && abi_ok
+                        && kernel_ok
                         && m.profile == profile
                         && m.cpus == cpus
                         && (m.memory_bytes / (1024 * 1024)) == memory_mib
@@ -947,6 +952,8 @@ impl ManagerState {
             camera: None,
             camera_label: None,
             memory_reclaim: Default::default(),
+            kernel_override: rec.kernel_path.clone(),
+            kernel_digest: rec.lineage.kernel_digest.clone(),
         };
 
         let _ = self

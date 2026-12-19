@@ -5,8 +5,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use nai_protocol::{
-    BootContractKind, DiskBackendKind, ImageKind, ImageRecord, ImageRuntimeConfig, LayerRef,
-    RootfsFsKind,
+    BootContractKind, DiskBackendKind, ImageKind, ImageLineage, ImageRecord, ImageRuntimeConfig,
+    LayerRef, RootfsFsKind,
 };
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
 use reqwest::{Client, Method, StatusCode};
@@ -23,11 +23,18 @@ pub const DOCKER_MANIFEST_MEDIA_TYPE: &str = "application/vnd.docker.distributio
 pub const NAI_CONFIG_MEDIA_TYPE: &str = "application/vnd.nai.image.config.v1+json";
 pub const NAI_LAYER_MEDIA_TYPE: &str = "application/vnd.nai.overlaybd.layer.v1+zstd";
 pub const NAI_AUX_DISK_MEDIA_TYPE: &str = "application/vnd.nai.aux-disk.v1+raw";
+pub const NAI_KERNEL_MEDIA_TYPE: &str = "application/vnd.nai.kernel.kc.v1+raw";
 pub const NAI_STARTUP_MANIFEST_MEDIA_TYPE: &str = "application/vnd.nai.startup-manifest.v1+json";
 pub const NAI_ANNOTATION_STORAGE_BLOCK_SIZE: &str = "org.naios.storage.block-size";
 pub const NAI_ANNOTATION_STORAGE_PREFETCH: &str = "org.naios.storage.prefetch";
 pub const NAI_ANNOTATION_STARTUP_MANIFEST_DIGEST: &str =
     "org.naios.storage.startup-manifest.digest";
+pub const NAI_ANNOTATION_OS_VERSION: &str = "org.naios.os.version";
+pub const NAI_ANNOTATION_OS_BUILD: &str = "org.naios.os.build";
+pub const NAI_ANNOTATION_DYLD_UUID: &str = "org.naios.dyld.uuid";
+pub const NAI_ANNOTATION_VARIANT: &str = "org.naios.variant";
+pub const NAI_ANNOTATION_KERNEL_TYPE: &str = "org.naios.kernel.type";
+pub const NAI_ANNOTATION_KERNEL_DIGEST: &str = "org.naios.kernel.digest";
 
 const UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (resilient over office Wi-Fi/VPN)
 
@@ -1113,6 +1120,11 @@ pub struct PushArgs {
     /// and skips re-uploading remote base layers via `HEAD` / cross-repo blob mount.
     pub layer_refs: Vec<LayerRef>,
     pub aux_disk: Option<PathBuf>,
+    /// Optional detached kernelcache (`kernelcache.im4p` or raw Mach-O) uploaded as an independent
+    /// non-disk OCI layer (`application/vnd.nai.kernel.kc.v1+raw`, `io.nai.layer.role = "kernel"`).
+    pub kernel_path: Option<PathBuf>,
+    /// Read-only OS & kernel lineage metadata (`org.naios.*` manifest annotations).
+    pub lineage: ImageLineage,
     pub ecid: Option<u64>,
     pub boot_args: Option<String>,
     pub extra_tags: Vec<String>,
@@ -1283,6 +1295,26 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
         });
     }
 
+    let mut uploaded_kernel_digest: Option<String> = None;
+    if let Some(ref kernel_path) = args.kernel_path {
+        let (digest, size) = client
+            .upload_file_chunked(kernel_path, "kernelcache.im4p")
+            .await?;
+        let mut ann = BTreeMap::new();
+        ann.insert(
+            "org.opencontainers.image.title".to_string(),
+            "kernelcache.im4p".to_string(),
+        );
+        ann.insert("io.nai.layer.role".to_string(), "kernel".to_string());
+        layer_descs.push(OciDescriptor {
+            media_type: NAI_KERNEL_MEDIA_TYPE.to_string(),
+            digest: digest.clone(),
+            size,
+            annotations: Some(ann),
+        });
+        uploaded_kernel_digest = Some(digest);
+    }
+
     let mut cfg = json!({
         "schemaVersion": 1,
         "os": match args.image_kind { ImageKind::Macos => "macos", ImageKind::Linux => "linux" },
@@ -1359,6 +1391,29 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
     }
     if let Some(ref pref) = args.prefetch_hint {
         manifest_annotations.insert(NAI_ANNOTATION_STORAGE_PREFETCH.to_string(), pref.clone());
+    }
+    if let Some(ref v) = args.lineage.os_version {
+        manifest_annotations.insert(NAI_ANNOTATION_OS_VERSION.to_string(), v.clone());
+    }
+    if let Some(ref v) = args.lineage.os_build {
+        manifest_annotations.insert(NAI_ANNOTATION_OS_BUILD.to_string(), v.clone());
+    }
+    if let Some(ref v) = args.lineage.dyld_uuid {
+        manifest_annotations.insert(NAI_ANNOTATION_DYLD_UUID.to_string(), v.clone());
+    }
+    if let Some(ref v) = args.lineage.variant {
+        manifest_annotations.insert(NAI_ANNOTATION_VARIANT.to_string(), v.clone());
+    }
+    if let Some(ref v) = args.lineage.kernel_type {
+        manifest_annotations.insert(NAI_ANNOTATION_KERNEL_TYPE.to_string(), v.clone());
+    } else if uploaded_kernel_digest.is_some() {
+        manifest_annotations.insert(
+            NAI_ANNOTATION_KERNEL_TYPE.to_string(),
+            "naios-xnu".to_string(),
+        );
+    }
+    if let Some(ref d) = uploaded_kernel_digest.or_else(|| args.lineage.kernel_digest.clone()) {
+        manifest_annotations.insert(NAI_ANNOTATION_KERNEL_DIGEST.to_string(), d.clone());
     }
 
     let manifest = OciManifest {
@@ -1529,29 +1584,41 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
         .and_then(|a| a.get(NAI_ANNOTATION_STARTUP_MANIFEST_DIGEST))
         .map(|s| s.trim().to_string())
         .filter(|s| s.starts_with("sha256:") && s.len() == 71);
+    let get_ann = |key: &str| -> Option<String> {
+        manifest
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(key))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let mut lineage = ImageLineage {
+        os_version: get_ann(NAI_ANNOTATION_OS_VERSION),
+        os_build: get_ann(NAI_ANNOTATION_OS_BUILD),
+        dyld_uuid: get_ann(NAI_ANNOTATION_DYLD_UUID),
+        variant: get_ann(NAI_ANNOTATION_VARIANT),
+        kernel_type: get_ann(NAI_ANNOTATION_KERNEL_TYPE),
+        kernel_digest: get_ann(NAI_ANNOTATION_KERNEL_DIGEST),
+    };
 
     let mut materialized_layers = Vec::with_capacity(manifest.layers.len());
     let mut layer_refs = Vec::with_capacity(manifest.layers.len());
     let mut aux_path: Option<PathBuf> = None;
     let mut aux_digest: Option<String> = None;
+    let mut kernel_path: Option<PathBuf> = None;
     let mut startup_manifest_path: Option<PathBuf> = None;
     let mut startup_manifest_digest: Option<String> = None;
     let mut total_size: u64 = 0;
     for (idx, layer) in manifest.layers.iter().enumerate() {
-        let is_startup_manifest = layer.media_type == NAI_STARTUP_MANIFEST_MEDIA_TYPE
-            || layer
-                .annotations
-                .as_ref()
-                .and_then(|a| a.get("io.nai.layer.role"))
-                .map(|r| r == "startup-manifest")
-                .unwrap_or(false);
-        let is_aux = layer.media_type == NAI_AUX_DISK_MEDIA_TYPE
-            || layer
-                .annotations
-                .as_ref()
-                .and_then(|a| a.get("io.nai.layer.role"))
-                .map(|r| r == "aux-disk")
-                .unwrap_or(false);
+        let role = layer
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("io.nai.layer.role"))
+            .map(String::as_str);
+        let is_startup_manifest =
+            layer.media_type == NAI_STARTUP_MANIFEST_MEDIA_TYPE || role == Some("startup-manifest");
+        let is_aux = layer.media_type == NAI_AUX_DISK_MEDIA_TYPE || role == Some("aux-disk");
+        let is_kernel = layer.media_type == NAI_KERNEL_MEDIA_TYPE || role == Some("kernel");
         let title = layer
             .annotations
             .as_ref()
@@ -1562,13 +1629,16 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
                     "startup-manifest.json".to_string()
                 } else if is_aux {
                     "aux.img".to_string()
+                } else if is_kernel {
+                    "kernelcache.im4p".to_string()
                 } else {
                     format!("layer-{idx}.zstd.obd")
                 }
             });
-        // Always materialize tiny metadata artifacts (`aux.img`, `startup-manifest.json`) even in
-        // `--lazy` mode so derived builds and subsequent pushes inherit them automatically!
-        if args.lazy && !is_aux && !is_startup_manifest {
+        // Always materialize small non-disk artifacts (`aux.img`, `kernelcache.im4p`,
+        // `startup-manifest.json`) even in `--lazy` mode so boot injection and derived `FROM`
+        // builds inherit them locally without extra fetches.
+        if args.lazy && !is_aux && !is_kernel && !is_startup_manifest {
             eprintln!(
                 "[pull] {title}: lazy (on-demand via RegistryFsV2, {:.1} MiB, {})",
                 layer.size as f64 / (1024.0 * 1024.0),
@@ -1607,6 +1677,12 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
         } else if is_aux {
             aux_path = Some(link_path);
             aux_digest = Some(layer.digest.clone());
+        } else if is_kernel {
+            kernel_path = Some(link_path);
+            lineage.kernel_digest = Some(layer.digest.clone());
+            if lineage.kernel_type.is_none() {
+                lineage.kernel_type = Some("naios-xnu".to_string());
+            }
         } else {
             layer_refs.push(LayerRef::Local {
                 path: link_path.clone(),
@@ -1615,7 +1691,7 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
             });
             materialized_layers.push(link_path);
         }
-        if !is_startup_manifest {
+        if !is_startup_manifest && !is_kernel {
             total_size = total_size.saturating_add(layer.size);
         }
     }
@@ -1672,7 +1748,8 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
         startup_manifest_path,
         startup_manifest_digest,
         ecid: img_ecid,
-        kernel_path: None,
+        kernel_path,
+        lineage,
         boot_args: img_boot_args,
         oci_reference: Some(args.reference),
         oci_digest: Some(manifest_digest),
@@ -2063,6 +2140,11 @@ mod tests {
         std::fs::write(&sm_path, sm_bytes).unwrap();
         let expected_sm_digest = sha256_bytes(sm_bytes);
 
+        let kc_path = tmp.path().join("kernelcache.im4p");
+        let kc_bytes = b"\xcf\xfa\xed\xfemock-naios-xnu-kernelcache-payload";
+        std::fs::write(&kc_path, kc_bytes).unwrap();
+        let expected_kc_digest = sha256_bytes(kc_bytes);
+
         let push_res = push_oci_image(
             tmp.path(),
             PushArgs {
@@ -2083,6 +2165,15 @@ mod tests {
                     },
                 ],
                 aux_disk: None,
+                kernel_path: Some(kc_path),
+                lineage: ImageLineage {
+                    os_version: Some("26.5".to_string()),
+                    os_build: Some("25F71".to_string()),
+                    dyld_uuid: Some("E4F81234-5678-90AB-CDEF-1234567890AB".to_string()),
+                    variant: Some("minimal".to_string()),
+                    kernel_type: Some("naios-xnu".to_string()),
+                    kernel_digest: None,
+                },
                 ecid: Some(99),
                 boot_args: Some("-v".to_string()),
                 extra_tags: Vec::new(),
@@ -2100,7 +2191,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(push_res["layers"].as_array().map(|a| a.len()), Some(3));
+        assert_eq!(push_res["layers"].as_array().map(|a| a.len()), Some(4));
         // External base layer MUST have used cross-repo blob mount (zero re-upload)!
         assert_eq!(
             mount_hits.load(std::sync::atomic::Ordering::SeqCst),
@@ -2108,8 +2199,8 @@ mod tests {
             "expected cross-repo blob mount for External base layer"
         );
 
-        // Now lazy-pull `org/app:v1` back and verify `runtime_config`, `layer_refs`, AND
-        // Startup Manifest + Storage Hints all survived the `--lazy` round-trip!
+        // Now lazy-pull `org/app:v1` back and verify `runtime_config`, `layer_refs`,
+        // detached `kernelcache.im4p`, `ImageLineage`, AND Startup Manifest all survived `--lazy`!
         let pull_dir = tempfile::tempdir().unwrap();
         let pulled = pull_oci_image(
             pull_dir.path(),
@@ -2141,5 +2232,22 @@ mod tests {
             .as_ref()
             .expect("lazy pull must materialize startup-manifest.json locally");
         assert_eq!(std::fs::read(pulled_sm).unwrap(), sm_bytes);
+        let pulled_kc = pulled
+            .kernel_path
+            .as_ref()
+            .expect("lazy pull must materialize kernelcache.im4p locally");
+        assert_eq!(std::fs::read(pulled_kc).unwrap(), kc_bytes);
+        assert_eq!(pulled.lineage.os_version.as_deref(), Some("26.5"));
+        assert_eq!(pulled.lineage.os_build.as_deref(), Some("25F71"));
+        assert_eq!(
+            pulled.lineage.dyld_uuid.as_deref(),
+            Some("E4F81234-5678-90AB-CDEF-1234567890AB")
+        );
+        assert_eq!(pulled.lineage.variant.as_deref(), Some("minimal"));
+        assert_eq!(pulled.lineage.kernel_type.as_deref(), Some("naios-xnu"));
+        assert_eq!(
+            pulled.lineage.kernel_digest.as_deref(),
+            Some(expected_kc_digest.as_str())
+        );
     }
 }

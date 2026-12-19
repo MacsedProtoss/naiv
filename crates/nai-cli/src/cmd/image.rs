@@ -42,6 +42,25 @@ pub struct PushCmdArgs {
     /// Optional macOS auxiliary NVRAM disk image (`aux-prepared.img`) bundled as an OCI layer.
     #[arg(long = "aux")]
     pub aux_disk: Option<PathBuf>,
+    /// Optional detached kernelcache (`kernelcache.im4p` or raw Mach-O) uploaded as an independent
+    /// non-disk OCI layer (`io.nai.layer.role = "kernel"`), injected via Ambrosia `override-kernelcache.im4p`.
+    #[arg(long = "kernel")]
+    pub kernel: Option<PathBuf>,
+    /// macOS marketing version annotation (`org.naios.os.version`, e.g. `26.5`).
+    #[arg(long = "os-version")]
+    pub os_version: Option<String>,
+    /// Exact macOS OS Build annotation (`org.naios.os.build`, e.g. `25F71`).
+    #[arg(long = "os-build")]
+    pub os_build: Option<String>,
+    /// `dyld_shared_cache_arm64e` UUID annotation (`org.naios.dyld.uuid`).
+    #[arg(long = "dyld-uuid")]
+    pub dyld_uuid: Option<String>,
+    /// Base image variant annotation (`org.naios.variant`: `stock` or `minimal`).
+    #[arg(long = "variant")]
+    pub variant: Option<String>,
+    /// Kernel flavor annotation (`org.naios.kernel.type`: `stock` or `naios-xnu`).
+    #[arg(long = "kernel-type")]
+    pub kernel_type: Option<String>,
     /// Optional Apple Silicon ECID matching the aux disk boot objects (e.g. `0x0123456789abcdef`).
     #[arg(long)]
     pub ecid: Option<String>,
@@ -226,6 +245,8 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
         inherited_block_size,
         inherited_prefetch,
         inherited_startup_manifest,
+        inherited_kernel_path,
+        inherited_lineage,
     ) = if args.layers.is_empty() {
         // Resolve local image metadata via `~/.nai/nai.sock` when `--layer` is omitted.
         let local_name = &args.reference;
@@ -290,6 +311,8 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             detail.storage_block_size,
             detail.storage_prefetch,
             detail.startup_manifest_path.map(PathBuf::from),
+            detail.kernel_path.map(PathBuf::from),
+            detail.lineage,
         )
     } else {
         let ecid = args.ecid.as_deref().map(oci::parse_ecid).transpose()?;
@@ -308,6 +331,8 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             None,
             None,
             None,
+            None,
+            nai_protocol::ImageLineage::default(),
         )
     };
 
@@ -344,6 +369,19 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
         }
     });
 
+    let kernel_path = match args.kernel {
+        Some(ref p) => Some(absolutize_path(p)?),
+        None => inherited_kernel_path.filter(|p| p.is_file()),
+    };
+    let lineage = nai_protocol::ImageLineage {
+        os_version: args.os_version.or(inherited_lineage.os_version),
+        os_build: args.os_build.or(inherited_lineage.os_build),
+        dyld_uuid: args.dyld_uuid.or(inherited_lineage.dyld_uuid),
+        variant: args.variant.or(inherited_lineage.variant),
+        kernel_type: args.kernel_type.or(inherited_lineage.kernel_type),
+        kernel_digest: inherited_lineage.kernel_digest,
+    };
+
     let res = oci::push_oci_image(
         client.data_dir(),
         PushArgs {
@@ -351,6 +389,8 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             layers,
             layer_refs,
             aux_disk,
+            kernel_path,
+            lineage,
             ecid: parsed_ecid,
             boot_args,
             extra_tags: args.extra_tags,

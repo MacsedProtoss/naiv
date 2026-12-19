@@ -2826,6 +2826,8 @@ mod tests {
                 camera: None,
                 camera_label: None,
                 memory_reclaim: Default::default(),
+                kernel_override: None,
+                kernel_digest: None,
             };
             state
                 .vms

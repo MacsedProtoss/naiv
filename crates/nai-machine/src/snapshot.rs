@@ -207,6 +207,7 @@ impl VmMachine {
             data_disks: data_disk_artifacts,
             mount_slots: self.mount_slots_meta.clone(),
             host_abi: Some(nai_protocol::current_host_abi()),
+            kernel_digest: self.config.kernel_digest.clone(),
         };
         store.publish_snapshot(&manifest, mode)?;
         Ok(manifest)

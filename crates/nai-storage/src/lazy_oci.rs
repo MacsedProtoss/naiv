@@ -21,6 +21,7 @@ const OCI_MANIFEST_ACCEPT: &str =
     "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 const NAI_LAYER_MEDIA_TYPE: &str = "application/vnd.nai.overlaybd.layer.v1+zstd";
 const NAI_AUX_DISK_MEDIA_TYPE: &str = "application/vnd.nai.aux-disk.v1+raw";
+const NAI_KERNEL_MEDIA_TYPE: &str = "application/vnd.nai.kernel.kc.v1+raw";
 
 /// Configuration for opening a remote `oci://` (or `oci+http://`) OverlayBD layer lazily.
 #[derive(Clone, Debug)]
@@ -371,13 +372,20 @@ async fn resolve_oci_manifest(reference_uri: &str) -> Result<ResolvedOciManifest
         .filter(|a| !a.is_empty())
         .ok_or_else(|| anyhow!("OCI manifest has no layers"))?;
 
-    // Exclude auxiliary raw disks (`aux.img`) and Startup Manifest JSON metadata blobs.
+    // Exclude auxiliary raw disks (`aux.img`), detached kernel layers (`kernelcache.im4p`), and
+    // Startup Manifest JSON metadata blobs.
     let non_aux: Vec<&serde_json::Value> = all_layers
         .iter()
         .filter(|l| {
             let mt = l.get("mediaType").and_then(|v| v.as_str());
+            let role = l
+                .get("annotations")
+                .and_then(|a| a.get("io.nai.layer.role"))
+                .and_then(|v| v.as_str());
             mt != Some(NAI_AUX_DISK_MEDIA_TYPE)
+                && mt != Some(NAI_KERNEL_MEDIA_TYPE)
                 && mt != Some(crate::NAI_STARTUP_MANIFEST_MEDIA_TYPE)
+                && !matches!(role, Some("aux-disk" | "kernel" | "startup-manifest"))
         })
         .collect();
     let typed_obd: Vec<&serde_json::Value> = non_aux

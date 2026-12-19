@@ -485,6 +485,7 @@ mod tests {
             data_disks: vec![],
             mount_slots: vec![],
             host_abi: Some(nai_protocol::current_host_abi()),
+            kernel_digest: None,
         }
     }
 

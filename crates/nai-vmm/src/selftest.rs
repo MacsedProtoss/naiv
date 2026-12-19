@@ -78,6 +78,8 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
             mode: nai_protocol::MemoryReclaimMode::None,
             ..Default::default()
         },
+        kernel_override: None,
+        kernel_digest: None,
     };
 
     let t0 = std::time::Instant::now();

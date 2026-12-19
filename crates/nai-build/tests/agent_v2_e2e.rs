@@ -414,6 +414,8 @@ async fn stage1_vm_session_creates_missing_workdir_and_cleans_up_cache_symlink()
                 stage_name: "stage-0".to_string(),
                 base_layers: Vec::new(),
                 aux_path: None,
+                kernel_path: None,
+                kernel_digest: None,
                 boot_args: None,
                 ecid: None,
                 virtual_size: 0,

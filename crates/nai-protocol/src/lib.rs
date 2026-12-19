@@ -410,6 +410,14 @@ pub struct VmConfig {
     /// Unified host physical memory reclaim configuration (`auto|balloon|hvc|none`).
     #[serde(default)]
     pub memory_reclaim: MemoryReclaimConfig,
+    /// Optional path to a detached `kernelcache.im4p` (or raw `MH_FILESET` Mach-O) injected into
+    /// Ambrosia's in-memory `bundle.cpio` as `override-kernelcache.im4p` (without mutating Preboot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_override: Option<PathBuf>,
+    /// Optional SHA-256 digest (`sha256:...`) of `kernel_override` recorded into `SnapshotManifest`
+    /// so Warm Snapshots are automatically invalidated when the image's kernel changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_digest: Option<String>,
 }
 
 /// Snapshot disk layer artifact metadata.
@@ -467,6 +475,11 @@ pub struct SnapshotManifest {
     /// Warm Snapshot COW forks against cross-chip / cross-host-OS incompatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_abi: Option<String>,
+    /// SHA-256 digest (`sha256:...`) of the detached `kernel` OCI layer active when the snapshot
+    /// was captured (`None` for Preboot stock kernel). Used to invalidate stale Warm Snapshots when
+    /// an image swaps its kernel layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_digest: Option<String>,
 }
 
 /// Canonical local host ABI fingerprint (`<os>-<arch>-cpu<cpufamily>-<osbuild>` on macOS).
@@ -715,6 +728,43 @@ pub struct ImageBuildProvenance {
     pub cache_hits: usize,
 }
 
+/// Read-only OS & kernel lineage metadata persisted in `ImageRecord` and OCI Manifest annotations,
+/// automatically inherited across `FROM` during `nai build` (`image-init-and-distribution-design.md` §3.2).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageLineage {
+    /// macOS marketing version (e.g. `"26.5"` — `org.naios.os.version`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    /// Exact macOS OS Build identifier (e.g. `"25F71"` — `org.naios.os.build`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_build: Option<String>,
+    /// 16-byte UUID of `dyld_shared_cache_arm64e` (`org.naios.dyld.uuid`), used for
+    /// version-safe Split-Mapping DAX cross-template sharing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dyld_uuid: Option<String>,
+    /// Base image variant (`"stock"` | `"minimal"` — `org.naios.variant`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    /// Kernel flavor (`"stock"` | `"naios-xnu"` — `org.naios.kernel.type`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_type: Option<String>,
+    /// SHA-256 digest (`sha256:...`) of the detached `kernel` OCI non-disk layer
+    /// (`org.naios.kernel.digest`), used for warm-snapshot invalidation on kernel swap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_digest: Option<String>,
+}
+
+impl ImageLineage {
+    pub fn is_empty(&self) -> bool {
+        self.os_version.is_none()
+            && self.os_build.is_none()
+            && self.dyld_uuid.is_none()
+            && self.variant.is_none()
+            && self.kernel_type.is_none()
+            && self.kernel_digest.is_none()
+    }
+}
+
 /// Registered guest image in `nai-manager`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRecord {
@@ -749,6 +799,8 @@ pub struct ImageRecord {
     pub ecid: Option<u64>,
     #[serde(default)]
     pub kernel_path: Option<PathBuf>,
+    #[serde(default, flatten)]
+    pub lineage: ImageLineage,
     #[serde(default)]
     pub boot_args: Option<String>,
     /// Optional OCI reference this image was pulled from (e.g. `registry.example.com/nai/naios:26.5-gui`).
