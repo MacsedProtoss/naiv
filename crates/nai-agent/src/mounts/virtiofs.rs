@@ -1,6 +1,9 @@
 //! `virtio-fs` mounting and macOS `.app` bundle wrapper + LaunchServices registration.
 
-use super::{current_mount_table, find_mount_source, is_path_mounted, run_umount};
+use super::{
+    copy_up_if_volume_empty, current_mount_table, dir_has_user_entries, find_mount_source,
+    is_path_mounted, run_umount,
+};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -100,6 +103,7 @@ pub(super) fn mount_virtiofs(
     read_only: bool,
     uid: Option<u32>,
     gid: Option<u32>,
+    copy_up: bool,
 ) -> Result<String> {
     // On macOS, mounting a filesystem directly on `/Applications/Foo.app` turns that path into a
     // volume root (`VV_ROOT` / `NSURLIsVolumeKey = true`), causing Finder to open it as a folder
@@ -146,11 +150,33 @@ pub(super) fn mount_virtiofs(
         });
     }
 
+    // Docker-compatible empty-volume copy-up: when mounting a writable managed `dir` volume over a
+    // non-empty image directory that is not yet mounted, stage-mount first and copy pre-existing
+    // image files into the volume if the volume is empty!
+    let mut copied_up = false;
+    if copy_up && !read_only && !is_path_mounted(guest_path) && dir_has_user_entries(guest_path) {
+        let staging = PathBuf::from(format!(
+            "/tmp/nai-copyup-fs-{}-{}",
+            std::process::id(),
+            tag.replace('/', "_")
+        ));
+        let _ = std::fs::remove_dir_all(&staging);
+        if invoke_mount_virtiofs(tag, &staging, false, uid, gid).is_ok() {
+            copied_up = copy_up_if_volume_empty(guest_path, &staging).unwrap_or(false);
+            let _ = run_umount(&staging);
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+    }
+
     let freshly_mounted = invoke_mount_virtiofs(tag, guest_path, read_only, uid, gid)?;
     if !freshly_mounted {
         return Ok(format!("already mounted ({tag})"));
     }
-    Ok(format!("mounted ({tag})"))
+    if copied_up {
+        Ok(format!("mounted ({tag}, copy-up ok)"))
+    } else {
+        Ok(format!("mounted ({tag})"))
+    }
 }
 
 /// If the mounted guest path is a macOS `.app` bundle, register it with LaunchServices so

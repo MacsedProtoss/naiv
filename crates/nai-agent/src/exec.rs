@@ -137,6 +137,16 @@ pub(crate) async fn handle_exec_stream(
         let _ = send_json_line(&mut client, &AgentResp::err("empty command")).await;
         return;
     }
+    if let Some(ref iso) = params.isolation {
+        if !iso.is_empty() && iso != "none" {
+            let _ = send_json_line(
+                &mut client,
+                &AgentResp::err(format!("unsupported exec isolation mode: '{iso}'")),
+            )
+            .await;
+            return;
+        }
+    }
 
     let resolved_user = match params.user.as_deref() {
         Some(spec) => match resolve_user_spec(spec) {
@@ -230,6 +240,17 @@ async fn run_piped_stream(
         cmd.env(k, v);
     }
 
+    // Place the child in its own process group (`pgid == child_pid`) so timeout / cancellation /
+    // forwarded signals cleanly terminate the entire descendant tree (`-pgid`).
+    unsafe {
+        cmd.pre_exec(|| {
+            if nix::libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -244,7 +265,7 @@ async fn run_piped_stream(
 
     send_json_line(&mut client, &AgentResp::ok_empty()).await?;
 
-    let child_pid = child.id().map(|p| Pid::from_raw(p as i32));
+    let child_pgrp = child.id().map(|p| Pid::from_raw(-(p as i32)));
     let mut child_stdin = child.stdin.take();
     let child_stdout = child.stdout.take().expect("piped stdout");
     let child_stderr = child.stderr.take().expect("piped stderr");
@@ -308,7 +329,9 @@ async fn run_piped_stream(
         }
     });
 
-    // Client input / signal reader task
+    // Client input / signal reader task; signals `disconnect_notify` if the TCP stream drops.
+    let disconnect_notify = Arc::new(tokio::sync::Notify::new());
+    let disconnect_notify_in = Arc::clone(&disconnect_notify);
     let input_task = tokio::spawn(async move {
         while let Ok(Some((tag, payload))) = read_frame(&mut framed_r).await {
             match tag {
@@ -323,9 +346,11 @@ async fn run_piped_stream(
                     child_stdin = None;
                 }
                 AgentStreamTag::Signal => {
-                    if let (Some(sig_num), Some(pid)) = (decode_signal_payload(&payload), child_pid) {
+                    if let (Some(sig_num), Some(pgrp)) =
+                        (decode_signal_payload(&payload), child_pgrp)
+                    {
                         if let Ok(sig) = Signal::try_from(sig_num) {
-                            let _ = kill(pid, sig);
+                            let _ = kill(pgrp, sig);
                         }
                     }
                 }
@@ -334,9 +359,24 @@ async fn run_piped_stream(
             }
         }
         drop(child_stdin);
+        disconnect_notify_in.notify_one();
     });
 
-    let status = child.wait().await?;
+    let timeout_dur = params
+        .timeout_secs
+        .filter(|&s| s > 0)
+        .map(std::time::Duration::from_secs);
+    let cancel_on_disconnect = params.cancel_on_disconnect;
+
+    let status = wait_with_timeout_or_disconnect(
+        &mut child,
+        child_pgrp,
+        timeout_dur,
+        cancel_on_disconnect,
+        disconnect_notify,
+    )
+    .await?;
+
     // Wait for stdout and stderr pipes to fully drain before emitting Exit!
     let _ = stdout_task.await;
     let _ = stderr_task.await;
@@ -349,6 +389,57 @@ async fn run_piped_stream(
     drop(tx);
     let _ = writer_task.await;
     Ok(())
+}
+
+/// Wait for `child`, enforcing optional `timeout` and optional `cancel_on_disconnect` by sending
+/// `SIGTERM` to `-pgid`, waiting up to 3 seconds for graceful shutdown, then escalating to
+/// `SIGKILL` on `-pgid`.
+async fn wait_with_timeout_or_disconnect(
+    child: &mut tokio::process::Child,
+    child_pgrp: Option<Pid>,
+    timeout: Option<std::time::Duration>,
+    cancel_on_disconnect: bool,
+    disconnect_notify: Arc<tokio::sync::Notify>,
+) -> Result<std::process::ExitStatus> {
+    let terminate = async |child: &mut tokio::process::Child, pgrp: Option<Pid>| -> Result<std::process::ExitStatus> {
+        if let Some(pg) = pgrp {
+            let _ = kill(pg, Signal::SIGTERM);
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await {
+            Ok(res) => Ok(res?),
+            Err(_) => {
+                if let Some(pg) = pgrp {
+                    let _ = kill(pg, Signal::SIGKILL);
+                } else {
+                    let _ = child.kill().await;
+                }
+                Ok(child.wait().await?)
+            }
+        }
+    };
+
+    tokio::select! {
+        res = child.wait() => Ok(res?),
+        _ = async {
+            match timeout {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            tracing::warn!(?timeout, "exec_stream timed out; terminating process group");
+            terminate(child, child_pgrp).await
+        }
+        _ = async {
+            if cancel_on_disconnect {
+                disconnect_notify.notified().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            tracing::info!("exec_stream client disconnected; terminating process group");
+            terminate(child, child_pgrp).await
+        }
+    }
 }
 
 fn open_pty(cols: u16, rows: u16) -> Result<(OwnedFd, OwnedFd)> {

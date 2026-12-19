@@ -68,6 +68,7 @@ pub(crate) fn build_machine_attachments(
                     } else if let Some(ref host_path) = slot.host_path {
                         DiskMountSpec {
                             id: slot.tag_or_id.clone(),
+                            volume_name: None,
                             source_path: host_path.clone(),
                             guest_path: slot.guest_path.clone(),
                             backend: slot.backend,
@@ -80,6 +81,7 @@ pub(crate) fn build_machine_attachments(
                             snapshot: slot.snapshot_disk,
                             fs_type: slot.fs_type.clone(),
                             overlaybd_lower_layers: Vec::new(),
+                            copy_up: false,
                         }
                     } else {
                         bail!(

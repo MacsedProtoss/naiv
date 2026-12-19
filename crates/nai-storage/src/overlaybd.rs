@@ -4,11 +4,12 @@ use crate::lazy_remote::{
     LazyS3Config,
 };
 use crate::storaged_proto::{StorageDaemonClient, StorageDaemonRoStack};
-use crate::{durable_path, sync_dir, BlockBackend, OBD_MAX_IO};
+use crate::{durable_path, sync_dir, BlockBackend, SealResult, OBD_MAX_IO};
 use ::overlaybd::backend::cache::CachedFile;
 use ::overlaybd::backend::switch::SwitchFile;
 use anyhow::{bail, ensure, Context, Result};
 use nai_protocol::DiskBackendKind;
+use sha2::{Digest, Sha256};
 use ::overlaybd::{
     backend::local::LocalFile,
     config::UpperMode,
@@ -54,17 +55,55 @@ enum ObdImage {
     Ro(Arc<LSMTReadOnlyFile>),
     /// Read-shared / Write-local split backed by `nai-storaged`:
     /// - `upper`: per-VM writable `LSMTFile` directly on local APFS (zero write IPC)
+    /// - `sealed_local_lowers`: local layers sealed during this VM's lifetime (oldest -> newest),
+    ///   consulted between `upper` and `lower` (newest -> oldest) with zero IPC
     /// - `lower`: node-shared read-only lower stack over UDS + mmap shm slots
     SplitDaemon {
         upper: Arc<LSMTFile>,
+        sealed_local_lowers: Vec<Arc<LSMTReadOnlyFile>>,
         lower: Arc<StorageDaemonRoStack>,
     },
     /// Read-only stack served directly by `nai-storaged` (no writable upper).
     DaemonRo(Arc<StorageDaemonRoStack>),
 }
 
+/// Subtract `[cut_start, cut_end)` from a sorted list of disjoint `[start, end)` byte intervals.
+fn subtract_interval(ranges: &mut Vec<(u64, u64)>, cut_start: u64, cut_end: u64) {
+    if cut_end <= cut_start || ranges.is_empty() {
+        return;
+    }
+    let mut next = Vec::with_capacity(ranges.len() + 1);
+    for &(s, e) in ranges.iter() {
+        if cut_end <= s || cut_start >= e {
+            next.push((s, e));
+        } else {
+            if s < cut_start {
+                next.push((s, cut_start));
+            }
+            if cut_end < e {
+                next.push((cut_end, e));
+            }
+        }
+    }
+    *ranges = next;
+}
+
+/// Return the overlapping intervals of `ranges` with `[seg_start, seg_end)`.
+fn intersect_intervals(ranges: &[(u64, u64)], seg_start: u64, seg_end: u64) -> Vec<(u64, u64)> {
+    let mut hits = Vec::new();
+    for &(s, e) in ranges {
+        let lo = s.max(seg_start);
+        let hi = e.min(seg_end);
+        if lo < hi {
+            hits.push((lo, hi));
+        }
+    }
+    hits
+}
+
 async fn read_split_daemon(
     upper: &Arc<LSMTFile>,
+    sealed_local_lowers: &[Arc<LSMTReadOnlyFile>],
     lower: &Arc<StorageDaemonRoStack>,
     offset: u64,
     dst: &mut [u8],
@@ -88,8 +127,8 @@ async fn read_split_daemon(
         segs
     };
 
-    // Fast path 1: 100% untouched by this VM -> single zero-copy shm read from nai-storaged.
-    if upper_segs.is_empty() {
+    // Fast path 1: 100% untouched by this VM (and no sealed local steps) -> single zero-copy shm read.
+    if upper_segs.is_empty() && sealed_local_lowers.is_empty() {
         return lower.read_at_into(offset, dst).await;
     }
 
@@ -101,44 +140,70 @@ async fn read_split_daemon(
         return upper.read_at_into(offset, dst).await;
     }
 
-    // General mixed case: read gaps from nai-storaged and present spans from local upper.
-    let mut cursor = offset;
+    // General multi-layer merge: upper -> sealed_local_lowers (newest -> oldest) -> daemon lower.
+    // Any mapped segment (including `zeroed` / discarded whiteouts) shadows all older layers.
+    let mut uncovered: Vec<(u64, u64)> = vec![(offset, end)];
     let mut total_read = 0usize;
+
     for m in upper_segs {
         let seg_start = (m.offset() * ALIGN).max(offset);
         let seg_end = (m.end() * ALIGN).min(end);
-        if seg_start > cursor {
-            let gap_len = (seg_start - cursor) as usize;
-            let dst_off = (cursor - offset) as usize;
-            let n = lower
-                .read_at_into(cursor, &mut dst[dst_off..dst_off + gap_len])
-                .await?;
-            total_read += n;
-            if n < gap_len {
-                return Ok(total_read);
-            }
-            cursor = seg_start;
-        }
-        if seg_end > cursor {
-            let span_len = (seg_end - cursor) as usize;
-            let dst_off = (cursor - offset) as usize;
+        for (s, e) in intersect_intervals(&uncovered, seg_start, seg_end) {
+            let span_len = (e - s) as usize;
+            let dst_off = (s - offset) as usize;
             let n = upper
-                .read_at_into(cursor, &mut dst[dst_off..dst_off + span_len])
+                .read_at_into(s, &mut dst[dst_off..dst_off + span_len])
                 .await?;
             total_read += n;
             if n < span_len {
                 return Ok(total_read);
             }
-            cursor = seg_end;
+            subtract_interval(&mut uncovered, s, e);
+        }
+        if uncovered.is_empty() {
+            return Ok(total_read);
         }
     }
-    if cursor < end {
-        let tail_len = (end - cursor) as usize;
-        let dst_off = (cursor - offset) as usize;
+
+    for ro_layer in sealed_local_lowers.iter().rev() {
+        if uncovered.is_empty() {
+            return Ok(total_read);
+        }
+        let mut layer_segs = Vec::new();
+        ro_layer
+            .index()
+            .lookup(Segment::new(start_blk, blk_count), &mut layer_segs);
+        for m in layer_segs {
+            let seg_start = (m.offset() * ALIGN).max(offset);
+            let seg_end = (m.end() * ALIGN).min(end);
+            for (s, e) in intersect_intervals(&uncovered, seg_start, seg_end) {
+                let span_len = (e - s) as usize;
+                let dst_off = (s - offset) as usize;
+                let n = ro_layer
+                    .read_at_into(s, &mut dst[dst_off..dst_off + span_len])
+                    .await?;
+                total_read += n;
+                if n < span_len {
+                    return Ok(total_read);
+                }
+                subtract_interval(&mut uncovered, s, e);
+            }
+            if uncovered.is_empty() {
+                return Ok(total_read);
+            }
+        }
+    }
+
+    for (s, e) in uncovered {
+        let gap_len = (e - s) as usize;
+        let dst_off = (s - offset) as usize;
         let n = lower
-            .read_at_into(cursor, &mut dst[dst_off..dst_off + tail_len])
+            .read_at_into(s, &mut dst[dst_off..dst_off + gap_len])
             .await?;
         total_read += n;
+        if n < gap_len {
+            return Ok(total_read);
+        }
     }
     Ok(total_read)
 }
@@ -148,7 +213,11 @@ impl ObdImage {
         match self {
             Self::Rw(f) => f.read_at_into(offset, dst).await,
             Self::Ro(f) => f.read_at_into(offset, dst).await,
-            Self::SplitDaemon { upper, lower } => read_split_daemon(upper, lower, offset, dst).await,
+            Self::SplitDaemon {
+                upper,
+                sealed_local_lowers,
+                lower,
+            } => read_split_daemon(upper, sealed_local_lowers, lower, offset, dst).await,
             Self::DaemonRo(lower) => lower.read_at_into(offset, dst).await,
         }
     }
@@ -157,9 +226,14 @@ impl ObdImage {
         match self {
             Self::Rw(f) => Ok(f.read_at(offset, len).await?.to_vec()),
             Self::Ro(f) => Ok(f.read_at(offset, len).await?.to_vec()),
-            Self::SplitDaemon { upper, lower } => {
+            Self::SplitDaemon {
+                upper,
+                sealed_local_lowers,
+                lower,
+            } => {
                 let mut buf = vec![0u8; len];
-                let n = read_split_daemon(upper, lower, offset, &mut buf).await?;
+                let n =
+                    read_split_daemon(upper, sealed_local_lowers, lower, offset, &mut buf).await?;
                 buf.truncate(n);
                 Ok(buf)
             }
@@ -401,9 +475,18 @@ impl OverlayBdBackend {
         sector_size: u32,
         rt: Option<Handle>,
     ) -> Result<Self> {
+        let lower_specs = vec![PathBuf::from(config.reference.clone())];
         let rt_owner = Self::make_rt(rt)?;
         let (layer_vfs, cached_files) = rt_owner.block_on(open_lazy_oci_layers(config))?;
-        Self::finish_open_remote_stack(rt_owner, layer_vfs, cached_files, upper_dir, read_only, sector_size)
+        Self::finish_open_remote_stack(
+            rt_owner,
+            layer_vfs,
+            cached_files,
+            lower_specs,
+            upper_dir,
+            read_only,
+            sector_size,
+        )
     }
 
     /// Open one or more remote `s3://` / `oss://` OverlayBD layers lazily via upstream
@@ -416,9 +499,18 @@ impl OverlayBdBackend {
         sector_size: u32,
         rt: Option<Handle>,
     ) -> Result<Self> {
+        let lower_specs: Vec<PathBuf> = urls.iter().map(PathBuf::from).collect();
         let rt_owner = Self::make_rt(rt)?;
         let (layer_vfs, cached_files) = rt_owner.block_on(open_lazy_s3_layers(urls, &config))?;
-        Self::finish_open_remote_stack(rt_owner, layer_vfs, cached_files, upper_dir, read_only, sector_size)
+        Self::finish_open_remote_stack(
+            rt_owner,
+            layer_vfs,
+            cached_files,
+            lower_specs,
+            upper_dir,
+            read_only,
+            sector_size,
+        )
     }
 
     /// Open one or more remote `http://` / `https://` OverlayBD layers lazily via HTTP `Range`
@@ -431,9 +523,18 @@ impl OverlayBdBackend {
         sector_size: u32,
         rt: Option<Handle>,
     ) -> Result<Self> {
+        let lower_specs: Vec<PathBuf> = urls.iter().map(PathBuf::from).collect();
         let rt_owner = Self::make_rt(rt)?;
         let (layer_vfs, cached_files) = rt_owner.block_on(open_lazy_http_layers(urls, &config))?;
-        Self::finish_open_remote_stack(rt_owner, layer_vfs, cached_files, upper_dir, read_only, sector_size)
+        Self::finish_open_remote_stack(
+            rt_owner,
+            layer_vfs,
+            cached_files,
+            lower_specs,
+            upper_dir,
+            read_only,
+            sector_size,
+        )
     }
 
     /// Open an ordered stack of lower layers where entries may be `oci://`, `s3://`, `oss://`,
@@ -450,6 +551,7 @@ impl OverlayBdBackend {
             !layer_specs.is_empty(),
             "open_remote requires at least one layer URI or path"
         );
+        let lower_specs: Vec<PathBuf> = layer_specs.iter().map(|s| PathBuf::from(s.trim())).collect();
         let rt_owner = Self::make_rt(rt)?;
         let s3_cfg = LazyS3Config::from_env(cache_dir.join("s3"));
         let http_cfg = LazyHttpConfig::from_env(cache_dir.join("http"));
@@ -481,13 +583,22 @@ impl OverlayBdBackend {
             Ok::<_, anyhow::Error>((vfs, cached))
         })?;
 
-        Self::finish_open_remote_stack(rt_owner, layer_vfs, cached_files, upper_dir, read_only, sector_size)
+        Self::finish_open_remote_stack(
+            rt_owner,
+            layer_vfs,
+            cached_files,
+            lower_specs,
+            upper_dir,
+            read_only,
+            sector_size,
+        )
     }
 
     fn finish_open_remote_stack(
         rt_owner: RtOwner,
         layer_vfs: Vec<Arc<dyn VirtualFile>>,
         cached_files: Vec<Arc<CachedFile>>,
+        lower_specs: Vec<PathBuf>,
         upper_dir: Option<&Path>,
         read_only: bool,
         sector_size: u32,
@@ -524,7 +635,7 @@ impl OverlayBdBackend {
             rt: rt_owner,
             image: tokio::sync::RwLock::new(image),
             upper_dir: upper_dir.map(Path::to_path_buf).unwrap_or_default(),
-            lower_layers: Mutex::new(Vec::new()),
+            lower_layers: Mutex::new(lower_specs),
             virtual_size,
             sector_size,
             read_only,
@@ -617,17 +728,19 @@ impl OverlayBdBackend {
             Ok((
                 ObdImage::SplitDaemon {
                     upper: rw_upper,
+                    sealed_local_lowers: Vec::new(),
                     lower: ro_stack,
                 },
                 vsize,
             ))
         })?;
 
+        let lower_specs: Vec<PathBuf> = layer_specs.iter().map(|s| PathBuf::from(s.trim())).collect();
         Ok(Self {
             rt: rt_owner,
             image: tokio::sync::RwLock::new(image),
             upper_dir: upper_dir.map(Path::to_path_buf).unwrap_or_default(),
-            lower_layers: Mutex::new(Vec::new()),
+            lower_layers: Mutex::new(lower_specs),
             virtual_size,
             sector_size,
             read_only,
@@ -679,34 +792,248 @@ impl OverlayBdBackend {
         })
     }
 
+    /// Move a sealed in-place `upper.data` file to `dest_layer`, falling back to copy+remove on
+    /// cross-device moves (`EXDEV`).
+    fn move_sealed_file(src: &Path, dst: &Path) -> Result<()> {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::rename(src, dst) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                std::fs::copy(src, dst).with_context(|| {
+                    format!(
+                        "cross-device copy sealed layer {} -> {}",
+                        src.display(),
+                        dst.display()
+                    )
+                })?;
+                let _ = std::fs::remove_file(src);
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("rename sealed layer {} -> {}", src.display(), dst.display())
+                });
+            }
+        }
+        durable_path(dst)?;
+        if let Some(parent) = dst.parent() {
+            sync_dir(parent)?;
+        }
+        Ok(())
+    }
+
+    fn compute_file_sha256_and_size(path: &Path) -> Result<(String, u64)> {
+        use std::fmt::Write as _;
+        use std::io::Read as _;
+        let mut f = File::open(path)
+            .with_context(|| format!("open sealed layer {} for sha256", path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total += n as u64;
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(7 + 64);
+        hex.push_str("sha256:");
+        for b in digest {
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Ok((hex, total))
+    }
+
+    async fn create_fresh_rw_upper(&self) -> Result<LSMTFile> {
+        let data_path = self.upper_dir.join("upper.data");
+        let index_path = self.upper_dir.join("upper.index");
+        let _ = std::fs::remove_file(&data_path);
+        let _ = std::fs::remove_file(&index_path);
+        prepare_runtime_upper(
+            &data_path,
+            Some(index_path.as_path()),
+            self.virtual_size,
+            UpperMode::HybridLogStructured,
+        )?;
+        durable_path(&data_path)?;
+        durable_path(&index_path)?;
+        sync_dir(&self.upper_dir)?;
+        let data_vf: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(&data_path, false)?);
+        let index_vf: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(&index_path, false)?);
+        open_file_rw(data_vf, Some(index_vf))
+            .await
+            .context("open fresh OverlayBD upper LSMTFile")
+    }
+
+    /// Seal the active writable upper into `dest_layer`, reset upper to a fresh empty layer, and
+    /// restack on top of `[existing_lowers..., dest_layer]`.
+    ///
+    /// - Returns [`SealResult::Empty`] without creating any file or growing the layer stack when
+    ///   zero sectors were written/discarded in the upper layer.
+    /// - Supports both [`ObdImage::Rw`] (local and lazy remote lowers, using fast in-place
+    ///   `close_seal_onto_lowers()` when uncompressed or `commit_with_args()` + handle reuse when
+    ///   compressed) and [`ObdImage::SplitDaemon`] (pushing into `sealed_local_lowers` with zero
+    ///   daemon reconnection).
+    pub fn seal_and_restack(
+        &self,
+        dest_layer: &Path,
+        compression_override: Option<&str>,
+    ) -> Result<SealResult> {
+        ensure!(!self.read_only, "cannot seal layer on read-only OverlayBD disk");
+        let comp = match compression_override {
+            Some(c) => ObdCompression::parse(c)?,
+            None => self.export_compression,
+        };
+        ensure!(
+            !dest_layer.exists(),
+            "destination layer already exists: {}",
+            dest_layer.display()
+        );
+        if let Some(parent) = dest_layer.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let sealed = self.rt.block_on(async {
+            let mut guard = self.image.write().await;
+            {
+                let rw = guard.as_rw()?;
+                rw.flush_for_checkpoint().await?;
+                let upper_len = rw.index().read().await.upper_len();
+                if upper_len == 0 {
+                    return Ok::<bool, anyhow::Error>(false);
+                }
+            }
+
+            let data_path = self.upper_dir.join("upper.data");
+            let index_path = self.upper_dir.join("upper.index");
+
+            match &mut *guard {
+                ObdImage::Rw(img) => {
+                    if comp == ObdCompression::None {
+                        // Fast O(1) in-place seal: seals upper.data directly and preserves all
+                        // existing lower VirtualFile handles (local or lazy remote) without reopen.
+                        let (new_ro_stack, _desc) = img
+                            .close_seal_onto_lowers()
+                            .await
+                            .context("close_seal_onto_lowers for OverlayBD Rw")?;
+                        let _ = std::fs::remove_file(&index_path);
+                        Self::move_sealed_file(&data_path, dest_layer)?;
+                        let rw_upper = self.create_fresh_rw_upper().await?;
+                        let stacked = stack_files(&rw_upper, &new_ro_stack, false)
+                            .await
+                            .context("stack fresh upper over sealed Rw stack")?;
+                        *img = Arc::new(stacked);
+                    } else {
+                        // Compressed delta commit (zstd / lz4) to dest_layer, then stack onto
+                        // existing lower handles + newly sealed compressed layer.
+                        OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .custom_flags(libc::O_NOFOLLOW)
+                            .open(dest_layer)?;
+                        let out: Arc<dyn VirtualFile> =
+                            Arc::new(LocalFile::open_rw(dest_layer, false)?);
+                        let commit_args = comp.make_commit_args(out.clone()).await?;
+                        let existing_lowers = img.lower_layer_files_bottom_to_top();
+                        if existing_lowers.is_empty() {
+                            img.commit_with_args(commit_args).await?;
+                        } else {
+                            let d_vf: Arc<dyn VirtualFile> =
+                                Arc::new(LocalFile::open_rw(&data_path, false)?);
+                            let i_vf: Arc<dyn VirtualFile> =
+                                Arc::new(LocalFile::open_rw(&index_path, false)?);
+                            let standalone_upper = open_file_rw(d_vf, Some(i_vf))
+                                .await
+                                .context("re-open OverlayBD upper for compressed seal")?;
+                            standalone_upper.commit_with_args(commit_args).await?;
+                        }
+                        out.sync().await?;
+                        durable_path(dest_layer)?;
+                        if let Some(p) = dest_layer.parent() {
+                            sync_dir(p)?;
+                        }
+                        let mut ro_files = existing_lowers;
+                        ro_files.push(Self::open_ro_layer(dest_layer).await?);
+                        let ro_stack = open_files_ro(&ro_files)
+                            .await
+                            .context("open read-only lower stack after compressed seal")?;
+                        let rw_upper = self.create_fresh_rw_upper().await?;
+                        let stacked = stack_files(&rw_upper, &ro_stack, false)
+                            .await
+                            .context("stack fresh upper over compressed sealed stack")?;
+                        *img = Arc::new(stacked);
+                    }
+                }
+                ObdImage::SplitDaemon {
+                    upper,
+                    sealed_local_lowers,
+                    ..
+                } => {
+                    let sealed_ro = if comp == ObdCompression::None {
+                        let (ro, _desc) = upper
+                            .close_seal_and_reopen()
+                            .await
+                            .context("close_seal_and_reopen for SplitDaemon upper")?;
+                        let _ = std::fs::remove_file(&index_path);
+                        Self::move_sealed_file(&data_path, dest_layer)?;
+                        Arc::new(ro)
+                    } else {
+                        OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .custom_flags(libc::O_NOFOLLOW)
+                            .open(dest_layer)?;
+                        let out: Arc<dyn VirtualFile> =
+                            Arc::new(LocalFile::open_rw(dest_layer, false)?);
+                        let commit_args = comp.make_commit_args(out.clone()).await?;
+                        upper.commit_with_args(commit_args).await?;
+                        out.sync().await?;
+                        durable_path(dest_layer)?;
+                        if let Some(p) = dest_layer.parent() {
+                            sync_dir(p)?;
+                        }
+                        let vf = Self::open_ro_layer(dest_layer).await?;
+                        Arc::new(
+                            open_files_ro(&[vf])
+                                .await
+                                .context("open sealed SplitDaemon layer")?,
+                        )
+                    };
+                    sealed_local_lowers.push(sealed_ro);
+                    let fresh_upper = self.create_fresh_rw_upper().await?;
+                    *upper = Arc::new(fresh_upper);
+                }
+                ObdImage::Ro(_) | ObdImage::DaemonRo(_) => {
+                    bail!("OverlayBD disk is read-only");
+                }
+            }
+            Ok(true)
+        })?;
+
+        if !sealed {
+            return Ok(SealResult::Empty);
+        }
+
+        self.lower_layers.lock().push(dest_layer.to_path_buf());
+        let (sha256, size_bytes) = Self::compute_file_sha256_and_size(dest_layer)?;
+        Ok(SealResult::Sealed {
+            path: dest_layer.to_path_buf(),
+            size_bytes,
+            sha256,
+        })
+    }
+
     /// Seal current upper to `dest_layer`, reset upper to a fresh empty layer, and restack
     /// on top of `[existing_lowers..., dest_layer]`.
     pub fn restack_upper(&self, dest_layer: &Path) -> Result<()> {
-        ensure!(self.oci_cached_files.is_empty(), "restack_upper is not supported for lazy OCI backends");
-        self.export_snapshot_layer(dest_layer)?;
-        let mut lowers = self.lower_layers.lock();
-        lowers.push(dest_layer.to_path_buf());
-        let new_lowers = lowers.clone();
-        drop(lowers);
-
-        self.rt.block_on(async {
-            let mut guard = self.image.write().await;
-            let data_path = self.upper_dir.join("upper.data");
-            let index_path = self.upper_dir.join("upper.index");
-            let _ = std::fs::remove_file(&data_path);
-            let _ = std::fs::remove_file(&index_path);
-            prepare_runtime_upper(
-                &data_path,
-                Some(index_path.as_path()),
-                self.virtual_size,
-                UpperMode::HybridLogStructured,
-            )?;
-            durable_path(&data_path)?;
-            durable_path(&index_path)?;
-            sync_dir(&self.upper_dir)?;
-            *guard = ObdImage::Rw(Self::open_lsmt_stack(&self.upper_dir, &new_lowers).await?);
-            Ok(())
-        })
+        let _ = self.seal_and_restack(dest_layer, None)?;
+        Ok(())
     }
 }
 
@@ -862,6 +1189,10 @@ impl BlockBackend for OverlayBdBackend {
         })
     }
 
+    fn lower_layers(&self) -> Vec<PathBuf> {
+        self.lower_layers.lock().clone()
+    }
+
     fn export_snapshot_layer(&self, dest_path: &Path) -> Result<()> {
         ensure!(!self.read_only, "cannot export upper layer from read-only OverlayBD disk");
         if let Some(parent) = dest_path.parent() {
@@ -885,7 +1216,9 @@ impl BlockBackend for OverlayBdBackend {
                 .await?;
             // Upstream `LSMTFile::commit_with_args` commits a single writable upper layer
             // (producing a true incremental delta layer without flattening lower read-only layers).
-            if self.lower_layers.lock().is_empty() && self.oci_cached_files.is_empty() {
+            let is_unstacked = matches!(&*img_guard, ObdImage::SplitDaemon { .. })
+                || img.lower_layer_files_bottom_to_top().is_empty();
+            if is_unstacked {
                 img.commit_with_args(commit_args).await?;
             } else {
                 let data_vf: Arc<dyn VirtualFile> =
@@ -905,6 +1238,81 @@ impl BlockBackend for OverlayBdBackend {
             Ok(())
         })
     }
+
+    fn seal_layer(
+        &self,
+        dest_path: &Path,
+        compression_override: Option<&str>,
+    ) -> Result<SealResult> {
+        self.seal_and_restack(dest_path, compression_override)
+    }
+}
+
+/// Offline seal of a cleanly closed OverlayBD upper directory (`upper.data` + `upper.index`) into
+/// an immutable OverlayBD layer at `dest_layer` without requiring a running VMM.
+///
+/// Typically invoked after a clean guest `PSCI_SYSTEM_OFF` shutdown to capture any final
+/// unmount/APFS metadata delta. Returns [`SealResult::Empty`] when zero sectors were written.
+pub fn seal_upper_offline(
+    upper_dir: &Path,
+    dest_layer: &Path,
+    compression: &str,
+) -> Result<SealResult> {
+    let comp = ObdCompression::parse(compression)?;
+    let data_path = upper_dir.join("upper.data");
+    let index_path = upper_dir.join("upper.index");
+    if !data_path.exists() {
+        return Ok(SealResult::Empty);
+    }
+    ensure!(
+        !dest_layer.exists(),
+        "destination layer already exists: {}",
+        dest_layer.display()
+    );
+    let rt_owner = OverlayBdBackend::make_rt(None)?;
+    let sealed = rt_owner.block_on(async {
+        let data_vf: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(&data_path, false)?);
+        let index_vf: Option<Arc<dyn VirtualFile>> = if index_path.exists() {
+            Some(Arc::new(LocalFile::open_rw(&index_path, false)?))
+        } else {
+            None
+        };
+        let rw_upper = open_file_rw(data_vf, index_vf)
+            .await
+            .with_context(|| format!("open offline OverlayBD upper in {}", upper_dir.display()))?;
+        rw_upper.flush_for_checkpoint().await?;
+        let upper_len = rw_upper.index().read().await.upper_len();
+        if upper_len == 0 {
+            return Ok::<bool, anyhow::Error>(false);
+        }
+        if let Some(parent) = dest_layer.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dest_layer)?;
+        let out: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(dest_layer, false)?);
+        let commit_args = comp.make_commit_args(out.clone()).await?;
+        rw_upper.commit_with_args(commit_args).await?;
+        out.sync().await?;
+        durable_path(dest_layer)?;
+        if let Some(p) = dest_layer.parent() {
+            sync_dir(p)?;
+        }
+        Ok(true)
+    })?;
+    if !sealed {
+        return Ok(SealResult::Empty);
+    }
+    let (sha256, size_bytes) = OverlayBdBackend::compute_file_sha256_and_size(dest_layer)?;
+    Ok(SealResult::Sealed {
+        path: dest_layer.to_path_buf(),
+        size_bytes,
+        sha256,
+    })
 }
 
 /// Statistics returned by [`import_raw_diff_to_layer`].
@@ -1681,5 +2089,117 @@ mod tests {
         let mut actual = vec![0u8; cap as usize];
         ro.read_at(0, &mut actual).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn seal_and_restack_rw_handles_empty_none_zstd_discards_and_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 4 * 1024 * 1024; // 4 MiB
+
+        // Create base layer filled with 0x11 at [0..64 KiB)
+        let base_upper = dir.path().join("base-upper");
+        let base = OverlayBdBackend::create_and_open(&base_upper, &[], cap, 512, "zstd", None)
+            .unwrap();
+        base.write_at(0, &vec![0x11u8; 64 * 1024]).unwrap();
+        base.flush().unwrap();
+        let base_layer = dir.path().join("base.zstd.obd");
+        base.export_snapshot_layer(&base_layer).unwrap();
+
+        // Open build VM stacked over base_layer
+        let vm_upper = dir.path().join("vm-upper");
+        let vm = OverlayBdBackend::create_and_open(
+            &vm_upper,
+            std::slice::from_ref(&base_layer),
+            cap,
+            512,
+            "zstd",
+            None,
+        )
+        .unwrap();
+        assert_eq!(vm.lower_layers(), vec![base_layer.clone()]);
+
+        // 1. Empty upper -> SealResult::Empty, no file created, lower_layers unchanged!
+        let empty_path = dir.path().join("empty.obd");
+        let r0 = vm.seal_layer(&empty_path, Some("none")).unwrap();
+        assert_eq!(r0, SealResult::Empty);
+        assert!(!empty_path.exists());
+        assert_eq!(vm.lower_layers(), vec![base_layer.clone()]);
+
+        // 2. Step 1 (compression = "none" -> fast in-place close_seal_onto_lowers):
+        //    Overwrite [0..16 KiB) with 0x22.
+        vm.write_at(0, &vec![0x22u8; 16 * 1024]).unwrap();
+        vm.flush().unwrap();
+        let step1 = dir.path().join("step1.obd");
+        let r1 = vm.seal_layer(&step1, Some("none")).unwrap();
+        match r1 {
+            SealResult::Sealed {
+                path,
+                size_bytes,
+                sha256,
+            } => {
+                assert_eq!(path, step1);
+                assert!(size_bytes > 0);
+                assert!(sha256.starts_with("sha256:"));
+            }
+            SealResult::Empty => panic!("expected Sealed for step1"),
+        }
+        assert_eq!(vm.lower_layers(), vec![base_layer.clone(), step1.clone()]);
+
+        // Calling seal again immediately with no new writes returns Empty!
+        let empty2 = dir.path().join("empty2.obd");
+        assert_eq!(vm.seal_layer(&empty2, Some("zstd")).unwrap(), SealResult::Empty);
+        assert!(!empty2.exists());
+
+        // 3. Step 2 (compression = "zstd"):
+        //    Overwrite [8 KiB..24 KiB) with 0x33 and discard [32 KiB..40 KiB) (whiteout over base 0x11).
+        vm.write_at(8 * 1024, &vec![0x33u8; 16 * 1024]).unwrap();
+        vm.discard(32 * 1024, 8 * 1024).unwrap();
+        vm.flush().unwrap();
+        let step2 = dir.path().join("step2.zstd.obd");
+        let r2 = vm.seal_layer(&step2, Some("zstd")).unwrap();
+        assert!(matches!(r2, SealResult::Sealed { .. }));
+        assert_eq!(
+            vm.lower_layers(),
+            vec![base_layer.clone(), step1.clone(), step2.clone()]
+        );
+
+        // 4. Write live upper [0..4 KiB) = 0x44, verify live readback across all 4 layers!
+        vm.write_at(0, &vec![0x44u8; 4 * 1024]).unwrap();
+        vm.flush().unwrap();
+        let mut live = vec![0xEEu8; 64 * 1024];
+        vm.read_at(0, &mut live).unwrap();
+        assert!(live[0..4 * 1024].iter().all(|&b| b == 0x44));
+        assert!(live[4 * 1024..8 * 1024].iter().all(|&b| b == 0x22));
+        assert!(live[8 * 1024..24 * 1024].iter().all(|&b| b == 0x33));
+        assert!(live[24 * 1024..32 * 1024].iter().all(|&b| b == 0x11));
+        assert!(live[32 * 1024..40 * 1024].iter().all(|&b| b == 0x00));
+        assert!(live[40 * 1024..64 * 1024].iter().all(|&b| b == 0x11));
+
+        // 5. Simulate clean VM shutdown -> drop vm, then seal_upper_offline captures the final [0..4 KiB) delta!
+        let final_lowers = vm.lower_layers();
+        drop(vm);
+        let step3 = dir.path().join("step3-offline.zstd.obd");
+        let r3 = seal_upper_offline(&vm_upper, &step3, "zstd").unwrap();
+        assert!(matches!(r3, SealResult::Sealed { .. }));
+
+        // Verify cold reopening strictly from [base, step1, step2, step3] matches `live` byte-for-byte!
+        let mut all_layers = final_lowers;
+        all_layers.push(step3);
+        let ro = OverlayBdBackend::open_read_only(&all_layers, 512, None).unwrap();
+        let mut cold = vec![0u8; 64 * 1024];
+        ro.read_at(0, &mut cold).unwrap();
+        assert_eq!(cold, live);
+
+        // Offline seal of an empty upper returns Empty!
+        let empty_dir = dir.path().join("empty-offline");
+        let _empty_vm =
+            OverlayBdBackend::create_and_open(&empty_dir, &[], cap, 512, "none", None).unwrap();
+        drop(_empty_vm);
+        let unused = dir.path().join("unused.obd");
+        assert_eq!(
+            seal_upper_offline(&empty_dir, &unused, "zstd").unwrap(),
+            SealResult::Empty
+        );
+        assert!(!unused.exists());
     }
 }

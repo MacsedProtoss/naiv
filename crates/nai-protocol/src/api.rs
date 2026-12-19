@@ -1,6 +1,9 @@
 //! Shared OpenAPI v1 (`~/.nai/nai.sock`) wire types for `nai-manager`, `nai-cli`, and Desktop GUI.
 
-use crate::{MachineProfile, SnapshotCommitMode, VmState};
+use crate::{
+    BootContractKind, ImageKind, ImageRuntimeConfig, LayerRef, MachineProfile, RootfsFsKind,
+    SnapshotCommitMode, VmState,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -69,6 +72,8 @@ pub enum TaskKind {
     ImageImportRaw,
     #[serde(rename = "image.import_ipsw")]
     ImageImportIpsw,
+    #[serde(rename = "image.build")]
+    ImageBuild,
     #[serde(rename = "snapshot.promote")]
     SnapshotPromote,
     #[serde(rename = "gc")]
@@ -162,6 +167,18 @@ pub struct ImageDetail {
     pub ecid: Option<u64>,
     #[serde(default)]
     pub boot_args: Option<String>,
+    #[serde(default)]
+    pub image_kind: ImageKind,
+    #[serde(default)]
+    pub rootfs_fs: RootfsFsKind,
+    #[serde(default)]
+    pub boot_contract: BootContractKind,
+    #[serde(default)]
+    pub layer_refs: Vec<LayerRef>,
+    #[serde(default)]
+    pub runtime_config: ImageRuntimeConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_snapshot_id: Option<String>,
     pub created_at_unix_ms: u64,
 }
 
@@ -243,4 +260,186 @@ pub struct SnapshotTreeVmNode {
 pub struct SnapshotTree {
     pub snapshots: Vec<SnapshotSummary>,
     pub vms: Vec<SnapshotTreeVmNode>,
+}
+
+/// Response from `POST /v1/build/contexts` (tarball context upload).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildContextUploadResp {
+    pub context_id: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+/// Request body for `POST /v1/build` (unified local UDS & cluster `nai-gateway` build API).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildRequest {
+    /// Context id returned by `POST /v1/build/contexts` (for remote/tarball upload),
+    /// OR omitted when `context_path` is provided for local zero-copy `virtio-fs` builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_id: Option<String>,
+    /// Local host directory path for zero-copy `virtio-fs` builds over local `~/.nai/nai.sock`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_path: Option<String>,
+    /// Relative path to Dockerfile inside context (defaults to `"Dockerfile"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dockerfile: Option<String>,
+    /// Optional inline Dockerfile content (overrides `dockerfile` path when provided).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dockerfile_inline: Option<String>,
+    /// Output image tags (`-t`).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Build-time arguments (`--build-arg KEY=VAL`).
+    #[serde(default)]
+    pub build_args: std::collections::BTreeMap<String, String>,
+    /// Optional target stage name (`--target`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Disable build cache lookup (`--no-cache`).
+    #[serde(default)]
+    pub no_cache: bool,
+    /// Always pull latest remote base image before building (`--pull`).
+    #[serde(default)]
+    pub pull: bool,
+    /// Optional build VM vCPU override (`--cpus`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    /// Optional build VM RAM MiB override (`--memory`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    /// Optional per-step compression (`"zstd"` | `"lz4"` | `"none"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
+    /// Save a warm snapshot at build completion (`--snapshot`) for sub-second `nai run` forks.
+    #[serde(default)]
+    pub save_warm_snapshot: bool,
+    /// Optional network mode for build VM (`--network`, default `"nat"`, or `"none"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_mode: Option<String>,
+    /// Optional per-RUN step timeout in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_timeout_secs: Option<u64>,
+    /// Merge all newly built delta layers into a single clean layer (`--squash`).
+    #[serde(default)]
+    pub squash: bool,
+    /// Retain the temporary build VM on failure for debugging (`--keep-failed-vm`).
+    #[serde(default)]
+    pub keep_failed_vm: bool,
+    /// Ephemeral build secrets (`id -> base64 bytes`) used ONLY in-memory for `RUN --mount=type=secret`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub secrets: std::collections::BTreeMap<String, String>,
+}
+
+/// Summary emitted in the terminal `BuildEvent::Done` SSE frame.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildSummary {
+    pub build_id: String,
+    pub image_names: Vec<String>,
+    pub layer_count: usize,
+    pub cache_hits: usize,
+    pub steps_executed: usize,
+    pub total_duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_snapshot_id: Option<String>,
+}
+
+/// Real-time Server-Sent Event payload streamed from `POST /v1/build`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BuildEvent {
+    Started {
+        build_id: String,
+        total_steps: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
+    },
+    StepStart {
+        step_index: usize,
+        total_steps: usize,
+        stage: String,
+        instruction: String,
+    },
+    StepCached {
+        step_index: usize,
+        cache_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer_digest: Option<String>,
+    },
+    StepLog {
+        step_index: usize,
+        stream: String, // "stdout" | "stderr" | "system"
+        data: String,
+    },
+    StepSeal {
+        step_index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer_digest: Option<String>,
+        size_bytes: u64,
+        empty: bool,
+        duration_ms: u64,
+    },
+    StepDone {
+        step_index: usize,
+        duration_ms: u64,
+        cached: bool,
+    },
+    Warning {
+        message: String,
+    },
+    Done {
+        summary: BuildSummary,
+    },
+    Error {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kept_vm_id: Option<String>,
+    },
+}
+
+/// Request body for `POST /v1/builder/prune`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuilderPruneRequest {
+    /// Prune all unreferenced build cache entries (not just dangling/stale ones).
+    #[serde(default)]
+    pub all: bool,
+    /// Optional target maximum cache size in bytes (LRU eviction until below budget).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_storage_bytes: Option<u64>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Response from `POST /v1/builder/prune`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuilderPruneReport {
+    pub dry_run: bool,
+    pub entries_removed: usize,
+    pub layers_removed: usize,
+    pub bytes_reclaimed: u64,
+    pub active_leases_skipped: usize,
+}
+
+/// Request body for `POST /v1/volumes/prune`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumePruneRequest {
+    /// When false (default, matching Docker Engine 23+), prune only unreferenced anonymous volumes.
+    /// When true (`--all`), prune all unreferenced volumes (including named volumes).
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Response from `POST /v1/volumes/prune`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumePruneReport {
+    pub dry_run: bool,
+    pub volumes_removed: Vec<String>,
+    pub bytes_reclaimed: u64,
 }

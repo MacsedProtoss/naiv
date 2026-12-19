@@ -58,7 +58,14 @@ pub fn reconcile_mounts(
                     .guest_path
                     .clone()
                     .unwrap_or_else(|| PathBuf::from(format!("/Volumes/{tag}")));
-                match virtiofs::mount_virtiofs(tag, &target, directive.read_only, *uid, *gid) {
+                match virtiofs::mount_virtiofs(
+                    tag,
+                    &target,
+                    directive.read_only,
+                    *uid,
+                    *gid,
+                    directive.copy_up,
+                ) {
                     Ok(detail) => items.push(MountResultItem {
                         target: target.display().to_string(),
                         kind: format!("virtio-fs:{tag}"),
@@ -88,6 +95,7 @@ pub fn reconcile_mounts(
                     directive.guest_path.as_deref(),
                     directive.read_only,
                     fs_type.as_deref(),
+                    directive.copy_up,
                 ) {
                     Ok(detail) => items.push(MountResultItem {
                         target: target_label,
@@ -138,6 +146,58 @@ pub(super) fn is_path_mounted(guest_path: &Path) -> bool {
     find_mount_source(&table, guest_path).is_some()
 }
 
+fn is_macos_volume_meta_entry(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(".fseventsd" | ".Spotlight-V100" | ".Trashes" | ".TemporaryItems")
+    )
+}
+
+/// Return `true` when `dir` is an existing directory containing at least one non-metadata entry.
+pub(super) fn dir_has_user_entries(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        if !is_macos_volume_meta_entry(&entry.file_name()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Docker-compatible empty-volume copy-up: if `mounted_volume` has no user entries and
+/// `existing_target` has pre-existing image files, copy them into `mounted_volume` preserving
+/// permissions, symlinks, ownership, and xattrs. Returns `Ok(true)` when files were copied.
+pub(super) fn copy_up_if_volume_empty(
+    existing_target: &Path,
+    mounted_volume: &Path,
+) -> Result<bool> {
+    if !dir_has_user_entries(existing_target) || dir_has_user_entries(mounted_volume) {
+        return Ok(false);
+    }
+    let src_dot = existing_target.join(".");
+    let out = Command::new("/bin/cp")
+        .arg("-pPR")
+        .arg(&src_dot)
+        .arg(mounted_volume)
+        .output()
+        .with_context(|| {
+            format!(
+                "copy-up {} -> {}",
+                existing_target.display(),
+                mounted_volume.display()
+            )
+        })?;
+    if !out.status.success() {
+        bail!(
+            "copy-up failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(true)
+}
+
 pub(super) fn run_umount(path: &Path) -> Result<String> {
     if let Some(backing) = virtiofs::unwrap_app_backing(path) {
         let _ = std::fs::remove_dir_all(path);
@@ -183,5 +243,33 @@ mod tests {
             Some("workspace")
         );
         assert_eq!(find_mount_source(table, Path::new("/missing")), None);
+    }
+
+    #[test]
+    fn copy_up_populates_empty_volume_ignoring_macos_meta_and_preserves_non_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img_dir = tmp.path().join("image-data");
+        let empty_vol = tmp.path().join("empty-vol");
+        let populated_vol = tmp.path().join("populated-vol");
+        std::fs::create_dir_all(img_dir.join("sub")).unwrap();
+        std::fs::write(img_dir.join("sub/default.conf"), b"hello=1\n").unwrap();
+        std::fs::create_dir_all(empty_vol.join(".fseventsd")).unwrap();
+        std::fs::create_dir_all(&populated_vol).unwrap();
+        std::fs::write(populated_vol.join("existing.txt"), b"keep-me").unwrap();
+
+        // Volume with only `.fseventsd` counts as empty -> receives image files!
+        assert!(copy_up_if_volume_empty(&img_dir, &empty_vol).unwrap());
+        assert_eq!(
+            std::fs::read(empty_vol.join("sub/default.conf")).unwrap(),
+            b"hello=1\n"
+        );
+
+        // Non-empty volume must NOT be overwritten!
+        assert!(!copy_up_if_volume_empty(&img_dir, &populated_vol).unwrap());
+        assert!(!populated_vol.join("sub/default.conf").exists());
+        assert_eq!(
+            std::fs::read(populated_vol.join("existing.txt")).unwrap(),
+            b"keep-me"
+        );
     }
 }

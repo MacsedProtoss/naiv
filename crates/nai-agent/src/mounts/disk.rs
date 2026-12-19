@@ -1,6 +1,9 @@
 //! `virtio-blk` device discovery (`ioreg` serial matching), formatting, and `diskutil` mounting.
 
-use super::{current_mount_table, find_mount_source};
+use super::{
+    copy_up_if_volume_empty, current_mount_table, dir_has_user_entries, find_mount_source,
+    is_path_mounted,
+};
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 use std::process::Command;
@@ -77,6 +80,7 @@ pub(super) fn mount_virtioblk(
     guest_path: Option<&Path>,
     read_only: bool,
     fs_type: Option<&str>,
+    copy_up: bool,
 ) -> Result<String> {
     let bsd = find_bsd_disk_for_serial(serial)?;
     let whole_dev = format!("/dev/{bsd}");
@@ -137,6 +141,33 @@ pub(super) fn mount_virtioblk(
         .args(["unmount", &mount_dev])
         .output();
 
+    // Docker-compatible empty-volume copy-up: if mounting a writable managed block volume over a
+    // non-empty image directory, stage-mount first and copy pre-existing files into the empty volume.
+    let mut copied_up = false;
+    if copy_up && !read_only && !is_path_mounted(target) && dir_has_user_entries(target) {
+        let staging = std::path::PathBuf::from(format!(
+            "/tmp/nai-copyup-blk-{}-{}",
+            std::process::id(),
+            serial.replace('/', "_")
+        ));
+        let _ = std::fs::remove_dir_all(&staging);
+        if std::fs::create_dir_all(&staging).is_ok() {
+            let st_mount = Command::new("/usr/sbin/diskutil")
+                .arg("mount")
+                .arg("-mountPoint")
+                .arg(&staging)
+                .arg(&mount_dev)
+                .output();
+            if matches!(st_mount, Ok(o) if o.status.success()) {
+                copied_up = copy_up_if_volume_empty(target, &staging).unwrap_or(false);
+                let _ = Command::new("/usr/sbin/diskutil")
+                    .args(["unmount", &mount_dev])
+                    .output();
+            }
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+    }
+
     let mut cmd = Command::new("/usr/sbin/diskutil");
     cmd.arg("mount");
     if read_only {
@@ -153,7 +184,11 @@ pub(super) fn mount_virtioblk(
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(format!("mounted {mount_dev}"))
+    if copied_up {
+        Ok(format!("mounted {mount_dev} (copy-up ok)"))
+    } else {
+        Ok(format!("mounted {mount_dev}"))
+    }
 }
 
 /// Inspect `diskutil list /dev/diskN` to find a data partition (or synthesized APFS volume).

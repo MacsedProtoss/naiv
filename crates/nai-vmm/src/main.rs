@@ -675,6 +675,26 @@ async fn async_main(args: Args) -> Result<()> {
     let run_machine = Arc::clone(&machine);
     let run_res =
         tokio::task::spawn_blocking(move || run_machine.run_live(entry_pc, restored_blob)).await?;
+    // Durably flush root and writable data disks (F_FULLFSYNC) before exit so offline layer
+    // sealing after PSCI_SYSTEM_OFF sees 100% of guest unmount/journal writes.
+    {
+        let flush_machine = Arc::clone(&machine);
+        let _ = tokio::task::spawn_blocking(move || {
+            if !flush_machine.root_disk.is_read_only() {
+                if let Err(e) = flush_machine.root_disk.flush() {
+                    tracing::warn!(error = %e, "root disk flush on VMM exit failed");
+                }
+            }
+            for d in &flush_machine.data_disks {
+                if !d.backend.is_read_only() {
+                    if let Err(e) = d.backend.flush() {
+                        tracing::warn!(disk_id = %d.spec.id, error = %e, "data disk flush on VMM exit failed");
+                    }
+                }
+            }
+        })
+        .await;
+    }
     // Flush any active detached hardware recorder gracefully before tearing down `control_sock`.
     {
         let sup = Arc::clone(&recorder_supervisor);

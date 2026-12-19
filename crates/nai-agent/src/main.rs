@@ -9,7 +9,10 @@ mod mounts;
 use anyhow::Result;
 use clap::Parser;
 use mounts::{reconcile_mounts, MountResultItem};
-use nai_protocol::{AgentExecStreamParams, AgentMountDirective, AgentPathStat, ResumeContext};
+use nai_protocol::{
+    AgentCopyFromPathParams, AgentExecStreamParams, AgentMountDirective, AgentPathStat,
+    AgentQuiesceFsParams, ResumeContext, NAI_AGENT_PROTOCOL_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -79,6 +82,18 @@ enum AgentReq {
         #[serde(default)]
         timeout_secs: Option<u64>,
     },
+    /// Flush guest filesystem page cache (`sync()` + best-effort `F_FULLFSYNC`) before live layer
+    /// sealing.
+    QuiesceFs {
+        #[serde(flatten)]
+        params: AgentQuiesceFsParams,
+    },
+    /// Copy files/directories (or unpack an archive) directly from a mounted path (e.g.,
+    /// `virtio-fs` build context or multi-stage root) into guest rootfs.
+    CopyFromPath {
+        #[serde(flatten)]
+        params: AgentCopyFromPathParams,
+    },
     /// Upgrade this TCP connection into a raw bidirectional stream to `host:port` inside the guest
     /// (defaults to `127.0.0.1:<port>` so loopback-only services like Electron CDP are reachable).
     Tunnel {
@@ -99,6 +114,10 @@ pub(crate) struct AgentResp {
     pub mounts: Option<Vec<MountResultItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stat: Option<AgentPathStat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
 
 impl AgentResp {
@@ -109,6 +128,8 @@ impl AgentResp {
             error: None,
             mounts: None,
             stat: None,
+            protocol_version: None,
+            capabilities: None,
         }
     }
 
@@ -119,6 +140,8 @@ impl AgentResp {
             error: None,
             mounts: None,
             stat: None,
+            protocol_version: None,
+            capabilities: None,
         }
     }
 
@@ -129,6 +152,8 @@ impl AgentResp {
             error: Some(msg.into()),
             mounts: None,
             stat: None,
+            protocol_version: None,
+            capabilities: None,
         }
     }
 }
@@ -244,7 +269,19 @@ async fn handle_connection(stream: TcpStream) {
 
 fn handle_sync_req(req: AgentReq) -> AgentResp {
     match req {
-        AgentReq::Ping => AgentResp::ok_msg("pong"),
+        AgentReq::Ping => {
+            let mut resp = AgentResp::ok_msg("pong");
+            resp.protocol_version = Some(NAI_AGENT_PROTOCOL_VERSION);
+            resp.capabilities = Some(vec![
+                "exec_stream_v2".to_string(),
+                "pgrp_kill".to_string(),
+                "quiesce_fs".to_string(),
+                "copy_from_path".to_string(),
+                "settimeofday".to_string(),
+                "poweroff_sync".to_string(),
+            ]);
+            resp
+        }
         AgentReq::ApplyResume { ctx } => apply_resume_context(&ctx),
         AgentReq::ApplyMounts {
             mounts,
@@ -257,8 +294,79 @@ fn handle_sync_req(req: AgentReq) -> AgentResp {
             resp.stat = Some(cp::stat_guest_path(&path, follow_link));
             resp
         }
+        AgentReq::QuiesceFs { params } => quiesce_fs(&params),
+        AgentReq::CopyFromPath { params } => match cp::copy_from_path(&params) {
+            Ok(msg) => AgentResp::ok_msg(msg),
+            Err(e) => AgentResp::err(format!("{e:#}")),
+        },
         _ => AgentResp::err("streaming op handled asynchronously"),
     }
+}
+
+fn quiesce_fs(params: &AgentQuiesceFsParams) -> AgentResp {
+    if params.clean_caches && std::env::var_os("NAI_AGENT_SKIP_CLEAN_CACHES").is_none() {
+        for dir in ["/tmp", "/Library/Caches"] {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name == "nai-resume-context.json" {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if path.is_dir() && !path.is_symlink() {
+                        let _ = std::fs::remove_dir_all(&path);
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+    unsafe {
+        nix::libc::sync();
+        nix::libc::sync();
+    }
+    let mut fsynced = 0usize;
+    let mut targets: Vec<&str> = Vec::with_capacity(params.paths.len() + 1);
+    targets.push("/");
+    for p in &params.paths {
+        if !p.is_empty() && p != "/" {
+            targets.push(p.as_str());
+        }
+    }
+    for path in targets {
+        if let Ok(file) = std::fs::File::open(path) {
+            use std::os::fd::AsRawFd;
+            let fd = file.as_raw_fd();
+            #[cfg(target_os = "macos")]
+            unsafe {
+                if nix::libc::fcntl(fd, nix::libc::F_FULLFSYNC) == 0 {
+                    fsynced += 1;
+                } else if nix::libc::fsync(fd) == 0 {
+                    fsynced += 1;
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            unsafe {
+                if nix::libc::fsync(fd) == 0 {
+                    fsynced += 1;
+                }
+            }
+        }
+    }
+    AgentResp::ok_msg(format!("quiesced (fsynced={fsynced})"))
+}
+
+pub(crate) fn host_time_ns_to_timeval(host_time_ns: u64) -> Option<nix::libc::timeval> {
+    if host_time_ns == 0 {
+        return None;
+    }
+    let secs = (host_time_ns / 1_000_000_000) as nix::libc::time_t;
+    let usecs = ((host_time_ns % 1_000_000_000) / 1_000) as nix::libc::suseconds_t;
+    Some(nix::libc::timeval {
+        tv_sec: secs,
+        tv_usec: usecs,
+    })
 }
 
 fn trigger_poweroff() {
@@ -273,7 +381,11 @@ fn trigger_poweroff() {
         return;
     }
 
-    tracing::info!("executing guest shutdown -h now");
+    tracing::info!("flushing guest page cache before shutdown -h now");
+    unsafe {
+        nix::libc::sync();
+        nix::libc::sync();
+    }
     let status = Command::new("/sbin/shutdown").args(["-h", "now"]).status();
     if !matches!(status, Ok(st) if st.success()) {
         let _ = Command::new("/sbin/halt").arg("-q").status();
@@ -282,6 +394,22 @@ fn trigger_poweroff() {
 
 fn apply_resume_context(ctx: &ResumeContext) -> AgentResp {
     let mut notes = Vec::new();
+    if let Some(tv) = host_time_ns_to_timeval(ctx.host_time_ns) {
+        let skip = std::env::var_os("NAI_AGENT_SKIP_SETTIMEOFDAY").is_some();
+        let is_root = unsafe { nix::libc::geteuid() == 0 };
+        if !skip && is_root {
+            let rc = unsafe { nix::libc::settimeofday(&tv, std::ptr::null()) };
+            if rc == 0 {
+                notes.push("clock_synced=true".to_string());
+            } else {
+                let err = std::io::Error::last_os_error();
+                tracing::warn!(error = %err, "settimeofday failed during apply_resume");
+                notes.push(format!("clock_synced=err({err})"));
+            }
+        } else {
+            notes.push("clock_synced=skipped".to_string());
+        }
+    }
     if let Some(host) = ctx.env.get("HOSTNAME") {
         let _ = Command::new("/usr/sbin/scutil")
             .args(["--set", "LocalHostName", host])
@@ -311,6 +439,8 @@ fn apply_resume_context(ctx: &ResumeContext) -> AgentResp {
             Some(mount_items)
         },
         stat: None,
+        protocol_version: None,
+        capabilities: None,
     }
 }
 
@@ -325,6 +455,8 @@ fn apply_mounts_request(
         error,
         mounts: Some(items),
         stat: None,
+        protocol_version: None,
+        capabilities: None,
     }
 }
 
@@ -346,6 +478,8 @@ fn run_exec(cmd: &str, args: &[String]) -> AgentResp {
                 },
                 mounts: None,
                 stat: None,
+                protocol_version: None,
+                capabilities: None,
             }
         }
         Err(e) => AgentResp::err(e.to_string()),
@@ -580,5 +714,224 @@ mod tests {
             std::fs::read(dl_dir.join("hello.txt")).unwrap(),
             b"nai-cp-roundtrip"
         );
+    }
+
+    #[tokio::test]
+    async fn ping_v2_and_quiesce_fs_and_timeval() {
+        assert!(host_time_ns_to_timeval(0).is_none());
+        let tv = host_time_ns_to_timeval(1_700_000_001_234_567_890).unwrap();
+        assert_eq!(tv.tv_sec, 1_700_000_001);
+        assert_eq!(tv.tv_usec, 234_567);
+
+        let addr = spawn_test_agent().await;
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut br = BufReader::new(stream);
+        br.get_mut().write_all(b"{\"op\":\"ping\"}\n").await.unwrap();
+        let resp = read_resp_line(&mut br).await;
+        assert!(resp.ok);
+        assert_eq!(resp.protocol_version, Some(NAI_AGENT_PROTOCOL_VERSION));
+        let caps = resp.capabilities.unwrap();
+        assert!(caps.iter().any(|c| c == "quiesce_fs"));
+        assert!(caps.iter().any(|c| c == "copy_from_path"));
+        assert!(caps.iter().any(|c| c == "pgrp_kill"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut br = BufReader::new(stream);
+        let qreq = serde_json::json!({
+            "op": "quiesce_fs",
+            "paths": [tmp.path()]
+        });
+        br.get_mut()
+            .write_all(format!("{qreq}\n").as_bytes())
+            .await
+            .unwrap();
+        let qresp = read_resp_line(&mut br).await;
+        assert!(qresp.ok, "quiesce err: {:?}", qresp.error);
+    }
+
+    #[tokio::test]
+    async fn copy_from_path_file_dir_symlink_chmod_and_archive() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let addr = spawn_test_agent().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx_dir = tmp.path().join("ctx");
+        let dst_root = tmp.path().join("dst");
+        std::fs::create_dir_all(ctx_dir.join("sub")).unwrap();
+        std::fs::write(ctx_dir.join("sub/app.sh"), b"#!/bin/sh\necho hi\n").unwrap();
+        symlink("app.sh", ctx_dir.join("sub/link.sh")).unwrap();
+
+        // 1. Copy directory preserving symlink + chmod 0755
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut br = BufReader::new(stream);
+        let req = serde_json::json!({
+            "op": "copy_from_path",
+            "src": ctx_dir.join("sub"),
+            "dst": dst_root.join("opt/app"),
+            "chmod": "0755"
+        });
+        br.get_mut()
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let resp = read_resp_line(&mut br).await;
+        assert!(resp.ok, "copy dir err: {:?}", resp.error);
+        assert_eq!(
+            std::fs::read(dst_root.join("opt/app/app.sh")).unwrap(),
+            b"#!/bin/sh\necho hi\n"
+        );
+        let link_meta = std::fs::symlink_metadata(dst_root.join("opt/app/link.sh")).unwrap();
+        assert!(link_meta.file_type().is_symlink());
+        let mode = std::fs::metadata(dst_root.join("opt/app/app.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+
+        // 2. Unpack tar.gz archive via unpack_archive: true
+        let archive = tmp.path().join("bundle.tar.gz");
+        let st = std::process::Command::new("/usr/bin/tar")
+            .args([
+                "-C",
+                ctx_dir.to_str().unwrap(),
+                "-czf",
+                archive.to_str().unwrap(),
+                "sub",
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut br = BufReader::new(stream);
+        let req = serde_json::json!({
+            "op": "copy_from_path",
+            "src": archive,
+            "dst": dst_root.join("unpacked"),
+            "unpack_archive": true
+        });
+        br.get_mut()
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let resp = read_resp_line(&mut br).await;
+        assert!(resp.ok, "unpack err: {:?}", resp.error);
+        assert_eq!(
+            std::fs::read(dst_root.join("unpacked/sub/app.sh")).unwrap(),
+            b"#!/bin/sh\necho hi\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_stream_v2_timeout_disconnect_pgrp_kill_and_isolation_guard() {
+        let addr = spawn_test_agent().await;
+
+        // 1. Reject unsupported isolation value
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut br = BufReader::new(stream);
+        let req = serde_json::json!({
+            "op": "exec_stream",
+            "cmd": "/bin/echo",
+            "args": ["hi"],
+            "isolation": "container"
+        });
+        br.get_mut()
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let resp = read_resp_line(&mut br).await;
+        assert!(!resp.ok);
+
+        // 2. Timeout terminates entire process group (shell + background sleep grandchild)
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("child.pid");
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut br = BufReader::new(stream);
+        let script = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        let req = serde_json::json!({
+            "op": "exec_stream",
+            "cmd": "/bin/sh",
+            "args": ["-c", script],
+            "timeout_secs": 1
+        });
+        br.get_mut()
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let resp = read_resp_line(&mut br).await;
+        assert!(resp.ok);
+
+        // Drain until Exit frame
+        let mut exit_code = None;
+        loop {
+            let mut hdr = [0u8; AGENT_FRAME_HEADER_LEN];
+            if br.read_exact(&mut hdr).await.is_err() {
+                break;
+            }
+            let (tag, len) = decode_agent_frame_header(hdr).unwrap();
+            let mut payload = vec![0u8; len];
+            if len > 0 {
+                br.read_exact(&mut payload).await.unwrap();
+            }
+            if tag == AgentStreamTag::Exit {
+                let (c, s) = decode_exit_payload(&payload).unwrap();
+                exit_code = Some(posix_exit_code(c, s));
+                break;
+            }
+        }
+        assert_ne!(exit_code, Some(0));
+        // Grandchild sleep process must also be gone!
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+            if let Ok(gpid) = pid_str.trim().parse::<i32>() {
+                let alive = unsafe { nix::libc::kill(gpid, 0) == 0 };
+                assert!(!alive, "grandchild pid {gpid} survived timeout pgrp kill!");
+            }
+        }
+
+        // 3. Client disconnect with cancel_on_disconnect: true terminates process group
+        let pid_file2 = tmp.path().join("child2.pid");
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut br = BufReader::new(stream);
+        let script2 = format!(
+            "sleep 30 & echo $! > {}; echo READY; wait",
+            pid_file2.display()
+        );
+        let req = serde_json::json!({
+            "op": "exec_stream",
+            "cmd": "/bin/sh",
+            "args": ["-c", script2],
+            "cancel_on_disconnect": true
+        });
+        br.get_mut()
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let resp = read_resp_line(&mut br).await;
+        assert!(resp.ok);
+        // Wait for READY stdout frame, then drop TCP connection abruptly!
+        let mut hdr = [0u8; AGENT_FRAME_HEADER_LEN];
+        br.read_exact(&mut hdr).await.unwrap();
+        let (_tag, len) = decode_agent_frame_header(hdr).unwrap();
+        let mut payload = vec![0u8; len];
+        br.read_exact(&mut payload).await.unwrap();
+        drop(br);
+
+        // Give agent brief time to send SIGTERM to -pgid and reap
+        for _ in 0..30 {
+            if let Ok(pid_str) = std::fs::read_to_string(&pid_file2) {
+                if let Ok(gpid) = pid_str.trim().parse::<i32>() {
+                    let alive = unsafe { nix::libc::kill(gpid, 0) == 0 };
+                    if !alive {
+                        return;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let pid_str = std::fs::read_to_string(&pid_file2).unwrap_or_default();
+        panic!("grandchild pid ({pid_str}) survived cancel_on_disconnect!");
     }
 }

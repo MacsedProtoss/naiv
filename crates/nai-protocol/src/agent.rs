@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 /// Default TCP port listened on by `nai-agent` inside the guest VM.
 pub const NAI_AGENT_GUEST_PORT: u16 = 9900;
 
+/// Current guest agent wire protocol version reported by `Ping`.
+pub const NAI_AGENT_PROTOCOL_VERSION: u32 = 2;
+
 /// Maximum binary frame payload length for `ExecStream` (4 MiB).
 pub const AGENT_FRAME_MAX_LEN: usize = 4 * 1024 * 1024;
 
@@ -139,6 +142,52 @@ pub struct AgentExecStreamParams {
     pub rows: Option<u16>,
     #[serde(default)]
     pub detach: bool,
+    /// Optional command timeout in seconds. On expiry, sends `SIGTERM` to the child process group
+    /// followed by `SIGKILL` after a 3-second grace period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// When true, closing the control/stream TCP connection cancels the child process group
+    /// (`SIGTERM` -> 3s grace -> `SIGKILL`). Used by `nai build` for instant build cancellation.
+    #[serde(default)]
+    pub cancel_on_disconnect: bool,
+    /// Reserved execution isolation mode (`None` or `"none"` today; future `"sandbox-exec"` / `"chroot"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Parameters for `op: "copy_from_path"` on `nai-agent` (fast in-guest copy from mounted `virtio-fs`
+/// build context or stage directory to guest rootfs, with optional tar auto-extraction for `ADD`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AgentCopyFromPathParams {
+    pub src: String,
+    pub dst: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chmod: Option<String>,
+    #[serde(default)]
+    pub unpack_archive: bool,
+    /// Strip `com.apple.quarantine` xattr on copied targets (macOS default: true).
+    #[serde(default = "default_true")]
+    pub strip_quarantine: bool,
+}
+
+/// Parameters for `op: "quiesce_fs"` on `nai-agent` (flush APFS buffers & journal prior to `seal_layer`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AgentQuiesceFsParams {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// When true (typically right before final clean seal), remove transient files inside
+    /// `/tmp` and `/Library/Caches` (preserving `/tmp/nai-resume-context.json`).
+    #[serde(default)]
+    pub clean_caches: bool,
+    /// Reserved hint to request free-space trim before sealing.
+    #[serde(default)]
+    pub trim: bool,
 }
 
 /// Metadata returned by `op: "stat_path"` and `op: "cp_download"` on `nai-agent`.

@@ -66,11 +66,14 @@ impl Default for DiskMountMode {
     }
 }
 
-/// Host directory (or `.app` bundle) bind mount exposed via `virtio-fs`.
+/// Host directory (or `.app` bundle or managed `dir` volume) bind mount exposed via `virtio-fs`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindMountSpec {
     /// VirtIO-FS tag (`1..=36` ASCII/UTF-8 bytes, e.g. `workspace` or `nai-slot-0`).
     pub tag: String,
+    /// Optional managed `dir` volume name resolved by `nai-manager`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_name: Option<String>,
     /// Host directory path (including `.app` bundles).
     pub host_path: PathBuf,
     /// Target mountpoint inside the guest (e.g. `/workspace` or `/Applications/Foo.app`).
@@ -86,6 +89,10 @@ pub struct BindMountSpec {
     pub cache: Option<FsCacheMode>,
     #[serde(default)]
     pub xattr: FsXattrMode,
+    /// When true (managed volumes only), copy pre-existing files from `guest_path` into the volume
+    /// if the volume is empty on first mount (matching Docker named/anonymous volume semantics).
+    #[serde(default)]
+    pub copy_up: bool,
 }
 
 impl BindMountSpec {
@@ -103,7 +110,11 @@ impl BindMountSpec {
 pub struct DiskMountSpec {
     /// Stable VirtIO-BLK serial (`1..=20` ASCII bytes) used to correlate `/dev/diskN` in guest.
     pub id: String,
-    /// Host image path (`.raw`/`.img` or `.obd`).
+    /// Optional managed volume name resolved by `nai-manager` (`Some("")` = auto-created anonymous
+    /// volume; `Some("mydata")` = named volume resolved or auto-created under `<data_dir>/volumes/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_name: Option<String>,
+    /// Host image path (`.raw`/`.img` or `.obd`). May be empty before `nai-manager` resolves `volume_name`.
     pub source_path: PathBuf,
     /// Optional target mountpoint inside the guest (`None` = attach block device without auto-mount).
     #[serde(default)]
@@ -122,6 +133,10 @@ pub struct DiskMountSpec {
     /// Additional lower OverlayBD layers (bottom to top) populated on fork/restore of snapshotted disks.
     #[serde(default)]
     pub overlaybd_lower_layers: Vec<PathBuf>,
+    /// When true (managed volumes only), copy pre-existing files from `guest_path` into the volume
+    /// if the volume is empty on first mount (matching Docker volume semantics).
+    #[serde(default)]
+    pub copy_up: bool,
 }
 
 impl DiskMountSpec {
@@ -215,4 +230,7 @@ pub struct AgentMountDirective {
     pub guest_path: Option<PathBuf>,
     #[serde(default)]
     pub read_only: bool,
+    /// Pre-populate an empty volume from pre-existing files at `guest_path` before mounting.
+    #[serde(default)]
+    pub copy_up: bool,
 }

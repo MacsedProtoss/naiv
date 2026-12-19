@@ -2523,4 +2523,95 @@ mod tests {
             stack.close().await.unwrap();
         });
     }
+
+    #[test]
+    fn split_daemon_seal_and_restack_multi_step_and_whiteout() {
+        use crate::BlockBackend as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vsize = 4 * 1024 * 1024u64;
+        let (base_bytes, delta_bytes, expected_base) = build_two_layer_obd(tmp.path(), vsize);
+
+        let mut files = HashMap::new();
+        files.insert("/base.zstd.obd".to_string(), base_bytes);
+        files.insert("/delta.zstd.obd".to_string(), delta_bytes);
+        let (base_url, _get_count, _bytes_sent) = spawn_range_http_server(files);
+
+        let layers = vec![
+            format!("{base_url}/base.zstd.obd"),
+            format!("{base_url}/delta.zstd.obd"),
+        ];
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let cache_dir = tmp.path().join("daemon-cache");
+        let sock_path = tmp.path().join("storaged.sock");
+        let _pool = spawn_test_storaged(&rt, cache_dir, sock_path.clone());
+
+        let upper_dir = tmp.path().join("vm-upper");
+        let vm = crate::OverlayBdBackend::open_remote_via_daemon(
+            &sock_path,
+            &layers,
+            Some(&upper_dir),
+            false,
+            512,
+            Some(rt.handle().clone()),
+        )
+        .unwrap();
+        assert_eq!(vm.lower_layers().len(), 2);
+
+        // 1. Empty upper skips cleanly.
+        let empty = tmp.path().join("empty.obd");
+        assert_eq!(
+            vm.seal_layer(&empty, Some("none")).unwrap(),
+            crate::SealResult::Empty
+        );
+        assert!(!empty.exists());
+        assert_eq!(vm.lower_layers().len(), 2);
+
+        // 2. Step 1 (raw uncompressed in-place seal): overwrite [0..16 KiB) with 0xAA.
+        vm.write_at(0, &vec![0xAAu8; 16 * 1024]).unwrap();
+        vm.flush().unwrap();
+        let step1 = tmp.path().join("step1.obd");
+        assert!(matches!(
+            vm.seal_layer(&step1, Some("none")).unwrap(),
+            crate::SealResult::Sealed { .. }
+        ));
+        assert_eq!(vm.lower_layers().len(), 3);
+
+        // 3. Step 2 (zstd compressed seal): overwrite [8 KiB..24 KiB) with 0xBB and discard [32 KiB..40 KiB).
+        vm.write_at(8 * 1024, &vec![0xBBu8; 16 * 1024]).unwrap();
+        vm.discard(32 * 1024, 8 * 1024).unwrap();
+        vm.flush().unwrap();
+        let step2 = tmp.path().join("step2.zstd.obd");
+        assert!(matches!(
+            vm.seal_layer(&step2, Some("zstd")).unwrap(),
+            crate::SealResult::Sealed { .. }
+        ));
+        assert_eq!(vm.lower_layers().len(), 4);
+
+        // 4. Live upper write [0..4 KiB) = 0xCC.
+        vm.write_at(0, &vec![0xCCu8; 4 * 1024]).unwrap();
+        vm.flush().unwrap();
+
+        // Single spanning 64 KiB read across upper + step2 + step1 + daemon lower!
+        let mut actual = vec![0x99u8; 64 * 1024];
+        vm.read_at(0, &mut actual).unwrap();
+        assert!(actual[0..4 * 1024].iter().all(|&b| b == 0xCC));
+        assert!(actual[4 * 1024..8 * 1024].iter().all(|&b| b == 0xAA));
+        assert!(actual[8 * 1024..24 * 1024].iter().all(|&b| b == 0xBB));
+        assert_eq!(
+            &actual[24 * 1024..32 * 1024],
+            &expected_base[24 * 1024..32 * 1024]
+        );
+        assert!(actual[32 * 1024..40 * 1024].iter().all(|&b| b == 0x00));
+        assert_eq!(
+            &actual[40 * 1024..64 * 1024],
+            &expected_base[40 * 1024..64 * 1024]
+        );
+    }
 }

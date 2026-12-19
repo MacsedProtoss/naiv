@@ -27,10 +27,25 @@ use std::fs::{File, OpenOptions};
 #[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Max single I/O chunk size to keep OverlayBD operations bounded (4 MiB).
 pub const OBD_MAX_IO: usize = 4 * 1024 * 1024;
+
+/// Result of sealing the writable upper layer into an immutable OverlayBD delta layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SealResult {
+    /// Upper layer had zero written or discarded sectors; no layer file was created and the stack
+    /// was left unchanged.
+    Empty,
+    /// Upper layer was sealed to `path`, pushed onto the runtime lower stack, and reset to a fresh
+    /// empty upper.
+    Sealed {
+        path: PathBuf,
+        size_bytes: u64,
+        sha256: String,
+    },
+}
 
 /// Synchronous block device trait consumed by `bdif` and `virtio-blk`.
 pub trait BlockBackend: Send + Sync {
@@ -51,8 +66,25 @@ pub trait BlockBackend: Send + Sync {
     }
     fn flush(&self) -> Result<()>;
 
-    /// Export a read-only snapshot layer/clone to `dest_path`.
+    /// Authoritative runtime ordered read-only lower layer paths/specs (bottom-to-top), including
+    /// layers dynamically appended by `seal_layer()` / `restack_upper()`.
+    fn lower_layers(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Export a read-only snapshot layer/clone to `dest_path` without resetting the active upper.
     fn export_snapshot_layer(&self, dest_path: &Path) -> Result<()>;
+
+    /// Seal the active writable upper layer into `dest_path` (skipping cleanly with
+    /// [`SealResult::Empty`] when no sectors were written), append it to the live read-only lower
+    /// stack, and reset upper to a fresh empty layer.
+    fn seal_layer(
+        &self,
+        _dest_path: &Path,
+        _compression_override: Option<&str>,
+    ) -> Result<SealResult> {
+        bail!("seal_layer is not supported by {:?} backend", self.kind())
+    }
 }
 
 /// Issue macOS `F_FULLFSYNC` hardware flush barrier on a file descriptor.

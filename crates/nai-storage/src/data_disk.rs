@@ -91,6 +91,7 @@ mod tests {
         }
         let spec = DiskMountSpec {
             id: "d1".into(),
+            volume_name: None,
             source_path: raw_src.clone(),
             guest_path: Some(PathBuf::from("/mnt/d1")),
             backend: Some(DiskBackendKind::RawApfs),
@@ -98,6 +99,7 @@ mod tests {
             snapshot: false,
             fs_type: None,
             overlaybd_lower_layers: Vec::new(),
+            copy_up: false,
         };
         let run1 = dir.path().join("run1");
         std::fs::create_dir_all(&run1).unwrap();
@@ -114,6 +116,7 @@ mod tests {
         create_empty_obd_disk(&obd_src, 4 * 1024 * 1024).unwrap();
         let obd_spec = DiskMountSpec {
             id: "obd1".into(),
+            volume_name: None,
             source_path: obd_src,
             guest_path: None,
             backend: None,
@@ -121,6 +124,7 @@ mod tests {
             snapshot: false,
             fs_type: None,
             overlaybd_lower_layers: Vec::new(),
+            copy_up: false,
         };
         let run2 = dir.path().join("run2");
         std::fs::create_dir_all(&run2).unwrap();

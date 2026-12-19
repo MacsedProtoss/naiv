@@ -31,6 +31,24 @@ fn is_disk_image_extension(path: &std::path::Path) -> bool {
     )
 }
 
+/// Return `true` when `raw` matches Docker's named volume rule: no path separators (`/` or `\`),
+/// not `.` or `..`, starts with an ASCII alphanumeric, and contains only `[A-Za-z0-9._-]`.
+pub fn is_volume_name(raw: &str) -> bool {
+    if raw.is_empty() || raw == "." || raw == ".." {
+        return false;
+    }
+    if raw.contains('/') || raw.contains('\\') {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 fn fnv1a_32(input: &[u8]) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     for &b in input {
@@ -169,16 +187,43 @@ fn parse_backend_kind(s: &str) -> Result<DiskBackendKind, String> {
     }
 }
 
-/// Parse Docker-style `-v SRC:DST[:OPT,OPT,...]` mount syntax.
+/// Parse Docker-style `-v [SRC:]DST[:OPT,OPT,...]` mount syntax.
 ///
-/// Preserves spaces inside host/guest paths (e.g. `"/Applications/Visual Studio Code.app:/Applications/Visual Studio Code.app:ro"`).
+/// - `-v /guest/path` -> anonymous managed volume (auto-created by `nai-manager`)
+/// - `-v myvol:/guest/path[:ro|rw|cow|direct|snapshot|fs=...]` -> named managed volume (`myvol` has no `/` and is not a disk filename)
+/// - `-v /host/dir:/guest/path[:ro|rw]` -> `virtio-fs` host bind mount (preserves spaces in `.app` paths)
+/// - `-v /host/disk.raw:/guest/path[:direct|cow|ro]` -> `virtio-blk` host disk mount
 pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
     let parts: Vec<&str> = spec.splitn(3, ':').collect();
-    if parts.len() < 2 {
-        return Err(format!(
-            "invalid -v spec {:?}: expected SRC:DST[:OPTIONS]",
-            spec
-        ));
+    if parts.len() == 1 {
+        // Docker anonymous volume: `-v /Volumes/data`
+        let dst_str = parts[0].trim();
+        if !dst_str.starts_with('/') {
+            return Err(format!(
+                "invalid -v spec {:?}: expected SRC:DST[:OPTIONS] or absolute guest path for anonymous volume",
+                spec
+            ));
+        }
+        let dst = PathBuf::from(dst_str);
+        let id = sanitize_disk_id(
+            dst.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("anon"),
+            dst_str,
+        );
+        validate_disk_id(&id)?;
+        return Ok(MountSpec::Disk(DiskMountSpec {
+            id,
+            volume_name: Some(String::new()),
+            source_path: PathBuf::new(),
+            guest_path: Some(dst),
+            backend: None,
+            mode: DiskMountMode::Direct,
+            snapshot: false,
+            fs_type: None,
+            overlaybd_lower_layers: Vec::new(),
+            copy_up: true,
+        }));
     }
     let src_str = parts[0].trim();
     let dst_str = parts[1].trim();
@@ -285,6 +330,35 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
         }
     }
 
+    // Named managed volume (Docker `-v myvol:/guest/path[:opts]`):
+    // Recognized when `src_str` is a valid volume name (no `/`, not `.`/`..`, not a `.raw/.img/.obd`
+    // filename) and does not point to an existing local directory on the host.
+    let is_named_volume = is_volume_name(src_str)
+        && !is_disk_image_extension(&src)
+        && !std::fs::metadata(&src).map(|m| m.is_dir()).unwrap_or(false);
+
+    if is_named_volume {
+        let mode = disk_mode.unwrap_or(if read_only {
+            DiskMountMode::ReadOnly
+        } else {
+            DiskMountMode::Direct
+        });
+        let id = explicit_id.unwrap_or_else(|| sanitize_disk_id(src_str, &format!("{src_str}:{dst_str}")));
+        validate_disk_id(&id)?;
+        return Ok(MountSpec::Disk(DiskMountSpec {
+            id,
+            volume_name: Some(src_str.to_string()),
+            source_path: PathBuf::new(),
+            guest_path: Some(dst),
+            backend,
+            mode,
+            snapshot,
+            fs_type,
+            overlaybd_lower_layers: Vec::new(),
+            copy_up: mode != DiskMountMode::ReadOnly,
+        }));
+    }
+
     // Decide Bind (virtio-fs) vs Disk (virtio-blk):
     let is_disk = match std::fs::metadata(&src) {
         Ok(meta) if meta.is_dir() => {
@@ -331,6 +405,7 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
         validate_disk_id(&id)?;
         Ok(MountSpec::Disk(DiskMountSpec {
             id,
+            volume_name: None,
             source_path: src,
             guest_path: Some(dst),
             backend,
@@ -338,6 +413,7 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
             snapshot,
             fs_type,
             overlaybd_lower_layers: Vec::new(),
+            copy_up: false,
         }))
     } else {
         let tag = explicit_tag.unwrap_or_else(|| {
@@ -351,6 +427,7 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
         validate_virtiofs_tag(&tag)?;
         Ok(MountSpec::Bind(BindMountSpec {
             tag,
+            volume_name: None,
             host_path: src,
             guest_path: dst,
             read_only,
@@ -358,6 +435,7 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
             gid,
             cache,
             xattr,
+            copy_up: false,
         }))
     }
 }
@@ -436,8 +514,7 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
 
     let kind = mount_type
         .as_deref()
-        .ok_or_else(|| format!("--mount {:?} missing required type=bind|disk", spec))?;
-    let src = src.ok_or_else(|| format!("--mount {:?} missing required src=...", spec))?;
+        .ok_or_else(|| format!("--mount {:?} missing required type=bind|disk|volume", spec))?;
     if let Some(ref d) = dst {
         if !d.is_absolute() {
             return Err(format!(
@@ -449,7 +526,54 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
     }
 
     match kind {
+        "volume" | "vol" => {
+            let dst = dst.ok_or_else(|| {
+                format!("--mount {:?} type=volume requires target=/guest/path", spec)
+            })?;
+            let vol_name = match src {
+                Some(ref p) => {
+                    let s = p.to_string_lossy().into_owned();
+                    if !is_volume_name(&s) {
+                        return Err(format!(
+                            "--mount {:?}: invalid volume name {:?} (use [A-Za-z0-9._-] without '/')",
+                            spec, s
+                        ));
+                    }
+                    s
+                }
+                None => String::new(), // Anonymous volume
+            };
+            let mode = disk_mode.unwrap_or(if read_only {
+                DiskMountMode::ReadOnly
+            } else {
+                DiskMountMode::Direct
+            });
+            let id = id.unwrap_or_else(|| {
+                let seed_name = if vol_name.is_empty() {
+                    dst.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("anon")
+                } else {
+                    vol_name.as_str()
+                };
+                sanitize_disk_id(seed_name, &format!("{vol_name}:{}", dst.display()))
+            });
+            validate_disk_id(&id)?;
+            Ok(MountSpec::Disk(DiskMountSpec {
+                id,
+                volume_name: Some(vol_name),
+                source_path: PathBuf::new(),
+                guest_path: Some(dst),
+                backend,
+                mode,
+                snapshot,
+                fs_type,
+                overlaybd_lower_layers: Vec::new(),
+                copy_up: mode != DiskMountMode::ReadOnly,
+            }))
+        }
         "bind" | "virtio-fs" | "virtiofs" => {
+            let src = src.ok_or_else(|| format!("--mount {:?} missing required src=...", spec))?;
             let dst = dst.ok_or_else(|| format!("--mount {:?} type=bind requires dst=...", spec))?;
             let tag = tag.unwrap_or_else(|| {
                 let name = dst
@@ -462,6 +586,7 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
             validate_virtiofs_tag(&tag)?;
             Ok(MountSpec::Bind(BindMountSpec {
                 tag,
+                volume_name: None,
                 host_path: src,
                 guest_path: dst,
                 read_only,
@@ -469,9 +594,11 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
                 gid,
                 cache,
                 xattr,
+                copy_up: false,
             }))
         }
         "disk" | "virtio-blk" | "blk" => {
+            let src = src.ok_or_else(|| format!("--mount {:?} missing required src=...", spec))?;
             let effective_backend = backend.unwrap_or_else(|| detect_disk_backend(&src));
             let mode = disk_mode.unwrap_or(match effective_backend {
                 DiskBackendKind::OverlayBd => DiskMountMode::Cow,
@@ -500,6 +627,7 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
             validate_disk_id(&id)?;
             Ok(MountSpec::Disk(DiskMountSpec {
                 id,
+                volume_name: None,
                 source_path: src,
                 guest_path: dst,
                 backend,
@@ -507,10 +635,11 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
                 snapshot,
                 fs_type,
                 overlaybd_lower_layers: Vec::new(),
+                copy_up: false,
             }))
         }
         other => Err(format!(
-            "unsupported --mount type {:?} (expected bind|disk)",
+            "unsupported --mount type {:?} (expected bind|disk|volume)",
             other
         )),
     }
@@ -529,6 +658,7 @@ pub fn mounts_to_agent_directives(mounts: &[MountSpec]) -> Vec<AgentMountDirecti
                 },
                 guest_path: Some(b.guest_path.clone()),
                 read_only: b.read_only,
+                copy_up: b.copy_up,
             },
             MountSpec::Disk(d) => AgentMountDirective {
                 kind: AgentMountKind::VirtioBlk {
@@ -537,6 +667,7 @@ pub fn mounts_to_agent_directives(mounts: &[MountSpec]) -> Vec<AgentMountDirecti
                 },
                 guest_path: d.guest_path.clone(),
                 read_only: d.mode == DiskMountMode::ReadOnly,
+                copy_up: d.copy_up,
             },
         })
         .collect()
@@ -749,5 +880,53 @@ mod tests {
         let cfg: VmConfig = serde_json::from_str(json).unwrap();
         assert!(cfg.mounts.is_empty());
         assert_eq!(cfg.reserved_fs_slots, 0);
+    }
+
+    #[test]
+    fn parse_named_and_anonymous_volumes_and_mount_type_volume() {
+        // Named volume `-v mydata:/Volumes/data:ro`
+        match parse_volume_flag("mydata:/Volumes/data:ro").unwrap() {
+            MountSpec::Disk(d) => {
+                assert_eq!(d.volume_name.as_deref(), Some("mydata"));
+                assert_eq!(d.guest_path, Some(PathBuf::from("/Volumes/data")));
+                assert_eq!(d.mode, DiskMountMode::ReadOnly);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // Anonymous volume `-v /Volumes/scratch`
+        match parse_volume_flag("/Volumes/scratch").unwrap() {
+            MountSpec::Disk(d) => {
+                assert_eq!(d.volume_name.as_deref(), Some(""));
+                assert_eq!(d.guest_path, Some(PathBuf::from("/Volumes/scratch")));
+                assert_eq!(d.mode, DiskMountMode::Direct);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // Explicit relative path `./mydata:/Volumes/data` is a Bind mount, NOT a named volume!
+        assert!(matches!(
+            parse_volume_flag("./mydata:/Volumes/data").unwrap(),
+            MountSpec::Bind(_)
+        ));
+
+        // Structured `--mount type=volume,source=pgdata,target=/var/lib/pg,mode=cow`
+        match parse_mount_flag("type=volume,source=pgdata,target=/var/lib/pg,mode=cow").unwrap() {
+            MountSpec::Disk(d) => {
+                assert_eq!(d.volume_name.as_deref(), Some("pgdata"));
+                assert_eq!(d.guest_path, Some(PathBuf::from("/var/lib/pg")));
+                assert_eq!(d.mode, DiskMountMode::Cow);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // Structured anonymous `--mount type=volume,target=/cache`
+        match parse_mount_flag("type=volume,target=/cache").unwrap() {
+            MountSpec::Disk(d) => {
+                assert_eq!(d.volume_name.as_deref(), Some(""));
+                assert_eq!(d.guest_path, Some(PathBuf::from("/cache")));
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
     }
 }

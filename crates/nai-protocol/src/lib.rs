@@ -378,6 +378,147 @@ pub struct ResumeContext {
     pub unmount_paths: Vec<PathBuf>,
 }
 
+/// Guest OS class of a registered image (macOS today; Linux reserved for future direct-kernel support).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImageKind {
+    #[default]
+    Macos,
+    Linux,
+}
+
+/// Guest rootfs filesystem type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RootfsFsKind {
+    #[default]
+    Apfs,
+    Ext4,
+}
+
+/// Guest boot contract used to cold-boot the image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BootContractKind {
+    #[default]
+    VmappleDirect,
+    DirectKernel,
+}
+
+/// Single OverlayBD read-only layer reference in an image stack (bottom-to-top).
+/// Supports hybrid stacks combining remote lazy OCI layers (`External`) with newly built local
+/// OverlayBD delta layers (`Local`) so builds never full-pull remote bases and `nai image push`
+/// avoids re-uploading base layers already present in the registry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum LayerRef {
+    Local {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size_bytes: Option<u64>,
+    },
+    External {
+        /// OCI image reference where this layer blob lives (e.g. `oci://registry.example.com/nai/macos:26.5`
+        /// or `registry.example.com/nai/macos:26.5`).
+        oci_ref: String,
+        /// Content digest (`sha256:...`).
+        digest: String,
+        size_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+}
+
+impl LayerRef {
+    pub fn digest(&self) -> Option<&str> {
+        match self {
+            Self::Local { digest, .. } => digest.as_deref(),
+            Self::External { digest, .. } => Some(digest.as_str()),
+        }
+    }
+
+    pub fn local_path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Local { path, .. } => Some(path.as_path()),
+            Self::External { .. } => None,
+        }
+    }
+
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::External { .. })
+    }
+
+    pub fn size_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Local { size_bytes, .. } => *size_bytes,
+            Self::External { size_bytes, .. } => Some(*size_bytes),
+        }
+    }
+
+    /// Convert to a storage spec string consumable by `OverlayBdBackend::open_remote` / `nai-storaged`.
+    pub fn storage_spec(&self) -> String {
+        match self {
+            Self::Local { path, .. } => path.display().to_string(),
+            Self::External { oci_ref, .. } => oci_ref.clone(),
+        }
+    }
+}
+
+/// OCI-compatible runtime defaults inherited from Dockerfile instructions (`ENV`, `WORKDIR`, `USER`,
+/// `ENTRYPOINT`, `CMD`, `EXPOSE`, `LABEL`, `STOPSIGNAL`, `VOLUME`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRuntimeConfig {
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub entrypoint: Vec<String>,
+    #[serde(default)]
+    pub cmd: Vec<String>,
+    #[serde(default)]
+    pub exposed_ports: Vec<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+    #[serde(default)]
+    pub volumes: Vec<String>,
+}
+
+impl ImageRuntimeConfig {
+    pub fn is_empty(&self) -> bool {
+        self.env.is_empty()
+            && self.workdir.is_none()
+            && self.user.is_none()
+            && self.entrypoint.is_empty()
+            && self.cmd.is_empty()
+            && self.exposed_ports.is_empty()
+            && self.labels.is_empty()
+            && self.stop_signal.is_none()
+            && self.volumes.is_empty()
+    }
+}
+
+/// Provenance recorded when an image is produced by `nai build`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageBuildProvenance {
+    pub built_at_unix_ms: u64,
+    pub base_image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_stage: Option<String>,
+    #[serde(default)]
+    pub step_count: usize,
+    #[serde(default)]
+    pub cache_hits: usize,
+}
+
 /// Registered guest image in `nai-manager`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRecord {
@@ -387,6 +528,10 @@ pub struct ImageRecord {
     /// Ordered read-only OverlayBD layers (bottom-to-top, e.g. preboot -> core -> gui).
     #[serde(default)]
     pub layers: Vec<PathBuf>,
+    /// Rich ordered read-only layer stack supporting hybrid `External` (lazy OCI) + `Local` layers.
+    /// When empty, consumers fall back to `layers` (or `root_path`) for backward compatibility.
+    #[serde(default)]
+    pub layer_refs: Vec<LayerRef>,
     #[serde(default)]
     pub aux_path: Option<PathBuf>,
     #[serde(default)]
@@ -401,8 +546,58 @@ pub struct ImageRecord {
     /// Optional OCI manifest digest (`sha256:...`).
     #[serde(default)]
     pub oci_digest: Option<String>,
+    #[serde(default)]
+    pub kind: ImageKind,
+    #[serde(default)]
+    pub rootfs_fs: RootfsFsKind,
+    #[serde(default)]
+    pub boot_contract: BootContractKind,
+    #[serde(default)]
+    pub runtime_config: ImageRuntimeConfig,
+    /// Optional warm snapshot id for instant fork-based startup (`--snapshot` during `nai build`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_provenance: Option<ImageBuildProvenance>,
     pub virtual_size: u64,
     pub created_at_unix_ms: u64,
+}
+
+impl ImageRecord {
+    /// Return the authoritative ordered layer list (bottom-to-top), falling back to legacy `layers`
+    /// or `root_path` when `layer_refs` is empty.
+    pub fn effective_layer_refs(&self) -> Vec<LayerRef> {
+        if !self.layer_refs.is_empty() {
+            return self.layer_refs.clone();
+        }
+        if !self.layers.is_empty() {
+            return self
+                .layers
+                .iter()
+                .map(|p| LayerRef::Local {
+                    path: p.clone(),
+                    digest: None,
+                    size_bytes: None,
+                })
+                .collect();
+        }
+        let root_str = self.root_path.display().to_string();
+        if root_str.starts_with("oci://") || root_str.starts_with("oci+http://") {
+            vec![LayerRef::External {
+                oci_ref: root_str,
+                digest: self.oci_digest.clone().unwrap_or_default(),
+                size_bytes: self.virtual_size,
+                media_type: None,
+                title: None,
+            }]
+        } else {
+            vec![LayerRef::Local {
+                path: self.root_path.clone(),
+                digest: None,
+                size_bytes: None,
+            }]
+        }
+    }
 }
 
 /// Live VM instance summary tracked by `nai-manager`.
@@ -491,5 +686,69 @@ impl RpcResponse {
                 message: message.into(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_image_record_deserializes_with_defaults() {
+        let legacy_json = r#"{
+            "name": "macos:26.5",
+            "backend": "overlay-bd",
+            "root_path": "/tmp/base.obd",
+            "layers": ["/tmp/base.obd"],
+            "virtual_size": 68719476736,
+            "created_at_unix_ms": 1700000000000
+        }"#;
+        let rec: ImageRecord = serde_json::from_str(legacy_json).expect("parse legacy ImageRecord");
+        assert_eq!(rec.name, "macos:26.5");
+        assert_eq!(rec.kind, ImageKind::Macos);
+        assert_eq!(rec.rootfs_fs, RootfsFsKind::Apfs);
+        assert_eq!(rec.boot_contract, BootContractKind::VmappleDirect);
+        assert!(rec.layer_refs.is_empty());
+        assert!(rec.runtime_config.is_empty());
+        assert!(rec.warm_snapshot_id.is_none());
+        let eff = rec.effective_layer_refs();
+        assert_eq!(eff.len(), 1);
+        assert_eq!(eff[0].local_path(), Some(std::path::Path::new("/tmp/base.obd")));
+    }
+
+    #[test]
+    fn hybrid_layer_refs_and_build_event_roundtrip() {
+        let layers = vec![
+            LayerRef::External {
+                oci_ref: "oci://registry.example.com/nai/macos:26.5".to_string(),
+                digest: "sha256:aaaa".to_string(),
+                size_bytes: 1024,
+                media_type: Some("application/vnd.nai.overlaybd.layer.v1+zstd".to_string()),
+                title: Some("base.zstd.obd".to_string()),
+            },
+            LayerRef::Local {
+                path: PathBuf::from("/tmp/step1.obd"),
+                digest: Some("sha256:bbbb".to_string()),
+                size_bytes: Some(256),
+            },
+        ];
+        let enc = serde_json::to_string(&layers).unwrap();
+        let dec: Vec<LayerRef> = serde_json::from_str(&enc).unwrap();
+        assert_eq!(dec, layers);
+        assert!(dec[0].is_external());
+        assert!(!dec[1].is_external());
+        assert_eq!(dec[0].storage_spec(), "oci://registry.example.com/nai/macos:26.5");
+        assert_eq!(dec[1].storage_spec(), "/tmp/step1.obd");
+
+        let ev = BuildEvent::StepSeal {
+            step_index: 2,
+            layer_digest: Some("sha256:cccc".to_string()),
+            size_bytes: 4096,
+            empty: false,
+            duration_ms: 12,
+        };
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        let ev_dec: BuildEvent = serde_json::from_str(&ev_json).unwrap();
+        assert_eq!(ev_dec, ev);
     }
 }

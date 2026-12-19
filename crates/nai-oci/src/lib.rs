@@ -4,7 +4,10 @@
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use futures_util::StreamExt;
-use nai_protocol::{DiskBackendKind, ImageRecord};
+use nai_protocol::{
+    BootContractKind, DiskBackendKind, ImageKind, ImageRecord, ImageRuntimeConfig, LayerRef,
+    RootfsFsKind,
+};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -942,6 +945,18 @@ impl OciClient {
         Ok((digest, total))
     }
 
+    /// Attempt an OCI Distribution cross-repository blob mount (`201 Created` = zero-copy mounted).
+    async fn mount_blob(&mut self, digest: &str, from_repo: &str) -> Result<bool> {
+        let path = format!(
+            "/v2/{}/blobs/uploads/?mount={}&from={}",
+            self.image.repo, digest, from_repo
+        );
+        let resp = self
+            .send_bytes(Method::POST, &path, HeaderMap::new(), None)
+            .await?;
+        Ok(resp.status() == StatusCode::CREATED)
+    }
+
     async fn put_manifest(&mut self, tag: &str, manifest_bytes: &[u8]) -> Result<String> {
         let path = format!("/v2/{}/manifests/{}", self.image.repo, tag);
         let mut hdrs = HeaderMap::new();
@@ -1087,11 +1102,18 @@ impl OciClient {
 pub struct PushArgs {
     pub reference: String,
     pub layers: Vec<PathBuf>,
+    /// Rich hybrid layer stack (`Local` + `External`). When non-empty, supersedes `layers`
+    /// and skips re-uploading remote base layers via `HEAD` / cross-repo blob mount.
+    pub layer_refs: Vec<LayerRef>,
     pub aux_disk: Option<PathBuf>,
     pub ecid: Option<u64>,
     pub boot_args: Option<String>,
     pub extra_tags: Vec<String>,
     pub profile: String,
+    pub runtime_config: Option<ImageRuntimeConfig>,
+    pub image_kind: ImageKind,
+    pub rootfs_fs: RootfsFsKind,
+    pub boot_contract: BootContractKind,
     pub username: Option<String>,
     pub password: Option<String>,
 }
@@ -1106,34 +1128,129 @@ pub fn parse_ecid(raw: &str) -> Result<u64> {
     }
 }
 
+fn strip_oci_scheme(raw: &str) -> &str {
+    raw.strip_prefix("oci://")
+        .or_else(|| raw.strip_prefix("oci+http://"))
+        .unwrap_or(raw)
+}
+
 pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
-    if args.layers.is_empty() {
+    let effective_refs: Vec<LayerRef> = if !args.layer_refs.is_empty() {
+        args.layer_refs.clone()
+    } else {
+        args.layers
+            .iter()
+            .map(|p| LayerRef::Local {
+                path: p.clone(),
+                digest: None,
+                size_bytes: None,
+            })
+            .collect()
+    };
+    if effective_refs.is_empty() {
         bail!("at least one --layer <path> is required");
     }
     let nai_cfg = load_nai_config(data_dir);
     let img = ImageRef::parse_with_config(&args.reference, &nai_cfg)?;
-    let auth = resolve_auth(&img.host, &nai_cfg, args.username, args.password);
+    let auth = resolve_auth(&img.host, &nai_cfg, args.username.clone(), args.password.clone());
     let mut client = OciClient::new(img.clone(), auth, "pull,push")?;
 
-    let mut layer_descs = Vec::with_capacity(args.layers.len() + usize::from(args.aux_disk.is_some()));
-    let mut layer_names = Vec::with_capacity(args.layers.len());
-    for layer_path in &args.layers {
-        let fname = layer_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| anyhow!("invalid layer filename: {}", layer_path.display()))?
-            .to_string();
-        let (digest, size) = client.upload_file_chunked(layer_path, &fname).await?;
-        let mut ann = BTreeMap::new();
-        ann.insert("org.opencontainers.image.title".to_string(), fname.clone());
-        ann.insert("io.nai.layer.role".to_string(), "overlaybd".to_string());
-        layer_descs.push(OciDescriptor {
-            media_type: NAI_LAYER_MEDIA_TYPE.to_string(),
-            digest,
-            size,
-            annotations: Some(ann),
-        });
-        layer_names.push(fname);
+    let blobs_dir = data_dir.join("blobs/sha256");
+    let mut layer_descs =
+        Vec::with_capacity(effective_refs.len() + usize::from(args.aux_disk.is_some()));
+    let mut layer_names = Vec::with_capacity(effective_refs.len());
+
+    for (idx, layer_ref) in effective_refs.iter().enumerate() {
+        match layer_ref {
+            LayerRef::Local { path, .. } => {
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| anyhow!("invalid layer filename: {}", path.display()))?
+                    .to_string();
+                let (digest, size) = client.upload_file_chunked(path, &fname).await?;
+                let mut ann = BTreeMap::new();
+                ann.insert("org.opencontainers.image.title".to_string(), fname.clone());
+                ann.insert("io.nai.layer.role".to_string(), "overlaybd".to_string());
+                layer_descs.push(OciDescriptor {
+                    media_type: NAI_LAYER_MEDIA_TYPE.to_string(),
+                    digest,
+                    size,
+                    annotations: Some(ann),
+                });
+                layer_names.push(fname);
+            }
+            LayerRef::External {
+                oci_ref,
+                digest,
+                size_bytes,
+                media_type,
+                title,
+            } => {
+                let label = title
+                    .clone()
+                    .unwrap_or_else(|| format!("layer-{idx}.zstd.obd"));
+                let mtype = media_type
+                    .clone()
+                    .unwrap_or_else(|| NAI_LAYER_MEDIA_TYPE.to_string());
+                let (final_digest, final_size) = if client.blob_exists(digest).await? {
+                    eprintln!(
+                        "[push] {label}: already exists in target repo ({:.1} MiB, {}, skipped)",
+                        *size_bytes as f64 / 1048576.0,
+                        &digest[..digest.len().min(19)]
+                    );
+                    (digest.clone(), *size_bytes)
+                } else {
+                    let src_raw = strip_oci_scheme(oci_ref);
+                    let src_img = ImageRef::parse_with_config(src_raw, &nai_cfg)?;
+                    let mounted = if src_img.host == img.host && src_img.repo != img.repo {
+                        match client.mount_blob(digest, &src_img.repo).await {
+                            Ok(true) => {
+                                eprintln!(
+                                    "[push] {label}: cross-repo mounted from {} ({:.1} MiB, {}, zero-copy)",
+                                    src_img.repo,
+                                    *size_bytes as f64 / 1048576.0,
+                                    &digest[..digest.len().min(19)]
+                                );
+                                true
+                            }
+                            Ok(false) | Err(_) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if mounted {
+                        (digest.clone(), *size_bytes)
+                    } else {
+                        eprintln!(
+                            "[push] {label}: copying external layer from {} -> {}",
+                            src_img.host, img.host
+                        );
+                        let src_auth = resolve_auth(
+                            &src_img.host,
+                            &nai_cfg,
+                            args.username.clone(),
+                            args.password.clone(),
+                        );
+                        let mut src_client = OciClient::new(src_img, src_auth, "pull")?;
+                        let local_blob = src_client
+                            .download_blob_to_store(&blobs_dir, digest, *size_bytes, &label)
+                            .await?;
+                        client.upload_file_chunked(&local_blob, &label).await?
+                    }
+                };
+                let mut ann = BTreeMap::new();
+                ann.insert("org.opencontainers.image.title".to_string(), label.clone());
+                ann.insert("io.nai.layer.role".to_string(), "overlaybd".to_string());
+                layer_descs.push(OciDescriptor {
+                    media_type: mtype,
+                    digest: final_digest,
+                    size: final_size,
+                    annotations: Some(ann),
+                });
+                layer_names.push(label);
+            }
+        }
     }
 
     if let Some(ref aux_path) = args.aux_disk {
@@ -1154,11 +1271,14 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
 
     let mut cfg = json!({
         "schemaVersion": 1,
-        "os": "macos",
+        "os": match args.image_kind { ImageKind::Macos => "macos", ImageKind::Linux => "linux" },
         "architecture": "arm64",
         "profile": args.profile,
         "diskBackend": "overlaybd",
         "compression": "zstd",
+        "imageKind": args.image_kind,
+        "rootfsFs": args.rootfs_fs,
+        "bootContract": args.boot_contract,
         "layers": layer_names,
         "hasAuxDisk": args.aux_disk.is_some(),
     });
@@ -1167,6 +1287,11 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
     }
     if let Some(ref ba) = args.boot_args {
         cfg["bootArgs"] = json!(ba);
+    }
+    if let Some(ref rc) = args.runtime_config {
+        if !rc.is_empty() {
+            cfg["runtimeConfig"] = serde_json::to_value(rc)?;
+        }
     }
     let cfg_bytes = serde_json::to_vec_pretty(&cfg)?;
     let (cfg_digest, cfg_size) = client.upload_small_blob(&cfg_bytes, "config").await?;
@@ -1191,14 +1316,19 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
         }
     }
     let mut published = Vec::new();
+    let mut first_digest = String::new();
     for tag in &tags {
         let digest = client.put_manifest(tag, &manifest_bytes).await?;
+        if first_digest.is_empty() {
+            first_digest = digest.clone();
+        }
         let full = img.display_with_tag(tag);
         eprintln!("[push] published {full} ({digest})");
         published.push(json!({ "reference": full, "digest": digest }));
     }
 
     Ok(json!({
+        "manifest_digest": first_digest,
         "published": published,
         "layers": manifest.layers,
     }))
@@ -1233,6 +1363,10 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
 
     let mut img_ecid: Option<u64> = None;
     let mut img_boot_args: Option<String> = None;
+    let mut img_kind = ImageKind::default();
+    let mut img_rootfs_fs = RootfsFsKind::default();
+    let mut img_boot_contract = BootContractKind::default();
+    let mut img_runtime_config = ImageRuntimeConfig::default();
     if let Ok(cfg_bytes) = client.get_blob_bytes(&manifest.config.digest).await {
         let _ = tokio::fs::write(img_dir.join("config.json"), &cfg_bytes).await;
         if let Ok(cfg_val) = serde_json::from_slice::<Value>(&cfg_bytes) {
@@ -1246,10 +1380,47 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
                     img_boot_args = Some(ba.to_string());
                 }
             }
+            if let Some(k) = cfg_val
+                .get("imageKind")
+                .and_then(|v| serde_json::from_value::<ImageKind>(v.clone()).ok())
+            {
+                img_kind = k;
+            }
+            if let Some(fs) = cfg_val
+                .get("rootfsFs")
+                .and_then(|v| serde_json::from_value::<RootfsFsKind>(v.clone()).ok())
+            {
+                img_rootfs_fs = fs;
+            }
+            if let Some(bc) = cfg_val
+                .get("bootContract")
+                .and_then(|v| serde_json::from_value::<BootContractKind>(v.clone()).ok())
+            {
+                img_boot_contract = bc;
+            }
+            if let Some(rc) = cfg_val
+                .get("runtimeConfig")
+                .and_then(|v| serde_json::from_value::<ImageRuntimeConfig>(v.clone()).ok())
+            {
+                img_runtime_config = rc;
+            }
         }
     }
 
+    let oci_scheme = if img.scheme == "http" {
+        "oci+http"
+    } else {
+        "oci"
+    };
+    let oci_sep = if img.reference.starts_with("sha256:") {
+        "@"
+    } else {
+        ":"
+    };
+    let oci_uri = format!("{oci_scheme}://{}/{}{oci_sep}{}", img.host, img.repo, img.reference);
+
     let mut materialized_layers = Vec::with_capacity(manifest.layers.len());
+    let mut layer_refs = Vec::with_capacity(manifest.layers.len());
     let mut aux_path: Option<PathBuf> = None;
     let mut total_size: u64 = 0;
     for (idx, layer) in manifest.layers.iter().enumerate() {
@@ -1278,6 +1449,13 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
                 layer.size as f64 / (1024.0 * 1024.0),
                 &layer.digest[..layer.digest.len().min(19)]
             );
+            layer_refs.push(LayerRef::External {
+                oci_ref: oci_uri.clone(),
+                digest: layer.digest.clone(),
+                size_bytes: layer.size,
+                media_type: Some(layer.media_type.clone()),
+                title: Some(title),
+            });
             total_size = total_size.saturating_add(layer.size);
             continue;
         }
@@ -1301,26 +1479,18 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
         if is_aux {
             aux_path = Some(link_path);
         } else {
+            layer_refs.push(LayerRef::Local {
+                path: link_path.clone(),
+                digest: Some(layer.digest.clone()),
+                size_bytes: Some(layer.size),
+            });
             materialized_layers.push(link_path);
         }
         total_size = total_size.saturating_add(layer.size);
     }
 
     let root_path = if args.lazy {
-        let oci_scheme = if img.scheme == "http" {
-            "oci+http"
-        } else {
-            "oci"
-        };
-        let sep = if img.reference.starts_with("sha256:") {
-            "@"
-        } else {
-            ":"
-        };
-        PathBuf::from(format!(
-            "{oci_scheme}://{}/{}{sep}{}",
-            img.host, img.repo, img.reference
-        ))
+        PathBuf::from(&oci_uri)
     } else {
         materialized_layers
             .last()
@@ -1337,12 +1507,19 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
         backend: DiskBackendKind::OverlayBd,
         root_path,
         layers: materialized_layers,
+        layer_refs,
         aux_path,
         ecid: img_ecid,
         kernel_path: None,
         boot_args: img_boot_args,
         oci_reference: Some(args.reference),
         oci_digest: Some(manifest_digest),
+        kind: img_kind,
+        rootfs_fs: img_rootfs_fs,
+        boot_contract: img_boot_contract,
+        runtime_config: img_runtime_config,
+        warm_snapshot_id: None,
+        build_provenance: None,
         virtual_size: total_size,
         created_at_unix_ms,
     })
@@ -1517,5 +1694,269 @@ mod tests {
         assert!(out.removed);
         let cfg2 = load_nai_config(tmp.path());
         assert!(lookup_auth_map(&cfg2.auths, &addr.to_string()).is_none());
+    }
+
+    #[tokio::test]
+    async fn hybrid_external_and_local_oci_push_mounts_base_and_preserves_runtime_config() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let base_bytes = b"EXTERNAL-BASE-LAYER-DATA-0001".to_vec();
+        let base_digest = format!("sha256:{}", hex::encode(Sha256::digest(&base_bytes)));
+        let local_bytes = b"LOCAL-DELTA-LAYER-DATA-0002".to_vec();
+        let local_digest = format!("sha256:{}", hex::encode(Sha256::digest(&local_bytes)));
+
+        let blobs: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        blobs
+            .lock()
+            .unwrap()
+            .insert(format!("org/base:{base_digest}"), base_bytes.clone());
+        let uploads: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let manifests: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let mount_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let blobs_srv = Arc::clone(&blobs);
+        let uploads_srv = Arc::clone(&uploads);
+        let manifests_srv = Arc::clone(&manifests);
+        let mount_hits_srv = Arc::clone(&mount_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let blobs = Arc::clone(&blobs_srv);
+                let uploads = Arc::clone(&uploads_srv);
+                let manifests = Arc::clone(&manifests_srv);
+                let mount_hits = Arc::clone(&mount_hits_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let hdr_end;
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hdr_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr_str = String::from_utf8_lossy(&req_buf[..hdr_end]).into_owned();
+                    let mut lines = hdr_str.lines();
+                    let first = lines.next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let target = parts.next().unwrap_or("/");
+                    let mut content_len = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = req_buf[hdr_end..].to_vec();
+                    while body.len() < content_len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(content_len);
+
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                    let resp: Vec<u8> = if method == "HEAD" && path.contains("/blobs/") {
+                        let rest = path.strip_prefix("/v2/").unwrap_or("");
+                        let (repo, dig) = rest.split_once("/blobs/").unwrap_or(("", ""));
+                        if blobs.lock().unwrap().contains_key(&format!("{repo}:{dig}")) {
+                            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()
+                        } else {
+                            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()
+                        }
+                    } else if method == "POST" && path.ends_with("/blobs/uploads/") {
+                        let repo = path
+                            .strip_prefix("/v2/")
+                            .and_then(|s| s.strip_suffix("/blobs/uploads/"))
+                            .unwrap_or("");
+                        let mut mount_dig = None;
+                        let mut from_repo = None;
+                        for kv in query.split('&') {
+                            if let Some((k, v)) = kv.split_once('=') {
+                                let decoded = v
+                                    .replace("%3A", ":")
+                                    .replace("%3a", ":")
+                                    .replace("%2F", "/")
+                                    .replace("%2f", "/");
+                                if k == "mount" {
+                                    mount_dig = Some(decoded);
+                                } else if k == "from" {
+                                    from_repo = Some(decoded);
+                                }
+                            }
+                        }
+                        if let (Some(md), Some(fr)) = (mount_dig, from_repo) {
+                            let src_data = blobs.lock().unwrap().get(&format!("{fr}:{md}")).cloned();
+                            if let Some(data) = src_data {
+                                blobs.lock().unwrap().insert(format!("{repo}:{md}"), data);
+                                mount_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                format!("HTTP/1.1 201 Created\r\nConnection: close\r\nDocker-Content-Digest: {md}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+                            } else {
+                                format!("HTTP/1.1 202 Accepted\r\nConnection: close\r\nLocation: /v2/{repo}/blobs/uploads/u1\r\nContent-Length: 0\r\n\r\n").into_bytes()
+                            }
+                        } else {
+                            format!("HTTP/1.1 202 Accepted\r\nConnection: close\r\nLocation: /v2/{repo}/blobs/uploads/u1\r\nContent-Length: 0\r\n\r\n").into_bytes()
+                        }
+                    } else if method == "PATCH" && path.contains("/blobs/uploads/") {
+                        uploads
+                            .lock()
+                            .unwrap()
+                            .entry(path.to_string())
+                            .or_default()
+                            .extend_from_slice(&body);
+                        format!("HTTP/1.1 202 Accepted\r\nConnection: close\r\nLocation: {path}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+                    } else if method == "PUT" && path.contains("/blobs/uploads/") {
+                        let repo = path
+                            .strip_prefix("/v2/")
+                            .and_then(|s| s.split_once("/blobs/uploads/"))
+                            .map(|(r, _)| r)
+                            .unwrap_or("");
+                        let dig = query
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("digest="))
+                            .map(|v| {
+                                v.replace("%3A", ":")
+                                    .replace("%3a", ":")
+                                    .replace("%2F", "/")
+                                    .replace("%2f", "/")
+                            })
+                            .unwrap_or_default();
+                        let mut full = uploads.lock().unwrap().remove(path).unwrap_or_default();
+                        full.extend_from_slice(&body);
+                        blobs.lock().unwrap().insert(format!("{repo}:{dig}"), full);
+                        format!("HTTP/1.1 201 Created\r\nConnection: close\r\nDocker-Content-Digest: {dig}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+                    } else if method == "PUT" && path.contains("/manifests/") {
+                        let key = path.strip_prefix("/v2/").unwrap_or("").to_string();
+                        let dig = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+                        manifests.lock().unwrap().insert(key, body);
+                        format!("HTTP/1.1 201 Created\r\nConnection: close\r\nDocker-Content-Digest: {dig}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+                    } else if method == "GET" && path.contains("/manifests/") {
+                        let key = path.strip_prefix("/v2/").unwrap_or("");
+                        if let Some(m) = manifests.lock().unwrap().get(key).cloned() {
+                            let dig = format!("sha256:{}", hex::encode(Sha256::digest(&m)));
+                            let mut out = format!(
+                                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {OCI_MANIFEST_MEDIA_TYPE}\r\nDocker-Content-Digest: {dig}\r\nContent-Length: {}\r\n\r\n",
+                                m.len()
+                            )
+                            .into_bytes();
+                            out.extend_from_slice(&m);
+                            out
+                        } else {
+                            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()
+                        }
+                    } else if method == "GET" && path.contains("/blobs/") {
+                        let rest = path.strip_prefix("/v2/").unwrap_or("");
+                        let (repo, dig) = rest.split_once("/blobs/").unwrap_or(("", ""));
+                        if let Some(b) = blobs.lock().unwrap().get(&format!("{repo}:{dig}")).cloned()
+                        {
+                            let mut out = format!(
+                                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                                b.len()
+                            )
+                            .into_bytes();
+                            out.extend_from_slice(&b);
+                            out
+                        } else {
+                            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()
+                        }
+                    } else {
+                        b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()
+                    };
+                    let _ = sock.write_all(&resp).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let local_layer = tmp.path().join("delta.zstd.obd");
+        std::fs::write(&local_layer, &local_bytes).unwrap();
+
+        let mut rc = ImageRuntimeConfig::default();
+        rc.workdir = Some("/srv/app".to_string());
+        rc.env.insert("MODE".to_string(), "hybrid".to_string());
+        rc.cmd = vec!["/srv/app/run".to_string()];
+
+        let push_res = push_oci_image(
+            tmp.path(),
+            PushArgs {
+                reference: format!("http://{addr}/org/app:v1"),
+                layers: Vec::new(),
+                layer_refs: vec![
+                    LayerRef::External {
+                        oci_ref: format!("http://{addr}/org/base:v1"),
+                        digest: base_digest.clone(),
+                        size_bytes: base_bytes.len() as u64,
+                        media_type: None,
+                        title: Some("base.zstd.obd".to_string()),
+                    },
+                    LayerRef::Local {
+                        path: local_layer,
+                        digest: Some(local_digest.clone()),
+                        size_bytes: Some(local_bytes.len() as u64),
+                    },
+                ],
+                aux_disk: None,
+                ecid: Some(99),
+                boot_args: Some("-v".to_string()),
+                extra_tags: Vec::new(),
+                profile: "macos-headless".to_string(),
+                image_kind: ImageKind::Macos,
+                rootfs_fs: RootfsFsKind::Apfs,
+                boot_contract: BootContractKind::VmappleDirect,
+                runtime_config: Some(rc.clone()),
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(push_res["layers"].as_array().map(|a| a.len()), Some(2));
+        // External base layer MUST have used cross-repo blob mount (zero re-upload)!
+        assert_eq!(
+            mount_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "expected cross-repo blob mount for External base layer"
+        );
+
+        // Now lazy-pull `org/app:v1` back and verify `runtime_config` + `layer_refs` survived round-trip!
+        let pull_dir = tempfile::tempdir().unwrap();
+        let pulled = pull_oci_image(
+            pull_dir.path(),
+            PullArgs {
+                reference: format!("http://{addr}/org/app:v1"),
+                local_name: Some("pulled:v1".to_string()),
+                username: None,
+                password: None,
+                lazy: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pulled.layer_refs.len(), 2);
+        assert!(pulled.layer_refs[0].is_external());
+        assert_eq!(pulled.layer_refs[0].digest(), Some(base_digest.as_str()));
+        assert_eq!(pulled.layer_refs[1].digest(), Some(local_digest.as_str()));
+        assert_eq!(pulled.runtime_config, rc);
+        assert_eq!(pulled.ecid, Some(99));
+        assert_eq!(pulled.boot_args.as_deref(), Some("-v"));
     }
 }

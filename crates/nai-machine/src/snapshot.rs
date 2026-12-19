@@ -80,13 +80,19 @@ impl VmMachine {
             None
         };
 
+        let runtime_root_lowers = self.root_disk.lower_layers();
+        let base_lower_layers = if runtime_root_lowers.is_empty() {
+            self.config.overlaybd_lower_layers.clone()
+        } else {
+            runtime_root_lowers
+        };
         let disk_artifact = DiskSnapshotArtifact {
             backend: self.root_disk.kind(),
             relative_path: disk_file.to_string(),
             virtual_size: self.root_disk.capacity_bytes(),
             logical_block_size: self.root_disk.sector_size(),
             sha256: None,
-            base_lower_layers: self.config.overlaybd_lower_layers.clone(),
+            base_lower_layers,
         };
 
         // Export opt-in (`snapshot == true`) data disks into the snapshot directory.
@@ -102,7 +108,12 @@ impl VmMachine {
                 d.backend
                     .export_snapshot_layer(&dst)
                     .with_context(|| format!("export data disk snapshot '{}'", d.spec.id))?;
-                let mut base_lowers = d.spec.overlaybd_lower_layers.clone();
+                let runtime_data_lowers = d.backend.lower_layers();
+                let mut base_lowers = if runtime_data_lowers.is_empty() {
+                    d.spec.overlaybd_lower_layers.clone()
+                } else {
+                    runtime_data_lowers
+                };
                 if d.backend.kind() == DiskBackendKind::OverlayBd
                     && !base_lowers.contains(&d.spec.source_path)
                 {

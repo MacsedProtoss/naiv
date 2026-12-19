@@ -3,10 +3,11 @@
 
 use crate::exec::resolve_user_spec;
 use crate::{send_json_line, AgentResp};
-use nai_protocol::AgentPathStat;
+use anyhow::{bail, Context, Result};
+use nai_protocol::{AgentCopyFromPathParams, AgentPathStat};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -232,4 +233,150 @@ pub(crate) async fn handle_cp_upload(
         let _ = sock_w.write_all(&out).await;
         let _ = sock_w.flush().await;
     }
+}
+
+/// Copy a file or directory (or unpack a tar/zip archive) from an already-accessible guest path
+/// (such as a mounted `virtio-fs` build context or multi-stage root) into `params.dst`, preserving
+/// symlinks, permissions, and xattrs, and optionally applying `chown` / `chmod`.
+pub(crate) fn copy_from_path(params: &AgentCopyFromPathParams) -> Result<String> {
+    let src = Path::new(&params.src);
+    let src_meta = std::fs::symlink_metadata(src)
+        .with_context(|| format!("stat copy source '{}'", src.display()))?;
+
+    let dst_raw = params.dst.as_str();
+    let dst_ends_with_slash = dst_raw.ends_with('/');
+    let dst = Path::new(dst_raw);
+
+    let target_for_attrs: PathBuf = if params.unpack_archive && src_meta.is_file() {
+        std::fs::create_dir_all(dst)
+            .with_context(|| format!("create archive unpack dir '{}'", dst.display()))?;
+        let out = Command::new("/usr/bin/tar")
+            .arg("-C")
+            .arg(dst)
+            .arg("-xpf")
+            .arg(src)
+            .output()
+            .with_context(|| format!("spawn tar unpack '{}'", src.display()))?;
+        if !out.status.success() {
+            bail!(
+                "tar unpack '{}' -> '{}' failed: {}",
+                src.display(),
+                dst.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        dst.to_path_buf()
+    } else if src_meta.is_dir() {
+        // Docker COPY directory semantics: copy contents of `src` into `dst` (creating `dst`).
+        std::fs::create_dir_all(dst)
+            .with_context(|| format!("create dest dir '{}'", dst.display()))?;
+        let has_entries = std::fs::read_dir(src)
+            .with_context(|| format!("read source dir '{}'", src.display()))?
+            .next()
+            .is_some();
+        if has_entries {
+            let src_dot = src.join(".");
+            let out = Command::new("/bin/cp")
+                .arg("-pPR")
+                .arg(&src_dot)
+                .arg(dst)
+                .output()
+                .with_context(|| format!("spawn cp -pPR '{}' -> '{}'", src.display(), dst.display()))?;
+            if !out.status.success() {
+                bail!(
+                    "cp -pPR '{}' -> '{}' failed: {}",
+                    src.display(),
+                    dst.display(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+        }
+        dst.to_path_buf()
+    } else {
+        // Single file or symlink.
+        let final_dst = if dst_ends_with_slash || dst.is_dir() {
+            std::fs::create_dir_all(dst)
+                .with_context(|| format!("create dest dir '{}'", dst.display()))?;
+            let fname = src
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("source '{}' has no filename", src.display()))?;
+            dst.join(fname)
+        } else {
+            if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create parent dir '{}'", parent.display()))?;
+            }
+            dst.to_path_buf()
+        };
+        // Remove existing symlink/file at final_dst so `/bin/cp -pPR` overwrites cleanly.
+        if let Ok(m) = std::fs::symlink_metadata(&final_dst) {
+            if !m.is_dir() {
+                let _ = std::fs::remove_file(&final_dst);
+            }
+        }
+        let out = Command::new("/bin/cp")
+            .arg("-pPR")
+            .arg(src)
+            .arg(&final_dst)
+            .output()
+            .with_context(|| format!("spawn cp -pPR '{}' -> '{}'", src.display(), final_dst.display()))?;
+        if !out.status.success() {
+            bail!(
+                "cp -pPR '{}' -> '{}' failed: {}",
+                src.display(),
+                final_dst.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        final_dst
+    };
+
+    if let Some(ref spec) = params.chown {
+        let resolved = resolve_user_spec(spec)?;
+        let owner_arg = format!("{}:{}", resolved.uid, resolved.gid);
+        let out = Command::new("/usr/sbin/chown")
+            .arg("-Rh")
+            .arg(&owner_arg)
+            .arg(&target_for_attrs)
+            .output()
+            .with_context(|| format!("spawn chown -Rh {owner_arg}"))?;
+        if !out.status.success() {
+            bail!(
+                "chown -Rh {owner_arg} '{}' failed: {}",
+                target_for_attrs.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+
+    if let Some(ref mode) = params.chmod {
+        let mut cmd = Command::new("/bin/chmod");
+        if target_for_attrs.is_dir() {
+            cmd.arg("-R");
+        }
+        let out = cmd
+            .arg(mode)
+            .arg(&target_for_attrs)
+            .output()
+            .with_context(|| format!("spawn chmod {mode}"))?;
+        if !out.status.success() {
+            bail!(
+                "chmod {mode} '{}' failed: {}",
+                target_for_attrs.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+
+    if params.strip_quarantine {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("/usr/bin/xattr")
+                .args(["-dr", "com.apple.quarantine"])
+                .arg(&target_for_attrs)
+                .status();
+        }
+    }
+
+    Ok(format!("copied to {}", target_for_attrs.display()))
 }

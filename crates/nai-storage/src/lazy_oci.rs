@@ -704,7 +704,19 @@ mod tests {
             let delta = tmp.path().join("delta.obd");
             disk.export_snapshot_layer(&delta).unwrap();
             assert!(delta.metadata().unwrap().len() > 0);
-            assert!(disk.restack_upper(&tmp.path().join("restack.obd")).is_err());
+            let restack_layer = tmp.path().join("restack.obd");
+            let sealed = disk.seal_and_restack(&restack_layer, Some("zstd")).unwrap();
+            assert!(matches!(sealed, crate::SealResult::Sealed { .. }));
+            assert!(restack_layer.exists());
+            assert_eq!(disk.lower_layers().len(), 2);
+            // Verify reads after restack preserve base (0x5A), sealed step (0xCC), and new writes (0xDD).
+            disk.write_at(8192, &[0xDD; 4096]).unwrap();
+            let mut verify = vec![0u8; 16 * 1024];
+            disk.read_at(0, &mut verify).unwrap();
+            assert!(verify[..4096].iter().all(|&x| x == 0x5A));
+            assert!(verify[4096..8192].iter().all(|&x| x == 0xCC));
+            assert!(verify[8192..12288].iter().all(|&x| x == 0xDD));
+            assert!(verify[12288..16384].iter().all(|&x| x == 0x5A));
         }
         let after_cold = range_reqs.load(Ordering::Relaxed);
         assert!(after_cold >= 1);

@@ -791,6 +791,86 @@ async fn handle_control_rpc(
                 Err(e) => RpcResponse::err(req.id, -32000, format!("snapshot join failed: {e}")),
             }
         }
+        "seal_layer" => {
+            let Some(dest_path) = req
+                .params
+                .get("dest_path")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+            else {
+                return RpcResponse::err(req.id, -32602, "missing dest_path");
+            };
+            let compression = req
+                .params
+                .get("compression")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let disk_id = req
+                .params
+                .get("disk_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let m = Arc::clone(&machine);
+            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+                let target_disk: Arc<dyn nai_storage::BlockBackend> = match disk_id.as_deref() {
+                    None | Some("root") => Arc::clone(&m.root_disk),
+                    Some(id) => m
+                        .data_disks
+                        .iter()
+                        .find(|d| d.spec.id == id)
+                        .map(|d| Arc::clone(&d.backend))
+                        .ok_or_else(|| anyhow::anyhow!("unknown data disk id '{id}'"))?,
+                };
+                let was_paused = m.control.is_paused();
+                if !was_paused {
+                    tracing::info!(dest = %dest_path.display(), "pausing all vCPUs for live seal_layer");
+                    m.control.pause_all();
+                }
+                let seal_res = (|| -> anyhow::Result<nai_storage::SealResult> {
+                    target_disk.flush()?;
+                    target_disk.seal_layer(&dest_path, compression.as_deref())
+                })();
+                if !was_paused {
+                    m.control.resume_all();
+                    tracing::info!(
+                        dest = %dest_path.display(),
+                        ok = seal_res.is_ok(),
+                        "resumed all vCPUs after live seal_layer"
+                    );
+                }
+                let outcome = seal_res?;
+                let lower_layers: Vec<String> = target_disk
+                    .lower_layers()
+                    .into_iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                Ok(match outcome {
+                    nai_storage::SealResult::Empty => serde_json::json!({
+                        "sealed": false,
+                        "empty": true,
+                        "lower_layers": lower_layers,
+                    }),
+                    nai_storage::SealResult::Sealed {
+                        path,
+                        size_bytes,
+                        sha256,
+                    } => serde_json::json!({
+                        "sealed": true,
+                        "empty": false,
+                        "path": path.display().to_string(),
+                        "size_bytes": size_bytes,
+                        "sha256": sha256,
+                        "lower_layers": lower_layers,
+                    }),
+                })
+            })
+            .await;
+            match res {
+                Ok(Ok(val)) => RpcResponse::ok(req.id, val),
+                Ok(Err(e)) => RpcResponse::err(req.id, -32000, format!("seal_layer failed: {e:#}")),
+                Err(e) => RpcResponse::err(req.id, -32000, format!("seal_layer join failed: {e}")),
+            }
+        }
         "mounts" => {
             let fs_list: Vec<serde_json::Value> = machine
                 .virtio_fs
