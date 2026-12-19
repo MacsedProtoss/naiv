@@ -113,118 +113,40 @@ fn docker_config_path() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-fn load_nai_or_docker_basic_auth(registry: &str) -> Option<(String, String)> {
-    // 1. Environment override
-    if let (Ok(u), Ok(p)) = (
-        std::env::var("NAI_REGISTRY_USER"),
-        std::env::var("NAI_REGISTRY_PASS"),
-    ) {
-        if !u.is_empty() && !p.is_empty() {
-            return Some((u, p));
+const CREDENTIAL_HELPER_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn normalize_registry_host(key: &str) -> &str {
+    key.trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or(key)
+}
+
+fn lookup_auth_object(
+    map: &serde_json::Map<String, serde_json::Value>,
+    registry: &str,
+) -> Option<(String, String)> {
+    let target = normalize_registry_host(registry);
+    for (k, entry) in map {
+        if !normalize_registry_host(k).eq_ignore_ascii_case(target) {
+            continue;
         }
-    }
-    // 2. ~/.nai/config.json (`registries[registry]`)
-    if let Some(home) = std::env::var_os("HOME") {
-        let nai_cfg = PathBuf::from(home).join(".nai/config.json");
-        if let Ok(text) = std::fs::read_to_string(&nai_cfg) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(regs) = val.get("registries").and_then(|v| v.as_object()) {
-                    for (k, entry) in regs {
-                        let host = k
-                            .trim_start_matches("https://")
-                            .trim_start_matches("http://")
-                            .split('/')
-                            .next()
-                            .unwrap_or(k);
-                        if host != registry {
-                            continue;
-                        }
-                        if let (Some(u), Some(p)) = (
-                            entry.get("username").and_then(|v| v.as_str()),
-                            entry.get("password").and_then(|v| v.as_str()),
-                        ) {
-                            if !u.is_empty() && !p.is_empty() {
-                                return Some((u.to_string(), p.to_string()));
-                            }
-                        }
-                        if let Some(b64) = entry.get("auth").and_then(|v| v.as_str()) {
-                            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                                if let Ok(s) = String::from_utf8(raw) {
-                                    if let Some((u, p)) = s.split_once(':') {
-                                        return Some((u.to_string(), p.to_string()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        if let (Some(u), Some(p)) = (
+            entry.get("username").and_then(|v| v.as_str()),
+            entry.get("password").and_then(|v| v.as_str()),
+        ) {
+            if !u.is_empty() && !p.is_empty() {
+                return Some((u.to_string(), p.to_string()));
             }
         }
-    }
-    // 3. ~/.docker/config.json (inline auths or credsStore helper such as osxkeychain)
-    if let Some(dpath) = docker_config_path() {
-        if let Ok(text) = std::fs::read_to_string(dpath) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(auths) = val.get("auths").and_then(|v| v.as_object()) {
-                    for (k, entry) in auths {
-                        let host = k
-                            .trim_start_matches("https://")
-                            .trim_start_matches("http://")
-                            .split('/')
-                            .next()
-                            .unwrap_or(k);
-                        if host != registry {
-                            continue;
-                        }
-                        if let (Some(u), Some(p)) = (
-                            entry.get("username").and_then(|v| v.as_str()),
-                            entry.get("password").and_then(|v| v.as_str()),
-                        ) {
-                            if !u.is_empty() && !p.is_empty() {
-                                return Some((u.to_string(), p.to_string()));
-                            }
-                        }
-                        if let Some(b64) = entry.get("auth").and_then(|v| v.as_str()) {
-                            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                                if let Ok(s) = String::from_utf8(raw) {
-                                    if let Some((u, p)) = s.split_once(':') {
-                                        return Some((u.to_string(), p.to_string()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(store) = val.get("credsStore").and_then(|v| v.as_str()) {
-                    if !store.is_empty() {
-                        let helper = format!("docker-credential-{store}");
-                        if let Ok(mut child) = std::process::Command::new(&helper)
-                            .arg("get")
-                            .stdin(std::process::Stdio::piped())
-                            .stdout(std::process::Stdio::piped())
-                            .stderr(std::process::Stdio::null())
-                            .spawn()
-                        {
-                            use std::io::Write;
-                            if let Some(mut stdin) = child.stdin.take() {
-                                let _ = stdin.write_all(registry.as_bytes());
-                            }
-                            if let Ok(out) = child.wait_with_output() {
-                                if out.status.success() {
-                                    if let Ok(v) =
-                                        serde_json::from_slice::<serde_json::Value>(&out.stdout)
-                                    {
-                                        if let (Some(u), Some(p)) = (
-                                            v.get("Username").and_then(|x| x.as_str()),
-                                            v.get("Secret").and_then(|x| x.as_str()),
-                                        ) {
-                                            if !u.is_empty() && !p.is_empty() {
-                                                return Some((u.to_string(), p.to_string()));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+        if let Some(b64) = entry.get("auth").and_then(|v| v.as_str()) {
+            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                if let Ok(s) = String::from_utf8(raw) {
+                    if let Some((u, p)) = s.split_once(':') {
+                        if !u.is_empty() && !p.is_empty() {
+                            return Some((u.to_string(), p.to_string()));
                         }
                     }
                 }
@@ -234,14 +156,242 @@ fn load_nai_or_docker_basic_auth(registry: &str) -> Option<(String, String)> {
     None
 }
 
+fn nai_config_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(dir) = std::env::var("NAI_DATA_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed).join("config.json");
+            if p.is_file() {
+                paths.push(p);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home).join(".nai/config.json");
+        if p.is_file() && !paths.contains(&p) {
+            paths.push(p);
+        }
+    }
+    paths
+}
+
+fn load_nai_config_auth_from_paths(paths: &[PathBuf], registry: &str) -> Option<(String, String)> {
+    for nai_cfg in paths {
+        if let Ok(text) = std::fs::read_to_string(nai_cfg) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(auths) = val.get("auths").and_then(|v| v.as_object()) {
+                    if let Some(creds) = lookup_auth_object(auths, registry) {
+                        return Some(creds);
+                    }
+                }
+                if let Some(regs) = val.get("registries").and_then(|v| v.as_object()) {
+                    if let Some(creds) = lookup_auth_object(regs, registry) {
+                        return Some(creds);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_credential_json(bytes: &[u8]) -> Option<(String, String)> {
+    let v = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    let user = v
+        .get("username")
+        .or_else(|| v.get("Username"))
+        .and_then(|x| x.as_str())?;
+    let pass = v
+        .get("password")
+        .or_else(|| v.get("Secret"))
+        .and_then(|x| x.as_str())?;
+    if !user.is_empty() && !pass.is_empty() {
+        Some((user.to_string(), pass.to_string()))
+    } else {
+        None
+    }
+}
+
+async fn run_docker_credential_helper(
+    helper_suffix: &str,
+    query_key: &str,
+    timeout: Duration,
+) -> Option<(String, String)> {
+    if helper_suffix.is_empty() {
+        return None;
+    }
+    let helper = format!("docker-credential-{helper_suffix}");
+    let mut child = tokio::process::Command::new(&helper)
+        .arg("get")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(query_key.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    let out = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_credential_json(&out.stdout)
+}
+
+/// Run an external credential command configured via `NAI_REGISTRY_CREDENTIAL_PROCESS`.
+///
+/// Contract:
+/// - `NAI_REGISTRY_HOST` env var is set to `registry`.
+/// - `registry` is also written to stdin with no trailing newline (matching `docker-credential-* get`);
+///   shell commands should prefer `$NAI_REGISTRY_HOST` or `cat`.
+/// - Stdout must be JSON `{"username":"...","password":"..."}` or `{"Username":"...","Secret":"..."}`.
+async fn run_credential_process(
+    cmd: &str,
+    registry: &str,
+    timeout: Duration,
+) -> Option<(String, String)> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut child = tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(trimmed)
+        .env("NAI_REGISTRY_HOST", registry)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(registry.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    let out = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_credential_json(&out.stdout)
+}
+
+async fn load_nai_or_docker_basic_auth(registry: &str) -> Option<(String, String)> {
+    // 1. Environment override
+    if let (Ok(u), Ok(p)) = (
+        std::env::var("NAI_REGISTRY_USER"),
+        std::env::var("NAI_REGISTRY_PASS"),
+    ) {
+        if !u.is_empty() && !p.is_empty() {
+            return Some((u, p));
+        }
+    }
+    // 2. $NAI_DATA_DIR/config.json and ~/.nai/config.json (`auths` written by nai-cli/nai-oci, or legacy `registries`)
+    let nai_paths = nai_config_paths();
+    if let Some(creds) = load_nai_config_auth_from_paths(&nai_paths, registry) {
+        return Some(creds);
+    }
+    // 3. $DOCKER_CONFIG/config.json or ~/.docker/config.json (inline auths, per-host credHelpers, or credsStore)
+    if let Some(dpath) = docker_config_path() {
+        if let Ok(text) = std::fs::read_to_string(dpath) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(auths) = val.get("auths").and_then(|v| v.as_object()) {
+                    if let Some(creds) = lookup_auth_object(auths, registry) {
+                        return Some(creds);
+                    }
+                }
+                if let Some(helpers) = val.get("credHelpers").and_then(|v| v.as_object()) {
+                    let target = normalize_registry_host(registry);
+                    for (k, v) in helpers {
+                        if normalize_registry_host(k).eq_ignore_ascii_case(target) {
+                            if let Some(suffix) = v.as_str() {
+                                if let Some(creds) = run_docker_credential_helper(
+                                    suffix,
+                                    k,
+                                    CREDENTIAL_HELPER_TIMEOUT,
+                                )
+                                .await
+                                {
+                                    return Some(creds);
+                                }
+                                if k != registry {
+                                    if let Some(creds) = run_docker_credential_helper(
+                                        suffix,
+                                        registry,
+                                        CREDENTIAL_HELPER_TIMEOUT,
+                                    )
+                                    .await
+                                    {
+                                        return Some(creds);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(store) = val.get("credsStore").and_then(|v| v.as_str()) {
+                    if let Some(creds) =
+                        run_docker_credential_helper(store, registry, CREDENTIAL_HELPER_TIMEOUT)
+                            .await
+                    {
+                        return Some(creds);
+                    }
+                }
+            }
+        }
+    }
+    // 4. Generic external credential process (outputs JSON {"username":"...","password":"..."} or {"Username":"...","Secret":"..."})
+    if let Ok(cmd) = std::env::var("NAI_REGISTRY_CREDENTIAL_PROCESS") {
+        if let Some(creds) =
+            run_credential_process(&cmd, registry, CREDENTIAL_HELPER_TIMEOUT).await
+        {
+            return Some(creds);
+        }
+    }
+    None
+}
+
+fn sanitize_registry_filename(registry: &str) -> String {
+    registry
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 fn write_registry_cred_file(
     cache_dir: &std::path::Path,
     registry: &str,
     auth: &(String, String),
 ) -> Result<PathBuf> {
+    use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(cache_dir)?;
-    let cred_path = cache_dir.join(".registry-cred.json");
+    let safe_reg = sanitize_registry_filename(registry);
+    let cred_path = cache_dir.join(format!(".registry-cred-{safe_reg}.json"));
+    let tmp_path = cache_dir.join(format!(
+        ".registry-cred-{safe_reg}.{}.{}.tmp",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let b64 = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", auth.0, auth.1));
     let payload = serde_json::json!({
         "auths": {
@@ -254,12 +404,13 @@ fn write_registry_cred_file(
     });
     let mut f = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(&cred_path)?;
-    use std::io::Write;
+        .open(&tmp_path)?;
     f.write_all(&serde_json::to_vec(&payload)?)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp_path, &cred_path)?;
     Ok(cred_path)
 }
 
@@ -291,6 +442,7 @@ struct ResolvedOciManifest {
     blobs: Vec<ResolvedBlob>,
     hints: crate::StorageHints,
     auth_header: Option<String>,
+    basic_auth: Option<(String, String)>,
 }
 
 async fn resolve_oci_manifest(reference_uri: &str) -> Result<ResolvedOciManifest> {
@@ -320,7 +472,7 @@ async fn resolve_oci_manifest(reference_uri: &str) -> Result<ResolvedOciManifest
     } else {
         "https"
     };
-    let auth = load_nai_or_docker_basic_auth(registry);
+    let auth = load_nai_or_docker_basic_auth(registry).await;
     let client = Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -421,6 +573,7 @@ async fn resolve_oci_manifest(reference_uri: &str) -> Result<ResolvedOciManifest
         blobs,
         hints,
         auth_header,
+        basic_auth: auth,
     })
 }
 
@@ -486,6 +639,7 @@ pub(crate) async fn open_lazy_oci_layers_with_pool_and_hints(
     let hints = resolved_manifest.hints;
     let auth_header = resolved_manifest.auth_header;
     let resolved_blobs = resolved_manifest.blobs;
+    let resolved_basic_auth = resolved_manifest.basic_auth;
     let stripped = cfg
         .reference
         .trim()
@@ -493,7 +647,7 @@ pub(crate) async fn open_lazy_oci_layers_with_pool_and_hints(
         .or_else(|| cfg.reference.trim().strip_prefix("oci://"))
         .unwrap_or(cfg.reference.trim());
     let registry = stripped.split('/').next().unwrap_or("");
-    let credential = if let Some(auth) = load_nai_or_docker_basic_auth(registry) {
+    let credential = if let Some(auth) = resolved_basic_auth {
         let cred_path = write_registry_cred_file(&cfg.cache_dir, registry, &auth)?;
         CredentialConfig {
             mode: "file".to_string(),
@@ -791,5 +945,97 @@ mod tests {
             NAI_LAYER_MEDIA_TYPE
         );
         assert!(OverlayBdBackend::open_oci(cfg, None, true, 512, None).is_err());
+    }
+
+    #[test]
+    fn lookup_auth_object_supports_auths_and_registries_formats() {
+        let b64 = base64::engine::general_purpose::STANDARD.encode("alice:s3cr3t");
+        let val: serde_json::Value = serde_json::json!({
+            "auths": {
+                "https://registry.example.com/v2/": { "auth": b64 },
+                "plain.example.com": { "username": "bob", "password": "pw" }
+            }
+        });
+        let auths = val.get("auths").unwrap().as_object().unwrap();
+        assert_eq!(
+            lookup_auth_object(auths, "registry.example.com"),
+            Some(("alice".to_string(), "s3cr3t".to_string()))
+        );
+        assert_eq!(
+            lookup_auth_object(auths, "plain.example.com"),
+            Some(("bob".to_string(), "pw".to_string()))
+        );
+        assert_eq!(lookup_auth_object(auths, "other.example.com"), None);
+    }
+
+    #[test]
+    fn nai_config_precedence_and_auths_vs_registries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_cfg = tmp.path().join("data-config.json");
+        let home_cfg = tmp.path().join("home-config.json");
+        std::fs::write(
+            &data_cfg,
+            serde_json::json!({
+                "auths": { "Reg.Example.IO": { "username": "data-user", "password": "p1" } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &home_cfg,
+            serde_json::json!({
+                "auths": { "reg.example.io": { "username": "home-user", "password": "p2" } },
+                "registries": { "legacy.example.io": { "username": "leg", "password": "p3" } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // $NAI_DATA_DIR/config.json takes precedence over ~/.nai/config.json (case-insensitive host).
+        assert_eq!(
+            load_nai_config_auth_from_paths(&[data_cfg.clone(), home_cfg.clone()], "reg.example.io"),
+            Some(("data-user".to_string(), "p1".to_string()))
+        );
+        // Falls back to legacy `registries` in ~/.nai/config.json.
+        assert_eq!(
+            load_nai_config_auth_from_paths(&[data_cfg, home_cfg], "legacy.example.io"),
+            Some(("leg".to_string(), "p3".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_process_parses_json_and_enforces_timeout() {
+        let creds = run_credential_process(
+            r#"printf '{"username":"%s","password":"tok"}' "$NAI_REGISTRY_HOST""#,
+            "reg.example.io",
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            creds,
+            Some(("reg.example.io".to_string(), "tok".to_string()))
+        );
+
+        let docker_creds = run_credential_process(
+            r#"printf '{"Username":"u1","Secret":"p1"}'"#,
+            "reg.example.io",
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            docker_creds,
+            Some(("u1".to_string(), "p1".to_string()))
+        );
+
+        assert_eq!(
+            run_credential_process("exit 1", "reg.example.io", Duration::from_secs(5)).await,
+            None
+        );
+
+        // Hung helper must time out and return None instead of stalling the runtime.
+        assert_eq!(
+            run_credential_process("sleep 5", "reg.example.io", Duration::from_millis(100)).await,
+            None
+        );
     }
 }
