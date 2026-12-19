@@ -594,6 +594,10 @@ fn hybrid_base_image() -> ResolvedBaseImage {
         }],
         aux_path: None,
         aux_digest: None,
+        storage_block_size: None,
+        storage_prefetch: None,
+        startup_manifest_path: None,
+        startup_manifest_digest: None,
         boot_args: Some("-v".to_string()),
         ecid: Some(42),
         runtime_config: ImageRuntimeConfig::default(),
@@ -1103,4 +1107,177 @@ COPY --from=builder /dir_b/app.bin /out/beta/
         base_aux_digest, custom_aux_digest,
         "--capture-aux must record the new NVRAM/LocalPolicy blob digest!"
     );
+}
+
+#[tokio::test]
+async fn default_build_saves_warm_snapshot_and_no_snapshot_opts_out() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let (executor, _exec_state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(
+        Arc::new(MockResolver {
+            base: hybrid_base_image(),
+        }),
+        Arc::new(executor),
+    );
+
+    // 1. Default BuildRequest (`save_warm_snapshot: true`) attaches a warm_snapshot_id!
+    let out_default = orch
+        .execute(
+            BuildJob {
+                build_id: "b-warm-default".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some("FROM base:26.5\nRUN echo hello-warm\n".to_string()),
+                    tags: vec!["warm-app:default".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        out_default.primary_image.warm_snapshot_id.is_some(),
+        "default build should record warm_snapshot_id for sub-second `nai run` COW forks"
+    );
+
+    // 2. Explicit opt-out (`save_warm_snapshot: false`, `--no-snapshot`) omits warm_snapshot_id!
+    let out_no_snap = orch
+        .execute(
+            BuildJob {
+                build_id: "b-warm-optout".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some("FROM base:26.5\nRUN echo hello-no-snap\n".to_string()),
+                    tags: vec!["warm-app:nosnap".to_string()],
+                    save_warm_snapshot: false,
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        out_no_snap.primary_image.warm_snapshot_id.is_none(),
+        "save_warm_snapshot=false must not attach warm_snapshot_id"
+    );
+}
+
+#[tokio::test]
+async fn build_inherits_startup_manifest_across_multistage_and_respects_no_startup_manifest() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let parent_dir = tempfile::tempdir().unwrap();
+    let parent_sm = parent_dir.path().join("startup-manifest.json");
+    let sm_payload =
+        br#"{"schema_version":1,"virtual_size":8589934592,"block_size_hint":262144,"ranges":[[0,65536]]}"#;
+    std::fs::write(&parent_sm, sm_payload).unwrap();
+
+    let mut base = hybrid_base_image();
+    base.storage_block_size = Some(262_144);
+    base.storage_prefetch = Some("startup-manifest".to_string());
+    base.startup_manifest_path = Some(parent_sm.clone());
+
+    let (executor, _exec_state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(Arc::new(MockResolver { base }), Arc::new(executor));
+
+    // 1. Default zero-parameter multi-stage build inherits Startup Manifest & block-size hints.
+    let df = r#"
+FROM base:26.5 AS mid
+RUN echo mid
+FROM mid AS final
+RUN echo final
+"#;
+    let out = orch
+        .execute(
+            BuildJob {
+                build_id: "b-sm-inherit".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    tags: vec!["derived:inherit".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let img = &out.primary_image;
+    assert_eq!(img.storage_block_size, Some(262_144));
+    assert_eq!(img.storage_prefetch.as_deref(), Some("startup-manifest"));
+    let child_sm = img
+        .startup_manifest_path
+        .as_ref()
+        .expect("derived image must inherit startup_manifest_path");
+    assert!(img.startup_manifest_digest.is_some());
+
+    // Delete parent directory completely -> derived image's BlobStore symlink MUST stay intact!
+    drop(parent_dir);
+    assert_eq!(std::fs::read(child_sm).unwrap(), sm_payload);
+
+    // Local assembled OCI manifest.json must carry the org.naios.storage.* annotations!
+    let manifest_json: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            data_dir
+                .path()
+                .join("images")
+                .join("derived_inherit")
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest_json["annotations"]["org.naios.storage.block-size"],
+        "262144"
+    );
+    assert_eq!(
+        manifest_json["annotations"]["org.naios.storage.prefetch"],
+        "startup-manifest"
+    );
+    assert_eq!(
+        manifest_json["annotations"]["org.naios.storage.startup-manifest.digest"]
+            .as_str(),
+        img.startup_manifest_digest.as_deref()
+    );
+
+    // 2. Explicit `--no-startup-manifest` drops Startup Manifest while preserving `block-size`!
+    let out_optout = orch
+        .execute(
+            BuildJob {
+                build_id: "b-sm-optout".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some("FROM base:26.5\nRUN echo optout\n".to_string()),
+                    tags: vec!["derived:nosm".to_string()],
+                    no_startup_manifest: true,
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_optout.primary_image.storage_block_size, Some(262_144));
+    assert!(out_optout.primary_image.startup_manifest_path.is_none());
+    assert!(out_optout.primary_image.startup_manifest_digest.is_none());
+    assert!(out_optout.primary_image.storage_prefetch.is_none());
 }

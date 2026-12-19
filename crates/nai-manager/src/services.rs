@@ -6,9 +6,10 @@ use crate::{now_unix_ms, send_uds_rpc};
 use anyhow::{bail, Context, Result};
 use nai_oci::{pull_oci_image, PullArgs};
 use nai_protocol::{
-    DiskBackendKind, DoctorCheck, DoctorReport, ImageDetail, ImageLayerSummary, ImagePullRequest,
-    ImageRecord, LayerBitmapSummary, PortEndpoint, SnapshotSummary, SnapshotTree,
-    SnapshotTreeVmNode, SystemInfo, TaskAccepted, TaskKind, VmState, APPLE_SILICON_PAGE_SIZE,
+    BootMode, DiskBackendKind, DoctorCheck, DoctorReport, ImageDetail, ImageLayerSummary,
+    ImagePullRequest, ImageRecord, LayerBitmapSummary, MachineProfile, NetworkMode, PortEndpoint,
+    SnapshotSummary, SnapshotTree, SnapshotTreeVmNode, SystemInfo, TaskAccepted, TaskKind,
+    VmConfig, VmRecord, VmState, APPLE_SILICON_PAGE_SIZE,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -292,6 +293,13 @@ impl ManagerState {
             layers,
             aux_path: rec.aux_path.as_ref().map(|p| p.display().to_string()),
             aux_digest: rec.aux_digest.clone(),
+            storage_block_size: rec.storage_block_size,
+            storage_prefetch: rec.storage_prefetch.clone(),
+            startup_manifest_path: rec
+                .startup_manifest_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            startup_manifest_digest: rec.startup_manifest_digest.clone(),
             ecid: rec.ecid,
             boot_args: rec.boot_args.clone(),
             profile: rec.profile,
@@ -579,6 +587,10 @@ impl ManagerState {
                     }],
                     aux_path: None,
                     aux_digest: None,
+                    storage_block_size: None,
+                    storage_prefetch: None,
+                    startup_manifest_path: None,
+                    startup_manifest_digest: None,
                     ecid: None,
                     kernel_path: None,
                     boot_args: None,
@@ -658,6 +670,7 @@ impl ManagerState {
                 total_size_bytes,
                 leased,
                 lease_holders,
+                host_abi: m.host_abi,
                 created_at_unix_ms: m.created_at_unix_ms,
             });
         }
@@ -812,6 +825,232 @@ impl ManagerState {
         self.events
             .emit("snapshot.created", "snapshot", &snap_id, res.clone());
         Ok(res)
+    }
+
+    /// Cold-boot a clean ephemeral VM from `image_id`, wait for `nai-agent` readiness,
+    /// capture a local APFS Warm Snapshot (`reclaim_before_save: true`, tagged with
+    /// `current_host_abi()`), bind `warm_snapshot_id` onto the image record, and destroy the
+    /// ephemeral VM. Returns immediately when a compatible local warm snapshot already exists
+    /// (unless `force == true`).
+    pub(crate) async fn warm_image(&self, image_id: &str, params: Value) -> Result<Value> {
+        let rec = self
+            .find_image_record(image_id)
+            .ok_or_else(|| anyhow::anyhow!("image '{image_id}' not found"))?;
+        let canonical_name = rec.name.clone();
+        let local_abi = nai_protocol::current_host_abi();
+
+        let force = params
+            .get("force")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let profile = match params.get("profile").and_then(|v| v.as_str()) {
+            Some("gui" | "macos-gui") => MachineProfile::MacosGui,
+            Some("headless" | "macos-headless") => MachineProfile::MacosHeadless,
+            Some(other) => bail!("unsupported profile '{other}'"),
+            None => rec.profile,
+        };
+        let cpus = params
+            .get("cpus")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as u32).max(1))
+            .unwrap_or(4);
+        let memory_mib = params
+            .get("memory_mib")
+            .and_then(|v| v.as_u64())
+            .map(|v| v.max(512))
+            .unwrap_or(4096);
+        let timeout_secs = params
+            .get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(180)
+            .clamp(5, 900);
+        let slot_budget =
+            nai_protocol::max_mount_slots_for_profile(profile, rec.aux_path.is_some());
+        let reserved_fs_slots = params
+            .get("mount_slots")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as usize).min(slot_budget) as u8)
+            .unwrap_or_else(|| slot_budget.min(4) as u8);
+
+        if !force {
+            if let Some(ref existing_snap) = rec.warm_snapshot_id {
+                if let Ok(m) = self.snapshots.load_manifest(existing_snap) {
+                    let snap_dir = self.snapshots.snapshot_dir(existing_snap);
+                    let files_ok = snap_dir.join(&m.vmstate_file).is_file()
+                        && snap_dir.join(&m.ram_file).is_file();
+                    let abi_ok = m.host_abi.as_deref().is_none_or(|a| a == local_abi);
+                    if m.published
+                        && files_ok
+                        && abi_ok
+                        && m.profile == profile
+                        && m.cpus == cpus
+                        && (m.memory_bytes / (1024 * 1024)) == memory_mib
+                    {
+                        return Ok(json!({
+                            "image_id": canonical_name,
+                            "warm_snapshot_id": existing_snap,
+                            "host_abi": m.host_abi.unwrap_or(local_abi),
+                            "reused": true,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let short = &uuid::Uuid::new_v4().to_string()[..8];
+        let warm_vm_id = format!("warm-{short}");
+        let safe_slug: String = canonical_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(24)
+            .collect();
+        let snap_id = format!("warm-{safe_slug}-{short}");
+        let run_dir = self.data_dir.join("run").join(&warm_vm_id);
+
+        let cfg = VmConfig {
+            vm_id: warm_vm_id.clone(),
+            name: warm_vm_id.clone(),
+            profile,
+            boot_mode: BootMode::Ambrosia {
+                firmware_path: nai_protocol::default_firmware_path(),
+                boot_args: rec.boot_args.clone(),
+                ecid: rec.ecid,
+            },
+            cpus,
+            memory_mib,
+            disk_backend: rec.backend,
+            root_disk: run_dir.join("root.raw"),
+            aux_disk: None,
+            overlaybd_lower_layers: vec![],
+            overlaybd_upper_dir: Some(run_dir.join("root-upper")),
+            image_id: Some(canonical_name.clone()),
+            snapshot_parent_id: None,
+            restore_from: None,
+            network_mode: NetworkMode::DynamicProxy,
+            serial_log: Some(run_dir.join("serial.log")),
+            control_sock: run_dir.join(format!("vm-{warm_vm_id}.ctrl.sock")),
+            dial_sock: nai_net::default_dial_sock_path(&run_dir, &warm_vm_id),
+            vsock_sock: None,
+            inherited_lease_fds: vec![],
+            display_width: None,
+            display_height: None,
+            display_hidpi: false,
+            mounts: vec![],
+            reserved_fs_slots,
+            ports: vec![],
+            camera: None,
+            camera_label: None,
+            memory_reclaim: Default::default(),
+        };
+
+        let _ = self
+            .dispatch_rpc("create_vm", json!({ "config": cfg }))
+            .await?;
+
+        let warm_result: Result<Value> = async {
+            let started_val = self
+                .dispatch_rpc("start_vm", json!({ "vm_id": warm_vm_id }))
+                .await?;
+            let started: VmRecord = serde_json::from_value(started_val)?;
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+            let mut delay = Duration::from_millis(250);
+            loop {
+                match crate::mounts::push_agent_request(&started.dial_sock, json!({ "op": "ping" }))
+                    .await
+                {
+                    Ok(_) => break,
+                    Err(e) => {
+                        if !self.is_child_alive(&warm_vm_id) {
+                            let serial_hint = std::fs::read_to_string(run_dir.join("serial.log"))
+                                .ok()
+                                .and_then(|s| {
+                                    let tail: Vec<&str> = s
+                                        .lines()
+                                        .rev()
+                                        .filter(|l| !l.trim().is_empty())
+                                        .take(6)
+                                        .collect();
+                                    if tail.is_empty() {
+                                        None
+                                    } else {
+                                        let mut ordered = tail;
+                                        ordered.reverse();
+                                        Some(ordered.join(" | "))
+                                    }
+                                })
+                                .unwrap_or_default();
+                            bail!(
+                                "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited before nai-agent became ready{}",
+                                if serial_hint.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" (serial tail: {serial_hint})")
+                                }
+                            );
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(e).with_context(|| {
+                                format!(
+                                    "warm-up VM '{warm_vm_id}' for image '{canonical_name}' did not reach nai-agent readiness within {timeout_secs}s"
+                                )
+                            });
+                        }
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(1));
+                    }
+                }
+            }
+
+            let _ = self
+                .create_vm_snapshot(
+                    &warm_vm_id,
+                    json!({
+                        "snapshot_id": snap_id,
+                        "commit_mode": "sealed",
+                        "reclaim_before_save": true,
+                    }),
+                )
+                .await?;
+
+            {
+                let mut imgs = self.images.lock();
+                if let Some(entry) = imgs.get_mut(&canonical_name) {
+                    entry.warm_snapshot_id = Some(snap_id.clone());
+                }
+            }
+            self.persist_images()?;
+            if let Some(updated) = self.find_image_record(&canonical_name) {
+                let detail = self.image_detail(&updated);
+                if let Ok(val) = serde_json::to_value(&detail) {
+                    self.events
+                        .emit("image.updated", "image", &canonical_name, val);
+                }
+            }
+
+            Ok(json!({
+                "image_id": canonical_name,
+                "warm_snapshot_id": snap_id,
+                "host_abi": local_abi,
+                "reused": false,
+            }))
+        }
+        .await;
+
+        let _ = self
+            .dispatch_rpc(
+                "delete_vm",
+                json!({ "vm_id": warm_vm_id, "force": true }),
+            )
+            .await;
+
+        warm_result
     }
 
     pub(crate) async fn fork_running_vm(&self, vm_id: &str, params: Value) -> Result<Value> {

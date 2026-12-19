@@ -61,8 +61,11 @@ pub struct PushCmdArgs {
     #[arg(long)]
     pub prefetch: Option<String>,
     /// Path to a recorded Startup Manifest JSON file uploaded alongside the image layers.
-    #[arg(long = "startup-manifest")]
+    #[arg(long = "startup-manifest", conflicts_with = "no_startup_manifest")]
     pub startup_manifest: Option<PathBuf>,
+    /// Explicitly omit any inherited Startup Manifest when pushing this image.
+    #[arg(long = "no-startup-manifest", conflicts_with = "startup_manifest")]
+    pub no_startup_manifest: bool,
     /// Optional registry username.
     #[arg(long)]
     pub username: Option<String>,
@@ -107,6 +110,29 @@ pub enum ImageCmd {
     Inspect { image: String },
     /// Prefetch all remote chunks of a lazy image into local storage.
     Materialize { image: String },
+    /// Capture a clean local APFS Warm Snapshot for instant `< 50 ms` `nai run` COW forks.
+    Warm {
+        /// Registered local image name.
+        image: String,
+        /// Number of vCPUs for the warm template snapshot (default `4`).
+        #[arg(long, alias = "cpu")]
+        cpus: Option<u32>,
+        /// Memory size (e.g. `4G`, `4096M`; default `4G`).
+        #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"])]
+        memory: Option<String>,
+        /// Machine profile (`headless` or `gui`; defaults to the image's profile).
+        #[arg(long)]
+        profile: Option<String>,
+        /// Pre-allocated empty `virtio-fs` slots for dynamic `-v` bind mounts on COW fork (default `4`).
+        #[arg(long)]
+        mount_slots: Option<u8>,
+        /// Maximum seconds to wait for `nai-agent` readiness (default `180`).
+        #[arg(long, default_value_t = 180)]
+        timeout: u64,
+        /// Force capturing a new warm snapshot even if a compatible one already exists.
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
     /// Prune the lazy chunk cache (optionally keeping up to `--max-bytes`).
     CachePrune {
         #[arg(long, default_value_t = 0)]
@@ -197,6 +223,9 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
         image_kind,
         rootfs_fs,
         boot_contract,
+        inherited_block_size,
+        inherited_prefetch,
+        inherited_startup_manifest,
     ) = if args.layers.is_empty() {
         // Resolve local image metadata via `~/.nai/nai.sock` when `--layer` is omitted.
         let local_name = &args.reference;
@@ -258,6 +287,9 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             detail.image_kind,
             detail.rootfs_fs,
             detail.boot_contract,
+            detail.storage_block_size,
+            detail.storage_prefetch,
+            detail.startup_manifest_path.map(PathBuf::from),
         )
     } else {
         let ecid = args.ecid.as_deref().map(oci::parse_ecid).transpose()?;
@@ -273,10 +305,13 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             Default::default(),
             Default::default(),
             Default::default(),
+            None,
+            None,
+            None,
         )
     };
 
-    let block_size_hint = args
+    let explicit_block_size = args
         .block_size
         .as_deref()
         .map(|raw| {
@@ -289,11 +324,25 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             Ok::<u64, anyhow::Error>(sz)
         })
         .transpose()?;
-    let startup_manifest_path = args
+    let block_size_hint = explicit_block_size.or(inherited_block_size);
+
+    let explicit_startup_manifest = args
         .startup_manifest
         .as_deref()
         .map(crate::parse::absolutize_path)
         .transpose()?;
+    let startup_manifest_path = if args.no_startup_manifest {
+        None
+    } else {
+        explicit_startup_manifest.or_else(|| inherited_startup_manifest.filter(|p| p.is_file()))
+    };
+    let prefetch_hint = args.prefetch.or_else(|| {
+        if args.no_startup_manifest {
+            inherited_prefetch.filter(|p| p != "startup-manifest")
+        } else {
+            inherited_prefetch
+        }
+    });
 
     let res = oci::push_oci_image(
         client.data_dir(),
@@ -311,7 +360,7 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             rootfs_fs,
             boot_contract,
             block_size_hint,
-            prefetch_hint: args.prefetch,
+            prefetch_hint,
             startup_manifest_path,
             username: args.username,
             password: args.password,
@@ -403,6 +452,54 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
                 out.print_json(&task)?;
             }
             Ok(())
+        }
+        ImageCmd::Warm {
+            image,
+            cpus,
+            memory,
+            profile,
+            mount_slots,
+            timeout,
+            force,
+        } => {
+            let memory_mib = memory
+                .as_deref()
+                .map(crate::parse::parse_memory_mib)
+                .transpose()?;
+            let url = format!("/v1/images/{}/warm", percent_encode(&image));
+            let val = client
+                .post_json(
+                    &url,
+                    &json!({
+                        "cpus": cpus,
+                        "memory_mib": memory_mib,
+                        "profile": profile,
+                        "mount_slots": mount_slots,
+                        "timeout_secs": timeout,
+                        "force": force,
+                    }),
+                )
+                .await?;
+            if out.is_json() {
+                out.print_value(&val)
+            } else if out.quiet {
+                if let Some(sid) = val.get("warm_snapshot_id").and_then(|v| v.as_str()) {
+                    out.print_id(sid);
+                }
+                Ok(())
+            } else {
+                let sid = val
+                    .get("warm_snapshot_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
+                let reused = val.get("reused").and_then(|v| v.as_bool()).unwrap_or(false);
+                if reused {
+                    println!("Image {image} already has compatible warm snapshot {sid}");
+                } else {
+                    println!("Warmed image {image} -> snapshot {sid}");
+                }
+                Ok(())
+            }
         }
         ImageCmd::CachePrune { max_bytes } => {
             let val = client

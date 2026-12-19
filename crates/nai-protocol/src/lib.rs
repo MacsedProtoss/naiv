@@ -463,6 +463,101 @@ pub struct SnapshotManifest {
     /// Frozen PCIe mount slot table (`virtio-blk` data disks + `virtio-fs` explicit & reserved slots).
     #[serde(default)]
     pub mount_slots: Vec<SnapshotMountSlot>,
+    /// Host ABI fingerprint (`<os>-<arch>-cpu<family>-<osbuild>`) recorded at capture time to guard
+    /// Warm Snapshot COW forks against cross-chip / cross-host-OS incompatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_abi: Option<String>,
+}
+
+/// Canonical local host ABI fingerprint (`<os>-<arch>-cpu<cpufamily>-<osbuild>` on macOS).
+///
+/// Captures both the Apple Silicon generation (`hw.cpufamily`) and the host macOS build
+/// (`kern.osversion`, falling back to `kern.osrelease`) so Warm Snapshots are never blindly
+/// restored across incompatible chip ISA features or opaque `hv_gic_state` formats.
+pub fn current_host_abi() -> String {
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED.get_or_init(compute_host_abi_uncached).clone()
+}
+
+fn compute_host_abi_uncached() -> String {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+
+    #[cfg(target_os = "macos")]
+    {
+        let cpu_family = sysctl_u32(c"hw.cpufamily")
+            .map(|v| format!("cpu{v:x}"))
+            .unwrap_or_else(|| "cpu0".to_string());
+        let os_build = sysctl_string(c"kern.osversion")
+            .or_else(|| sysctl_string(c"kern.osrelease"))
+            .unwrap_or_else(|| "unknown".to_string());
+        format!("{os}-{arch}-{cpu_family}-{os_build}")
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        format!("{os}-{arch}")
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_u32(name: &std::ffi::CStr) -> Option<u32> {
+    let mut val: u32 = 0;
+    let mut len = std::mem::size_of::<u32>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut val as *mut u32).cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && len == std::mem::size_of::<u32>() {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_string(name: &std::ffi::CStr) -> Option<String> {
+    let mut len: usize = 0;
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 || len > 256 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    buf.truncate(len);
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    let s = String::from_utf8(buf).ok()?.trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 /// Guest identity, clock, and mount refresh payload pushed via `nai-agent` right after COW fork resume.
@@ -638,6 +733,18 @@ pub struct ImageRecord {
     /// Optional content-addressed SHA-256 digest (`sha256:...`) of `aux_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aux_digest: Option<String>,
+    /// Optional per-image recommended lazy cache block size (`org.naios.storage.block-size`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_block_size: Option<u64>,
+    /// Optional per-image recommended prefetch policy (`org.naios.storage.prefetch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_prefetch: Option<String>,
+    /// Optional local path to inherited/pulled Startup Manifest JSON (`startup-manifest.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_manifest_path: Option<PathBuf>,
+    /// Optional content-addressed SHA-256 digest (`sha256:...`) of `startup_manifest_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_manifest_digest: Option<String>,
     #[serde(default)]
     pub ecid: Option<u64>,
     #[serde(default)]
@@ -857,5 +964,32 @@ mod tests {
         let ev_json = serde_json::to_string(&ev).unwrap();
         let ev_dec: BuildEvent = serde_json::from_str(&ev_json).unwrap();
         assert_eq!(ev_dec, ev);
+    }
+
+    #[test]
+    fn current_host_abi_and_build_request_default_warm_snapshot() {
+        let abi1 = current_host_abi();
+        let abi2 = current_host_abi();
+        assert_eq!(abi1, abi2);
+        assert!(!abi1.is_empty());
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert!(
+            abi1.starts_with("macos-aarch64-cpu"),
+            "unexpected macOS ARM64 host_abi: {abi1}"
+        );
+
+        let default_req = BuildRequest::default();
+        assert!(
+            default_req.save_warm_snapshot,
+            "BuildRequest::default() should default save_warm_snapshot to true"
+        );
+        let from_empty_json: BuildRequest = serde_json::from_str("{}").unwrap();
+        assert!(
+            from_empty_json.save_warm_snapshot,
+            "JSON without save_warm_snapshot must default to true"
+        );
+        let opted_out: BuildRequest =
+            serde_json::from_str(r#"{"save_warm_snapshot": false}"#).unwrap();
+        assert!(!opted_out.save_warm_snapshot);
     }
 }

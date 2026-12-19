@@ -99,6 +99,19 @@ pub fn parse_block_size_str(raw: &str) -> Result<u64> {
     })
 }
 
+/// Resolve whether node-level Startup Manifest prefetch consumption is enabled.
+/// Enabled by default; set `NAI_STARTUP_MANIFEST=0|false|no|off` to disable prefetching at runtime
+/// (useful for A/B cold-boot benchmarks or emergency rollback).
+pub fn startup_manifest_consume_enabled() -> bool {
+    match std::env::var("NAI_STARTUP_MANIFEST") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
+    }
+}
+
 /// Resolve the effective `block_size` following the documented precedence:
 /// 1. Explicit `NAI_LAZY_BLOCK_SIZE` node environment override (if set & valid)
 /// 2. Explicit stack/manifest hint (if present & valid)

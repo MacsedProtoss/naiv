@@ -1318,9 +1318,19 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
         let sm_bytes = tokio::fs::read(sm_path)
             .await
             .with_context(|| format!("read startup manifest `{}`", sm_path.display()))?;
-        let (sm_digest, sm_size) = client
-            .upload_small_blob(&sm_bytes, "startup-manifest.json")
-            .await?;
+        let sm_digest = sha256_bytes(&sm_bytes);
+        let sm_size = sm_bytes.len() as u64;
+        if client.blob_exists(&sm_digest).await? {
+            eprintln!(
+                "[push] startup-manifest.json: already exists in registry ({:.1} KiB, {}, skipped)",
+                sm_size as f64 / 1024.0,
+                &sm_digest[..sm_digest.len().min(19)]
+            );
+        } else {
+            let (_d, _s) = client
+                .upload_small_blob(&sm_bytes, "startup-manifest.json")
+                .await?;
+        }
         let mut ann = BTreeMap::new();
         ann.insert(
             "org.opencontainers.image.title".to_string(),
@@ -1501,10 +1511,31 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
     };
     let oci_uri = format!("{oci_scheme}://{}/{}{oci_sep}{}", img.host, img.repo, img.reference);
 
+    let storage_block_size = manifest
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(NAI_ANNOTATION_STORAGE_BLOCK_SIZE))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&bs| (4096..=16 * 1024 * 1024).contains(&bs) && bs.is_power_of_two());
+    let storage_prefetch = manifest
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(NAI_ANNOTATION_STORAGE_PREFETCH))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let annotated_sm_digest = manifest
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(NAI_ANNOTATION_STARTUP_MANIFEST_DIGEST))
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("sha256:") && s.len() == 71);
+
     let mut materialized_layers = Vec::with_capacity(manifest.layers.len());
     let mut layer_refs = Vec::with_capacity(manifest.layers.len());
     let mut aux_path: Option<PathBuf> = None;
     let mut aux_digest: Option<String> = None;
+    let mut startup_manifest_path: Option<PathBuf> = None;
+    let mut startup_manifest_digest: Option<String> = None;
     let mut total_size: u64 = 0;
     for (idx, layer) in manifest.layers.iter().enumerate() {
         let is_startup_manifest = layer.media_type == NAI_STARTUP_MANIFEST_MEDIA_TYPE
@@ -1514,9 +1545,6 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
                 .and_then(|a| a.get("io.nai.layer.role"))
                 .map(|r| r == "startup-manifest")
                 .unwrap_or(false);
-        if is_startup_manifest {
-            continue;
-        }
         let is_aux = layer.media_type == NAI_AUX_DISK_MEDIA_TYPE
             || layer
                 .annotations
@@ -1530,13 +1558,17 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
             .and_then(|a| a.get("org.opencontainers.image.title"))
             .cloned()
             .unwrap_or_else(|| {
-                if is_aux {
+                if is_startup_manifest {
+                    "startup-manifest.json".to_string()
+                } else if is_aux {
                     "aux.img".to_string()
                 } else {
                     format!("layer-{idx}.zstd.obd")
                 }
             });
-        if args.lazy && !is_aux {
+        // Always materialize tiny metadata artifacts (`aux.img`, `startup-manifest.json`) even in
+        // `--lazy` mode so derived builds and subsequent pushes inherit them automatically!
+        if args.lazy && !is_aux && !is_startup_manifest {
             eprintln!(
                 "[pull] {title}: lazy (on-demand via RegistryFsV2, {:.1} MiB, {})",
                 layer.size as f64 / (1024.0 * 1024.0),
@@ -1569,7 +1601,10 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
                     blob_path.display()
                 )
             })?;
-        if is_aux {
+        if is_startup_manifest {
+            startup_manifest_path = Some(link_path);
+            startup_manifest_digest = Some(layer.digest.clone());
+        } else if is_aux {
             aux_path = Some(link_path);
             aux_digest = Some(layer.digest.clone());
         } else {
@@ -1580,7 +1615,35 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
             });
             materialized_layers.push(link_path);
         }
-        total_size = total_size.saturating_add(layer.size);
+        if !is_startup_manifest {
+            total_size = total_size.saturating_add(layer.size);
+        }
+    }
+
+    // Fallback: if the manifest annotated `org.naios.storage.startup-manifest.digest` without a
+    // matching layer entry, still fetch that tiny blob so derived images inherit it seamlessly.
+    if startup_manifest_path.is_none() {
+        if let Some(ref sm_dig) = annotated_sm_digest {
+            if let Ok(sm_bytes) = client.get_blob_bytes(sm_dig).await {
+                if sha256_bytes(&sm_bytes).eq_ignore_ascii_case(sm_dig) {
+                    let hex_hash = sm_dig.strip_prefix("sha256:").unwrap_or(sm_dig);
+                    let blob_path = blobs_dir.join(hex_hash);
+                    if !blob_path.is_file() {
+                        let _ = tokio::fs::write(&blob_path, &sm_bytes).await;
+                    }
+                    let link_path = img_dir.join("startup-manifest.json");
+                    if link_path.exists() || link_path.symlink_metadata().is_ok() {
+                        let _ = tokio::fs::remove_file(&link_path).await;
+                    }
+                    #[cfg(unix)]
+                    let _ = tokio::fs::symlink(&blob_path, &link_path).await;
+                    #[cfg(not(unix))]
+                    let _ = tokio::fs::copy(&blob_path, &link_path).await;
+                    startup_manifest_path = Some(link_path);
+                    startup_manifest_digest = Some(sm_dig.clone());
+                }
+            }
+        }
     }
 
     let root_path = if args.lazy {
@@ -1604,6 +1667,10 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
         layer_refs,
         aux_path,
         aux_digest,
+        storage_block_size,
+        storage_prefetch,
+        startup_manifest_path,
+        startup_manifest_digest,
         ecid: img_ecid,
         kernel_path: None,
         boot_args: img_boot_args,
@@ -1991,6 +2058,11 @@ mod tests {
         rc.env.insert("MODE".to_string(), "hybrid".to_string());
         rc.cmd = vec!["/srv/app/run".to_string()];
 
+        let sm_path = tmp.path().join("startup-manifest.json");
+        let sm_bytes = br#"{"schema_version":1,"virtual_size":8388608,"block_size_hint":262144,"ranges":[[0,65536]]}"#;
+        std::fs::write(&sm_path, sm_bytes).unwrap();
+        let expected_sm_digest = sha256_bytes(sm_bytes);
+
         let push_res = push_oci_image(
             tmp.path(),
             PushArgs {
@@ -2020,15 +2092,15 @@ mod tests {
                 boot_contract: BootContractKind::VmappleDirect,
                 runtime_config: Some(rc.clone()),
                 block_size_hint: Some(262_144),
-                prefetch_hint: Some("on-demand".to_string()),
-                startup_manifest_path: None,
+                prefetch_hint: None,
+                startup_manifest_path: Some(sm_path),
                 username: None,
                 password: None,
             },
         )
         .await
         .unwrap();
-        assert_eq!(push_res["layers"].as_array().map(|a| a.len()), Some(2));
+        assert_eq!(push_res["layers"].as_array().map(|a| a.len()), Some(3));
         // External base layer MUST have used cross-repo blob mount (zero re-upload)!
         assert_eq!(
             mount_hits.load(std::sync::atomic::Ordering::SeqCst),
@@ -2036,7 +2108,8 @@ mod tests {
             "expected cross-repo blob mount for External base layer"
         );
 
-        // Now lazy-pull `org/app:v1` back and verify `runtime_config` + `layer_refs` survived round-trip!
+        // Now lazy-pull `org/app:v1` back and verify `runtime_config`, `layer_refs`, AND
+        // Startup Manifest + Storage Hints all survived the `--lazy` round-trip!
         let pull_dir = tempfile::tempdir().unwrap();
         let pulled = pull_oci_image(
             pull_dir.path(),
@@ -2057,5 +2130,16 @@ mod tests {
         assert_eq!(pulled.runtime_config, rc);
         assert_eq!(pulled.ecid, Some(99));
         assert_eq!(pulled.boot_args.as_deref(), Some("-v"));
+        assert_eq!(pulled.storage_block_size, Some(262_144));
+        assert_eq!(pulled.storage_prefetch.as_deref(), Some("startup-manifest"));
+        assert_eq!(
+            pulled.startup_manifest_digest.as_deref(),
+            Some(expected_sm_digest.as_str())
+        );
+        let pulled_sm = pulled
+            .startup_manifest_path
+            .as_ref()
+            .expect("lazy pull must materialize startup-manifest.json locally");
+        assert_eq!(std::fs::read(pulled_sm).unwrap(), sm_bytes);
     }
 }

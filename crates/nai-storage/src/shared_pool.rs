@@ -1223,36 +1223,43 @@ impl SharedRemotePool {
             );
         }
 
-        // Launch asynchronous 8-worker Startup Manifest prefetch if configured (without blocking open).
+        // Launch asynchronous 8-worker Startup Manifest prefetch if configured and enabled at runtime.
         let startup_prefetch = Mutex::new(None);
-        if let Some((manifest_loc, expected_digest, auth_hdr)) = discovered_startup_manifest {
-            let ro_for_pref = Arc::clone(&ro_arc);
-            match fetch_startup_manifest(
-                &manifest_loc,
-                expected_digest.as_deref(),
-                auth_hdr.as_deref(),
-            )
-            .await
-            {
-                Ok(sm) => {
-                    tracing::info!(
-                        stack_key = %stack_key,
-                        ranges = sm.ranges.len(),
-                        covered_bytes = sm.total_covered_bytes(),
-                        "starting 8-worker Startup Manifest prefetch"
-                    );
-                    *startup_prefetch.lock() =
-                        Some(spawn_startup_manifest_prefetch(ro_for_pref, sm));
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        stack_key = %stack_key,
-                        manifest = %manifest_loc,
-                        error = %err,
-                        "failed to fetch Startup Manifest; falling back to on-demand lazy reads"
-                    );
+        if crate::startup_manifest_consume_enabled() {
+            if let Some((manifest_loc, expected_digest, auth_hdr)) = discovered_startup_manifest {
+                let ro_for_pref = Arc::clone(&ro_arc);
+                match fetch_startup_manifest(
+                    &manifest_loc,
+                    expected_digest.as_deref(),
+                    auth_hdr.as_deref(),
+                )
+                .await
+                {
+                    Ok(sm) => {
+                        tracing::info!(
+                            stack_key = %stack_key,
+                            ranges = sm.ranges.len(),
+                            covered_bytes = sm.total_covered_bytes(),
+                            "starting 8-worker Startup Manifest prefetch"
+                        );
+                        *startup_prefetch.lock() =
+                            Some(spawn_startup_manifest_prefetch(ro_for_pref, sm));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            stack_key = %stack_key,
+                            manifest = %manifest_loc,
+                            error = %err,
+                            "failed to fetch Startup Manifest; falling back to on-demand lazy reads"
+                        );
+                    }
                 }
             }
+        } else if discovered_startup_manifest.is_some() {
+            tracing::info!(
+                stack_key = %stack_key,
+                "skipping Startup Manifest prefetch (NAI_STARTUP_MANIFEST disabled)"
+            );
         }
 
         Ok((

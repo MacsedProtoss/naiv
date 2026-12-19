@@ -63,6 +63,10 @@ struct StageResult {
     layer_refs: Vec<LayerRef>,
     aux_path: Option<PathBuf>,
     aux_digest: Option<String>,
+    storage_block_size: Option<u64>,
+    storage_prefetch: Option<String>,
+    startup_manifest_path: Option<PathBuf>,
+    startup_manifest_digest: Option<String>,
     boot_args: Option<String>,
     ecid: Option<u64>,
     runtime_config: ImageRuntimeConfig,
@@ -223,6 +227,10 @@ impl BuildOrchestrator {
                         layer_refs: parent.layer_refs.clone(),
                         aux_path: parent.aux_path.clone(),
                         aux_digest: parent.aux_digest.clone(),
+                        storage_block_size: parent.storage_block_size,
+                        storage_prefetch: parent.storage_prefetch.clone(),
+                        startup_manifest_path: parent.startup_manifest_path.clone(),
+                        startup_manifest_digest: parent.startup_manifest_digest.clone(),
                         boot_args: parent.boot_args.clone(),
                         ecid: parent.ecid,
                         runtime_config: parent.runtime_config.clone(),
@@ -926,6 +934,10 @@ impl BuildOrchestrator {
                     layer_refs,
                     aux_path: effective_aux_path,
                     aux_digest: effective_aux_digest,
+                    storage_block_size: base.storage_block_size,
+                    storage_prefetch: base.storage_prefetch,
+                    startup_manifest_path: base.startup_manifest_path,
+                    startup_manifest_digest: base.startup_manifest_digest,
                     boot_args: effective_boot_args,
                     ecid: base.ecid,
                     runtime_config: runtime_cfg,
@@ -977,6 +989,25 @@ impl BuildOrchestrator {
                 layer_refs: target_res.layer_refs.clone(),
                 aux_path: target_res.aux_path.clone(),
                 aux_digest: target_res.aux_digest.clone(),
+                storage_block_size: target_res.storage_block_size,
+                storage_prefetch: if req.no_startup_manifest {
+                    target_res
+                        .storage_prefetch
+                        .clone()
+                        .filter(|p| p != "startup-manifest")
+                } else {
+                    target_res.storage_prefetch.clone()
+                },
+                startup_manifest_path: if req.no_startup_manifest {
+                    None
+                } else {
+                    target_res.startup_manifest_path.clone()
+                },
+                startup_manifest_digest: if req.no_startup_manifest {
+                    None
+                } else {
+                    target_res.startup_manifest_digest.clone()
+                },
                 boot_args: target_res.boot_args.clone(),
                 ecid: target_res.ecid,
                 runtime_config: target_res.runtime_config.clone(),

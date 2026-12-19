@@ -4,7 +4,11 @@
 
 use crate::cache::{sha256_file, BlobStore};
 use anyhow::{Context, Result};
-use nai_oci::{NAI_AUX_DISK_MEDIA_TYPE, NAI_CONFIG_MEDIA_TYPE, NAI_LAYER_MEDIA_TYPE};
+use nai_oci::{
+    NAI_ANNOTATION_STARTUP_MANIFEST_DIGEST, NAI_ANNOTATION_STORAGE_BLOCK_SIZE,
+    NAI_ANNOTATION_STORAGE_PREFETCH, NAI_AUX_DISK_MEDIA_TYPE, NAI_CONFIG_MEDIA_TYPE,
+    NAI_LAYER_MEDIA_TYPE, NAI_STARTUP_MANIFEST_MEDIA_TYPE,
+};
 use nai_protocol::{
     BootContractKind, DiskBackendKind, ImageBuildProvenance, ImageKind, ImageRecord,
     ImageRuntimeConfig, LayerRef, MachineProfile, RootfsFsKind,
@@ -67,6 +71,10 @@ pub struct AssembleImageInput {
     pub layer_refs: Vec<LayerRef>,
     pub aux_path: Option<PathBuf>,
     pub aux_digest: Option<String>,
+    pub storage_block_size: Option<u64>,
+    pub storage_prefetch: Option<String>,
+    pub startup_manifest_path: Option<PathBuf>,
+    pub startup_manifest_digest: Option<String>,
     pub boot_args: Option<String>,
     pub ecid: Option<u64>,
     pub runtime_config: ImageRuntimeConfig,
@@ -276,6 +284,55 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
         }
     }
 
+    // Inherit Startup Manifest via content-addressed BlobStore symlink (identical delete-safe
+    // deduplication pattern as `aux.img` so removing the parent base image never breaks children).
+    let mut final_sm_path: Option<PathBuf> = None;
+    let mut final_sm_digest: Option<String> = None;
+    if let Some(ref src_sm) = input.startup_manifest_path {
+        if src_sm.is_file() {
+            let (sm_sha, sm_sz, sm_blob) =
+                blob_store.ingest_copy_or_existing(src_sm, input.startup_manifest_digest.as_deref())?;
+            let dst_sm = image_dir.join("startup-manifest.json");
+            if dst_sm.exists() || dst_sm.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&dst_sm);
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&sm_blob, &dst_sm).with_context(|| {
+                    format!(
+                        "symlink startup-manifest.json '{}' -> '{}'",
+                        dst_sm.display(),
+                        sm_blob.display()
+                    )
+                })?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::copy(&sm_blob, &dst_sm)?;
+            }
+            final_sm_path = Some(dst_sm);
+            final_sm_digest = Some(sm_sha.clone());
+            let mut sm_ann = HashMap::new();
+            sm_ann.insert(
+                "org.opencontainers.image.title".to_string(),
+                "startup-manifest.json".to_string(),
+            );
+            sm_ann.insert(
+                "io.nai.layer.role".to_string(),
+                "startup-manifest".to_string(),
+            );
+            let oci_dig = OciDigest::from_str(&sm_sha)?;
+            let desc = DescriptorBuilder::default()
+                .media_type(MediaType::from(NAI_STARTUP_MANIFEST_MEDIA_TYPE))
+                .digest(oci_dig)
+                .size(sm_sz)
+                .annotations(sm_ann)
+                .build()
+                .context("build OCI startup-manifest layer descriptor")?;
+            manifest_layers.push(desc);
+        }
+    }
+
     // Build standard `oci-spec` Config + ImageConfiguration
     let mut cfg_builder = ConfigBuilder::default();
     if let Some(ref user) = input.runtime_config.user {
@@ -428,6 +485,23 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
     if let Some(ecid) = input.ecid {
         annotations.insert("org.naios.ecid".to_string(), ecid.to_string());
     }
+    if let Some(bs) = input.storage_block_size {
+        annotations.insert(NAI_ANNOTATION_STORAGE_BLOCK_SIZE.to_string(), bs.to_string());
+    }
+    if let Some(ref sm_dig) = final_sm_digest {
+        annotations.insert(
+            NAI_ANNOTATION_STARTUP_MANIFEST_DIGEST.to_string(),
+            sm_dig.clone(),
+        );
+    }
+    let effective_prefetch = input.storage_prefetch.clone().or_else(|| {
+        final_sm_digest
+            .as_ref()
+            .map(|_| "startup-manifest".to_string())
+    });
+    if let Some(ref pref) = effective_prefetch {
+        annotations.insert(NAI_ANNOTATION_STORAGE_PREFETCH.to_string(), pref.clone());
+    }
 
     let manifest = ImageManifestBuilder::default()
         .schema_version(SCHEMA_VERSION)
@@ -461,6 +535,10 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
         layer_refs: canonical_layer_refs,
         aux_path: final_aux_path,
         aux_digest: final_aux_digest,
+        storage_block_size: input.storage_block_size,
+        storage_prefetch: effective_prefetch,
+        startup_manifest_path: final_sm_path,
+        startup_manifest_digest: final_sm_digest,
         ecid: input.ecid,
         kernel_path: None,
         boot_args: input.boot_args,

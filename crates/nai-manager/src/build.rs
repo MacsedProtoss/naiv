@@ -146,6 +146,10 @@ fn image_record_to_resolved_base(rec: nai_protocol::ImageRecord) -> ResolvedBase
         layer_refs,
         aux_path: rec.aux_path,
         aux_digest: rec.aux_digest,
+        storage_block_size: rec.storage_block_size,
+        storage_prefetch: rec.storage_prefetch,
+        startup_manifest_path: rec.startup_manifest_path,
+        startup_manifest_digest: rec.startup_manifest_digest,
         boot_args: rec.boot_args,
         ecid: rec.ecid,
         runtime_config: rec.runtime_config,
@@ -174,17 +178,7 @@ impl ManagerVmProvider {
     }
 
     fn compute_host_abi() -> String {
-        let arch = std::env::consts::ARCH;
-        let os = std::env::consts::OS;
-        // Include Darwin kernel version (`uname -r`) so macOS host upgrades safely invalidate RAM snapshots!
-        let release = std::process::Command::new("/usr/bin/uname")
-            .arg("-r")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| "unknown".to_string());
-        format!("{os}-{arch}-{release}")
+        nai_protocol::current_host_abi()
     }
 
     /// Ensure an APFS-formatted OverlayBD cache volume layer stack exists under
@@ -440,6 +434,11 @@ impl VmRuntimeProvider for ManagerVmProvider {
         }
 
         let root_disk = lower_layers[0].clone();
+        // Reserve up to 4 empty `virtio-fs` slots on build VMs so Warm Snapshots captured at
+        // build completion can immediately accept `-v host:guest` bind mounts on `nai run` COW forks!
+        let slot_budget =
+            nai_protocol::max_mount_slots_for_profile(req.profile, req.aux_path.is_some());
+        let reserved_fs_slots = slot_budget.saturating_sub(mounts.len()).min(4) as u8;
         let config = VmConfig {
             vm_id: vm_id.clone(),
             name: format!("builder-{}", req.stage_name),
@@ -468,7 +467,7 @@ impl VmRuntimeProvider for ManagerVmProvider {
             network_mode: self.network_mode.clone(),
             ports: Vec::new(),
             mounts,
-            reserved_fs_slots: 0,
+            reserved_fs_slots,
             dial_sock: PathBuf::new(),
             control_sock: PathBuf::new(),
             snapshot_parent_id: None,
@@ -1019,6 +1018,9 @@ pub(crate) async fn builder_prune(
             }
             if let Some(ref ad) = img.aux_digest {
                 blobs.insert(ad.clone());
+            }
+            if let Some(ref smd) = img.startup_manifest_digest {
+                blobs.insert(smd.clone());
             }
             if let Some(ref sid) = img.warm_snapshot_id {
                 snaps.insert(sid.clone());

@@ -58,9 +58,12 @@ pub struct BuildArgs {
     /// Squash all changes relative to `FROM` into a single `.zstd.obd` delta layer.
     #[arg(long)]
     pub squash: bool,
-    /// Save a warm snapshot at build completion for sub-second `nai run` forks.
-    #[arg(long)]
+    /// Save a warm snapshot at build completion for sub-second `nai run` forks (default behavior; kept for compatibility).
+    #[arg(long, conflicts_with = "no_snapshot")]
     pub snapshot: bool,
+    /// Skip saving a warm snapshot at build completion (`nai run` will cold-boot until warmed).
+    #[arg(long, conflicts_with = "snapshot")]
+    pub no_snapshot: bool,
     /// Type of progress output (`auto`, `plain`, `tty`, `json`).
     #[arg(long, value_enum, default_value_t = BuildProgress::Auto)]
     pub progress: BuildProgress,
@@ -91,6 +94,9 @@ pub struct BuildArgs {
     /// Explicitly capture modified `aux.img` instead of inheriting from `FROM`.
     #[arg(long)]
     pub capture_aux: bool,
+    /// Disable automatically inheriting the base image's Startup Manifest into the built image.
+    #[arg(long = "no-startup-manifest")]
+    pub no_startup_manifest: bool,
     /// Automatically push all `-t` tags to their OCI registries after build succeeds.
     #[arg(long)]
     pub push: bool,
@@ -276,12 +282,13 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         cpus: args.cpus,
         memory_mib,
         compression: args.compression.clone(),
-        save_warm_snapshot: args.snapshot,
+        save_warm_snapshot: !args.no_snapshot,
         network_mode: args.network.clone(),
         step_timeout_secs: args.timeout,
         squash: args.squash,
         keep_failed_vm: args.keep_failed_vm,
         capture_aux: args.capture_aux,
+        no_startup_manifest: args.no_startup_manifest,
         secrets,
     };
 
@@ -377,6 +384,7 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
                     block_size: None,
                     prefetch: None,
                     startup_manifest: None,
+                    no_startup_manifest: args.no_startup_manifest,
                     username: None,
                     password: None,
                 },

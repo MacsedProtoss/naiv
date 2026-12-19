@@ -165,6 +165,14 @@ pub struct ImageDetail {
     pub aux_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aux_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_block_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_prefetch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_manifest_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_manifest_digest: Option<String>,
     #[serde(default)]
     pub ecid: Option<u64>,
     #[serde(default)]
@@ -249,6 +257,8 @@ pub struct SnapshotSummary {
     pub total_size_bytes: u64,
     pub leased: bool,
     pub lease_holders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_abi: Option<String>,
     pub created_at_unix_ms: u64,
 }
 
@@ -274,8 +284,12 @@ pub struct BuildContextUploadResp {
     pub sha256: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Request body for `POST /v1/build` (unified local UDS & cluster `nai-gateway` build API).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildRequest {
     /// Context id returned by `POST /v1/build/contexts` (for remote/tarball upload),
     /// OR omitted when `context_path` is provided for local zero-copy `virtio-fs` builds.
@@ -314,8 +328,9 @@ pub struct BuildRequest {
     /// Optional per-step compression (`"zstd"` | `"lz4"` | `"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compression: Option<String>,
-    /// Save a warm snapshot at build completion (`--snapshot`) for sub-second `nai run` forks.
-    #[serde(default)]
+    /// Save a warm snapshot at build completion (default `true`; opt out via `--no-snapshot`)
+    /// for sub-second `nai run` COW forks.
+    #[serde(default = "default_true")]
     pub save_warm_snapshot: bool,
     /// Optional network mode for build VM (`--network`, default `"nat"`, or `"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -334,9 +349,40 @@ pub struct BuildRequest {
     /// `FROM`'s `aux.img` blob cleanly.
     #[serde(default)]
     pub capture_aux: bool,
+    /// Explicitly disable inheriting the base image's Startup Manifest into the built image
+    /// (`--no-startup-manifest`). Defaults to `false` (inherits automatically).
+    #[serde(default)]
+    pub no_startup_manifest: bool,
     /// Ephemeral build secrets (`id -> base64 bytes`) used ONLY in-memory for `RUN --mount=type=secret`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub secrets: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for BuildRequest {
+    fn default() -> Self {
+        Self {
+            context_id: None,
+            context_path: None,
+            dockerfile: None,
+            dockerfile_inline: None,
+            tags: Vec::new(),
+            build_args: std::collections::BTreeMap::new(),
+            target: None,
+            no_cache: false,
+            pull: false,
+            cpus: None,
+            memory_mib: None,
+            compression: None,
+            save_warm_snapshot: true,
+            network_mode: None,
+            step_timeout_secs: None,
+            squash: false,
+            keep_failed_vm: false,
+            capture_aux: false,
+            no_startup_manifest: false,
+            secrets: std::collections::BTreeMap::new(),
+        }
+    }
 }
 
 /// Summary emitted in the terminal `BuildEvent::Done` SSE frame.

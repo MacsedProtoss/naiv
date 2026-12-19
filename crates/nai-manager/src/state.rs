@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use nai_net::{default_dial_sock_path, VmDialRegistry};
 use nai_protocol::{
     BootMode, DiskBackendKind, ImageRecord, MountSlotKind, MountSpec, NetworkMode, PortMapping,
-    ResumeContext, RpcRequest, RpcResponse, VmConfig, VmRecord, VmState,
+    ResumeContext, RpcRequest, RpcResponse, SnapshotManifest, VmConfig, VmRecord, VmState,
 };
 use nai_snapshot::SnapshotStore;
 use nai_storage::import_raw_to_layer;
@@ -328,6 +328,10 @@ impl ManagerState {
                     }],
                     aux_path: None,
                     aux_digest: None,
+                    storage_block_size: None,
+                    storage_prefetch: None,
+                    startup_manifest_path: None,
+                    startup_manifest_digest: None,
                     ecid: None,
                     kernel_path: None,
                     boot_args: None,
@@ -654,6 +658,25 @@ impl ManagerState {
                     bail!("VM '{new_vm_id}' already exists");
                 }
                 let manifest = self.snapshots.load_manifest(snapshot_id)?;
+                let ignore_host_abi = params
+                    .get("ignore_host_abi")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !ignore_host_abi {
+                    let local_abi = nai_protocol::current_host_abi();
+                    if let Some(ref snap_abi) = manifest.host_abi {
+                        if snap_abi != &local_abi {
+                            bail!(
+                                "snapshot '{snapshot_id}' host_abi '{snap_abi}' is incompatible with local host '{local_abi}' (pass ignore_host_abi=true to override)"
+                            );
+                        }
+                    }
+                }
+                let image_id = params
+                    .get("image_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
                 let cpus = params
                     .get("cpus")
                     .and_then(|v| v.as_u64())
@@ -669,13 +692,31 @@ impl ManagerState {
                     .transpose()
                     .context("parse fork `mounts`")?
                     .unwrap_or_default();
-                self.resolve_and_attach_volumes(&mut requested_mounts, None)?;
+                self.resolve_and_attach_volumes(&mut requested_mounts, image_id.as_deref())?;
                 let requested_ports: Vec<PortMapping> = params
                     .get("ports")
                     .map(|v| serde_json::from_value(v.clone()))
                     .transpose()
                     .context("parse fork `ports`")?
                     .unwrap_or_default();
+                let mut resume_env: BTreeMap<String, String> = image_id
+                    .as_deref()
+                    .and_then(|img_id| {
+                        let imgs = self.images.lock();
+                        imgs.get(img_id)
+                            .or_else(|| {
+                                imgs.values()
+                                    .find(|r| r.oci_reference.as_deref() == Some(img_id))
+                            })
+                            .map(|r| r.runtime_config.env.clone())
+                    })
+                    .unwrap_or_default();
+                if let Some(extra_env_val) = params.get("env") {
+                    let extra_env: BTreeMap<String, String> =
+                        serde_json::from_value(extra_env_val.clone())
+                            .context("parse fork `env`")?;
+                    resume_env.extend(extra_env);
+                }
 
                 let (effective_mounts, unmount_paths) =
                     reconcile_fork_mounts(&manifest.mount_slots, &requested_mounts)?;
@@ -706,7 +747,7 @@ impl ManagerState {
                     aux_disk: None,
                     overlaybd_lower_layers: vec![],
                     overlaybd_upper_dir: Some(run_dir.join("root-upper")),
-                    image_id: None,
+                    image_id: image_id.clone(),
                     snapshot_parent_id: Some(snapshot_id.to_string()),
                     restore_from: Some(self.snapshots.snapshot_dir(snapshot_id)),
                     network_mode: NetworkMode::DynamicProxy,
@@ -756,7 +797,7 @@ impl ManagerState {
                     dial_sock,
                     control_sock,
                     network_mode: NetworkMode::DynamicProxy,
-                    image_id: None,
+                    image_id,
                     parent_snapshot: Some(snapshot_id.to_string()),
                     ports: requested_ports,
                     created_at_unix_ms: now_unix_ms(),
@@ -774,12 +815,19 @@ impl ManagerState {
                     sandbox_id: new_vm_id.clone(),
                     epoch: (manifest.layer_depth + 1) as u64,
                     host_time_ns: now_unix_ns(),
-                    env: BTreeMap::new(),
+                    env: resume_env,
                     mounts: build_agent_directives(&effective_mounts),
                     unmount_paths,
                 };
-                let started = self.start_vm(&new_vm_id, Some(resume_ctx))?;
-                Ok(serde_json::to_value(started)?)
+                match self.start_vm(&new_vm_id, Some(resume_ctx)) {
+                    Ok(started) => Ok(serde_json::to_value(started)?),
+                    Err(err) => {
+                        self.vms.lock().remove(&new_vm_id);
+                        let _ = self.persist_vms();
+                        let _ = std::fs::remove_dir_all(&run_dir);
+                        Err(err)
+                    }
+                }
             }
             "list_snapshots" => {
                 let list = self.snapshots.list_published()?;
@@ -1170,15 +1218,25 @@ impl ManagerState {
             .cloned()
             .with_context(|| format!("unknown vm_id {vm_id}"))?;
 
-        let resolved_img = persisted.config.image_id.as_ref().and_then(|img_id| {
-            let images = self.images.lock();
-            images.get(img_id).cloned().or_else(|| {
-                images
-                    .values()
-                    .find(|rec| rec.oci_reference.as_deref() == Some(img_id.as_str()))
-                    .cloned()
+        // On snapshot restore / COW fork (`snapshot_parent_id` or `restore_from` set), the
+        // snapshot manifest's frozen `base_lower_layers`, `disk.obd`, and `aux.img` are
+        // authoritative — NEVER override them with `ImageRecord` layers (which may include a
+        // post-poweroff offline layer sealed after a live warm snapshot was captured).
+        let is_snapshot_restore = persisted.config.snapshot_parent_id.is_some()
+            || persisted.config.restore_from.is_some();
+        let resolved_img = if is_snapshot_restore {
+            None
+        } else {
+            persisted.config.image_id.as_ref().and_then(|img_id| {
+                let images = self.images.lock();
+                images.get(img_id).cloned().or_else(|| {
+                    images
+                        .values()
+                        .find(|rec| rec.oci_reference.as_deref() == Some(img_id.as_str()))
+                        .cloned()
+                })
             })
-        });
+        };
         if let Some(ref img) = resolved_img {
             if persisted.config.overlaybd_lower_layers.is_empty() {
                 let mut eff_layers: Vec<PathBuf> = Vec::new();
@@ -1446,6 +1504,109 @@ impl ManagerState {
             None
         } else {
             Some(rec.runtime_config.clone())
+        }
+    }
+
+    /// Look up a registered `ImageRecord` by exact image name or `oci_reference`.
+    pub(crate) fn find_image_record(&self, image_id: &str) -> Option<ImageRecord> {
+        let images = self.images.lock();
+        images
+            .get(image_id)
+            .or_else(|| {
+                images
+                    .values()
+                    .find(|r| r.oci_reference.as_deref() == Some(image_id))
+            })
+            .cloned()
+    }
+
+    /// Attempt to start a VM via its image's local APFS Warm Snapshot (`Template = Warm Snapshot
+    /// COW Fork`). Returns `Some(VmRecord JSON)` on instant COW fork hit, or `None` (with a clear
+    /// structured log message) whenever cold boot should be used instead.
+    pub(crate) async fn try_start_from_image_warm_snapshot(
+        &self,
+        config: &VmConfig,
+        opts: WarmForkOptions,
+    ) -> Option<Value> {
+        let image_id = config.image_id.as_deref()?;
+        if config.snapshot_parent_id.is_some() || config.restore_from.is_some() {
+            return None;
+        }
+        let img = self.find_image_record(image_id)?;
+        let snap_id = img.warm_snapshot_id.as_deref()?;
+        let manifest = match self.snapshots.load_manifest(snap_id) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::info!(
+                    image = %img.name,
+                    snapshot_id = %snap_id,
+                    error = %e,
+                    "warm snapshot manifest unavailable; falling back to cold boot"
+                );
+                return None;
+            }
+        };
+        let snap_dir = self.snapshots.snapshot_dir(snap_id);
+        if !snap_dir.join(&manifest.vmstate_file).is_file()
+            || !snap_dir.join(&manifest.ram_file).is_file()
+        {
+            tracing::info!(
+                image = %img.name,
+                snapshot_id = %snap_id,
+                "warm snapshot files missing on disk; falling back to cold boot"
+            );
+            return None;
+        }
+
+        let local_abi = nai_protocol::current_host_abi();
+        if let Err(reason) =
+            evaluate_warm_snapshot_eligibility(&manifest, &img, &local_abi, config, opts)
+        {
+            tracing::info!(
+                image = %img.name,
+                snapshot_id = %snap_id,
+                reason = %reason,
+                "skipping image warm snapshot; falling back to cold boot"
+            );
+            return None;
+        }
+
+        let fork_params = json!({
+            "snapshot_id": snap_id,
+            "vm_id": config.vm_id,
+            "image_id": img.name,
+            "cpus": manifest.cpus,
+            "memory_mib": manifest.memory_bytes / (1024 * 1024),
+            "mounts": config.mounts,
+            "ports": config.ports,
+            "display_width": config.display_width,
+            "display_height": config.display_height,
+            "display_hidpi": config.display_hidpi,
+            "camera": config.camera,
+            "camera_label": config.camera_label,
+            "memory_reclaim": config.memory_reclaim,
+        });
+
+        match self.dispatch_rpc("fork_vm", fork_params).await {
+            Ok(val) => {
+                tracing::info!(
+                    vm_id = %config.vm_id,
+                    image = %img.name,
+                    snapshot_id = %snap_id,
+                    "started VM via default image Warm Snapshot COW Fork"
+                );
+                Some(val)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    vm_id = %config.vm_id,
+                    image = %img.name,
+                    snapshot_id = %snap_id,
+                    error = %e,
+                    "image Warm Snapshot COW Fork failed; falling back to cold boot"
+                );
+                None
+            }
         }
     }
 
@@ -1968,6 +2129,103 @@ impl ManagerState {
     }
 }
 
+/// Caller override flags passed alongside `POST /v1/vms` when deciding whether an image's
+/// local APFS Warm Snapshot can satisfy a `nai run <image>` request via COW fork.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WarmForkOptions {
+    pub explicit_cpus: bool,
+    pub explicit_memory: bool,
+    pub explicit_profile: bool,
+}
+
+/// Pure compatibility gate checking whether `manifest` can safely satisfy `config` via COW fork.
+///
+/// Enforces:
+/// 1. Snapshot is published.
+/// 2. `host_abi` matches `local_host_abi` when recorded on the manifest (guarding against
+///    cross-Apple-Silicon-generation ISA differences and opaque `hv_gic_state` drift).
+/// 3. Explicit `--profile` / `--cpus` / `--memory` overrides match the frozen snapshot geometry.
+/// 4. Storage backend and boot mode do not conflict with the snapshot's booted kernel/disk.
+/// 5. Direct (non-named-volume) mounts fit within the snapshot's frozen PCIe `mount_slots`.
+pub(crate) fn evaluate_warm_snapshot_eligibility(
+    manifest: &SnapshotManifest,
+    img: &ImageRecord,
+    local_host_abi: &str,
+    config: &VmConfig,
+    opts: WarmForkOptions,
+) -> std::result::Result<(), String> {
+    if !manifest.published {
+        return Err("snapshot is not published".to_string());
+    }
+    if let Some(ref snap_abi) = manifest.host_abi {
+        if snap_abi != local_host_abi {
+            return Err(format!(
+                "host_abi mismatch (snapshot={snap_abi}, local={local_host_abi})"
+            ));
+        }
+    }
+    if opts.explicit_profile && config.profile != manifest.profile {
+        return Err(format!(
+            "profile mismatch (requested={:?}, snapshot={:?})",
+            config.profile, manifest.profile
+        ));
+    }
+    if opts.explicit_cpus && config.cpus != manifest.cpus {
+        return Err(format!(
+            "cpus mismatch (requested={}, snapshot={})",
+            config.cpus, manifest.cpus
+        ));
+    }
+    let snap_mem_mib = manifest.memory_bytes / (1024 * 1024);
+    if opts.explicit_memory && config.memory_mib != snap_mem_mib {
+        return Err(format!(
+            "memory mismatch (requested={} MiB, snapshot={} MiB)",
+            config.memory_mib, snap_mem_mib
+        ));
+    }
+    if config.disk_backend != manifest.disk_artifact.backend {
+        return Err(format!(
+            "disk_backend mismatch (requested={:?}, snapshot={:?})",
+            config.disk_backend, manifest.disk_artifact.backend
+        ));
+    }
+    match &config.boot_mode {
+        BootMode::DirectKernel { .. } => {
+            return Err("DirectKernel boot mode requested".to_string());
+        }
+        BootMode::Ambrosia {
+            firmware_path,
+            boot_args,
+            ..
+        } => {
+            if *firmware_path != nai_protocol::default_firmware_path() {
+                return Err("custom firmware_path override requested".to_string());
+            }
+            if let Some(ref ba) = boot_args {
+                if img.boot_args.as_deref() != Some(ba.as_str()) {
+                    return Err("custom boot_args override requested".to_string());
+                }
+            }
+        }
+    }
+    // Check direct mounts immediately; named/anonymous volume specs (`volume_name.is_some()`)
+    // may resolve to `dir` virtio-fs mounts inside `fork_vm`, so only direct mounts are pre-checked here.
+    let direct_mounts: Vec<MountSpec> = config
+        .mounts
+        .iter()
+        .filter(|m| match m {
+            MountSpec::Disk(d) => d.volume_name.is_none(),
+            MountSpec::Bind(_) => true,
+        })
+        .cloned()
+        .collect();
+    if !direct_mounts.is_empty() {
+        reconcile_fork_mounts(&manifest.mount_slots, &direct_mounts)
+            .map_err(|e| format!("mounts incompatible with snapshot mount_slots: {e}"))?;
+    }
+    Ok(())
+}
+
 fn safe_child_path(base: &std::path::Path, name: &str) -> Option<PathBuf> {
     if name.is_empty() || name == "." || name == ".." {
         return None;
@@ -2163,6 +2421,10 @@ mod tests {
             layer_refs: Vec::new(),
             aux_path: None,
             aux_digest: None,
+            storage_block_size: None,
+            storage_prefetch: None,
+            startup_manifest_path: None,
+            startup_manifest_digest: None,
             ecid: None,
             kernel_path: None,
             boot_args: None,
@@ -2248,6 +2510,7 @@ mod tests {
             sha256_digests: BTreeMap::new(),
             data_disks: vec![],
             mount_slots: vec![],
+            host_abi: Some(nai_protocol::current_host_abi()),
         };
         st.snapshots
             .publish_snapshot(&manifest, SnapshotCommitMode::Sealed)
@@ -2308,6 +2571,10 @@ mod tests {
             layer_refs: Vec::new(),
             aux_path: None,
             aux_digest: None,
+            storage_block_size: None,
+            storage_prefetch: None,
+            startup_manifest_path: None,
+            startup_manifest_digest: None,
             ecid: None,
             kernel_path: None,
             boot_args: None,
@@ -2451,5 +2718,417 @@ mod tests {
         assert!(safe_child_path(base, "../etc").is_none());
         assert!(safe_child_path(base, "/abs").is_none());
         assert!(safe_child_path(base, "a/b").is_none());
+    }
+
+    #[test]
+    fn evaluate_warm_snapshot_eligibility_checks_abi_geometry_boot_and_mounts() {
+        let local_abi = "macos-aarch64-cpu6f5129ac-25F71";
+        let mut manifest = SnapshotManifest {
+            schema_version: 1,
+            snapshot_id: "warm-1".to_string(),
+            name: "warm-1".to_string(),
+            parent_id: None,
+            layer_depth: 0,
+            commit_state: SnapshotCommitMode::Sealed,
+            published: true,
+            durable: false,
+            boot_session_uuid: "boot-1".to_string(),
+            created_at_unix_ms: 1,
+            profile: MachineProfile::MacosHeadless,
+            cpus: 4,
+            memory_bytes: 4096 * 1024 * 1024,
+            page_size: 16384,
+            ram_file: "ram.base".to_string(),
+            ranges_file: None,
+            aux_file: None,
+            vmstate_file: "vmstate.bin".to_string(),
+            disk_artifact: DiskSnapshotArtifact {
+                backend: DiskBackendKind::OverlayBd,
+                relative_path: "disk.obd".to_string(),
+                virtual_size: 4096,
+                logical_block_size: 4096,
+                sha256: None,
+                base_lower_layers: vec![],
+            },
+            sha256_digests: BTreeMap::new(),
+            data_disks: vec![],
+            mount_slots: vec![nai_protocol::SnapshotMountSlot {
+                dev_index: 8,
+                kind: MountSlotKind::VirtioFs,
+                tag_or_id: "nai-slot-0".to_string(),
+                host_path: None,
+                guest_path: None,
+                capacity_bytes: None,
+                read_only: true,
+                reserved: true,
+                mode: None,
+                snapshot_disk: false,
+                backend: None,
+                fs_type: None,
+                uid: None,
+                gid: None,
+                cache: None,
+                xattr: nai_protocol::FsXattrMode::NoQuarantine,
+            }],
+            host_abi: Some(local_abi.to_string()),
+        };
+        let img = ImageRecord {
+            name: "app:v1".to_string(),
+            backend: DiskBackendKind::OverlayBd,
+            root_path: PathBuf::from("/tmp/base.obd"),
+            layers: vec![],
+            layer_refs: vec![],
+            aux_path: None,
+            aux_digest: None,
+            storage_block_size: None,
+            storage_prefetch: None,
+            startup_manifest_path: None,
+            startup_manifest_digest: None,
+            ecid: None,
+            kernel_path: None,
+            boot_args: None,
+            oci_reference: None,
+            oci_digest: None,
+            profile: MachineProfile::MacosHeadless,
+            kind: nai_protocol::ImageKind::Macos,
+            rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
+            boot_contract: nai_protocol::BootContractKind::VmappleDirect,
+            runtime_config: Default::default(),
+            warm_snapshot_id: Some("warm-1".to_string()),
+            build_provenance: None,
+            virtual_size: 4096,
+            created_at_unix_ms: 1,
+        };
+        let mut cfg = dummy_vm_config(std::path::Path::new("/tmp"), "vm-warm-check", "app:v1");
+        cfg.boot_mode = BootMode::Ambrosia {
+            firmware_path: nai_protocol::default_firmware_path(),
+            boot_args: None,
+            ecid: None,
+        };
+        cfg.cpus = 4;
+        cfg.memory_mib = 4096;
+
+        // 1. Clean default match -> Ok
+        assert!(
+            evaluate_warm_snapshot_eligibility(
+                &manifest,
+                &img,
+                local_abi,
+                &cfg,
+                WarmForkOptions::default(),
+            )
+            .is_ok()
+        );
+
+        // 1b. Custom firmware_path override -> Err
+        cfg.boot_mode = BootMode::Ambrosia {
+            firmware_path: PathBuf::from("/tmp/custom-ambrosia.bin"),
+            boot_args: None,
+            ecid: None,
+        };
+        let err = evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            local_abi,
+            &cfg,
+            WarmForkOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("firmware_path"), "got: {err}");
+        cfg.boot_mode = BootMode::Ambrosia {
+            firmware_path: nai_protocol::default_firmware_path(),
+            boot_args: None,
+            ecid: None,
+        };
+
+        // 2. Host ABI mismatch -> Err
+        manifest.host_abi = Some("macos-aarch64-cpu1b588bb3-24A335".to_string());
+        let err = evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            local_abi,
+            &cfg,
+            WarmForkOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("host_abi mismatch"), "got: {err}");
+        manifest.host_abi = Some(local_abi.to_string());
+
+        // 3. Explicit --cpus mismatch -> Err; implicit -> Ok (inherits snapshot)
+        cfg.cpus = 8;
+        assert!(
+            evaluate_warm_snapshot_eligibility(
+                &manifest,
+                &img,
+                local_abi,
+                &cfg,
+                WarmForkOptions {
+                    explicit_cpus: false,
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+        );
+        let err = evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            local_abi,
+            &cfg,
+            WarmForkOptions {
+                explicit_cpus: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("cpus mismatch"), "got: {err}");
+        cfg.cpus = 4;
+
+        // 4. Explicit --memory mismatch -> Err
+        cfg.memory_mib = 8192;
+        let err = evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            local_abi,
+            &cfg,
+            WarmForkOptions {
+                explicit_memory: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("memory mismatch"), "got: {err}");
+        cfg.memory_mib = 4096;
+
+        // 5. Explicit --profile mismatch -> Err
+        cfg.profile = MachineProfile::MacosGui;
+        let err = evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            local_abi,
+            &cfg,
+            WarmForkOptions {
+                explicit_profile: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("profile mismatch"), "got: {err}");
+        cfg.profile = MachineProfile::MacosHeadless;
+
+        // 6. Bind mount fits in reserved slot -> Ok; 2 bind mounts exceed 1 reserved slot -> Err
+        let mk_bind = |tag: &str, gp: &str| {
+            MountSpec::Bind(nai_protocol::BindMountSpec {
+                tag: tag.to_string(),
+                volume_name: None,
+                host_path: PathBuf::from("/tmp"),
+                guest_path: PathBuf::from(gp),
+                read_only: false,
+                uid: None,
+                gid: None,
+                cache: None,
+                xattr: nai_protocol::FsXattrMode::NoQuarantine,
+                copy_up: false,
+            })
+        };
+        cfg.mounts = vec![mk_bind("m0", "/Volumes/m0")];
+        assert!(
+            evaluate_warm_snapshot_eligibility(
+                &manifest,
+                &img,
+                local_abi,
+                &cfg,
+                WarmForkOptions::default(),
+            )
+            .is_ok()
+        );
+        cfg.mounts.push(mk_bind("m1", "/Volumes/m1"));
+        let err = evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            local_abi,
+            &cfg,
+            WarmForkOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("mount_slots"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn fork_vm_enforces_host_abi_and_image_warm_fork_falls_back_on_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = test_state(&tmp);
+
+        let disk_path = tmp.path().join("base.obd");
+        std::fs::write(&disk_path, b"mock-obd").unwrap();
+
+        let publish_snap = |snap_id: &str, host_abi: Option<String>| {
+            let dir = st.snapshots.snapshot_dir(snap_id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("ram.base"), vec![0u8; 4096]).unwrap();
+            std::fs::write(dir.join("disk.obd"), b"mock-disk").unwrap();
+            std::fs::write(dir.join("vmstate.bin"), b"NAIVMS01mock").unwrap();
+            let manifest = SnapshotManifest {
+                schema_version: 1,
+                snapshot_id: snap_id.to_string(),
+                name: snap_id.to_string(),
+                parent_id: None,
+                layer_depth: 0,
+                commit_state: SnapshotCommitMode::Sealed,
+                published: true,
+                durable: false,
+                boot_session_uuid: "boot-1".to_string(),
+                created_at_unix_ms: 1,
+                profile: MachineProfile::MacosHeadless,
+                cpus: 4,
+                memory_bytes: 4096 * 1024 * 1024,
+                page_size: 16384,
+                ram_file: "ram.base".to_string(),
+                ranges_file: None,
+                aux_file: None,
+                vmstate_file: "vmstate.bin".to_string(),
+                disk_artifact: DiskSnapshotArtifact {
+                    backend: DiskBackendKind::OverlayBd,
+                    relative_path: "disk.obd".to_string(),
+                    virtual_size: 4096,
+                    logical_block_size: 4096,
+                    sha256: None,
+                    base_lower_layers: vec![],
+                },
+                sha256_digests: BTreeMap::new(),
+                data_disks: vec![],
+                mount_slots: vec![],
+                host_abi,
+            };
+            st.snapshots
+                .publish_snapshot(&manifest, SnapshotCommitMode::Sealed)
+                .unwrap();
+        };
+
+        publish_snap("snap-ok", Some(nai_protocol::current_host_abi()));
+        publish_snap("snap-other-abi", Some("macos-aarch64-cpu00000000-00Z00".to_string()));
+
+        // 1. Direct `fork_vm` rejects mismatched host_abi!
+        let bad = call(
+            &st,
+            "fork_vm",
+            json!({ "snapshot_id": "snap-other-abi", "vm_id": "vm-bad-abi" }),
+        )
+        .await;
+        assert!(bad.error.is_some(), "expected host_abi rejection");
+        assert!(
+            bad.error.unwrap().message.contains("host_abi"),
+            "error should mention host_abi"
+        );
+
+        // 2. Register an image pointing at the compatible warm snapshot -> default warm fork succeeds & keeps image_id!
+        st.upsert_image(ImageRecord {
+            name: "warm-img:v1".to_string(),
+            backend: DiskBackendKind::OverlayBd,
+            root_path: disk_path.clone(),
+            layers: vec![disk_path.clone()],
+            layer_refs: vec![],
+            aux_path: None,
+            aux_digest: None,
+            storage_block_size: None,
+            storage_prefetch: None,
+            startup_manifest_path: None,
+            startup_manifest_digest: None,
+            ecid: None,
+            kernel_path: None,
+            boot_args: None,
+            oci_reference: None,
+            oci_digest: None,
+            profile: MachineProfile::MacosHeadless,
+            kind: nai_protocol::ImageKind::Macos,
+            rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
+            boot_contract: nai_protocol::BootContractKind::VmappleDirect,
+            runtime_config: Default::default(),
+            warm_snapshot_id: Some("snap-ok".to_string()),
+            build_provenance: None,
+            virtual_size: 4096,
+            created_at_unix_ms: 1,
+        })
+        .unwrap();
+
+        let mut cfg = dummy_vm_config(tmp.path(), "vm-from-warm", "warm-img:v1");
+        cfg.boot_mode = BootMode::Ambrosia {
+            firmware_path: nai_protocol::default_firmware_path(),
+            boot_args: None,
+            ecid: None,
+        };
+        cfg.cpus = 4;
+        cfg.memory_mib = 4096;
+        let forked = st
+            .try_start_from_image_warm_snapshot(&cfg, WarmForkOptions::default())
+            .await
+            .expect("compatible warm snapshot should COW fork");
+        assert_eq!(forked["parent_snapshot"], "snap-ok");
+        assert_eq!(forked["image_id"], "warm-img:v1");
+        assert_eq!(forked["state"], "running");
+
+        // Regression check (Finding #2): snapshot restore MUST NOT overwrite `overlaybd_lower_layers`
+        // from `ImageRecord` (must defer to the snapshot manifest's frozen `base_lower_layers`).
+        let forked_cfg_bytes =
+            std::fs::read(tmp.path().join("run/vm-from-warm/config.json")).unwrap();
+        let forked_cfg: VmConfig = serde_json::from_slice(&forked_cfg_bytes).unwrap();
+        assert!(
+            forked_cfg.overlaybd_lower_layers.is_empty(),
+            "forked VM config must not overwrite snapshot base_lower_layers with ImageRecord layers: {:?}",
+            forked_cfg.overlaybd_lower_layers
+        );
+
+        // Regression check (Finding #1): `warm_image` fails fast when the VMM exits early
+        // (test_state uses `/usr/bin/true`, which exits immediately; must not wait 30s).
+        let t0 = std::time::Instant::now();
+        let warm_err = st
+            .warm_image("warm-img:v1", json!({ "force": true, "timeout_secs": 30 }))
+            .await
+            .unwrap_err();
+        assert!(
+            warm_err.to_string().contains("exited before nai-agent became ready"),
+            "unexpected warm_image error: {warm_err:#}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "warm_image should fail fast on dead VMM instead of waiting timeout_secs (took {:?})",
+            t0.elapsed()
+        );
+
+        // 3. Register an image pointing at mismatched host_abi -> returns None (transparent cold-boot fallback!)
+        st.upsert_image(ImageRecord {
+            name: "stale-img:v1".to_string(),
+            backend: DiskBackendKind::OverlayBd,
+            root_path: disk_path.clone(),
+            layers: vec![disk_path],
+            layer_refs: vec![],
+            aux_path: None,
+            aux_digest: None,
+            storage_block_size: None,
+            storage_prefetch: None,
+            startup_manifest_path: None,
+            startup_manifest_digest: None,
+            ecid: None,
+            kernel_path: None,
+            boot_args: None,
+            oci_reference: None,
+            oci_digest: None,
+            profile: MachineProfile::MacosHeadless,
+            kind: nai_protocol::ImageKind::Macos,
+            rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
+            boot_contract: nai_protocol::BootContractKind::VmappleDirect,
+            runtime_config: Default::default(),
+            warm_snapshot_id: Some("snap-other-abi".to_string()),
+            build_provenance: None,
+            virtual_size: 4096,
+            created_at_unix_ms: 1,
+        })
+        .unwrap();
+        let cfg2 = dummy_vm_config(tmp.path(), "vm-from-stale", "stale-img:v1");
+        assert!(
+            st.try_start_from_image_warm_snapshot(&cfg2, WarmForkOptions::default())
+                .await
+                .is_none(),
+            "mismatched host_abi warm snapshot must fall back to cold boot"
+        );
     }
 }

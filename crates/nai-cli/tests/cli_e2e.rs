@@ -128,6 +128,10 @@ fn build_and_builder_prune_e2e() {
         layer_refs: Vec::new(),
         aux_path: None,
         aux_digest: None,
+        storage_block_size: None,
+        storage_prefetch: None,
+        startup_manifest_path: None,
+        startup_manifest_digest: None,
         ecid: Some(7),
         kernel_path: None,
         boot_args: None,
@@ -266,6 +270,10 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
         layer_refs: Vec::new(),
         aux_path: None,
         aux_digest: None,
+        storage_block_size: None,
+        storage_prefetch: None,
+        startup_manifest_path: None,
+        startup_manifest_digest: None,
         ecid: None,
         kernel_path: None,
         boot_args: None,
@@ -1664,6 +1672,10 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         layer_refs: Vec::new(),
         aux_path: None,
         aux_digest: None,
+        storage_block_size: None,
+        storage_prefetch: None,
+        startup_manifest_path: None,
+        startup_manifest_digest: None,
         kernel_path: None,
         ecid: None,
         boot_args: None,
@@ -1963,6 +1975,7 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         sha256_digests: std::collections::BTreeMap::new(),
         data_disks: vec![],
         mount_slots: vec![],
+        host_abi: Some(nai_protocol::current_host_abi()),
     };
     std::fs::write(
         snap_dir.join("manifest.json"),
@@ -1999,6 +2012,100 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
     let snap_ls2_json: Value = serde_json::from_slice(&snap_ls2.stdout).unwrap();
     assert_eq!(snap_ls2_json[0]["commit_state"], "committed");
     assert_eq!(snap_ls2_json[0]["durable"], true);
+    assert_eq!(
+        snap_ls2_json[0]["host_abi"],
+        nai_protocol::current_host_abi()
+    );
+
+    // 8b. Default `Template = Warm Snapshot COW Fork`: register image bound to `snap-3a`!
+    //     - `nai run -d warm-tpl:v1` MUST auto-fork from `snap-3a` AND preserve `image_id == "warm-tpl:v1"`.
+    //     - `nai run -d --cold warm-tpl:v1` MUST bypass `snap-3a` and cold-boot (`parent_snapshot == null`).
+    let warm_img_disk = data_dir.join("warm-tpl.obd");
+    std::fs::write(&warm_img_disk, b"mock-warm-tpl-obd").unwrap();
+    let warm_rec = nai_protocol::ImageRecord {
+        name: "warm-tpl:v1".to_string(),
+        backend: nai_protocol::DiskBackendKind::OverlayBd,
+        root_path: warm_img_disk.clone(),
+        layers: vec![warm_img_disk],
+        layer_refs: vec![],
+        aux_path: None,
+        aux_digest: None,
+        storage_block_size: None,
+        storage_prefetch: None,
+        startup_manifest_path: None,
+        startup_manifest_digest: None,
+        ecid: None,
+        kernel_path: None,
+        boot_args: None,
+        oci_reference: None,
+        oci_digest: None,
+        profile: nai_protocol::MachineProfile::MacosGui,
+        kind: nai_protocol::ImageKind::Macos,
+        rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
+        boot_contract: nai_protocol::BootContractKind::VmappleDirect,
+        runtime_config: Default::default(),
+        warm_snapshot_id: Some("snap-3a".to_string()),
+        build_provenance: None,
+        virtual_size: 4096,
+        created_at_unix_ms: 1_700_000_000_000,
+    };
+    let reg_status = rt.block_on(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::UnixStream::connect(&api_sock).await.unwrap();
+        let body = serde_json::to_vec(&warm_rec).unwrap();
+        let req = format!(
+            "POST /v1/images/register HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.write_all(&body).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        resp
+    });
+    assert!(
+        reg_status.contains("201") || reg_status.contains("200"),
+        "register warm-tpl:v1 failed: {reg_status}"
+    );
+
+    let run_warm = run_nai(
+        &data_dir,
+        &["run", "-d", "--name", "vm-warm-auto", "warm-tpl:v1", "-o", "json"],
+    );
+    assert!(
+        run_warm.status.success(),
+        "nai run warm-tpl:v1 failed: {}",
+        String::from_utf8_lossy(&run_warm.stderr)
+    );
+    let run_warm_json: Value = serde_json::from_slice(&run_warm.stdout).unwrap();
+    assert_eq!(run_warm_json["parent_snapshot"], "snap-3a");
+    assert_eq!(run_warm_json["image_id"], "warm-tpl:v1");
+    assert_eq!(run_warm_json["profile"], "macos-gui");
+
+    let run_cold = run_nai(
+        &data_dir,
+        &[
+            "run",
+            "-d",
+            "--cold",
+            "--name",
+            "vm-cold-explicit",
+            "warm-tpl:v1",
+            "-o",
+            "json",
+        ],
+    );
+    assert!(
+        run_cold.status.success(),
+        "nai run --cold warm-tpl:v1 failed: {}",
+        String::from_utf8_lossy(&run_cold.stderr)
+    );
+    let run_cold_json: Value = serde_json::from_slice(&run_cold.stdout).unwrap();
+    assert!(
+        run_cold_json["parent_snapshot"].is_null(),
+        "--cold must bypass warm_snapshot_id, got: {run_cold_json}"
+    );
+    assert_eq!(run_cold_json["image_id"], "warm-tpl:v1");
 
     // 9. Graceful daemon shutdown via `POST /v1/daemon/shutdown` over `nai.sock` (still without `manager.sock`!).
     let d_stop = run_nai(&data_dir, &["daemon", "stop", "-o", "json"]);
