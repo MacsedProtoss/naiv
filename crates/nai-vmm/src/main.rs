@@ -629,7 +629,8 @@ async fn async_main(args: Args) -> Result<()> {
                 if rec_machine.reclaim.active_mode() != nai_protocol::MemoryReclaimMode::Balloon {
                     continue;
                 }
-                let agent_stats = if rec_machine.reclaim.needs_agent_poll() {
+                let polled_agent = rec_machine.reclaim.needs_agent_poll();
+                let agent_stats = if polled_agent {
                     control_rpc::query_agent_mem_stats_quiet(&rec_dial_sock).await
                 } else {
                     None
@@ -641,6 +642,7 @@ async fn async_main(args: Args) -> Result<()> {
                     .map(|s| s.guest_present_count)
                     .unwrap_or(0);
                 rec_machine.reclaim.evaluate_tick(
+                    polled_agent,
                     agent_stats.as_ref(),
                     blk_ops,
                     net_frames,

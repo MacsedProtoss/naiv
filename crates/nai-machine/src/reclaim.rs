@@ -375,6 +375,7 @@ impl MemoryReclaimCoordinator {
     /// Run one closed-loop evaluation tick (called every ~3 s by the background controller task).
     pub fn evaluate_tick(
         &self,
+        polled_agent: bool,
         agent_stats: Option<&AgentMemStats>,
         blk_ops: u64,
         net_frames: u64,
@@ -400,14 +401,16 @@ impl MemoryReclaimCoordinator {
                 return;
             }
 
-            // 1. Update hardware activity watermark
-            if blk_ops > g.prev_blk_ops
-                || net_frames > g.prev_net_frames
-                || gpu_frames > g.prev_gpu_frames
-            {
-                g.prev_blk_ops = blk_ops;
-                g.prev_net_frames = net_frames;
-                g.prev_gpu_frames = gpu_frames;
+            // 1. Update hardware activity watermark using real-workload thresholds so our own
+            //    `mem_stats` TCP poll (~6-12 virtio-net frames) and background APFS ticks do not
+            //    falsely reset `last_active_ts`.
+            let blk_delta = blk_ops.saturating_sub(g.prev_blk_ops);
+            let net_delta = net_frames.saturating_sub(g.prev_net_frames);
+            let gpu_delta = gpu_frames.saturating_sub(g.prev_gpu_frames);
+            g.prev_blk_ops = blk_ops;
+            g.prev_net_frames = net_frames;
+            g.prev_gpu_frames = gpu_frames;
+            if blk_delta >= 32 || net_delta >= 64 || gpu_delta >= 3 {
                 g.last_active_ts = now;
                 g.consecutive_reclaim_ticks = 0;
             }
@@ -466,7 +469,9 @@ impl MemoryReclaimCoordinator {
             if target_to_push.is_none() {
                 // 3. Process guest 64-bit memory telemetry from nai-agent
                 let Some(stats) = agent_stats else {
-                    g.last_agent_connected = false;
+                    if polled_agent {
+                        g.last_agent_connected = false;
+                    }
                     // Without nai-agent telemetry, never blindly auto-inflate!
                     return;
                 };
