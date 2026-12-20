@@ -1044,8 +1044,18 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
         .transpose()?;
 
     // Support forking either from a published snapshot ID or directly from a running VM ID.
+    // In remote cluster mode, a snapshot created < 5s ago may already be in Gateway Redis
+    // `snap:` affinity before the next node heartbeat populates `GET /v1/snapshots`, so probe
+    // `GET /v1/snapshots/{id}` before falling back to `/v1/vms/{id}/fork`.
     let snap_ids = list_snapshot_ids(client).await.unwrap_or_default();
-    let is_snapshot = snap_ids.iter().any(|s| s == &args.snapshot);
+    let is_snapshot = if snap_ids.iter().any(|s| s == &args.snapshot) {
+        true
+    } else {
+        client
+            .get_json(&format!("/v1/snapshots/{}", percent_encode(&args.snapshot)))
+            .await
+            .is_ok()
+    };
 
     let (networks, network_policy, network_airgapped) = args.network.build()?;
     let mut started = Vec::with_capacity(args.count);
