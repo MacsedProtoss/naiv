@@ -1,5 +1,5 @@
 use crate::client::{percent_encode, NaiClient};
-use crate::cmd::init::{handle_init, handle_ipsw, InitArgs, InitVariant, IpswCmd};
+use crate::cmd::init::{handle_init, handle_ipsw, InitArgs, IpswCmd};
 use crate::output::{render_images, OutputCtx};
 use crate::parse::absolutize_path;
 use anyhow::{bail, Context, Result};
@@ -729,7 +729,6 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
             eprintln!("note: `nai image import-ipsw` is deprecated; delegating to `nai image init`");
             let init_args = InitArgs {
                 target: image_id.clone(),
-                variant: InitVariant::Stock,
                 kernel: None,
                 from: Some(ipsw_path.display().to_string()),
                 builder_image: std::env::var("NAI_BUILDER_IMAGE").ok(),
@@ -738,7 +737,6 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
                 user: "nai".to_string(),
                 password: "nai".to_string(),
                 no_snapshot: false,
-                keep_rosetta: false,
                 no_agent: false,
             };
             handle_init(client, init_args, out).await

@@ -988,8 +988,6 @@ mod tests {
             "image",
             "init",
             "macos:26.5",
-            "--variant",
-            "gui",
             "--kernel",
             "naios",
             "--builder-image",
@@ -1002,7 +1000,6 @@ mod tests {
             Cmd::Image {
                 sub: ImageCmd::Init(ref a)
             } if a.target == "macos:26.5"
-                && a.variant == cmd::init::InitVariant::Gui
                 && a.kernel.as_deref() == Some("naios")
                 && a.builder_image.as_deref() == Some("macos:26.5-base")
                 && a.no_snapshot

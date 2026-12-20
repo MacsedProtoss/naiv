@@ -1401,5 +1401,35 @@ RUN --mount=type=bind,from=macos:26.5-base,source=/System,target=/mnt/s,rw ls /m
         let splan = parse_dockerfile(&sim_raw, &ParseOptions::default()).unwrap();
         assert_eq!(splan.stages.len(), 2);
         assert_eq!(splan.stages[1].base, BaseSource::Scratch);
+
+        // 4. xnu-builder.Dockerfile (standard Docker syntax + developer-supplied KDK.dmg bind mount)
+        let xnu_raw = std::fs::read_to_string(images_dir.join("xnu-builder.Dockerfile")).unwrap();
+        let xplan = parse_dockerfile(
+            &xnu_raw,
+            &ParseOptions {
+                build_args: BTreeMap::from([(
+                    "KDK_DMG".to_string(),
+                    "KDK_26.5_25F71.dmg".to_string(),
+                )]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(xplan.stages.len(), 1);
+        let has_kdk_bind = xplan.stages[0].steps.iter().any(|st| {
+            matches!(
+                st,
+                BuildStep::Run(r) if r.mounts.iter().any(|m| matches!(
+                    m,
+                    RunMount::Bind {
+                        from: BindSource::Context,
+                        source,
+                        target,
+                        readonly: true,
+                    } if source == "KDK_26.5_25F71.dmg" && target == "/tmp/KDK.dmg"
+                ))
+            )
+        });
+        assert!(has_kdk_bind, "expected developer-supplied KDK.dmg read-only context bind mount");
     }
 }

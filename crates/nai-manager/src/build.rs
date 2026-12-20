@@ -129,14 +129,23 @@ impl BaseImageResolver for ManagerBaseImageResolver {
     }
 }
 
-/// Format an exact copy-pasteable `nai image init ...` command for uninitialized `macos:*` base tags.
+/// Format an exact copy-pasteable `nai image init` or `nai build` command for uninitialized `macos:*` tags.
 pub(crate) fn suggest_image_init_command(reference: &str) -> Option<String> {
     let tag_part = reference.strip_prefix("macos:")?;
-    if let Some(ver) = tag_part.strip_suffix("-headless") {
-        Some(format!("nai image init macos:{ver} --variant headless"))
-    } else if let Some(ver) = tag_part.strip_suffix("-gui") {
-        Some(format!("nai image init macos:{ver} --variant gui"))
-    } else if let Some(ver) = tag_part.strip_suffix("-base") {
+    for (suffix, target) in [
+        ("-headless", "headless"),
+        ("-apfs-builder", "apfs-builder"),
+        ("-gui-base", "gui-base"),
+        ("-desktop-minimal", "desktop-minimal"),
+        ("-gui", "desktop-minimal"),
+    ] {
+        if let Some(ver) = tag_part.strip_suffix(suffix) {
+            return Some(format!(
+                "nai build -f images/macos/layered.Dockerfile --target {target} --build-arg BASE_IMAGE=macos:{ver}-base -t {reference} images/macos"
+            ));
+        }
+    }
+    if let Some(ver) = tag_part.strip_suffix("-base") {
         Some(format!("nai image init macos:{ver}"))
     } else {
         Some(format!("nai image init macos:{tag_part}"))
@@ -1487,11 +1496,15 @@ mod tests {
         );
         assert_eq!(
             suggest_image_init_command("macos:26.5-headless").as_deref(),
-            Some("nai image init macos:26.5 --variant headless")
+            Some("nai build -f images/macos/layered.Dockerfile --target headless --build-arg BASE_IMAGE=macos:26.5-base -t macos:26.5-headless images/macos")
         );
         assert_eq!(
-            suggest_image_init_command("macos:26.5-25F71-gui").as_deref(),
-            Some("nai image init macos:26.5-25F71 --variant gui")
+            suggest_image_init_command("macos:26.5-gui-base").as_deref(),
+            Some("nai build -f images/macos/layered.Dockerfile --target gui-base --build-arg BASE_IMAGE=macos:26.5-base -t macos:26.5-gui-base images/macos")
+        );
+        assert_eq!(
+            suggest_image_init_command("macos:26.5-desktop-minimal").as_deref(),
+            Some("nai build -f images/macos/layered.Dockerfile --target desktop-minimal --build-arg BASE_IMAGE=macos:26.5-base -t macos:26.5-desktop-minimal images/macos")
         );
         assert_eq!(suggest_image_init_command("ubuntu:24.04"), None);
     }

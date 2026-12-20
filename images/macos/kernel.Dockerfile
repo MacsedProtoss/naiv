@@ -7,12 +7,12 @@
 #     --build-arg BASE_IMAGE=macos:26.5-gui-base \
 #     -t macos:26.5-gui-naios .
 ARG BASE_IMAGE=macos:26.5-gui-base
-ARG XCODE_BUILDER=macos:26.5-xcode
+ARG XNU_BUILDER=macos:26.5-xnu-builder
 ARG STOCK_IMAGE=macos:26.5-base
 ARG OS_BUILD=26.5-25F71
 ARG XNU_BRANCH=naios-26.5
 
-FROM ${XCODE_BUILDER} AS build-kernel
+FROM ${XNU_BUILDER} AS build-kernel
 ARG STOCK_IMAGE
 ARG OS_BUILD
 ARG XNU_BRANCH

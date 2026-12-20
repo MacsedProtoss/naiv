@@ -1,24 +1,17 @@
 //! `nai image init`, `nai image ipsw ls|prune`, and hidden `nai __internal-mkrootfs` worker.
 //!
-//! Implements the complete `image-init-and-distribution-design.md` workflow:
-//! - Streamlined CLI (`--variant stock|headless|gui`, `--kernel`, advanced `--from`/`--builder-image`)
-//! - Signed native `nai-ipsw-helper` for Apple IPSW resolve / inspect / unattended VZ install
-//! - Pure-Rust `nai-mkrootfs` (zero Python, zero `diskutil`) running either on host, via `sudo`,
-//!   or completely rootless inside a temporary `--builder-image` VM
-//! - Content-addressed `blobs/sha256/` storage, full `ImageLineage` (`os_version`, `os_build`,
-//!   `dyld_uuid`, `variant`, `kernel_type`, `kernel_digest`), multi-tag registration, and default
-//!   local APFS Warm Snapshot capture.
+//! Implements the single host-VZ IPSW bootstrap producing a local Stock macOS base image
+//! (`macos:<ver>-base`). All minimal variants (`headless`, `apfs-builder`, `gui-base`,
+//! `desktop-minimal`), custom GUI distros, custom kernels, and standalone data disks are built
+//! declaratively afterwards via `nai build` + Dockerfiles under `images/macos/`.
 
-use super::{InitArgs, InitVariant, InternalMkrootfsCmd, IpswCmd};
+use super::{InitArgs, InternalMkrootfsCmd, IpswCmd};
 use crate::client::{find_internal_bin, percent_encode, NaiClient};
 use crate::output::OutputCtx;
 use crate::parse::{absolutize_path, parse_byte_size};
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
-use nai_mkrootfs::{
-    build_layered, prepare_stock_raw, LayeredBuildArgs, LayeredBuildResult, StockPrepareArgs,
-    StockPrepareResult,
-};
+use nai_mkrootfs::{prepare_stock_raw, StockPrepareArgs, StockPrepareResult};
 use nai_net::{default_dial_sock_path, dial_guest_tcp};
 use nai_protocol::{
     BootContractKind, BootMode, DiskBackendKind, DiskMountMode, DiskMountSpec, ImageDetail,
@@ -213,63 +206,6 @@ pub fn handle_internal_mkrootfs(cmd: InternalMkrootfsCmd) -> Result<()> {
             }
             Ok(())
         }
-        InternalMkrootfsCmd::Layered {
-            source,
-            source_is_block_dev,
-            source_live_root,
-            out_dir,
-            os_tag,
-            virtual_size_gib,
-            with_gui,
-            strip_rosetta,
-            agent_bin,
-            netinit_bin,
-            gui_user,
-            gui_password,
-            compression,
-            raw_only,
-            keep_raw,
-            meta_out,
-            chown_uid,
-            chown_gid,
-        } => {
-            let res = build_layered(&LayeredBuildArgs {
-                source_img: source,
-                source_is_block_dev,
-                source_live_root,
-                out_dir: out_dir.clone(),
-                os_tag,
-                virtual_size_gib,
-                with_gui,
-                strip_rosetta,
-                agent_bin,
-                netinit_bin,
-                gui_user,
-                gui_password,
-                compression,
-                raw_only,
-                keep_raw,
-                profile: None,
-            })?;
-            if let Some(p) = meta_out.parent() {
-                fs::create_dir_all(p)?;
-            }
-            fs::write(&meta_out, serde_json::to_vec_pretty(&res)?)?;
-            chown_if_requested(&meta_out, chown_uid, chown_gid);
-            for opt in [
-                &res.preboot_raw,
-                &res.core_raw,
-                &res.gui_raw,
-                &res.preboot_obd,
-                &res.core_obd,
-                &res.gui_obd,
-            ] {
-                if let Some(p) = opt {
-                    chown_if_requested(p, chown_uid, chown_gid);
-                }
-            }
-            Ok(())
-        }
     }
 }
 
@@ -293,11 +229,6 @@ fn find_agent_bin() -> Result<PathBuf> {
         "nai-agent binary not found beside `nai` (looked at '{}'); build with `cargo build --release -p nai-agent`",
         bin.display()
     )
-}
-
-fn find_netinit_bin() -> Option<PathBuf> {
-    let bin = find_internal_bin("nai-netinit");
-    bin.is_file().then_some(bin)
 }
 
 fn run_helper_json<T: for<'de> Deserialize<'de>>(helper: &Path, args: &[&str]) -> Result<T> {
@@ -999,11 +930,11 @@ pub async fn handle_init(client: &NaiClient, args: InitArgs, out: OutputCtx) -> 
         }
         Ok(())
     } else {
+        let ver = summary["os_version"].as_str().unwrap_or("26.5");
         println!(
-            "Initialized macOS {} ({}) [variant={:?}]",
-            summary["os_version"].as_str().unwrap_or("?"),
+            "Initialized Stock macOS {} ({})",
+            ver,
             summary["os_build"].as_str().unwrap_or("?"),
-            args.variant
         );
         if let Some(uuid) = summary["dyld_uuid"].as_str() {
             println!("  dyld.uuid : {uuid}");
@@ -1015,6 +946,9 @@ pub async fn handle_init(client: &NaiClient, args: InitArgs, out: OutputCtx) -> 
         if let Some(ws) = summary["warm_snapshot_id"].as_str() {
             println!("  warm snap : {ws}");
         }
+        println!(
+            "  next      : nai build -f images/macos/layered.Dockerfile --target desktop-minimal -t macos:{ver}-desktop-minimal images/macos"
+        );
         Ok(())
     }
 }
@@ -1094,35 +1028,6 @@ async fn run_init_inner(
                 .unwrap_or_else(|| "unknown".to_string());
             derived_from_local_image = Some(detail);
         }
-    } else if args.variant != InitVariant::Stock && local_stock.is_some() {
-        // Automatic Stock base reuse when building `headless` / `gui`!
-        let detail = local_stock.clone().unwrap();
-        eprintln!(
-            "[init] reusing existing local Stock base '{}' (skipping IPSW install)",
-            detail.name
-        );
-        if let Some(ref ap) = detail.aux_path {
-            let p = PathBuf::from(ap);
-            if p.is_file() {
-                nai_mkrootfs::fs::cow_clone_file(&p, &aux_raw)?;
-            }
-        }
-        ecid = detail.ecid;
-        os_version = detail
-            .lineage
-            .os_version
-            .clone()
-            .unwrap_or_else(|| "26.5".to_string());
-        os_build = detail
-            .lineage
-            .os_build
-            .clone()
-            .or_else(|| {
-                let cleaned = args.target.strip_prefix("macos:").unwrap_or(&args.target);
-                cleaned.split_once('-').map(|(_, b)| b.to_string())
-            })
-            .unwrap_or_else(|| "unknown".to_string());
-        derived_from_local_image = Some(detail);
     } else {
         // Resolve & download official Apple IPSW into `<data_dir>/cache/ipsw/`
         let helper = find_ipsw_helper()?;
@@ -1165,19 +1070,20 @@ async fn run_init_inner(
     } else {
         Some(find_agent_bin()?)
     };
-    let netinit_bin = find_netinit_bin();
 
-    // 5. Execute Stock or Minimal (`headless`/`gui`) pipeline
+    // 5. Execute Stock offline Data preparation + first-boot convergence + OverlayBD registration
+    if let Some(ref detail) = derived_from_local_image {
+        export_image_to_raw(detail, &source_raw)?;
+    }
     let mut registered_names: Vec<String> = Vec::new();
     let mut blob_cache: std::collections::HashMap<PathBuf, (String, u64, PathBuf)> =
         std::collections::HashMap::new();
     let dyld_uuid: Option<String>;
     let primary_warm_target: String;
 
-    match args.variant {
-        InitVariant::Stock => {
-            let meta_out = staging_root.join("stock-meta.json");
-            let stock_res: StockPrepareResult = match &exec_mode {
+    {
+        let meta_out = staging_root.join("stock-meta.json");
+        let stock_res: StockPrepareResult = match &exec_mode {
                 ExecMode::HostDirect => prepare_stock_raw(&StockPrepareArgs {
                     root_disk: source_raw.clone(),
                     is_block_dev: false,
@@ -1307,311 +1213,6 @@ async fn run_init_inner(
                 registered_names.push(r.name.clone());
             }
             primary_warm_target = tags[0].clone();
-        }
-        InitVariant::Headless | InitVariant::Gui => {
-            let with_gui = args.variant == InitVariant::Gui;
-            let strip_rosetta = !args.keep_rosetta;
-            let ab = agent_bin.ok_or_else(|| {
-                anyhow!("minimal variants require `nai-agent` (omit --no-agent)")
-            })?;
-            let out_dir = staging_root.join("layered-out");
-            fs::create_dir_all(&out_dir)?;
-            let meta_out = staging_root.join("layered-meta.json");
-
-            let layered_res: LayeredBuildResult = match &exec_mode {
-                ExecMode::HostDirect => {
-                    if let Some(ref detail) = derived_from_local_image {
-                        export_image_to_raw(detail, &source_raw)?;
-                    }
-                    build_layered(&LayeredBuildArgs {
-                        source_img: source_raw.clone(),
-                        source_is_block_dev: false,
-                        source_live_root: false,
-                        out_dir: out_dir.clone(),
-                        os_tag: os_version.clone(),
-                        virtual_size_gib: disk_gb,
-                        with_gui,
-                        strip_rosetta,
-                        agent_bin: ab.clone(),
-                        netinit_bin: netinit_bin.clone(),
-                        gui_user: args.user.clone(),
-                        gui_password: args.password.clone(),
-                        compression: "zstd".to_string(),
-                        raw_only: false,
-                        keep_raw: false,
-                        profile: None,
-                    })?
-                }
-                ExecMode::HostSudo => {
-                    if let Some(ref detail) = derived_from_local_image {
-                        export_image_to_raw(detail, &source_raw)?;
-                    }
-                    let mut sargs = vec![
-                        "layered".to_string(),
-                        "--source".to_string(),
-                        source_raw.display().to_string(),
-                        "--out-dir".to_string(),
-                        out_dir.display().to_string(),
-                        "--os-tag".to_string(),
-                        os_version.clone(),
-                        "--virtual-size-gib".to_string(),
-                        disk_gb.to_string(),
-                        "--agent-bin".to_string(),
-                        ab.display().to_string(),
-                        "--gui-user".to_string(),
-                        args.user.clone(),
-                        "--gui-password".to_string(),
-                        args.password.clone(),
-                        "--compression".to_string(),
-                        "zstd".to_string(),
-                        "--meta-out".to_string(),
-                        meta_out.display().to_string(),
-                        "--chown-uid".to_string(),
-                        cur_uid.to_string(),
-                        "--chown-gid".to_string(),
-                        cur_gid.to_string(),
-                    ];
-                    if with_gui {
-                        sargs.push("--with-gui".to_string());
-                    }
-                    if strip_rosetta {
-                        sargs.push("--strip-rosetta".to_string());
-                    }
-                    if let Some(ref nb) = netinit_bin {
-                        sargs.push("--netinit-bin".to_string());
-                        sargs.push(nb.display().to_string());
-                    }
-                    invoke_sudo_mkrootfs(&sargs)?;
-                    serde_json::from_slice(&fs::read(&meta_out)?)?
-                }
-                ExecMode::BuilderVm { image } => {
-                    // When the Builder VM IS the source Stock base image itself, read live `/`,
-                    // `/System/Volumes/Data`, `/System/Volumes/Preboot`, and root `p1` ISC directly
-                    // (`--source-live-root`) — zero 64 GiB raw export and zero APFS UUID collision!
-                    let same_as_builder = derived_from_local_image
-                        .as_ref()
-                        .is_some_and(|d| d.name == *image);
-                    let (disk_mounts, mut vm_args) = if same_as_builder {
-                        eprintln!(
-                            "[init] self-bootstrapping directly from live root of '{image}' (zero raw export, zero sudo)"
-                        );
-                        (
-                            Vec::new(),
-                            vec![
-                                "layered".to_string(),
-                                "--source".to_string(),
-                                "/".to_string(),
-                                "--source-live-root".to_string(),
-                            ],
-                        )
-                    } else {
-                        if let Some(ref detail) = derived_from_local_image {
-                            export_image_to_raw(detail, &source_raw)?;
-                        }
-                        // Mask p1 Apple_APFS_ISC Type GUID so Guest `apfs_boot_util` never collides
-                        // with the Builder VM's own RW iSC partition during `mount-phase-1`.
-                        let _ = nai_mkrootfs::apfs::set_gpt_p1_type_guid(
-                            &source_raw,
-                            nai_mkrootfs::apfs::GPT_TYPE_BASIC_DATA,
-                        );
-                        (
-                            vec![MountSpec::Disk(DiskMountSpec {
-                                id: "src-root".to_string(),
-                                volume_name: None,
-                                source_path: source_raw.clone(),
-                                guest_path: None,
-                                backend: Some(DiskBackendKind::RawApfs),
-                                mode: DiskMountMode::ReadOnly,
-                                snapshot: false,
-                                fs_type: None,
-                                overlaybd_lower_layers: vec![],
-                                copy_up: false,
-                            })],
-                            vec![
-                                "layered".to_string(),
-                                "--source".to_string(),
-                                "$NAI_DISK_DEV".to_string(),
-                                "--source-is-block-dev".to_string(),
-                            ],
-                        )
-                    };
-                    vm_args.extend([
-                        "--out-dir".to_string(),
-                        "/tmp/nai-mkrootfs-work/out".to_string(),
-                        "--os-tag".to_string(),
-                        os_version.clone(),
-                        "--virtual-size-gib".to_string(),
-                        disk_gb.to_string(),
-                        "--agent-bin".to_string(),
-                        "/tmp/nai-mkrootfs-work/bin/nai-agent".to_string(),
-                        "--gui-user".to_string(),
-                        args.user.clone(),
-                        "--gui-password".to_string(),
-                        args.password.clone(),
-                        "--compression".to_string(),
-                        "zstd".to_string(),
-                        "--meta-out".to_string(),
-                        "/tmp/nai-mkrootfs-work/out/layered-meta.json".to_string(),
-                    ]);
-                    if with_gui {
-                        vm_args.push("--with-gui".to_string());
-                    }
-                    if strip_rosetta {
-                        vm_args.push("--strip-rosetta".to_string());
-                    }
-                    if netinit_bin.is_some() {
-                        vm_args.push("--netinit-bin".to_string());
-                        vm_args.push("/tmp/nai-mkrootfs-work/bin/nai-netinit".to_string());
-                    }
-                    let self_exe = std::env::current_exe()?;
-                    let bin_dir = self_exe.parent().unwrap();
-                    let self_name = self_exe.file_name().unwrap().to_string_lossy().to_string();
-                    let guest_worker = if bin_dir.join("nai-mkrootfs").is_file() {
-                        "/tmp/nai-mkrootfs-work/bin/nai-mkrootfs".to_string()
-                    } else {
-                        format!("/tmp/nai-mkrootfs-work/bin/{self_name} __internal-mkrootfs")
-                    };
-
-                    let inner_cmd = format!(
-                        "{guest_worker} {}",
-                        vm_args
-                            .iter()
-                            .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    );
-                    run_shell_in_builder_vm(
-                        client,
-                        image,
-                        disk_mounts,
-                        staging_root,
-                        &out_dir,
-                        &inner_cmd,
-                    )
-                    .await?;
-
-                    // `layered-meta.json` was unpacked directly into `out_dir/` alongside the `.obd` layers!
-                    let unpacked_meta = out_dir.join("layered-meta.json");
-                    let mut parsed: LayeredBuildResult =
-                        serde_json::from_slice(&fs::read(&unpacked_meta)?)?;
-                    // Remap guest `/tmp/nai-mkrootfs-work/out/*.obd` paths to host `out_dir/*.obd`
-                    let remap = |opt: Option<PathBuf>| -> Option<PathBuf> {
-                        opt.and_then(|p| p.file_name().map(|n| out_dir.join(n)))
-                    };
-                    parsed.preboot_obd = remap(parsed.preboot_obd);
-                    parsed.core_obd = remap(parsed.core_obd);
-                    parsed.gui_obd = remap(parsed.gui_obd);
-                    parsed
-                }
-            };
-
-            dyld_uuid = layered_res.dyld_uuid;
-            if let Some(v) = layered_res.os_version {
-                os_version = v;
-            }
-            if let Some(b) = layered_res.os_build {
-                os_build = b;
-            }
-            let virtual_size = layered_res.virtual_size_bytes;
-
-            let preboot_obd = layered_res
-                .preboot_obd
-                .ok_or_else(|| anyhow!("preboot.zstd.obd not produced"))?;
-            let core_obd = layered_res
-                .core_obd
-                .ok_or_else(|| anyhow!("core.zstd.obd not produced"))?;
-
-            let boot_args = if resolved_kernel.is_some() {
-                Some("amfi_get_out_of_my_way=1 naios.unsealed_ssv=1 naios.free_page_report=1 naios.file_cache_max_mb=128 serial=3".to_string())
-            } else {
-                Some("amfi_get_out_of_my_way=1 naios.unsealed_ssv=1 serial=3".to_string())
-            };
-            let lineage = ImageLineage {
-                os_version: Some(os_version.clone()),
-                os_build: Some(os_build.clone()),
-                dyld_uuid: dyld_uuid.clone(),
-                variant: Some(args.variant.as_lineage_variant().to_string()),
-                kernel_type: Some(if resolved_kernel.is_some() {
-                    "naios-xnu".to_string()
-                } else {
-                    "stock".to_string()
-                }),
-                kernel_digest: resolved_kernel.as_ref().map(|(_, d)| d.clone()),
-            };
-
-            let headless_tags = if !with_gui && !args.tags.is_empty() {
-                args.tags.clone()
-            } else {
-                vec![
-                    format!("macos:{os_version}-{os_build}-headless"),
-                    format!("macos:{os_version}-headless"),
-                ]
-            };
-            let t_reg = std::time::Instant::now();
-            let h_recs = register_image_tags(
-                client,
-                &headless_tags,
-                &[
-                    (&format!("naios-{os_version}-preboot.zstd.obd"), &preboot_obd),
-                    (&format!("naios-{os_version}-core.zstd.obd"), &core_obd),
-                ],
-                aux_raw.is_file().then_some(aux_raw.as_path()),
-                resolved_kernel.as_ref().map(|(p, _)| p.as_path()),
-                ecid,
-                boot_args.clone(),
-                MachineProfile::MacosHeadless,
-                lineage.clone(),
-                virtual_size,
-                &mut blob_cache,
-            )
-            .await?;
-            for r in &h_recs {
-                registered_names.push(r.name.clone());
-            }
-
-            if with_gui {
-                let gui_obd = layered_res
-                    .gui_obd
-                    .ok_or_else(|| anyhow!("gui.zstd.obd not produced"))?;
-                let gui_tags = if args.tags.is_empty() {
-                    vec![
-                        format!("macos:{os_version}-{os_build}-gui"),
-                        format!("macos:{os_version}-gui"),
-                    ]
-                } else {
-                    args.tags.clone()
-                };
-                let g_recs = register_image_tags(
-                    client,
-                    &gui_tags,
-                    &[
-                        (&format!("naios-{os_version}-preboot.zstd.obd"), &preboot_obd),
-                        (&format!("naios-{os_version}-core.zstd.obd"), &core_obd),
-                        (&format!("naios-{os_version}-gui.zstd.obd"), &gui_obd),
-                    ],
-                    aux_raw.is_file().then_some(aux_raw.as_path()),
-                    resolved_kernel.as_ref().map(|(p, _)| p.as_path()),
-                    ecid,
-                    boot_args,
-                    MachineProfile::MacosGui,
-                    lineage,
-                    virtual_size,
-                    &mut blob_cache,
-                )
-                .await?;
-                for r in &g_recs {
-                    registered_names.push(r.name.clone());
-                }
-                primary_warm_target = gui_tags[0].clone();
-            } else {
-                primary_warm_target = headless_tags[0].clone();
-            }
-            eprintln!(
-                "[init] [timing] register & deduplicated sha256 ({} tag(s)): {:.2}s",
-                registered_names.len(),
-                t_reg.elapsed().as_secs_f64()
-            );
-        }
     }
 
     // 6. Optional default Warm Snapshot + Startup Manifest capture (unless `--no-snapshot` or `--no-agent`)
@@ -1655,7 +1256,7 @@ async fn run_init_inner(
         "os_version": os_version,
         "os_build": os_build,
         "dyld_uuid": dyld_uuid,
-        "variant": args.variant.as_lineage_variant(),
+        "variant": "stock",
         "images": registered_names,
         "warm_snapshot_id": warm_snapshot_id,
         "startup_manifest_digest": startup_manifest_digest,

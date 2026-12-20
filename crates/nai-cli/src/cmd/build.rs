@@ -30,7 +30,10 @@ pub enum BuildProgress {
 
 #[derive(Args, Debug)]
 pub struct BuildArgs {
-    /// Build context directory (default `.`).
+    /// Build context directory or standard Docker Git/HTTP(S) URL (default `.`).
+    ///
+    /// Supports local paths (e.g. `.`), standard Docker Git URLs with optional `#ref:subdir`
+    /// (e.g. `https://github.com/<org>/nai.git#main:images/macos`), and HTTP(S) tarballs or Dockerfiles.
     #[arg(default_value = ".")]
     pub context: PathBuf,
     /// Path to the Dockerfile (default `<CONTEXT>/Dockerfile`).
@@ -170,23 +173,13 @@ pub fn parse_secret_flags(raw: &[String]) -> Result<BTreeMap<String, String>> {
 }
 
 pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -> Result<()> {
-    let context_dir = std::fs::canonicalize(&args.context).with_context(|| {
-        format!(
-            "resolve build context directory '{}'",
-            args.context.display()
-        )
-    })?;
-    if !context_dir.is_dir() {
-        bail!(
-            "build context '{}' is not a directory",
-            context_dir.display()
-        );
-    }
+    let (context_dir, _remote_ctx_guard) = resolve_build_context(&args.context).await?;
+    let is_remote_context = _remote_ctx_guard.is_some();
 
     let dockerfile_path = match &args.file {
         Some(f) if f.is_absolute() => f.clone(),
         Some(f) => {
-            if f.is_file() {
+            if !is_remote_context && f.is_file() {
                 f.clone()
             } else {
                 context_dir.join(f)
@@ -611,5 +604,264 @@ pub async fn handle_builder(client: &NaiClient, sub: BuilderCmd, out: OutputCtx)
             }
             Ok(())
         }
+    }
+}
+
+/// Parsed components of a standard Docker BuildKit Git context URL (`<repo>[#<ref>[:<subdir>]]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitContextSpec {
+    repo_url: String,
+    git_ref: Option<String>,
+    subdir: Option<String>,
+}
+
+fn parse_git_context_url(raw: &str) -> Option<GitContextSpec> {
+    let s = raw.trim();
+    let is_git_scheme = s.starts_with("git://") || s.starts_with("git@");
+    let is_http = s.starts_with("https://") || s.starts_with("http://");
+    let (base, frag) = match s.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (s, None),
+    };
+    let looks_like_git = is_git_scheme
+        || (is_http && (base.ends_with(".git") || frag.is_some()))
+        || (s.starts_with("file://") && (base.ends_with(".git") || frag.is_some()));
+    if !looks_like_git {
+        return None;
+    }
+    let (git_ref, subdir) = match frag {
+        None => (None, None),
+        Some(f) => match f.split_once(':') {
+            Some((r, sub)) => (
+                (!r.trim().is_empty()).then(|| r.trim().to_string()),
+                (!sub.trim().is_empty()).then(|| sub.trim().trim_start_matches('/').to_string()),
+            ),
+            None => ((!f.trim().is_empty()).then(|| f.trim().to_string()), None),
+        },
+    };
+    Some(GitContextSpec {
+        repo_url: base.to_string(),
+        git_ref,
+        subdir,
+    })
+}
+
+fn validate_safe_subdir(root: &Path, subdir: &str) -> Result<PathBuf> {
+    let rel = Path::new(subdir);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("invalid build context subdirectory '{subdir}' (must be relative without '..')");
+    }
+    let joined = root.join(rel);
+    if !joined.is_dir() {
+        bail!(
+            "build context subdirectory '{subdir}' not found inside fetched context"
+        );
+    }
+    Ok(joined)
+}
+
+/// Resolve a local directory or standard Docker remote Git / HTTP(S) build context into a local
+/// directory (returning a `TempDir` guard when materialized remotely).
+async fn resolve_build_context(raw_path: &Path) -> Result<(PathBuf, Option<tempfile::TempDir>)> {
+    let raw = raw_path.to_string_lossy();
+
+    // 1. Standard Docker Git URL context (`https://...git#ref:subdir`, `git://...`, `git@...`)
+    if let Some(spec) = parse_git_context_url(&raw) {
+        let tmp = tempfile::tempdir().context("create tempdir for remote Git build context")?;
+        let repo_dir = tmp.path().join("repo");
+        eprintln!(
+            "Fetching Git build context: {}{}{}",
+            spec.repo_url,
+            spec.git_ref
+                .as_deref()
+                .map(|r| format!("#{r}"))
+                .unwrap_or_default(),
+            spec.subdir
+                .as_deref()
+                .map(|s| format!(":{s}"))
+                .unwrap_or_default()
+        );
+
+        let mut cloned = false;
+        if let Some(ref r) = spec.git_ref {
+            let st = std::process::Command::new("git")
+                .args(["clone", "--depth", "1", "--branch", r, &spec.repo_url])
+                .arg(&repo_dir)
+                .status()
+                .context("spawn `git clone` for remote build context")?;
+            if st.success() {
+                cloned = true;
+            } else {
+                let _ = std::fs::remove_dir_all(&repo_dir);
+            }
+        }
+        if !cloned {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("clone");
+            if spec.git_ref.is_none() {
+                cmd.args(["--depth", "1"]);
+            }
+            cmd.arg(&spec.repo_url).arg(&repo_dir);
+            let st = cmd
+                .status()
+                .context("spawn `git clone` for remote build context")?;
+            if !st.success() {
+                bail!("git clone failed for build context '{}'", spec.repo_url);
+            }
+            if let Some(ref r) = spec.git_ref {
+                let co = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo_dir)
+                    .args(["checkout", "--detach", r])
+                    .status()
+                    .context("spawn `git checkout` for build context ref")?;
+                if !co.success() {
+                    bail!("git checkout '{r}' failed in '{}'", spec.repo_url);
+                }
+            }
+        }
+        let ctx_dir = match spec.subdir.as_deref() {
+            Some(sub) => validate_safe_subdir(&repo_dir, sub)?,
+            None => repo_dir,
+        };
+        return Ok((std::fs::canonicalize(&ctx_dir)?, Some(tmp)));
+    }
+
+    // 2. Standard Docker HTTP(S) tarball or remote Dockerfile URL context
+    if raw.starts_with("https://") || raw.starts_with("http://") {
+        let tmp = tempfile::tempdir().context("create tempdir for HTTP build context")?;
+        let ctx_dir = tmp.path().join("ctx");
+        std::fs::create_dir_all(&ctx_dir)?;
+        eprintln!("Fetching HTTP build context: {raw}");
+        let resp = reqwest::get(raw.as_ref())
+            .await
+            .with_context(|| format!("fetch remote build context '{raw}'"))?
+            .error_for_status()
+            .with_context(|| format!("HTTP error fetching remote build context '{raw}'"))?;
+        let bytes = resp.bytes().await?;
+
+        let is_gzip = bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+        let is_tar = bytes.len() >= 263 && &bytes[257..262] == b"ustar";
+        if is_gzip {
+            let gz_path = tmp.path().join("context.tar.gz");
+            std::fs::write(&gz_path, &bytes)?;
+            let st = std::process::Command::new("tar")
+                .args(["-xzf"])
+                .arg(&gz_path)
+                .arg("-C")
+                .arg(&ctx_dir)
+                .status()
+                .context("extract gzipped tar build context")?;
+            if !st.success() {
+                bail!("failed to extract gzip tar build context from '{raw}'");
+            }
+        } else if is_tar {
+            let mut archive = tar::Archive::new(bytes.as_ref());
+            archive
+                .unpack(&ctx_dir)
+                .with_context(|| format!("unpack tar build context from '{raw}'"))?;
+        } else {
+            // Standard Docker behavior: plain text HTTP URL is treated as a standalone Dockerfile
+            std::fs::write(ctx_dir.join("Dockerfile"), &bytes)?;
+        }
+        return Ok((std::fs::canonicalize(&ctx_dir)?, Some(tmp)));
+    }
+
+    // 3. Local filesystem directory context
+    let context_dir = std::fs::canonicalize(raw_path).with_context(|| {
+        format!(
+            "resolve build context directory '{}'",
+            raw_path.display()
+        )
+    })?;
+    if !context_dir.is_dir() {
+        bail!(
+            "build context '{}' is not a directory",
+            context_dir.display()
+        );
+    }
+    Ok((context_dir, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_git_context_url_handles_docker_buildkit_variants() {
+        assert_eq!(
+            parse_git_context_url("https://github.com/org/nai.git#main:images/macos"),
+            Some(GitContextSpec {
+                repo_url: "https://github.com/org/nai.git".to_string(),
+                git_ref: Some("main".to_string()),
+                subdir: Some("images/macos".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_git_context_url("https://github.com/org/nai.git#:images/macos"),
+            Some(GitContextSpec {
+                repo_url: "https://github.com/org/nai.git".to_string(),
+                git_ref: None,
+                subdir: Some("images/macos".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_git_context_url("git@github.com:org/nai.git#v1.2.3:images/macos"),
+            Some(GitContextSpec {
+                repo_url: "git@github.com:org/nai.git".to_string(),
+                git_ref: Some("v1.2.3".to_string()),
+                subdir: Some("images/macos".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_git_context_url("https://example.com/context.tar.gz"),
+            None
+        );
+        assert_eq!(parse_git_context_url("./images/macos"), None);
+    }
+
+    #[test]
+    fn validate_safe_subdir_rejects_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("images/macos")).unwrap();
+        assert!(validate_safe_subdir(tmp.path(), "images/macos").is_ok());
+        assert!(validate_safe_subdir(tmp.path(), "../outside").is_err());
+        assert!(validate_safe_subdir(tmp.path(), "/etc").is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_build_context_clones_git_url_with_branch_and_subdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.git");
+        std::fs::create_dir_all(src.join("images/macos")).unwrap();
+        std::fs::write(
+            src.join("images/macos/Dockerfile"),
+            "FROM macos:26.5-base\nRUN echo ok\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&src)
+                .args(&args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        }
+
+        let url = format!("file://{}#main:images/macos", src.display());
+        let (ctx_dir, guard) = resolve_build_context(Path::new(&url)).await.unwrap();
+        assert!(guard.is_some());
+        assert!(ctx_dir.join("Dockerfile").is_file());
     }
 }

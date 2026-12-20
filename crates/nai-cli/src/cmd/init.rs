@@ -5,44 +5,24 @@
 use crate::client::NaiClient;
 use crate::output::OutputCtx;
 use anyhow::Result;
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
 #[path = "init_macos.rs"]
 mod host;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub enum InitVariant {
-    /// Unmodified Apple SSV macOS base + offline Data injection of `nai-agent` (default).
-    Stock,
-    /// Layered minimal headless macOS (`preboot + core`, default Rosetta-stripped).
-    Headless,
-    /// Layered minimal GUI macOS (`preboot + core + gui`, shares Layer 0/1 with headless).
-    Gui,
-}
-
-impl InitVariant {
-    #[allow(dead_code)]
-    pub fn as_lineage_variant(self) -> &'static str {
-        match self {
-            Self::Stock => "stock",
-            Self::Headless | Self::Gui => "minimal",
-        }
-    }
-}
-
 #[derive(Args, Debug, Clone)]
 pub struct InitArgs {
     /// Target macOS release (`macos:latest`, `macos:26.5`, or `macos:26.5-25F71`).
+    ///
+    /// Bootstraps an unmodified Apple SSV Stock base image (`macos:<ver>-base`) via Virtualization.framework.
+    /// Build minimal variants (`headless`, `apfs-builder`, `gui-base`, `desktop-minimal`) and custom
+    /// distros afterwards with `nai build -f images/macos/layered.Dockerfile --target <target>`.
     #[arg(default_value = "macos:latest")]
     pub target: String,
 
-    /// Base image variant: `stock` (default), `headless` (minimal CLI), or `gui` (minimal desktop).
-    #[arg(long, value_enum, default_value_t = InitVariant::Stock)]
-    pub variant: InitVariant,
-
-    /// Custom kernel registered via `nai kernel` (e.g. `naios`) or path to a local `.im4p` file.
+    /// Optional custom kernel registered via `nai kernel` (e.g. `naios`) or path to a local `.im4p` file.
     #[arg(long)]
     pub kernel: Option<String>,
 
@@ -73,10 +53,6 @@ pub struct InitArgs {
     /// Skip capturing a default local APFS Warm Snapshot after initialization.
     #[arg(long = "no-snapshot", help_heading = "Advanced Options")]
     pub no_snapshot: bool,
-
-    /// Keep x86_64/Rosetta slices when building `headless`/`gui` variants (stripped by default).
-    #[arg(long = "keep-rosetta", help_heading = "Advanced Options")]
-    pub keep_rosetta: bool,
 
     /// Escape hatch: skip injecting `nai-agent` (raw OS import only).
     #[arg(long = "no-agent", help_heading = "Advanced Options")]
@@ -116,45 +92,6 @@ pub enum InternalMkrootfsCmd {
         user: String,
         #[arg(long)]
         password: String,
-        #[arg(long)]
-        meta_out: PathBuf,
-        #[arg(long)]
-        chown_uid: Option<u32>,
-        #[arg(long)]
-        chown_gid: Option<u32>,
-    },
-    /// Run pure-Rust `layered` minimal stripping (`preboot + core [+ gui]`).
-    Layered {
-        #[arg(long)]
-        source: PathBuf,
-        #[arg(long)]
-        source_is_block_dev: bool,
-        #[arg(long)]
-        source_live_root: bool,
-        #[arg(long)]
-        out_dir: PathBuf,
-        #[arg(long)]
-        os_tag: String,
-        #[arg(long, default_value_t = 64)]
-        virtual_size_gib: u64,
-        #[arg(long)]
-        with_gui: bool,
-        #[arg(long)]
-        strip_rosetta: bool,
-        #[arg(long)]
-        agent_bin: PathBuf,
-        #[arg(long)]
-        netinit_bin: Option<PathBuf>,
-        #[arg(long, default_value = "admin")]
-        gui_user: String,
-        #[arg(long, default_value = "admin")]
-        gui_password: String,
-        #[arg(long, default_value = "zstd")]
-        compression: String,
-        #[arg(long)]
-        raw_only: bool,
-        #[arg(long)]
-        keep_raw: bool,
         #[arg(long)]
         meta_out: PathBuf,
         #[arg(long)]
