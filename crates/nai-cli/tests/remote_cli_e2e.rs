@@ -18,6 +18,7 @@ use tokio::net::TcpListener;
 struct MockState {
     seen_requests: Vec<(String, String)>,
     last_create_vm_body: Option<Value>,
+    last_create_vm_headers: HashMap<String, String>,
     uploaded_cp_tar: Option<Vec<u8>>,
     uploaded_build_ctx_tar: Option<Vec<u8>>,
     auth_header_ok: bool,
@@ -112,6 +113,17 @@ async fn handle_mock_request(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v == format!("Bearer {expected_token}"));
 
+    let req_headers: HashMap<String, String> = req
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_ascii_lowercase(),
+                v.to_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+
     let body_bytes = req
         .into_body()
         .collect()
@@ -186,7 +198,10 @@ async fn handle_mock_request(
                 .as_str()
                 .unwrap_or("vm-remote-1")
                 .to_string();
-            state.lock().unwrap().last_create_vm_body = Some(parsed);
+            let mut st = state.lock().unwrap();
+            st.last_create_vm_body = Some(parsed);
+            st.last_create_vm_headers = req_headers;
+            drop(st);
             json_resp(StatusCode::CREATED, mock_vm_record(&vm_id))
         }
         ("POST", "/v1/snapshots/snap-gw-1/fork") => {
@@ -496,6 +511,417 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
     assert_eq!(b_entries.get("app.txt").map(Vec::as_slice), Some(&b"ok"[..]));
     assert!(!b_entries.contains_key("ignored.log"));
     assert!(b_entries.contains_key(".dockerignore"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_context_persistence_placement_headers_and_plugin_forwarding() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let token = "ctx-secret-token".to_string();
+    let (endpoint, state) = start_mock_gateway(token.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+
+    let run_with_data_dir = |args: &[&str]| -> Output {
+        Command::new(nai_bin())
+            .env_remove("NAI_ENDPOINT")
+            .env_remove("NAI_TOKEN")
+            .env_remove("NAI_API_TOKEN")
+            .env_remove("NAI_API_KEY")
+            .env_remove("NAI_CONTEXT")
+            .env_remove("NAI_SOCKET")
+            .env_remove("NAI_CA_CERT")
+            .env_remove("NAI_INSECURE_TLS")
+            .arg("--data-dir")
+            .arg(tmp.path())
+            .args(args)
+            .output()
+            .expect("spawn nai")
+    };
+
+    // 1. Save a cluster context with default region & dc (auto-activates as first context).
+    let out = run_with_data_dir(&[
+        "context",
+        "set",
+        "lab-one",
+        &endpoint,
+        "--token",
+        &token,
+        "--region",
+        "sg",
+        "--dc",
+        "office",
+    ]);
+    assert!(out.status.success(), "context set stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // 2. `context ls` and `context show` report active cluster without exposing raw token.
+    let out = run_with_data_dir(&["-o", "json", "context", "show"]);
+    assert!(out.status.success(), "context show stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(shown["context"], "lab-one");
+    assert_eq!(shown["endpoint"], endpoint);
+    assert_eq!(shown["has_token"], true);
+    assert_eq!(shown["default_region"], "sg");
+    assert_eq!(shown["default_dc"], "office");
+
+    // 3. Running `nai system info` with NO `--endpoint`/`--token` flags uses saved context!
+    let out = run_with_data_dir(&["-o", "json", "system", "info"]);
+    assert!(out.status.success(), "system info stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let info: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(info["mode"], "cluster");
+    assert_eq!(info["manager"]["nodes_ready"], 2);
+
+    // 4. `nai run --node mac-studio-01` merges active context's region/dc + explicit `--node`
+    // into BOTH HTTP headers (`X-Nai-Prefer-*`) and JSON body hints!
+    let out = run_with_data_dir(&[
+        "-q",
+        "run",
+        "-d",
+        "--name",
+        "vm-placed-1",
+        "--node",
+        "mac-studio-01",
+        "macos:26.5-headless",
+    ]);
+    assert!(out.status.success(), "run stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "vm-placed-1");
+
+    let (body, hdrs) = {
+        let st = state.lock().unwrap();
+        (
+            st.last_create_vm_body.clone().unwrap(),
+            st.last_create_vm_headers.clone(),
+        )
+    };
+    assert_eq!(hdrs.get("x-nai-prefer-region").map(String::as_str), Some("sg"));
+    assert_eq!(hdrs.get("x-nai-prefer-dc").map(String::as_str), Some("office"));
+    assert_eq!(
+        hdrs.get("x-nai-prefer-node").map(String::as_str),
+        Some("mac-studio-01")
+    );
+    assert_eq!(body["prefer_region"], "sg");
+    assert_eq!(body["prefer_dc"], "office");
+    assert_eq!(body["prefer_node_id"], "mac-studio-01");
+
+    // 5. External plugin (`nai-dummy` on $PATH) automatically inherits resolved context env vars!
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let plugin_path = bin_dir.join("nai-dummy");
+    std::fs::write(
+        &plugin_path,
+        "#!/bin/sh\nprintf '%s|%s|%s\n' \"$NAI_ENDPOINT\" \"$NAI_API_TOKEN\" \"$NAI_CONTEXT\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&plugin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(nai_bin())
+        .env("PATH", path_env)
+        .env_remove("NAI_ENDPOINT")
+        .env_remove("NAI_TOKEN")
+        .env_remove("NAI_API_TOKEN")
+        .env_remove("NAI_API_KEY")
+        .env_remove("NAI_CONTEXT")
+        .env_remove("NAI_SOCKET")
+        .arg("--data-dir")
+        .arg(tmp.path())
+        .arg("dummy")
+        .output()
+        .expect("spawn external plugin via nai");
+    assert!(out.status.success(), "plugin stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("{endpoint}|{token}|lab-one")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_and_wss_tls_gateway_with_ca_cert_insecure_and_fail_closed() {
+    use futures_util::{SinkExt, StreamExt};
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cert_pem = tmp.path().join("cert.pem");
+    let cert_der = tmp.path().join("cert.der");
+    let key_pem = tmp.path().join("key.pem");
+    let key_der = tmp.path().join("key.der");
+    let ext_cfg = tmp.path().join("san.cnf");
+    std::fs::write(
+        &ext_cfg,
+        "[req]\ndistinguished_name=dn\nx509_extensions=v3_req\nprompt=no\n\
+         [dn]\nCN=127.0.0.1\n\
+         [v3_req]\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
+    )
+    .unwrap();
+
+    let st1 = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-config",
+            ext_cfg.to_str().unwrap(),
+            "-keyout",
+            key_pem.to_str().unwrap(),
+            "-out",
+            cert_pem.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run openssl req");
+    assert!(st1.success(), "openssl req failed");
+
+    let st2 = Command::new("openssl")
+        .args([
+            "x509",
+            "-in",
+            cert_pem.to_str().unwrap(),
+            "-outform",
+            "DER",
+            "-out",
+            cert_der.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run openssl x509");
+    assert!(st2.success(), "openssl x509 failed");
+
+    let st3 = Command::new("openssl")
+        .args([
+            "pkcs8",
+            "-topk8",
+            "-nocrypt",
+            "-in",
+            key_pem.to_str().unwrap(),
+            "-outform",
+            "DER",
+            "-out",
+            key_der.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run openssl pkcs8");
+    assert!(st3.success(), "openssl pkcs8 failed");
+
+    let cert_bytes = std::fs::read(&cert_der).unwrap();
+    let key_bytes = std::fs::read(&key_der).unwrap();
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.clone().install_default();
+    let mut server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(cert_bytes)],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes)),
+    )
+    .unwrap();
+    server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let https_endpoint = format!("https://{addr}");
+    let expected_token = "tls-tok-123".to_string();
+
+    // Minimal TLS HTTP/1.1 + WSS server handling `/v1/system/info`, `/v1/vms/vm-tls`, and `WS /v1/vms/vm-tls/exec`.
+    let tok_srv = expected_token.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acc = acceptor.clone();
+            let tok = tok_srv.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                // Peek request line to distinguish WebSocket upgrade vs plain HTTP JSON.
+                let mut peek_buf = vec![0u8; 4096];
+                let mut n_total = 0usize;
+                loop {
+                    let Ok(n) = tls.read(&mut peek_buf[n_total..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    n_total += n;
+                    if peek_buf[..n_total].windows(4).any(|w| w == b"\r\n\r\n")
+                        || n_total == peek_buf.len()
+                    {
+                        break;
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&peek_buf[..n_total]);
+                if !head_str.contains(&format!("Bearer {tok}"))
+                    && !head_str.contains(&format!("bearer {tok}"))
+                {
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\n{}")
+                        .await;
+                    return;
+                }
+
+                if head_str.starts_with("GET /v1/vms/vm-tls/exec ") {
+                    // Complete RFC 6455 handshake on this TLS stream directly!
+                    let sec_key = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let accept =
+                        tokio_tungstenite::tungstenite::handshake::derive_accept_key(sec_key.as_bytes());
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    if tls.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = tls.flush().await;
+                    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                        tls,
+                        tokio_tungstenite::tungstenite::protocol::Role::Server,
+                        None,
+                    )
+                    .await;
+                    // Read init JSON frame from `nai exec`, then emit Stdout("wss-ok\n") + Exit(0).
+                    let _ = ws.next().await;
+                    let mut out_frame = vec![nai_protocol::AgentStreamTag::Stdout as u8];
+                    out_frame.extend_from_slice(b"wss-ok\n");
+                    let _ = ws.send(WsMessage::Binary(out_frame.into())).await;
+                    let mut exit_frame = vec![nai_protocol::AgentStreamTag::Exit as u8];
+                    exit_frame.extend_from_slice(&0i32.to_be_bytes());
+                    exit_frame.extend_from_slice(&0i32.to_be_bytes());
+                    let _ = ws.send(WsMessage::Binary(exit_frame.into())).await;
+                    let _ = ws.close(None).await;
+                    return;
+                }
+
+                let body_val = if head_str.starts_with("GET /v1/system/info ") {
+                    json!({ "mode": "cluster", "nodes_total": 1, "nodes_ready": 1, "vms_total": 1, "snapshots_total": 0 })
+                } else if head_str.starts_with("GET /v1/vms/vm-tls ") {
+                    json!({ "record": mock_vm_record("vm-tls") })
+                } else {
+                    json!({ "error": "not found" })
+                };
+                let body = serde_json::to_vec(&body_val).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = tls.write_all(resp.as_bytes()).await;
+                let _ = tls.write_all(&body).await;
+                let _ = tls.flush().await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+
+    // 1. Fail-closed: self-signed cert WITHOUT `--ca-cert` or `--insecure-tls` must fail!
+    let out = Command::new(nai_bin())
+        .env_remove("NAI_CA_CERT")
+        .env_remove("NAI_INSECURE_TLS")
+        .arg("--data-dir")
+        .arg(tmp.path())
+        .arg("--endpoint")
+        .arg(&https_endpoint)
+        .arg("--token")
+        .arg(&expected_token)
+        .args(["-o", "json", "node", "ls"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "expected TLS verification failure for untrusted self-signed cert");
+
+    // 2. Verified HTTPS + WSS with `--ca-cert <cert.pem>`: both REST and WebSocket `nai exec` succeed!
+    let out = Command::new(nai_bin())
+        .env_remove("NAI_INSECURE_TLS")
+        .arg("--data-dir")
+        .arg(tmp.path())
+        .arg("--endpoint")
+        .arg(&https_endpoint)
+        .arg("--token")
+        .arg(&expected_token)
+        .arg("--ca-cert")
+        .arg(&cert_pem)
+        .args(["exec", "vm-tls", "--", "echo", "hi"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "WSS exec with --ca-cert failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "wss-ok\n");
+
+    // 3. Persisted HTTPS context with `--ca-cert`: works with zero flags!
+    let out = Command::new(nai_bin())
+        .arg("--data-dir")
+        .arg(tmp.path())
+        .args([
+            "context",
+            "set",
+            "tls-prod",
+            &https_endpoint,
+            "--token",
+            &expected_token,
+            "--ca-cert",
+            cert_pem.to_str().unwrap(),
+            "--use",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "context set tls stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = Command::new(nai_bin())
+        .env_remove("NAI_ENDPOINT")
+        .env_remove("NAI_TOKEN")
+        .env_remove("NAI_API_TOKEN")
+        .env_remove("NAI_CA_CERT")
+        .env_remove("NAI_INSECURE_TLS")
+        .arg("--data-dir")
+        .arg(tmp.path())
+        .args(["exec", "vm-tls", "--", "echo", "from-ctx"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "WSS exec via saved HTTPS context failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "wss-ok\n");
+
+    // 4. `--insecure-tls` opt-in also succeeds without `--ca-cert`.
+    let out = Command::new(nai_bin())
+        .env_remove("NAI_CA_CERT")
+        .arg("--data-dir")
+        .arg(tmp.path())
+        .arg("--endpoint")
+        .arg(&https_endpoint)
+        .arg("--token")
+        .arg(&expected_token)
+        .arg("--insecure-tls")
+        .args(["exec", "vm-tls", "--", "echo", "insecure-ok"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "WSS exec with --insecure-tls failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "wss-ok\n");
 }
 
 #[cfg(not(target_os = "macos"))]

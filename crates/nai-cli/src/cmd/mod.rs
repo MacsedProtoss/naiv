@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod build;
 pub mod completion;
+pub mod context;
 pub mod cp;
 pub mod daemon;
 pub mod exec;

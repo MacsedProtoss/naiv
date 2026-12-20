@@ -1938,6 +1938,9 @@ dependencies = [
  "percent-encoding",
  "reqwest 0.12.28",
  "rpassword",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1945,9 +1948,11 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

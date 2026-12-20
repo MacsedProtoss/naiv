@@ -2,6 +2,7 @@
 //! backed by `hyper`, `http-body-util`, `eventsource-stream`, `tokio-tungstenite`, and `percent-encoding`.
 
 use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
 use bytes::Bytes;
 use eventsource_stream::{EventStream, Eventsource};
 use futures_util::{StreamExt, TryStreamExt};
@@ -12,20 +13,27 @@ use hyper::body::{Frame, Incoming};
 use hyper_util::rt::TokioIo;
 use nai_protocol::api::{ApiError, TaskInfo, TaskStatus};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::net::IpAddr;
 #[cfg(target_os = "macos")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 #[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, UnixStream};
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::WebSocketStream;
@@ -38,28 +46,32 @@ const RFC3986_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
-/// Parsed HTTP remote gateway endpoint (`--endpoint http://host:port[/prefix]`).
+/// Parsed HTTP(S) remote gateway endpoint (`--endpoint http(s)://host[:port][/prefix]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteEndpoint {
     pub raw: String,
+    pub tls: bool,
     pub host: String,
     pub port: u16,
     pub host_header: String,
     pub base_path: String,
     pub token: Option<String>,
+    pub ca_cert: Option<PathBuf>,
+    pub insecure_tls: bool,
+    pub default_region: Option<String>,
+    pub default_dc: Option<String>,
 }
 
 impl RemoteEndpoint {
     pub fn parse(raw: &str, token: Option<String>) -> Result<Self> {
         let trimmed = raw.trim().trim_end_matches('/');
-        if trimmed.starts_with("https://") {
-            bail!(
-                "https:// endpoints are not supported directly by `nai` yet; use an http:// endpoint or local TLS proxy (got '{raw}')"
-            );
-        }
-        let rest = trimmed
-            .strip_prefix("http://")
-            .ok_or_else(|| anyhow!("endpoint URL must start with http:// (got '{raw}')"))?;
+        let (tls, default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+            (true, 443u16, r)
+        } else if let Some(r) = trimmed.strip_prefix("http://") {
+            (false, 80u16, r)
+        } else {
+            bail!("endpoint URL must start with http:// or https:// (got '{raw}')");
+        };
 
         let (authority, base_path) = match rest.split_once('/') {
             Some((a, p)) => (a, format!("/{}", p.trim_end_matches('/'))),
@@ -77,7 +89,7 @@ impl RemoteEndpoint {
                 p.parse::<u16>()
                     .with_context(|| format!("invalid port in '{raw}'"))?
             } else if tail.is_empty() {
-                80
+                default_port
             } else {
                 bail!("invalid authority '{authority}' in '{raw}'");
             };
@@ -88,12 +100,16 @@ impl RemoteEndpoint {
                 .with_context(|| format!("invalid port in '{raw}'"))?;
             (h.to_string(), port)
         } else {
-            (authority.to_string(), 80)
+            (authority.to_string(), default_port)
         };
 
         let host_header = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else if port == 80 {
+            if port == default_port {
+                format!("[{host}]")
+            } else {
+                format!("[{host}]:{port}")
+            }
+        } else if port == default_port {
             host.clone()
         } else {
             format!("{host}:{port}")
@@ -102,12 +118,29 @@ impl RemoteEndpoint {
         let cleaned_token = token.filter(|t| !t.trim().is_empty());
         Ok(Self {
             raw: trimmed.to_string(),
+            tls,
             host,
             port,
             host_header,
             base_path,
             token: cleaned_token,
+            ca_cert: None,
+            insecure_tls: false,
+            default_region: None,
+            default_dc: None,
         })
+    }
+
+    pub fn with_tls_options(mut self, ca_cert: Option<PathBuf>, insecure_tls: bool) -> Self {
+        self.ca_cert = ca_cert;
+        self.insecure_tls = insecure_tls;
+        self
+    }
+
+    pub fn with_placement_defaults(mut self, region: Option<String>, dc: Option<String>) -> Self {
+        self.default_region = region.filter(|s| !s.trim().is_empty());
+        self.default_dc = dc.filter(|s| !s.trim().is_empty());
+        self
     }
 
     pub fn connect_addr(&self) -> String {
@@ -127,11 +160,12 @@ impl RemoteEndpoint {
     }
 }
 
-/// Transport stream supporting either local UNIX domain socket (`nai.sock`) or remote TCP
-/// (`nai-gateway` HTTP/SSE/WebSocket endpoint).
+/// Transport stream supporting local UNIX domain socket (`nai.sock`), remote plain TCP,
+/// or remote TLS (`https://` / `wss://` cluster `nai-gateway`).
 pub enum ClientStream {
     Unix(UnixStream),
     Tcp(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
 }
 
 impl AsyncRead for ClientStream {
@@ -143,6 +177,7 @@ impl AsyncRead for ClientStream {
         match self.get_mut() {
             ClientStream::Unix(s) => Pin::new(s).poll_read(cx, buf),
             ClientStream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            ClientStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -156,6 +191,7 @@ impl AsyncWrite for ClientStream {
         match self.get_mut() {
             ClientStream::Unix(s) => Pin::new(s).poll_write(cx, buf),
             ClientStream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            ClientStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -163,6 +199,7 @@ impl AsyncWrite for ClientStream {
         match self.get_mut() {
             ClientStream::Unix(s) => Pin::new(s).poll_flush(cx),
             ClientStream::Tcp(s) => Pin::new(s).poll_flush(cx),
+            ClientStream::Tls(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -170,8 +207,142 @@ impl AsyncWrite for ClientStream {
         match self.get_mut() {
             ClientStream::Unix(s) => Pin::new(s).poll_shutdown(cx),
             ClientStream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            ClientStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
+}
+
+#[allow(deprecated)]
+fn tls_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+#[derive(Debug)]
+struct InsecureSkipVerify;
+
+impl ServerCertVerifier for InsecureSkipVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        tls_crypto_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Parse one or more PEM-encoded `CERTIFICATE` blocks into DER bytes without external PEM crates.
+fn load_pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read CA certificate bundle '{}'", path.display()))?;
+    let mut certs = Vec::new();
+    let mut in_block = false;
+    let mut b64 = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t == "-----BEGIN CERTIFICATE-----" {
+            in_block = true;
+            b64.clear();
+        } else if t == "-----END CERTIFICATE-----" && in_block {
+            in_block = false;
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(&b64)
+                .with_context(|| format!("decode PEM certificate in '{}'", path.display()))?;
+            certs.push(CertificateDer::from(der));
+            b64.clear();
+        } else if in_block {
+            b64.push_str(t);
+        }
+    }
+    if certs.is_empty() {
+        bail!("no PEM CERTIFICATE blocks found in '{}'", path.display());
+    }
+    Ok(certs)
+}
+
+fn build_tls_client_config(ca_cert: Option<&Path>, insecure_tls: bool) -> Result<Arc<ClientConfig>> {
+    let _ = tls_crypto_provider().install_default();
+    let mut cfg = if insecure_tls {
+        ClientConfig::builder_with_provider(Arc::new(tls_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .context("configure rustls protocol versions")?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureSkipVerify))
+            .with_no_client_auth()
+    } else {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let native = rustls_native_certs::load_native_certs();
+        for cert in native.certs {
+            let _ = roots.add(cert);
+        }
+        if let Some(ca_path) = ca_cert {
+            for cert in load_pem_certs(ca_path)? {
+                roots
+                    .add(cert)
+                    .with_context(|| format!("add custom CA cert from '{}'", ca_path.display()))?;
+            }
+        }
+        ClientConfig::builder_with_provider(Arc::new(tls_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .context("configure rustls protocol versions")?
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    // Advertise HTTP/1.1 ALPN so hyper HTTP/1.1 + SSE + RFC 6455 WebSocket 101 Upgrade work
+    // reliably behind TLS-terminating LBs/Ingress proxies.
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+async fn connect_remote_endpoint(ep: &RemoteEndpoint) -> Result<ClientStream> {
+    let addr = ep.connect_addr();
+    let stream = TcpStream::connect(&addr)
+        .await
+        .with_context(|| format!("connect to cluster gateway {} ({addr})", ep.raw))?;
+    let _ = stream.set_nodelay(true);
+    if !ep.tls {
+        return Ok(ClientStream::Tcp(stream));
+    }
+
+    let tls_cfg = build_tls_client_config(ep.ca_cert.as_deref(), ep.insecure_tls)?;
+    let server_name: ServerName<'static> = if let Ok(ip) = ep.host.parse::<IpAddr>() {
+        ServerName::IpAddress(ip.into())
+    } else {
+        ServerName::try_from(ep.host.clone())
+            .map_err(|_| anyhow!("invalid TLS SNI hostname '{}' in '{}'", ep.host, ep.raw))?
+    };
+    let tls_stream = TlsConnector::from(tls_cfg)
+        .connect(server_name, stream)
+        .await
+        .with_context(|| format!("TLS handshake with cluster gateway {} ({addr})", ep.raw))?;
+    Ok(ClientStream::Tls(Box::new(tls_stream)))
 }
 
 /// Unified control-plane client speaking OpenAPI v1 (HTTP/1.1, SSE, RFC 6455 WebSocket,
@@ -355,19 +526,24 @@ impl NaiClient {
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_endpoint(
         data_dir: PathBuf,
         endpoint: &str,
         token: Option<String>,
     ) -> Result<Self> {
         let parsed = RemoteEndpoint::parse(endpoint, token)?;
+        Ok(Self::with_remote_endpoint(data_dir, parsed))
+    }
+
+    pub fn with_remote_endpoint(data_dir: PathBuf, endpoint: RemoteEndpoint) -> Self {
         let api_sock = data_dir.join("nai.sock");
-        Ok(Self {
+        Self {
             data_dir,
             api_sock,
             explicit_socket: false,
-            endpoint: Some(parsed),
-        })
+            endpoint: Some(endpoint),
+        }
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -382,8 +558,22 @@ impl NaiClient {
         self.endpoint.is_some()
     }
 
+    pub fn is_tls(&self) -> bool {
+        self.endpoint.as_ref().is_some_and(|e| e.tls)
+    }
+
     pub fn endpoint_url(&self) -> Option<&str> {
         self.endpoint.as_ref().map(|e| e.raw.as_str())
+    }
+
+    pub fn default_region(&self) -> Option<&str> {
+        self.endpoint
+            .as_ref()
+            .and_then(|e| e.default_region.as_deref())
+    }
+
+    pub fn default_dc(&self) -> Option<&str> {
+        self.endpoint.as_ref().and_then(|e| e.default_dc.as_deref())
     }
 
     fn resolve_uri(&self, path_and_query: &str) -> String {
@@ -408,21 +598,16 @@ impl NaiClient {
     }
 
     /// Connect to `nai.sock` (auto-starting local `nai-manager` on macOS unless `NAI_NO_AUTOSTART=1`),
-    /// or open a TCP connection to the configured remote cluster `nai-gateway`.
+    /// or open a TCP/TLS connection to the configured remote cluster `nai-gateway`.
     async fn connect(&self) -> Result<ClientStream> {
         if let Some(ep) = &self.endpoint {
-            let addr = ep.connect_addr();
-            let stream = TcpStream::connect(&addr)
-                .await
-                .with_context(|| format!("connect to cluster gateway {} ({addr})", ep.raw))?;
-            let _ = stream.set_nodelay(true);
-            return Ok(ClientStream::Tcp(stream));
+            return connect_remote_endpoint(ep).await;
         }
 
         #[cfg(not(target_os = "macos"))]
         if !self.explicit_socket && !self.api_sock.exists() {
             bail!(
-                "no remote cluster endpoint configured (local `nai-manager` host is macOS-only); pass `--endpoint http://<gateway>:8080` or set `NAI_ENDPOINT`"
+                "no remote cluster endpoint configured (local `nai-manager` host is macOS-only); pass `--endpoint http(s)://<gateway>`, set `NAI_ENDPOINT`, or run `nai context set <name> <url> --use`"
             );
         }
 
@@ -445,12 +630,7 @@ impl NaiClient {
     /// Probe `GET /v1/system/info` directly without auto-starting `nai-manager`.
     pub async fn ping_direct(&self) -> Result<Value> {
         let stream = if let Some(ep) = &self.endpoint {
-            let addr = ep.connect_addr();
-            let s = TcpStream::connect(&addr)
-                .await
-                .with_context(|| format!("connect to cluster gateway {} ({addr})", ep.raw))?;
-            let _ = s.set_nodelay(true);
-            ClientStream::Tcp(s)
+            connect_remote_endpoint(ep).await?
         } else {
             let s = UnixStream::connect(&self.api_sock).await.with_context(|| {
                 format!(
@@ -465,6 +645,7 @@ impl NaiClient {
             stream,
             self.host_header(),
             self.auth_header().as_deref(),
+            &[],
             "GET",
             &uri,
             None,
@@ -480,12 +661,24 @@ impl NaiClient {
         path_and_query: &str,
         body: Option<(&str, &[u8])>,
     ) -> Result<HttpResponse> {
+        self.request_raw_with_headers(method, path_and_query, &[], body)
+            .await
+    }
+
+    pub async fn request_raw_with_headers(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<(&str, &[u8])>,
+    ) -> Result<HttpResponse> {
         let stream = self.connect().await?;
         let uri = self.resolve_uri(path_and_query);
         send_http_request(
             stream,
             self.host_header(),
             self.auth_header().as_deref(),
+            extra_headers,
             method,
             &uri,
             body,
@@ -499,12 +692,25 @@ impl NaiClient {
         path_and_query: &str,
         body: Option<&Value>,
     ) -> Result<Value> {
+        self.request_json_with_headers(method, path_and_query, &[], body)
+            .await
+    }
+
+    pub async fn request_json_with_headers(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<Value> {
         let encoded = match body {
             Some(v) => Some(serde_json::to_vec(v)?),
             None => None,
         };
         let body_arg = encoded.as_deref().map(|b| ("application/json", b));
-        let resp = self.request_raw(method, path_and_query, body_arg).await?;
+        let resp = self
+            .request_raw_with_headers(method, path_and_query, extra_headers, body_arg)
+            .await?;
         decode_json_response(resp)
     }
 
@@ -514,7 +720,20 @@ impl NaiClient {
         path_and_query: &str,
         body: Option<&Value>,
     ) -> Result<T> {
-        let val = self.request_json(method, path_and_query, body).await?;
+        self.request_typed_with_headers(method, path_and_query, &[], body)
+            .await
+    }
+
+    pub async fn request_typed_with_headers<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<T> {
+        let val = self
+            .request_json_with_headers(method, path_and_query, extra_headers, body)
+            .await?;
         serde_json::from_value(val)
             .with_context(|| format!("decode response payload for {method} {path_and_query}"))
     }
@@ -531,8 +750,28 @@ impl NaiClient {
         self.request_json("POST", path, Some(body)).await
     }
 
+    pub async fn post_json_with_headers(
+        &self,
+        path: &str,
+        body: &Value,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Value> {
+        self.request_json_with_headers("POST", path, extra_headers, Some(body))
+            .await
+    }
+
     pub async fn post_typed<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
         self.request_typed("POST", path, Some(body)).await
+    }
+
+    pub async fn post_typed_with_headers<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Value,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<T> {
+        self.request_typed_with_headers("POST", path, extra_headers, Some(body))
+            .await
     }
 
     pub async fn patch_json(&self, path: &str, body: &Value) -> Result<Value> {
@@ -802,10 +1041,12 @@ impl NaiClient {
         Ok((headers, SseReader::new(resp.into_body())))
     }
 
-    /// Perform an RFC 6455 WebSocket upgrade over `nai.sock` or a remote cluster gateway using `tokio-tungstenite`.
+    /// Perform an RFC 6455 WebSocket upgrade over `nai.sock` or a remote HTTP/HTTPS cluster gateway
+    /// using `tokio-tungstenite`.
     pub async fn open_ws(&self, path_and_query: &str) -> Result<WebSocketStream<ClientStream>> {
         let stream = self.connect().await?;
-        let url = format!("ws://{}{}", self.host_header(), self.resolve_uri(path_and_query));
+        let scheme = if self.is_tls() { "wss" } else { "ws" };
+        let url = format!("{scheme}://{}{}", self.host_header(), self.resolve_uri(path_and_query));
         let mut ws_req = url
             .into_client_request()
             .with_context(|| format!("build WebSocket request for {path_and_query}"))?;
@@ -952,6 +1193,7 @@ async fn send_http_request(
     stream: ClientStream,
     host_header: &str,
     auth_header: Option<&str>,
+    extra_headers: &[(&str, &str)],
     method: &str,
     path_and_query: &str,
     body: Option<(&str, &[u8])>,
@@ -966,6 +1208,9 @@ async fn send_http_request(
         .header(CONNECTION, "close");
     if let Some(auth) = auth_header {
         builder = builder.header(AUTHORIZATION, auth);
+    }
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
     }
     let body_bytes = match body {
         Some((ct, bytes)) => {
@@ -1146,7 +1391,25 @@ mod tests {
 
         let ep3 = RemoteEndpoint::parse("http://[::1]:9090", None).unwrap();
         assert_eq!(ep3.connect_addr(), "[::1]:9090");
+        assert!(!ep3.tls);
 
-        assert!(RemoteEndpoint::parse("https://gw.example.com", None).is_err());
+        let ep4 = RemoteEndpoint::parse("https://gw.example.com/api/", Some("tok-tls".into())).unwrap();
+        assert!(ep4.tls);
+        assert_eq!(ep4.port, 443);
+        assert_eq!(ep4.connect_addr(), "gw.example.com:443");
+        assert_eq!(ep4.host_header, "gw.example.com");
+        assert_eq!(ep4.resolve_uri("/v1/vms"), "/api/v1/vms");
+
+        let ep5 = RemoteEndpoint::parse("https://10.0.0.1:8443", None).unwrap();
+        assert!(ep5.tls);
+        assert_eq!(ep5.port, 8443);
+        assert_eq!(ep5.host_header, "10.0.0.1:8443");
+
+        let ep6 = RemoteEndpoint::parse("https://[::1]", None).unwrap();
+        assert!(ep6.tls);
+        assert_eq!(ep6.port, 443);
+        assert_eq!(ep6.host_header, "[::1]");
+
+        assert!(RemoteEndpoint::parse("ftp://gw.example.com", None).is_err());
     }
 }

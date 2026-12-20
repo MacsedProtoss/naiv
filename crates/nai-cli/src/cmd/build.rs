@@ -87,6 +87,12 @@ pub struct BuildArgs {
     /// Explicit target cluster node ID (`X-Nai-Target-Node`) when building via `nai-gateway`.
     #[arg(long = "node")]
     pub target_node: Option<String>,
+    /// Preferred cluster region (`X-Nai-Prefer-Region`) when building via `nai-gateway`.
+    #[arg(long)]
+    pub region: Option<String>,
+    /// Preferred cluster datacenter (`X-Nai-Prefer-DC`) when building via `nai-gateway`.
+    #[arg(long)]
+    pub dc: Option<String>,
     /// Keep the temporary builder VM if a build step fails (for debugging).
     #[arg(long)]
     pub keep_failed_vm: bool,
@@ -236,6 +242,16 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
     let mut extra_headers_owned: Vec<(String, String)> = Vec::new();
     if let Some(ref node) = args.target_node {
         extra_headers_owned.push(("X-Nai-Target-Node".to_string(), node.clone()));
+    }
+    if let Some(region) = args.region.as_deref().or_else(|| client.default_region()) {
+        if !region.trim().is_empty() {
+            extra_headers_owned.push(("X-Nai-Prefer-Region".to_string(), region.trim().to_string()));
+        }
+    }
+    if let Some(dc) = args.dc.as_deref().or_else(|| client.default_dc()) {
+        if !dc.trim().is_empty() {
+            extra_headers_owned.push(("X-Nai-Prefer-DC".to_string(), dc.trim().to_string()));
+        }
     }
     if !layer_digests_hint.is_empty() {
         extra_headers_owned.push((

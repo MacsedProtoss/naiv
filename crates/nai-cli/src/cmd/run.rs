@@ -25,6 +25,75 @@ pub enum PullPolicy {
     Never,
 }
 
+/// Optional cluster placement hints forwarded to `nai-gateway` (`X-Nai-Prefer-Region`,
+/// `X-Nai-Prefer-DC`, `X-Nai-Prefer-Node` and matching JSON body hints).
+#[derive(Args, Debug, Clone, Default)]
+pub struct PlacementCliArgs {
+    /// Preferred cluster region (overrides active context's default `region`).
+    #[arg(long, help_heading = "Cluster Placement Options")]
+    pub region: Option<String>,
+    /// Preferred cluster datacenter / zone (overrides active context's default `dc`).
+    #[arg(long, help_heading = "Cluster Placement Options")]
+    pub dc: Option<String>,
+    /// Preferred target cluster Mac node ID (`X-Nai-Prefer-Node`).
+    #[arg(long = "node", help_heading = "Cluster Placement Options")]
+    pub node: Option<String>,
+}
+
+impl PlacementCliArgs {
+    fn resolve(&self, client: &NaiClient) -> (Option<String>, Option<String>, Option<String>) {
+        let region = self
+            .region
+            .as_deref()
+            .or_else(|| client.default_region())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let dc = self
+            .dc
+            .as_deref()
+            .or_else(|| client.default_dc())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let node = self
+            .node
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        (region, dc, node)
+    }
+
+    fn apply(
+        &self,
+        client: &NaiClient,
+        body: &mut serde_json::Value,
+    ) -> Vec<(&'static str, String)> {
+        let (region, dc, node) = self.resolve(client);
+        let mut headers = Vec::new();
+        if let Some(r) = region {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("prefer_region".to_string(), json!(r));
+            }
+            headers.push(("X-Nai-Prefer-Region", r));
+        }
+        if let Some(d) = dc {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("prefer_dc".to_string(), json!(d));
+            }
+            headers.push(("X-Nai-Prefer-DC", d));
+        }
+        if let Some(n) = node {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("prefer_node_id".to_string(), json!(n));
+            }
+            headers.push(("X-Nai-Prefer-Node", n));
+        }
+        headers
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct RunArgs {
     /// Image name, local snapshot ID, or remote OCI reference.
@@ -138,6 +207,8 @@ pub struct RunArgs {
     pub no_dax: bool,
     #[command(flatten)]
     pub network: NetworkCliArgs,
+    #[command(flatten)]
+    pub placement: PlacementCliArgs,
 
     /// Optional command and arguments to execute inside the VM via `nai-agent`.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -218,6 +289,8 @@ pub struct CreateArgs {
     pub no_dax: bool,
     #[command(flatten)]
     pub network: NetworkCliArgs,
+    #[command(flatten)]
+    pub placement: PlacementCliArgs,
 }
 
 #[derive(Args, Debug)]
@@ -271,6 +344,8 @@ pub struct ForkArgs {
     pub memory_min: Option<String>,
     #[command(flatten)]
     pub network: NetworkCliArgs,
+    #[command(flatten)]
+    pub placement: PlacementCliArgs,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -581,8 +656,11 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
         args.no_dax,
         &args.network,
     )?;
+    let mut req_body = json!({ "config": cfg });
+    let hdr_owned = args.placement.apply(client, &mut req_body);
+    let hdr_refs: Vec<(&str, &str)> = hdr_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let rec: VmRecord = client
-        .post_typed("/v1/vms", &json!({ "config": cfg }))
+        .post_typed_with_headers("/v1/vms", &req_body, &hdr_refs)
         .await?;
     if out.quiet || !out.is_json() {
         out.print_id(&rec.vm_id);
@@ -636,23 +714,24 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
             let vm_id = args.name.unwrap_or_else(|| generate_id("fork"));
             let (networks, network_policy, network_airgapped) = args.network.build()?;
             let url = format!("/v1/snapshots/{}/fork", percent_encode(&snapshot_id));
+            let mut body = json!({
+                "vm_id": vm_id,
+                "cpus": args.cpus,
+                "memory_mib": memory_mib,
+                "mounts": parsed_mounts,
+                "ports": parsed_ports,
+                "camera": args.camera,
+                "camera_label": args.camera_label,
+                "memory_reclaim": build_memory_reclaim_config(&args.memory_reclaim, args.memory_min.as_deref())?,
+                "networks": networks,
+                "network_policy": network_policy,
+                "network_airgapped": network_airgapped,
+            });
+            let hdr_owned = args.placement.apply(client, &mut body);
+            let hdr_refs: Vec<(&str, &str)> =
+                hdr_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let fork_val = client
-                .post_json(
-                    &url,
-                    &json!({
-                        "vm_id": vm_id,
-                        "cpus": args.cpus,
-                        "memory_mib": memory_mib,
-                        "mounts": parsed_mounts,
-                        "ports": parsed_ports,
-                        "camera": args.camera,
-                        "camera_label": args.camera_label,
-                        "memory_reclaim": build_memory_reclaim_config(&args.memory_reclaim, args.memory_min.as_deref())?,
-                        "networks": networks,
-                        "network_policy": network_policy,
-                        "network_airgapped": network_airgapped,
-                    }),
-                )
+                .post_json_with_headers(&url, &body, &hdr_refs)
                 .await?;
             decode_fork_vm_record(fork_val)?
         }
@@ -870,7 +949,7 @@ async fn create_and_start_from_image(
         args.no_dax,
         &args.network,
     )?;
-    let req_body = json!({
+    let mut req_body = json!({
         "config": cfg,
         "start": true,
         "cold": args.cold,
@@ -879,7 +958,12 @@ async fn create_and_start_from_image(
         "explicit_memory": args.memory.is_some(),
         "explicit_profile": args.profile.is_some(),
     });
-    match client.post_typed::<VmRecord>("/v1/vms", &req_body).await {
+    let hdr_owned = args.placement.apply(client, &mut req_body);
+    let hdr_refs: Vec<(&str, &str)> = hdr_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    match client
+        .post_typed_with_headers::<VmRecord>("/v1/vms", &req_body, &hdr_refs)
+        .await
+    {
         Ok(started) => Ok(started),
         Err(err) => {
             if args.rm {
@@ -925,7 +1009,7 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
             (Some(base), _) => format!("{base}-{}", idx + 1),
             (None, _) => generate_id("fork"),
         };
-        let body = json!({
+        let mut body = json!({
             "vm_id": vm_id,
             "cpus": args.cpus,
             "memory_mib": memory_mib,
@@ -938,12 +1022,15 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
             "network_policy": network_policy,
             "network_airgapped": network_airgapped,
         });
+        let hdr_owned = args.placement.apply(client, &mut body);
+        let hdr_refs: Vec<(&str, &str)> =
+            hdr_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let url = if is_snapshot {
             format!("/v1/snapshots/{}/fork", percent_encode(&args.snapshot))
         } else {
             format!("/v1/vms/{}/fork", percent_encode(&args.snapshot))
         };
-        let fork_val = client.post_json(&url, &body).await?;
+        let fork_val = client.post_json_with_headers(&url, &body, &hdr_refs).await?;
         let rec = decode_fork_vm_record(fork_val)?;
         started.push(rec);
     }

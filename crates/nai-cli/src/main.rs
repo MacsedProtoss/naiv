@@ -11,6 +11,7 @@ use crate::cmd::{
     auth::{LoginArgs, LogoutArgs},
     build::{BuildArgs, BuilderCmd},
     completion::CompletionArgs,
+    context::{resolve_connection, ContextCmd, ResolvedConnection},
     cp::CpArgs,
     daemon::DaemonCmd,
     exec::{ConnectArgs, ExecArgs},
@@ -53,13 +54,31 @@ struct Cli {
     #[arg(long, env = "NAI_SOCKET", global = true, help_heading = "Global Options")]
     socket: Option<PathBuf>,
 
-    /// Remote cluster `nai-gateway` HTTP endpoint (e.g. `http://127.0.0.1:8080` or `$NAI_ENDPOINT`).
+    /// Remote cluster `nai-gateway` HTTP(S) endpoint (e.g. `https://gw.internal` or `$NAI_ENDPOINT`).
     #[arg(long, env = "NAI_ENDPOINT", global = true, help_heading = "Global Options")]
     endpoint: Option<String>,
+
+    /// Named cluster context from `<data-dir>/config.json` (or `local`, or `$NAI_CONTEXT`).
+    #[arg(
+        id = "cluster_context",
+        long = "context",
+        env = "NAI_CONTEXT",
+        global = true,
+        help_heading = "Global Options"
+    )]
+    cluster_context: Option<String>,
 
     /// Optional API/Bearer authentication token for remote cluster endpoints (`$NAI_API_TOKEN` or `$NAI_TOKEN`).
     #[arg(long, env = "NAI_TOKEN", global = true, help_heading = "Global Options")]
     token: Option<String>,
+
+    /// Optional PEM CA certificate bundle for verifying `https://` cluster gateways (`$NAI_CA_CERT`).
+    #[arg(long = "ca-cert", env = "NAI_CA_CERT", global = true, help_heading = "Global Options")]
+    ca_cert: Option<PathBuf>,
+
+    /// Skip TLS certificate verification for self-signed `https://` cluster gateways (`$NAI_INSECURE_TLS`).
+    #[arg(long = "insecure-tls", global = true, help_heading = "Global Options")]
+    insecure_tls: bool,
 
     /// Output format (`auto`: table on TTY / JSON when piped; `table`; `json`).
     #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputMode::Auto, global = true, help_heading = "Global Options")]
@@ -171,6 +190,12 @@ enum Cmd {
     },
 
     // --- System & Tooling ---
+    /// Manage saved remote cluster contexts (`set`, `use`, `ls`, `show`, `rm`).
+    #[command(visible_alias = "ctx")]
+    Context {
+        #[command(subcommand)]
+        sub: ContextCmd,
+    },
     /// Manage Mac nodes in a multi-node cluster (`ls`, `inspect`, `drain`, `undrain`).
     #[command(visible_alias = "nodes")]
     Node {
@@ -249,16 +274,49 @@ fn run_cli() -> Result<()> {
         return cmd::completion::handle(args, &mut command);
     }
 
-    // External plugin dispatch: `nai <plugin> ...` -> `nai-<plugin> ...`.
+    // Context management operates on `<data-dir>/config.json` directly (no Tokio runtime or live daemon).
+    if let Cmd::Context { sub } = cli.cmd {
+        let resolved_res = resolve_connection(
+            &data_dir,
+            cli.endpoint.as_deref(),
+            cli.cluster_context.as_deref(),
+            cli.token.as_deref(),
+            cli.ca_cert.as_deref(),
+            cli.insecure_tls,
+            cli.socket.as_deref(),
+        );
+        let resolved = match (&sub, resolved_res) {
+            (_, Ok(r)) => r,
+            (ContextCmd::Show, Err(e)) => return Err(e),
+            (_, Err(_)) => ResolvedConnection::Local {
+                socket: cli.socket.clone(),
+                source: "fallback".to_string(),
+            },
+        };
+        return cmd::context::handle(&data_dir, &resolved, sub, out);
+    }
+
+    let resolved_conn = resolve_connection(
+        &data_dir,
+        cli.endpoint.as_deref(),
+        cli.cluster_context.as_deref(),
+        cli.token.as_deref(),
+        cli.ca_cert.as_deref(),
+        cli.insecure_tls,
+        cli.socket.as_deref(),
+    )?;
+
+    // External plugin dispatch: `nai <plugin> ...` -> `nai-<plugin> ...` (automatically inherits
+    // resolved active cluster context endpoint, token, and TLS settings).
     if let Cmd::External(ref args) = cli.cmd {
-        return dispatch_external_plugin(&cli, &data_dir, args);
+        return dispatch_external_plugin(&cli, &data_dir, &resolved_conn, args);
     }
 
     // Native AppKit/Metal window MUST run on the OS main thread before Tokio starts.
     if let Cmd::View(args) = cli.cmd {
-        if cli.endpoint.is_some() {
+        if resolved_conn.is_remote() {
             bail!(
-                "`nai view` requires local macOS Metal IOSurface access and is not supported over remote `--endpoint` (use `nai gui screenshot` or `nai gui record -d`)"
+                "`nai view` requires local macOS Metal IOSurface access and is not supported over a remote cluster endpoint/context (use `nai gui screenshot`, `nai gui record -d`, or `nai remote-view`)"
             );
         }
         return cmd::gui::run_view(
@@ -275,7 +333,7 @@ fn run_cli() -> Result<()> {
     } = cli.cmd
     {
         if args.action.is_none() && !args.detach {
-            if cli.endpoint.is_some() {
+            if resolved_conn.is_remote() {
                 bail!(
                     "foreground `nai gui record` requires local macOS IOSurface access; pass `-d`/`--detach` to record on a remote cluster node"
                 );
@@ -287,19 +345,14 @@ fn run_cli() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let resolved_token = cli
-        .token
-        .clone()
-        .or_else(|| std::env::var("NAI_API_TOKEN").ok())
-        .or_else(|| std::env::var("NAI_API_KEY").ok())
-        .filter(|s| !s.trim().is_empty());
-    let client = if let Some(ref ep) = cli.endpoint {
-        NaiClient::with_endpoint(data_dir.clone(), ep, resolved_token)?
-    } else {
-        match cli.socket {
-            Some(sock) => NaiClient::with_socket(data_dir.clone(), sock),
-            None => NaiClient::new(data_dir.clone()),
+    let client = match resolved_conn {
+        ResolvedConnection::Remote { endpoint, .. } => {
+            NaiClient::with_remote_endpoint(data_dir.clone(), endpoint)
         }
+        ResolvedConnection::Local {
+            socket: Some(sock), ..
+        } => NaiClient::with_socket(data_dir.clone(), sock),
+        ResolvedConnection::Local { socket: None, .. } => NaiClient::new(data_dir.clone()),
     };
 
     // Handle `nai run --view` and `nai fork --view`: start VM via Tokio, then run AppKit viewer on OS main thread.
@@ -394,6 +447,7 @@ async fn async_dispatch(client: &NaiClient, cmd: Cmd, out: OutputCtx) -> Result<
         Cmd::Run(_)
         | Cmd::Fork(_)
         | Cmd::View(_)
+        | Cmd::Context { .. }
         | Cmd::Completion(_)
         | Cmd::InternalMkrootfs { .. }
         | Cmd::External(_) => unreachable!("handled prior to async_dispatch"),
@@ -410,7 +464,12 @@ fn wait_for_sock(sock: &Path, timeout: Duration) {
     }
 }
 
-fn dispatch_external_plugin(cli: &Cli, data_dir: &Path, args: &[OsString]) -> Result<()> {
+fn dispatch_external_plugin(
+    cli: &Cli,
+    data_dir: &Path,
+    resolved: &ResolvedConnection,
+    args: &[OsString],
+) -> Result<()> {
     let Some(first) = args.first() else {
         bail!("missing subcommand (run `nai --help`)");
     };
@@ -428,14 +487,31 @@ fn dispatch_external_plugin(cli: &Cli, data_dir: &Path, args: &[OsString]) -> Re
     let mut cmd = Command::new(&program);
     cmd.args(&args[1..]);
     cmd.env("NAI_DATA_DIR", data_dir);
-    if let Some(ref sock) = cli.socket {
-        cmd.env("NAI_SOCKET", sock);
-    }
-    if let Some(ref ep) = cli.endpoint {
-        cmd.env("NAI_ENDPOINT", ep);
-    }
-    if let Some(ref tok) = cli.token {
-        cmd.env("NAI_API_TOKEN", tok);
+    match resolved {
+        ResolvedConnection::Remote {
+            endpoint,
+            context_name,
+            ..
+        } => {
+            cmd.env("NAI_ENDPOINT", &endpoint.raw);
+            if let Some(ref tok) = endpoint.token {
+                cmd.env("NAI_API_TOKEN", tok);
+            }
+            if let Some(ref ca) = endpoint.ca_cert {
+                cmd.env("NAI_CA_CERT", ca);
+            }
+            if endpoint.insecure_tls {
+                cmd.env("NAI_INSECURE_TLS", "1");
+            }
+            if let Some(ref ctx) = context_name {
+                cmd.env("NAI_CONTEXT", ctx);
+            }
+        }
+        ResolvedConnection::Local { socket, .. } => {
+            if let Some(sock) = socket.as_ref().or(cli.socket.as_ref()) {
+                cmd.env("NAI_SOCKET", sock);
+            }
+        }
     }
     if cli.quiet {
         cmd.env("NAI_QUIET", "1");

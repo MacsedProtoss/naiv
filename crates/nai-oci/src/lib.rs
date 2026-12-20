@@ -41,18 +41,41 @@ const UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (resilient over of
 pub const DEFAULT_PUBLIC_REGISTRY: &str = "ghcr.io";
 pub const DEFAULT_PUBLIC_NAMESPACE: &str = "nai-vm";
 
-/// Persistent OCI registry configuration loaded from `<data_dir>/config.json`
+/// Saved remote cluster connection profile stored in `<data_dir>/config.json` (mode `0600`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterContext {
+    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub insecure_tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dc: Option<String>,
+}
+
+/// Persistent OCI registry & remote cluster configuration loaded from `<data_dir>/config.json`
 /// (takes precedence over Docker's `$DOCKER_CONFIG/config.json` and `daemon.json`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NaiRegistryConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_registry: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_namespace: Option<String>,
-    #[serde(default, alias = "registry-mirrors")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "registry-mirrors")]
     pub registry_mirrors: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auths: BTreeMap<String, AuthEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_cluster: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub clusters: BTreeMap<String, ClusterContext>,
+    /// Preserve unknown top-level keys across config updates for forward compatibility.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
