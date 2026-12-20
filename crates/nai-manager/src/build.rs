@@ -634,7 +634,7 @@ impl VmRuntimeProvider for ManagerVmProvider {
         std::fs::create_dir_all(&scratch_dir)?;
 
         // Prepare any `RUN --mount=type=cache` APFS cache volumes, `RUN --mount=type=bind`
-        // mounts, and `# syntax=nai/dockerfile:1` `RUN --mount=type=disk` raw block devices.
+        // mounts, and `# syntax=ghcr.io/nai-vm/syntax:1` `RUN --mount=type=disk` raw block devices.
         let (mut mounts, cache_mounts_map, cache_records) =
             self.build_cache_disk_mounts(&req.cache_mount_ids)?;
         let (bind_specs, bind_mounts_map) = self

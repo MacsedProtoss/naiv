@@ -9,8 +9,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use nai_build::{
-    collect_context_entries, parse_dockerfile, BaseSource, BindSource, BuildStep, ContextEntryKind,
-    CopySource, DockerIgnore, ImportSource, ParseOptions, RunMount,
+    collect_context_entries, parse_dockerfile, resolve_default_dockerfile, BaseSource, BindSource,
+    BuildStep, ContextEntryKind, CopySource, DockerIgnore, ImportSource, ParseOptions, RunMount,
 };
 use nai_protocol::api::{
     BuildContextUploadResp, BuildEvent, BuildRequest, BuilderPruneReport, BuilderPruneRequest,
@@ -36,7 +36,7 @@ pub struct BuildArgs {
     /// (e.g. `https://github.com/<org>/nai.git#main:images/macos`), and HTTP(S) tarballs or Dockerfiles.
     #[arg(default_value = ".")]
     pub context: PathBuf,
-    /// Path to the Dockerfile (default `<CONTEXT>/Dockerfile`).
+    /// Path to the Dockerfile (defaults to `Dockerfile.nai`, `nai.Dockerfile`, `Containerfile`, or `Dockerfile` in `<CONTEXT>`).
     #[arg(short = 'f', long = "file")]
     pub file: Option<PathBuf>,
     /// Name and optionally tag in `name:tag` format (repeatable).
@@ -185,7 +185,7 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
                 context_dir.join(f)
             }
         }
-        None => context_dir.join("Dockerfile"),
+        None => resolve_default_dockerfile(&context_dir),
     };
     let dockerfile_text = std::fs::read_to_string(&dockerfile_path).with_context(|| {
         format!("read Dockerfile '{}'", dockerfile_path.display())
@@ -205,6 +205,7 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         &ParseOptions {
             build_args: build_args.clone(),
             target: args.target.clone(),
+            dockerfile_name: Some(dockerfile_path.display().to_string()),
         },
     )?;
 

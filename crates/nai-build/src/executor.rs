@@ -97,7 +97,7 @@ pub struct SessionBindMount {
     pub backing: SessionBindBacking,
 }
 
-/// Host sparse or CoW-cloned raw disk attached via `virtio-blk` for `# syntax=nai/dockerfile:1`
+/// Host sparse or CoW-cloned raw disk attached via `virtio-blk` for `# syntax=ghcr.io/nai-vm/syntax:1`
 /// `RUN --mount=type=disk` steps.
 #[derive(Clone, Debug)]
 pub struct SessionDiskMount {
@@ -133,7 +133,7 @@ pub struct SessionStartReq {
     pub cache_mount_ids: Vec<String>,
     /// Deduplicated `RUN --mount=type=bind` backings required by uncached `RUN` steps in this stage.
     pub bind_mounts: Vec<SessionBindMount>,
-    /// Deduplicated `# syntax=nai/dockerfile:1` `RUN --mount=type=disk` raw block devices.
+    /// Deduplicated `# syntax=ghcr.io/nai-vm/syntax:1` `RUN --mount=type=disk` raw block devices.
     pub disk_mounts: Vec<SessionDiskMount>,
 }
 

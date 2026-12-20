@@ -560,6 +560,25 @@ func topoSortServices(services map[string]ServicePlan) ([]string, error) {
 	return order, nil
 }
 
+var defaultDockerfileNames = []string{
+	"Dockerfile.nai",
+	"nai.Dockerfile",
+	"Containerfile",
+	"Dockerfile",
+}
+
+// resolveDefaultDockerfile returns the first matching build file inside `contextDir`
+// following nai's precedence: `Dockerfile.nai` -> `nai.Dockerfile` -> `Containerfile` -> `Dockerfile`.
+func resolveDefaultDockerfile(contextDir string) string {
+	for _, name := range defaultDockerfileNames {
+		p := filepath.Join(contextDir, name)
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return name
+		}
+	}
+	return "Dockerfile"
+}
+
 func computeBuildOrder(services map[string]ServicePlan, startOrder []string) []string {
 	// Start from `startOrder` (already respects `depends_on`) and also ensure that if service B's
 	// Dockerfile references service A's built image in `FROM`, A builds before B!
@@ -578,7 +597,7 @@ func computeBuildOrder(services map[string]ServicePlan, startOrder []string) []s
 		if dfText == "" && sp.Build.ContextDir != "" {
 			dfRel := sp.Build.Dockerfile
 			if dfRel == "" {
-				dfRel = "Dockerfile"
+				dfRel = resolveDefaultDockerfile(sp.Build.ContextDir)
 			}
 			dfPath := dfRel
 			if !filepath.IsAbs(dfPath) {

@@ -98,11 +98,11 @@ pub enum BaseSource {
     ImageRef { reference: String },
     /// Reference to an earlier stage in the same Dockerfile (`FROM <stage>`).
     Stage(usize),
-    /// Zero-VM host-side assembly stage (`FROM scratch`, requires `# syntax=nai/dockerfile:1`).
+    /// Zero-VM host-side assembly stage (`FROM scratch`, requires `# syntax=ghcr.io/nai-vm/syntax:1`).
     Scratch,
 }
 
-/// Source referenced by an `IMPORT` instruction under `# syntax=nai/dockerfile:1`.
+/// Source referenced by an `IMPORT` instruction under `# syntax=ghcr.io/nai-vm/syntax:1`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ImportSource {
@@ -114,7 +114,7 @@ pub enum ImportSource {
     Image(String),
 }
 
-/// Host-side layer/artifact import instruction (`IMPORT` under `# syntax=nai/dockerfile:1`).
+/// Host-side layer/artifact import instruction (`IMPORT` under `# syntax=ghcr.io/nai-vm/syntax:1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportOp {
     pub from: ImportSource,
@@ -185,7 +185,7 @@ pub enum BuildStep {
     Copy(CopyOp),
     /// Command execution inside the build session (`RUN`).
     Run(RunOp),
-    /// Zero-VM host-side layer/metadata/kernel import (`IMPORT` under `# syntax=nai/dockerfile:1`).
+    /// Zero-VM host-side layer/metadata/kernel import (`IMPORT` under `# syntax=ghcr.io/nai-vm/syntax:1`).
     Import(ImportOp),
 }
 
@@ -462,7 +462,7 @@ fn default_bind_readonly() -> bool {
     true
 }
 
-/// Backing source of a `# syntax=nai/dockerfile:1` `RUN --mount=type=disk` block device.
+/// Backing source of a `# syntax=ghcr.io/nai-vm/syntax:1` `RUN --mount=type=disk` block device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DiskMountSource {
@@ -494,7 +494,7 @@ pub enum RunMount {
         #[serde(default = "default_bind_readonly")]
         readonly: bool,
     },
-    /// `# syntax=nai/dockerfile:1` host sparse/CoW raw `virtio-blk` disk mount (`$NAI_DISK_<ID>`).
+    /// `# syntax=ghcr.io/nai-vm/syntax:1` host sparse/CoW raw `virtio-blk` disk mount (`$NAI_DISK_<ID>`).
     Disk {
         id: String,
         source: DiskMountSource,

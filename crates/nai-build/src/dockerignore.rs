@@ -64,9 +64,11 @@ impl DockerIgnore {
         Self::for_dockerfile(context_dir, None)
     }
 
-    /// BuildKit-compatible multi-Dockerfile ignore lookup:
-    /// 1. `<dockerfile_path>.dockerignore` (e.g., `Dockerfile.gui.dockerignore`) if present
-    /// 2. Fallback to `<context_dir>/.dockerignore`
+    /// Multi-Dockerfile ignore lookup chain:
+    /// 1. `<dockerfile_path>.dockerignore` (e.g., `Dockerfile.nai.dockerignore`) if present
+    /// 2. `<context_dir>/.naiignore`
+    /// 3. `<context_dir>/.containerignore`
+    /// 4. `<context_dir>/.dockerignore`
     pub fn for_dockerfile(context_dir: &Path, dockerfile_path: Option<&Path>) -> Result<Self> {
         if let Some(df) = dockerfile_path {
             let mut per_df = df.as_os_str().to_os_string();
@@ -78,13 +80,15 @@ impl DockerIgnore {
                 return Ok(Self::parse(&text));
             }
         }
-        let default_path = context_dir.join(".dockerignore");
-        if !default_path.is_file() {
-            return Ok(Self::default());
+        for name in [".naiignore", ".containerignore", ".dockerignore"] {
+            let candidate = context_dir.join(name);
+            if candidate.is_file() {
+                let text = std::fs::read_to_string(&candidate)
+                    .with_context(|| format!("read {}", candidate.display()))?;
+                return Ok(Self::parse(&text));
+            }
         }
-        let text = std::fs::read_to_string(&default_path)
-            .with_context(|| format!("read {}", default_path.display()))?;
-        Ok(Self::parse(&text))
+        Ok(Self::default())
     }
 
     pub fn is_empty(&self) -> bool {

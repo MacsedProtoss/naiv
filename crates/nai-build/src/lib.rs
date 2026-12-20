@@ -20,7 +20,10 @@ pub use cache::{
     compute_copy_content_hash, compute_step_cache_key, scan_active_leases, BlobStore, BuildCache,
     BuildLease, CacheEntry, CacheKeyInput,
 };
-pub use dockerfile::{parse_dockerfile, ParseOptions};
+pub use dockerfile::{
+    is_nai_dockerfile_name, parse_dockerfile, resolve_default_dockerfile, ParseOptions,
+    DEFAULT_DOCKERFILE_NAMES, NAI_SYNTAX_HEADER,
+};
 pub use dockerignore::{
     collect_context_entries, stage_entries_to_dir, ContextEntry, ContextEntryKind, DockerIgnore,
 };

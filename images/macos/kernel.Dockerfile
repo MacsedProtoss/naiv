@@ -1,4 +1,4 @@
-# syntax=nai/dockerfile:1
+# syntax=ghcr.io/nai-vm/syntax:1
 # Build/link a custom `naios-xnu` kernel inside an isolated macOS Xcode Builder VM and attach
 # it to ANY existing macOS image as a detached ~20 MiB `kernel` OCI layer (0 bytes disk rebuild!).
 #

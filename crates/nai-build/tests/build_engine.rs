@@ -57,6 +57,7 @@ CMD ["/srv/out.bin"]
         &ParseOptions {
             build_args,
             target: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -110,6 +111,7 @@ CMD ["/srv/out.bin"]
         &ParseOptions {
             build_args: BTreeMap::new(),
             target: Some("builder".to_string()),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -923,6 +925,25 @@ fn per_dockerfile_dockerignore_takes_precedence_over_default() {
     let ig_b = DockerIgnore::for_dockerfile(dir.path(), Some(&df_b)).unwrap();
     assert!(!ig_b.is_ignored("keep_a.txt"));
     assert!(ig_b.is_ignored("keep_b.txt"));
+
+    // `.containerignore` takes precedence over `.dockerignore`
+    std::fs::write(dir.path().join(".containerignore"), "keep_b.txt\n").unwrap();
+    let ig_container =
+        DockerIgnore::for_dockerfile(dir.path(), Some(&dir.path().join("Dockerfile"))).unwrap();
+    assert!(!ig_container.is_ignored("keep_a.txt"));
+    assert!(ig_container.is_ignored("keep_b.txt"));
+
+    // `.naiignore` takes precedence over `.containerignore` and `.dockerignore`
+    std::fs::write(dir.path().join(".naiignore"), "keep_a.txt\n").unwrap();
+    let ig_nai =
+        DockerIgnore::for_dockerfile(dir.path(), Some(&dir.path().join("Dockerfile"))).unwrap();
+    assert!(ig_nai.is_ignored("keep_a.txt"));
+    assert!(!ig_nai.is_ignored("keep_b.txt"));
+
+    // Per-Dockerfile `<file>.dockerignore` still beats `.naiignore`
+    let ig_b_again = DockerIgnore::for_dockerfile(dir.path(), Some(&df_b)).unwrap();
+    assert!(!ig_b_again.is_ignored("keep_a.txt"));
+    assert!(ig_b_again.is_ignored("keep_b.txt"));
 }
 
 #[tokio::test]
@@ -1537,7 +1558,7 @@ async fn m3_layered_disk_stages_cow_cache_hit_and_from_scratch_import_real_overl
         Arc::new(executor),
     );
 
-    let df_v1 = r#"# syntax=nai/dockerfile:1
+    let df_v1 = r#"# syntax=ghcr.io/nai-vm/syntax:1
 FROM base:26.5 AS builder
 
 FROM builder AS l0-preboot
@@ -1667,7 +1688,7 @@ async fn m3_kernel_dockerfile_zero_disk_rebuild_os_build_fail_fast_and_data_disk
     std::fs::write(bad_kdir.join("kernelcache.im4p"), b"IM4P-25E99-WRONG").unwrap();
 
     // 1. Orthogonal `--kernel naios` via FROM scratch zero-disk-rebuild inheritance
-    let df_rebind = r#"# syntax=nai/dockerfile:1
+    let df_rebind = r#"# syntax=ghcr.io/nai-vm/syntax:1
 FROM scratch AS custom
 IMPORT --from=macos:26.5-gui-base
 LABEL org.naios.boot_args="naios.free_page_report=1 serial=3"
@@ -1725,7 +1746,7 @@ LABEL org.naios.boot_args="naios.free_page_report=1 serial=3"
     assert!(err.to_string().contains("25F71"), "{err}");
 
     // 3. Standalone `kind=data-disk` (`sim-disk.Dockerfile` pattern)
-    let df_data = r#"# syntax=nai/dockerfile:1
+    let df_data = r#"# syntax=ghcr.io/nai-vm/syntax:1
 FROM base:26.5 AS builder
 RUN --mount=type=disk,id=sim,size=2M MOCK_WRITE_DISK:sim:0:dd
 

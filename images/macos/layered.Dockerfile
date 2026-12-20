@@ -1,4 +1,4 @@
-# syntax=nai/dockerfile:1
+# syntax=ghcr.io/nai-vm/syntax:1
 # Multi-stage declarative macOS rootfs builder producing 4 shared-base targets from a single
 # Stock base (`macos:26.5-base`):
 #   --target headless         -> L0 preboot + L1 core (CLI / CI / code-agent sandboxes)

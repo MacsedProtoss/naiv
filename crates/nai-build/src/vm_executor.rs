@@ -1783,7 +1783,7 @@ impl BuildSession for Stage1VmSession {
             }
         }
 
-        // 2c. Resolve any `# syntax=nai/dockerfile:1` `RUN --mount=type=disk,id=<id>` raw block
+        // 2c. Resolve any `# syntax=ghcr.io/nai-vm/syntax:1` `RUN --mount=type=disk,id=<id>` raw block
         // devices via `ioreg` by VirtIO-BLK serial and export `NAI_DISK_<UPPER_ID>=/dev/diskN`.
         let mut disk_env_vars: Vec<(String, String)> = Vec::new();
         for mount in &op.mounts {

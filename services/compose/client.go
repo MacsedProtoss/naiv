@@ -367,7 +367,7 @@ func (c *Client) waitTaskSSE(ctx context.Context, taskID string, out io.Writer) 
 }
 
 func loadDockerIgnoreMatcher(contextDir, dockerfilePath string) *patternmatcher.PatternMatcher {
-	candidates := make([]string, 0, 2)
+	candidates := make([]string, 0, 4)
 	if dockerfilePath != "" {
 		dfAbs := dockerfilePath
 		if !filepath.IsAbs(dfAbs) {
@@ -375,7 +375,12 @@ func loadDockerIgnoreMatcher(contextDir, dockerfilePath string) *patternmatcher.
 		}
 		candidates = append(candidates, dfAbs+".dockerignore")
 	}
-	candidates = append(candidates, filepath.Join(contextDir, ".dockerignore"))
+	candidates = append(
+		candidates,
+		filepath.Join(contextDir, ".naiignore"),
+		filepath.Join(contextDir, ".containerignore"),
+		filepath.Join(contextDir, ".dockerignore"),
+	)
 	for _, p := range candidates {
 		f, err := os.Open(p)
 		if err != nil {
@@ -504,15 +509,19 @@ func (c *Client) BuildService(ctx context.Context, bp BuildPlan, overrideNoCache
 	if bp.MemoryMiB != nil {
 		payload["memory_mib"] = *bp.MemoryMiB
 	}
+	effectiveDockerfile := bp.Dockerfile
+	if bp.DockerfileInline == "" && effectiveDockerfile == "" && bp.ContextDir != "" {
+		effectiveDockerfile = resolveDefaultDockerfile(bp.ContextDir)
+	}
 	if bp.DockerfileInline != "" {
 		payload["dockerfile_inline"] = bp.DockerfileInline
-	} else if bp.Dockerfile != "" {
-		payload["dockerfile"] = bp.Dockerfile
+	} else if effectiveDockerfile != "" {
+		payload["dockerfile"] = effectiveDockerfile
 	}
 
 	if bp.ContextDir != "" {
 		if c.isRemote {
-			ctxID, err := c.UploadBuildContext(ctx, bp.ContextDir, bp.Dockerfile)
+			ctxID, err := c.UploadBuildContext(ctx, bp.ContextDir, effectiveDockerfile)
 			if err != nil {
 				return err
 			}

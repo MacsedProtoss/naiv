@@ -613,7 +613,7 @@ impl BuildCache {
             }
         }
 
-        // Reclaim unreferenced `# syntax=nai/dockerfile:1` cached stage raw disks (`build-cache/disks/`)
+        // Reclaim unreferenced `# syntax=ghcr.io/nai-vm/syntax:1` cached stage raw disks (`build-cache/disks/`)
         // and exported stage slots (`build-cache/exports/`) when no live build lease is active.
         if !has_any_live_lease(data_dir) {
             let disks_dir = data_dir.join("build-cache").join("disks");

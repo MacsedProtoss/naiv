@@ -10,12 +10,48 @@ use anyhow::{anyhow, bail, Result};
 use nai_protocol::ImageKind;
 use parse_dockerfile::{Command as AstCommand, Flag as AstFlag, Instruction, Source as AstSource};
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
-const NAI_SYNTAX_HEADER: &str = "nai/dockerfile:1";
+/// Official OCI-namespaced parser directive enabling nai's block-disk / `FROM scratch` / `IMPORT`
+/// extensions inside any Dockerfile.
+pub const NAI_SYNTAX_HEADER: &str = "ghcr.io/nai-vm/syntax:1";
+
+/// Default build file lookup order when `-f/--file` is omitted:
+/// `Dockerfile.nai` -> `nai.Dockerfile` -> `Containerfile` -> `Dockerfile`.
+pub const DEFAULT_DOCKERFILE_NAMES: &[&str] = &[
+    "Dockerfile.nai",
+    "nai.Dockerfile",
+    "Containerfile",
+    "Dockerfile",
+];
+
 const NAI_IMPORT_SENTINEL_KEY: &str = "__nai_import__";
 
-/// Detect `# syntax=nai/dockerfile:1` parser directive in leading comment lines.
-fn has_nai_syntax_v1(input: &str) -> bool {
+/// Resolve the default build file inside `context_dir` following nai's lookup precedence:
+/// `Dockerfile.nai` -> `nai.Dockerfile` -> `Containerfile` -> `Dockerfile`.
+/// Falls back to `<context_dir>/Dockerfile` when none of the candidates exist.
+pub fn resolve_default_dockerfile(context_dir: &Path) -> PathBuf {
+    for name in DEFAULT_DOCKERFILE_NAMES {
+        let candidate = context_dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    context_dir.join("Dockerfile")
+}
+
+/// Returns `true` when the build file basename implies nai syntax v1 by default
+/// (`Dockerfile.nai` or `nai.Dockerfile`, case-insensitive).
+pub fn is_nai_dockerfile_name(name: &str) -> bool {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    base.eq_ignore_ascii_case("Dockerfile.nai") || base.eq_ignore_ascii_case("nai.Dockerfile")
+}
+
+/// Extract the first `# syntax=<ref>` parser directive from leading comment lines, if present.
+fn detect_syntax_directive(input: &str) -> Option<&str> {
     for line in input.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -26,17 +62,29 @@ fn has_nai_syntax_v1(input: &str) -> bool {
         };
         let rest = comment.trim();
         if let Some((k, v)) = rest.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("syntax")
-                && v.trim().eq_ignore_ascii_case(NAI_SYNTAX_HEADER)
-            {
-                return true;
+            if k.trim().eq_ignore_ascii_case("syntax") {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val);
+                }
             }
         }
     }
-    false
+    None
 }
 
-/// Preprocess top-level `IMPORT ...` lines (only when `# syntax=nai/dockerfile:1` is enabled) into
+/// Decide whether nai syntax v1 extensions are active:
+/// 1. An explicit `# syntax=<ref>` directive always takes precedence over the filename.
+/// 2. Otherwise, `Dockerfile.nai` / `nai.Dockerfile` implicitly enable `ghcr.io/nai-vm/syntax:1`.
+/// 3. All other filenames (including `Dockerfile`, `Containerfile`, inline, stdin) stay strict Docker.
+fn is_nai_syntax_v1_enabled(input: &str, dockerfile_name: Option<&str>) -> bool {
+    if let Some(explicit) = detect_syntax_directive(input) {
+        return explicit.eq_ignore_ascii_case(NAI_SYNTAX_HEADER);
+    }
+    dockerfile_name.is_some_and(is_nai_dockerfile_name)
+}
+
+/// Preprocess top-level `IMPORT ...` lines (only when `# syntax=ghcr.io/nai-vm/syntax:1` is enabled) into
 /// `LABEL __nai_import__="<json-encoded-raw>"` lines so `parse-dockerfile` parses the rest of the
 /// Dockerfile with exact line numbers preserved.
 fn preprocess_nai_imports(input: &str) -> String {
@@ -87,6 +135,9 @@ pub struct ParseOptions {
     pub build_args: BTreeMap<String, String>,
     /// Optional `--target <stage-name>` override.
     pub target: Option<String>,
+    /// Optional source Dockerfile filename/path (e.g. `"Dockerfile.nai"`), used to implicitly
+    /// enable `ghcr.io/nai-vm/syntax:1` when no explicit `# syntax=` directive is present.
+    pub dockerfile_name: Option<String>,
 }
 
 /// Compute 1-based line number for a byte offset inside `input`.
@@ -97,7 +148,7 @@ fn line_of_offset(input: &str, offset: usize) -> usize {
 
 /// Parse a Dockerfile string via `parse-dockerfile` into a validated Stage-DAG [`BuildPlan`].
 pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
-    let nai_syntax_v1 = has_nai_syntax_v1(input);
+    let nai_syntax_v1 = is_nai_syntax_v1_enabled(input, opts.dockerfile_name.as_deref());
     let preprocessed;
     let parse_src: &str = if nai_syntax_v1 {
         preprocessed = preprocess_nai_imports(input);
@@ -1337,13 +1388,100 @@ RUN --mount=type=bind,from=macos:26.5-base,source=/System,target=/mnt/s,rw ls /m
         assert!(parse_dockerfile(no_hdr_disk, &ParseOptions::default())
             .unwrap_err()
             .to_string()
-            .contains("nai/dockerfile:1"));
+            .contains(NAI_SYNTAX_HEADER));
 
         let no_hdr_scratch = "FROM scratch\nLABEL a=b\n";
         assert!(parse_dockerfile(no_hdr_scratch, &ParseOptions::default())
             .unwrap_err()
             .to_string()
-            .contains("nai/dockerfile:1"));
+            .contains(NAI_SYNTAX_HEADER));
+    }
+
+    #[test]
+    fn dockerfile_nai_implicitly_enables_v1_and_explicit_syntax_overrides_filename() {
+        let raw_nai_df = r#"
+FROM macos:26.5-base AS builder
+RUN --mount=type=disk,id=out,size=4G true
+
+FROM scratch
+IMPORT --from=builder disk=out kind=data-disk
+"#;
+        // Plain Dockerfile / Containerfile without `# syntax=` stays strict Docker.
+        assert!(parse_dockerfile(
+            raw_nai_df,
+            &ParseOptions {
+                dockerfile_name: Some("Dockerfile".to_string()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert!(parse_dockerfile(
+            raw_nai_df,
+            &ParseOptions {
+                dockerfile_name: Some("Containerfile".to_string()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // `Dockerfile.nai` and `nai.Dockerfile` implicitly enable `ghcr.io/nai-vm/syntax:1`.
+        for name in ["Dockerfile.nai", "dir/Dockerfile.nai", "nai.Dockerfile"] {
+            let plan = parse_dockerfile(
+                raw_nai_df,
+                &ParseOptions {
+                    dockerfile_name: Some(name.to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("expected {name} to implicitly enable nai syntax v1: {e}"));
+            assert_eq!(plan.stages.len(), 2);
+            assert_eq!(plan.stages[1].base, BaseSource::Scratch);
+        }
+
+        // Explicit `# syntax=docker/dockerfile:1` overrides `Dockerfile.nai` back to strict mode.
+        let explicit_docker = format!("# syntax=docker/dockerfile:1\n{raw_nai_df}");
+        assert!(parse_dockerfile(
+            &explicit_docker,
+            &ParseOptions {
+                dockerfile_name: Some("Dockerfile.nai".to_string()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn resolve_default_dockerfile_follows_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        // Empty dir falls back to `<ctx>/Dockerfile`
+        assert_eq!(
+            resolve_default_dockerfile(dir.path()),
+            dir.path().join("Dockerfile")
+        );
+
+        std::fs::write(dir.path().join("Dockerfile"), "FROM a\n").unwrap();
+        assert_eq!(
+            resolve_default_dockerfile(dir.path()),
+            dir.path().join("Dockerfile")
+        );
+
+        std::fs::write(dir.path().join("Containerfile"), "FROM b\n").unwrap();
+        assert_eq!(
+            resolve_default_dockerfile(dir.path()),
+            dir.path().join("Containerfile")
+        );
+
+        std::fs::write(dir.path().join("nai.Dockerfile"), "FROM c\n").unwrap();
+        assert_eq!(
+            resolve_default_dockerfile(dir.path()),
+            dir.path().join("nai.Dockerfile")
+        );
+
+        std::fs::write(dir.path().join("Dockerfile.nai"), "FROM d\n").unwrap();
+        assert_eq!(
+            resolve_default_dockerfile(dir.path()),
+            dir.path().join("Dockerfile.nai")
+        );
     }
 
     #[test]

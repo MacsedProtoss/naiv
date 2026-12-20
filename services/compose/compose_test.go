@@ -534,3 +534,26 @@ services:
 		t.Fatalf("keep.txt missing from uploaded context tar: %v", uploadedFiles)
 	}
 }
+
+func TestResolveDefaultDockerfilePrecedence(t *testing.T) {
+	dir := t.TempDir()
+	if got := resolveDefaultDockerfile(dir); got != "Dockerfile" {
+		t.Fatalf("empty dir fallback = %q, want Dockerfile", got)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM a\n"), 0644)
+	if got := resolveDefaultDockerfile(dir); got != "Dockerfile" {
+		t.Fatalf("got %q, want Dockerfile", got)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "Containerfile"), []byte("FROM b\n"), 0644)
+	if got := resolveDefaultDockerfile(dir); got != "Containerfile" {
+		t.Fatalf("got %q, want Containerfile", got)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "nai.Dockerfile"), []byte("FROM c\n"), 0644)
+	if got := resolveDefaultDockerfile(dir); got != "nai.Dockerfile" {
+		t.Fatalf("got %q, want nai.Dockerfile", got)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "Dockerfile.nai"), []byte("FROM d\n"), 0644)
+	if got := resolveDefaultDockerfile(dir); got != "Dockerfile.nai" {
+		t.Fatalf("got %q, want Dockerfile.nai", got)
+	}
+}

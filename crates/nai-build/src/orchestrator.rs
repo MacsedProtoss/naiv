@@ -81,7 +81,7 @@ struct StageResult {
     exported_stage_dir: Option<tempfile::TempDir>,
     /// Map of exact guest source path -> isolated host slot directory (`export_tmp/p{idx}`).
     exported_stage_slots: HashMap<String, PathBuf>,
-    /// Host raw disk artifacts produced by `# syntax=nai/dockerfile:1` `RUN --mount=type=disk,id=<id>`.
+    /// Host raw disk artifacts produced by `# syntax=ghcr.io/nai-vm/syntax:1` `RUN --mount=type=disk,id=<id>`.
     exported_disks: HashMap<String, (PathBuf, u64)>,
 }
 
@@ -251,24 +251,30 @@ impl BuildOrchestrator {
         let start_time = Instant::now();
         let req = &job.request;
 
-        // Resolve Dockerfile path (for per-Dockerfile `<dockerfile>.dockerignore` lookup) and text.
-        let resolved_df_path: Option<PathBuf> = req.dockerfile.as_deref().map(|rel| {
-            let p = Path::new(rel);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else if let Some(ctx) = job.context_dir.as_deref() {
-                ctx.join(p)
-            } else {
-                p.to_path_buf()
+        // Resolve Dockerfile path (for per-Dockerfile `<dockerfile>.dockerignore` lookup and
+        // implicit `Dockerfile.nai` / `nai.Dockerfile` syntax detection) and text.
+        let resolved_df_path: Option<PathBuf> = match req.dockerfile.as_deref() {
+            Some(rel) => {
+                let p = Path::new(rel);
+                Some(if p.is_absolute() {
+                    p.to_path_buf()
+                } else if let Some(ctx) = job.context_dir.as_deref() {
+                    ctx.join(p)
+                } else {
+                    p.to_path_buf()
+                })
             }
-        });
+            None => job
+                .context_dir
+                .as_deref()
+                .map(crate::dockerfile::resolve_default_dockerfile),
+        };
         let dockerfile_text = if let Some(ref inline) = req.dockerfile_inline {
             inline.clone()
         } else {
-            let df_path = resolved_df_path.clone().unwrap_or_else(|| match job.context_dir.as_deref() {
-                Some(ctx) => ctx.join("Dockerfile"),
-                None => PathBuf::from("Dockerfile"),
-            });
+            let df_path = resolved_df_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("Dockerfile"));
             std::fs::read_to_string(&df_path)
                 .with_context(|| format!("read Dockerfile '{}'", df_path.display()))?
         };
@@ -291,6 +297,7 @@ impl BuildOrchestrator {
             &ParseOptions {
                 build_args: req.build_args.clone(),
                 target: req.target.clone(),
+                dockerfile_name: resolved_df_path.as_ref().map(|p| p.display().to_string()),
             },
         )?;
         let required_stages = plan.required_stages();
@@ -375,7 +382,7 @@ impl BuildOrchestrator {
                 .clone()
                 .unwrap_or_else(|| format!("stage-{stage_idx}"));
 
-            // Zero-VM Host-Side Assembly Stage (`FROM scratch` under `# syntax=nai/dockerfile:1`)
+            // Zero-VM Host-Side Assembly Stage (`FROM scratch` under `# syntax=ghcr.io/nai-vm/syntax:1`)
             if matches!(stage.base, BaseSource::Scratch) {
                 let scratch_res = self
                     .execute_scratch_stage(
@@ -1634,7 +1641,7 @@ impl BuildOrchestrator {
         })
     }
 
-    /// Zero-VM Host-Side Assembly Stage (`FROM scratch` under `# syntax=nai/dockerfile:1`).
+    /// Zero-VM Host-Side Assembly Stage (`FROM scratch` under `# syntax=ghcr.io/nai-vm/syntax:1`).
     ///
     /// Assembles OverlayBD layers directly on the host using full host CPU (`import_raw_to_layer` /
     /// `import_raw_diff_to_layer`), inherits disk stacks (`IMPORT --from=<image>`), imports
