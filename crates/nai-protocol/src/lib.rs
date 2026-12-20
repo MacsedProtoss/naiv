@@ -4,11 +4,13 @@ mod agent;
 pub mod api;
 mod mount_parse;
 mod mounts;
+pub mod network;
 
 pub use agent::*;
 pub use api::*;
 pub use mount_parse::*;
 pub use mounts::*;
+pub use network::*;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
