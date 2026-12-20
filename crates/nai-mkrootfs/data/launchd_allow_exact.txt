@@ -44,6 +44,7 @@
 /System/Library/LaunchDaemons/com.apple.WindowServer.plist
 /System/Library/LaunchDaemons/com.apple.loginwindow.plist
 /System/Library/LaunchDaemons/com.apple.logind.plist
+/System/Library/LaunchDaemons/com.apple.sessionlogoutd.plist
 /System/Library/LaunchDaemons/com.apple.authd.plist
 /System/Library/LaunchDaemons/com.apple.security.agent.login.plist
 /System/Library/LaunchDaemons/com.apple.security.authhost.plist
