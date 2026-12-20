@@ -11,12 +11,12 @@ use crate::dockerfile::{parse_dockerfile, ParseOptions};
 use crate::dockerignore::{collect_context_entries, stage_entries_to_dir, ContextEntry, DockerIgnore};
 use crate::executor::{
     BaseImageResolver, BuildExecutor, BuildObserver, CommitLayerOpts, ResolvedBaseImage,
-    SessionStartReq, StepExecCtx,
+    SessionBindBacking, SessionBindMount, SessionStartReq, StepExecCtx,
 };
 use crate::manifest::{
     assemble_image, utc_rfc3339_now, AssembleImageInput, AssembledImage, OciHistoryEntry,
 };
-use crate::plan::{BaseSource, BuildStep, CopySource, MetaOp, RunMount};
+use crate::plan::{BaseSource, BindSource, BuildStep, CopySource, MetaOp, RunMount};
 use anyhow::{anyhow, bail, Context, Result};
 use nai_protocol::{
     BuildEvent, BuildRequest, BuildSummary, ImageBuildProvenance, ImageRecord, ImageRuntimeConfig,
@@ -183,6 +183,7 @@ impl BuildOrchestrator {
         });
 
         let mut stage_results: HashMap<usize, StageResult> = HashMap::new();
+        let mut resolved_bind_images: HashMap<String, ResolvedBaseImage> = HashMap::new();
         let mut global_step_cursor = 0usize;
         let mut cached_steps = 0usize;
         let mut executed_steps = 0usize;
@@ -346,6 +347,77 @@ impl BuildOrchestrator {
                             );
                         }
                     },
+                    BuildStep::Run(run) => {
+                        let mut bind_digest_parts: Vec<String> = Vec::new();
+                        for m in &run.mounts {
+                            if let RunMount::Bind {
+                                from,
+                                source,
+                                target,
+                                readonly,
+                            } = m
+                            {
+                                match from {
+                                    BindSource::Context => {
+                                        let ctx_dir = job.context_dir.as_deref().ok_or_else(|| {
+                                            anyhow!(
+                                                "RUN --mount=type=bind,source={source},target={target} requires a build context"
+                                            )
+                                        })?;
+                                        let rel = source.trim_start_matches('/');
+                                        let rel_arg = if rel.is_empty() { "." } else { rel };
+                                        let entries = collect_context_entries(
+                                            ctx_dir,
+                                            &docker_ignore,
+                                            &[rel_arg.to_string()],
+                                        )?;
+                                        let h = compute_copy_content_hash(&entries)?;
+                                        bind_digest_parts.push(format!(
+                                            "bind:ctx:{source}:{target}:{readonly}:{h}"
+                                        ));
+                                    }
+                                    BindSource::Stage { stage_idx: src_s } => {
+                                        let dep = stage_results.get(src_s).ok_or_else(|| {
+                                            anyhow!(
+                                                "RUN --mount=type=bind,from=stage:{src_s} has not been built"
+                                            )
+                                        })?;
+                                        let top = dep
+                                            .layer_refs
+                                            .last()
+                                            .and_then(|l| l.digest())
+                                            .unwrap_or("stage-empty");
+                                        bind_digest_parts.push(format!(
+                                            "bind:stage:{src_s}:{top}:{source}:{target}"
+                                        ));
+                                    }
+                                    BindSource::Image { reference } => {
+                                        if !resolved_bind_images.contains_key(reference) {
+                                            let img =
+                                                self.resolver.resolve_base_image(reference).await?;
+                                            resolved_bind_images.insert(reference.clone(), img);
+                                        }
+                                        let img = &resolved_bind_images[reference];
+                                        bind_digest_parts.push(format!(
+                                            "bind:image:{reference}:{}:{source}:{target}",
+                                            img.base_digest
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if bind_digest_parts.is_empty() {
+                            None
+                        } else {
+                            use sha2::{Digest, Sha256};
+                            let mut h = Sha256::new();
+                            for part in &bind_digest_parts {
+                                h.update(part.as_bytes());
+                                h.update(b"\n");
+                            }
+                            Some(format!("sha256:{}", hex::encode(h.finalize())))
+                        }
+                    }
                     _ => None,
                 };
 
@@ -577,13 +649,58 @@ impl BuildOrchestrator {
                 }
             } else {
                 let mut cache_mount_ids = Vec::new();
+                let mut bind_mounts: Vec<SessionBindMount> = Vec::new();
+                let mut seen_bind_ids: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 for step in &stage.steps[first_miss_idx..] {
                     if let BuildStep::Run(r) = step {
                         for m in &r.mounts {
-                            if let RunMount::Cache { id, .. } = m {
-                                if !cache_mount_ids.contains(id) {
-                                    cache_mount_ids.push(id.clone());
+                            match m {
+                                RunMount::Cache { id, .. } => {
+                                    if !cache_mount_ids.contains(id) {
+                                        cache_mount_ids.push(id.clone());
+                                    }
                                 }
+                                RunMount::Bind { from, readonly, .. } => {
+                                    let slot_id = from.slot_id(*readonly);
+                                    if !seen_bind_ids.insert(slot_id.clone()) {
+                                        continue;
+                                    }
+                                    let backing = match from {
+                                        BindSource::Context => {
+                                            let ctx_dir = job.context_dir.as_deref().ok_or_else(|| {
+                                                anyhow!("RUN --mount=type=bind from context requires build context")
+                                            })?;
+                                            SessionBindBacking::HostDir {
+                                                path: ctx_dir.to_path_buf(),
+                                                readonly: *readonly,
+                                            }
+                                        }
+                                        BindSource::Stage { stage_idx: src_s } => {
+                                            let dep = stage_results.get(src_s).ok_or_else(|| {
+                                                anyhow!("RUN --mount=type=bind,from=stage:{src_s} missing stage output")
+                                            })?;
+                                            SessionBindBacking::ImageLayers {
+                                                layers: dep.layer_refs.clone(),
+                                                virtual_size: dep.virtual_size,
+                                            }
+                                        }
+                                        BindSource::Image { reference } => {
+                                            let img = resolved_bind_images.get(reference).ok_or_else(|| {
+                                                anyhow!("RUN --mount=type=bind,from={reference} not resolved")
+                                            })?;
+                                            SessionBindBacking::ImageLayers {
+                                                layers: img.layer_refs.clone(),
+                                                virtual_size: img.virtual_size,
+                                            }
+                                        }
+                                    };
+                                    bind_mounts.push(SessionBindMount {
+                                        id: slot_id,
+                                        backing,
+                                    });
+                                }
+                                RunMount::Secret { .. } => {}
                             }
                         }
                     }
@@ -608,6 +725,7 @@ impl BuildOrchestrator {
                             memory_mib: req.memory_mib.unwrap_or(4096),
                             warm_snapshot_id: warm_snapshot_candidate.clone(),
                             cache_mount_ids,
+                            bind_mounts,
                         },
                         cancel.clone(),
                     )

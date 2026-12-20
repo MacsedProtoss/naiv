@@ -2,8 +2,8 @@
 //! lowering parsed BuildKit-compatible AST instructions into a Stage-DAG [`BuildPlan`].
 
 use crate::plan::{
-    normalize_posix_path, BaseSource, BuildPlan, BuildStage, BuildStep, CacheSharing, CopyOp,
-    CopySource, MetaOp, RunCommand, RunMount, RunNetworkMode, RunOp,
+    normalize_posix_path, BaseSource, BindSource, BuildPlan, BuildStage, BuildStep, CacheSharing,
+    CopyOp, CopySource, MetaOp, RunCommand, RunMount, RunNetworkMode, RunOp,
 };
 use anyhow::{anyhow, bail, Result};
 use parse_dockerfile::{Command as AstCommand, Flag as AstFlag, Instruction, Source as AstSource};
@@ -221,7 +221,14 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
                 Instruction::Run(run_inst) => {
                     let line_no = line_of_offset(input, run_inst.run.span.start);
                     let scope = merged_vars(&stage_args, &stage_env);
-                    let op = lower_run(run_inst, &cur_shell, &scope, line_no)?;
+                    let op = lower_run(
+                        run_inst,
+                        &cur_shell,
+                        &scope,
+                        &stage_names,
+                        stage_idx,
+                        line_no,
+                    )?;
                     steps.push(BuildStep::Run(op));
                 }
                 Instruction::Onbuild(i) => {
@@ -477,6 +484,8 @@ fn lower_run(
     run_inst: &parse_dockerfile::RunInstruction<'_>,
     cur_shell: &[String],
     scope: &HashMap<String, String>,
+    stage_names: &HashMap<String, usize>,
+    prior_stage_count: usize,
     line_no: usize,
 ) -> Result<RunOp> {
     let mut mounts = Vec::new();
@@ -491,7 +500,12 @@ fn lower_run(
             .map(|v| expand_vars(v.value.as_ref(), scope))
             .unwrap_or_default();
         match name {
-            "mount" => mounts.push(parse_run_mount(&val, line_no)?),
+            "mount" => mounts.push(parse_run_mount(
+                &val,
+                stage_names,
+                prior_stage_count,
+                line_no,
+            )?),
             "network" => {
                 network = match val.as_str() {
                     "default" => RunNetworkMode::Default,
@@ -559,7 +573,12 @@ fn lower_run(
     })
 }
 
-fn parse_run_mount(spec: &str, line_no: usize) -> Result<RunMount> {
+fn parse_run_mount(
+    spec: &str,
+    stage_names: &HashMap<String, usize>,
+    prior_stage_count: usize,
+    line_no: usize,
+) -> Result<RunMount> {
     let mut kv: HashMap<String, String> = HashMap::new();
     for part in spec.split(',') {
         let p = part.trim();
@@ -574,6 +593,70 @@ fn parse_run_mount(spec: &str, line_no: usize) -> Result<RunMount> {
     }
     let kind = kv.get("type").map(String::as_str).unwrap_or("bind");
     match kind {
+        "bind" => {
+            let target = kv
+                .get("target")
+                .or_else(|| kv.get("dst"))
+                .or_else(|| kv.get("destination"))
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Dockerfile line {line_no}: --mount=type=bind requires target=<path>"
+                    )
+                })?;
+            let from = match kv.get("from").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                None => BindSource::Context,
+                Some(from_spec) => {
+                    let key = from_spec.to_ascii_lowercase();
+                    if let Some(&idx) = stage_names.get(&key) {
+                        BindSource::Stage { stage_idx: idx }
+                    } else if let Ok(idx) = from_spec.parse::<usize>() {
+                        if idx >= prior_stage_count {
+                            bail!(
+                                "Dockerfile line {line_no}: RUN --mount=type=bind,from={idx} references non-existent stage"
+                            );
+                        }
+                        BindSource::Stage { stage_idx: idx }
+                    } else {
+                        BindSource::Image {
+                            reference: from_spec.to_string(),
+                        }
+                    }
+                }
+            };
+            let source = kv
+                .get("source")
+                .or_else(|| kv.get("src"))
+                .cloned()
+                .unwrap_or_else(|| match from {
+                    BindSource::Context => ".".to_string(),
+                    BindSource::Stage { .. } | BindSource::Image { .. } => "/".to_string(),
+                });
+            let explicit_rw = matches!(
+                kv.get("rw").or_else(|| kv.get("readwrite")).map(String::as_str),
+                Some("true" | "1")
+            );
+            let explicit_ro = matches!(
+                kv.get("ro").or_else(|| kv.get("readonly")).map(String::as_str),
+                Some("true" | "1")
+            );
+            let readonly = if explicit_rw && !explicit_ro {
+                false
+            } else {
+                true
+            };
+            if !readonly && !matches!(from, BindSource::Context) {
+                bail!(
+                    "Dockerfile line {line_no}: --mount=type=bind,from=... with rw is only supported for build context (image/stage binds are read-only)"
+                );
+            }
+            Ok(RunMount::Bind {
+                from,
+                source,
+                target,
+                readonly,
+            })
+        }
         "cache" => {
             let target = kv
                 .get("target")
@@ -831,5 +914,106 @@ fn eval_braced_var(expr: &str, vars: &HashMap<String, String>) -> String {
         }
     } else {
         vars.get(expr).cloned().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_run_mount_bind_supports_context_stage_and_image_and_tracks_stage_dag() {
+        let df = r#"
+ARG STOCK=macos:26.5-base
+FROM macos:26.5-gui-base AS prep
+RUN echo hi
+
+FROM macos:26.5-gui-base AS unused
+RUN echo skip
+
+FROM macos:26.5-gui-base AS final
+ARG STOCK
+RUN --mount=type=bind,source=configs,target=/mnt/cfg,ro \
+    --mount=type=bind,from=prep,source=/out,target=/mnt/prep,ro \
+    --mount=type=bind,from=${STOCK},source=/System/Library/Fonts,target=/mnt/fonts,ro \
+    ls /mnt/cfg /mnt/prep /mnt/fonts
+"#;
+        let plan = parse_dockerfile(df, &ParseOptions::default()).unwrap();
+        // `required_stages()` must pull in stage 0 (`prep`) via `RUN --mount=type=bind,from=prep`
+        // while skipping stage 1 (`unused`)!
+        assert_eq!(plan.required_stages(), vec![0, 2]);
+
+        let BuildStep::Run(run) = &plan.stages[2].steps[1] else {
+            panic!("expected Run step at index 1");
+        };
+        assert_eq!(run.mounts.len(), 3);
+        assert_eq!(
+            run.mounts[0],
+            RunMount::Bind {
+                from: BindSource::Context,
+                source: "configs".to_string(),
+                target: "/mnt/cfg".to_string(),
+                readonly: true,
+            }
+        );
+        assert_eq!(
+            run.mounts[1],
+            RunMount::Bind {
+                from: BindSource::Stage { stage_idx: 0 },
+                source: "/out".to_string(),
+                target: "/mnt/prep".to_string(),
+                readonly: true,
+            }
+        );
+        assert_eq!(
+            run.mounts[2],
+            RunMount::Bind {
+                from: BindSource::Image {
+                    reference: "macos:26.5-base".to_string()
+                },
+                source: "/System/Library/Fonts".to_string(),
+                target: "/mnt/fonts".to_string(),
+                readonly: true,
+            }
+        );
+        assert!(run
+            .display_instruction()
+            .contains("--mount=type=bind,from=macos:26.5-base,source=/System/Library/Fonts,target=/mnt/fonts,ro"));
+    }
+
+    #[test]
+    fn parse_run_mount_bind_rejects_rw_on_image_or_stage_sources() {
+        let df = r#"
+FROM macos:26.5-gui-base
+RUN --mount=type=bind,from=macos:26.5-base,source=/System,target=/mnt/s,rw ls /mnt/s
+"#;
+        let err = parse_dockerfile(df, &ParseOptions::default()).unwrap_err();
+        assert!(err.to_string().contains("read-only"), "{err}");
+    }
+
+    #[test]
+    fn checked_in_ghostty_gui_dockerfile_parses_cleanly() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../images/macos/ghostty-gui.Dockerfile");
+        let raw = std::fs::read_to_string(&p).expect("read ghostty-gui.Dockerfile");
+        let plan = parse_dockerfile(&raw, &ParseOptions::default()).unwrap();
+        assert_eq!(plan.stages.len(), 1);
+        let has_stock_bind = plan.stages[0].steps.iter().any(|st| {
+            matches!(
+                st,
+                BuildStep::Run(r) if r.mounts.iter().any(|m| matches!(
+                    m,
+                    RunMount::Bind {
+                        from: BindSource::Image { reference },
+                        source,
+                        target,
+                        readonly: true,
+                    } if reference == "macos:26.5-base"
+                        && source == "/System/Library/Fonts"
+                        && target == "/mnt/stock-fonts"
+                ))
+            )
+        });
+        assert!(has_stock_bind, "expected zero-copy stock font bind mount");
     }
 }

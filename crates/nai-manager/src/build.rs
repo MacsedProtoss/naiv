@@ -18,14 +18,16 @@ use axum::Json;
 use futures_util::StreamExt;
 use nai_build::{
     AgentEndpoint, BaseImageResolver, BuildCache, BuildJob, BuildOrchestrator, ChannelObserver,
-    LiveBuildVm, ResolvedBaseImage, SessionStartReq, Stage1VmExecutor, VmRuntimeProvider,
+    LiveBindMount, LiveBuildVm, ResolvedBaseImage, SessionBindBacking, SessionBindMount,
+    SessionStartReq, Stage1VmExecutor, VmRuntimeProvider,
 };
 use nai_oci::{pull_oci_image, PullArgs};
 use nai_protocol::{
-    BootMode, BuildContextUploadResp, BuildEvent, BuildRequest, BuilderPruneRequest,
-    DiskBackendKind, DiskMountMode, DiskMountSpec, MountSpec, NetworkMode, VmConfig,
-    NAI_AGENT_GUEST_PORT,
+    BindMountSpec, BootMode, BuildContextUploadResp, BuildEvent, BuildRequest,
+    BuilderPruneRequest, DiskBackendKind, DiskMountMode, DiskMountSpec, MountSpec, NetworkMode,
+    VmConfig, NAI_AGENT_GUEST_PORT,
 };
+use nai_storage::BlockBackend;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -390,6 +392,191 @@ impl ManagerVmProvider {
     }
 }
 
+/// Standard IEEE 802.3 CRC32 (matches GPT header & partition array checksums).
+fn gpt_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Mixed-endian GPT Type GUID for `Apple_APFS_ISC` (`69646961-6700-11AA-AA11-00306543ECAC`).
+const GPT_GUID_APPLE_APFS_ISC: [u8; 16] = [
+    0x61, 0x69, 0x64, 0x69, 0x00, 0x67, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac,
+];
+/// Mixed-endian GPT Type GUID for `Microsoft Basic Data` (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`).
+const GPT_GUID_BASIC_DATA: [u8; 16] = [
+    0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7,
+];
+
+/// If `lower_layers` contains a macOS GPT disk whose `p1` is tagged `Apple_APFS_ISC`, generate a
+/// tiny (~1 KiB) read-only OverlayBD top delta at `dest_obd` that masks `p1`'s Type GUID to
+/// `GPT_GUID_BASIC_DATA` (updating both primary & backup GPT CRC32s) so attaching this image as a
+/// read-only `virtio-blk` disk NEVER collides with the Build VM's own `iSC` partition during boot!
+fn maybe_create_isc_mask_delta(
+    lower_layers: &[PathBuf],
+    virtual_size: u64,
+    dest_obd: &Path,
+) -> Result<Option<PathBuf>> {
+    if lower_layers.is_empty() || virtual_size < 1024 * 1024 {
+        return Ok(None);
+    }
+    // Skip remote oci+http:// specs here (only local file layers are patched offline via OverlayBdBackend).
+    if lower_layers
+        .iter()
+        .any(|p| p.to_string_lossy().starts_with("oci+"))
+    {
+        return Ok(None);
+    }
+    let tmp_upper = tempfile::tempdir().context("create temp upper for ISC GPT mask")?;
+    let backend = nai_storage::OverlayBdBackend::create_and_open(
+        tmp_upper.path(),
+        lower_layers,
+        virtual_size,
+        512,
+        "zstd",
+        None,
+    )?;
+
+    // Read primary GPT header (LBA 1) + partition entry array (LBA 2..34 = 16 KiB).
+    let mut primary = vec![0u8; 33 * 512];
+    backend.read_at(512, &mut primary)?;
+    if &primary[0..8] != b"EFI PART" {
+        return Ok(None);
+    }
+    let num_entries = u32::from_le_bytes(primary[80..84].try_into().unwrap()) as usize;
+    let entry_size = u32::from_le_bytes(primary[84..88].try_into().unwrap()) as usize;
+    let header_size = u32::from_le_bytes(primary[12..16].try_into().unwrap()) as usize;
+    let backup_lba = u64::from_le_bytes(primary[32..40].try_into().unwrap());
+    let array_bytes = num_entries.saturating_mul(entry_size);
+    if header_size < 92 || header_size > 512 || entry_size < 128 || array_bytes > 32 * 512 {
+        return Ok(None);
+    }
+    if primary[512..528] != GPT_GUID_APPLE_APFS_ISC {
+        return Ok(None);
+    }
+
+    // Patch p1 Type GUID in primary GPT and recompute array + header CRC32.
+    primary[512..528].copy_from_slice(&GPT_GUID_BASIC_DATA);
+    let entries_crc = gpt_crc32(&primary[512..512 + array_bytes]);
+    primary[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+    primary[16..20].fill(0);
+    let hdr_crc = gpt_crc32(&primary[0..header_size]);
+    primary[16..20].copy_from_slice(&hdr_crc.to_le_bytes());
+    backend.write_at(512, &primary)?;
+
+    // Also patch backup GPT header + partition array if within virtual_size.
+    let backup_hdr_off = backup_lba.saturating_mul(512);
+    if backup_hdr_off >= 33 * 512 && backup_hdr_off + 512 <= virtual_size {
+        let mut bk_hdr = [0u8; 512];
+        if backend.read_at(backup_hdr_off, &mut bk_hdr).is_ok() && &bk_hdr[0..8] == b"EFI PART" {
+            let bk_arr_lba = u64::from_le_bytes(bk_hdr[72..80].try_into().unwrap());
+            let bk_arr_off = bk_arr_lba.saturating_mul(512);
+            if bk_arr_off + array_bytes as u64 <= virtual_size {
+                let _ = backend.write_at(bk_arr_off, &primary[512..512 + array_bytes]);
+                bk_hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+                bk_hdr[16..20].fill(0);
+                let bk_crc = gpt_crc32(&bk_hdr[0..header_size]);
+                bk_hdr[16..20].copy_from_slice(&bk_crc.to_le_bytes());
+                let _ = backend.write_at(backup_hdr_off, &bk_hdr);
+            }
+        }
+    }
+
+    backend.flush()?;
+    drop(backend);
+    nai_storage::seal_upper_offline(tmp_upper.path(), dest_obd, "zstd")
+        .context("seal ISC-mask OverlayBD delta layer")?;
+    Ok(Some(dest_obd.to_path_buf()))
+}
+
+impl ManagerVmProvider {
+    async fn build_bind_mount_specs(
+        &self,
+        bind_mounts: &[SessionBindMount],
+        scratch_dir: &Path,
+    ) -> Result<(Vec<MountSpec>, HashMap<String, LiveBindMount>)> {
+        let mut specs = Vec::with_capacity(bind_mounts.len());
+        let mut live_map = HashMap::with_capacity(bind_mounts.len());
+        for bm in bind_mounts {
+            match &bm.backing {
+                SessionBindBacking::HostDir { path, readonly } => {
+                    let guest_mp = format!("/tmp/.nai-bind-fs-{}", bm.id);
+                    specs.push(MountSpec::Bind(BindMountSpec {
+                        tag: bm.id.clone(),
+                        volume_name: None,
+                        host_path: path.clone(),
+                        guest_path: PathBuf::from(&guest_mp),
+                        read_only: *readonly,
+                        uid: None,
+                        gid: None,
+                        cache: None,
+                        xattr: Default::default(),
+                        copy_up: false,
+                    }));
+                    live_map.insert(
+                        bm.id.clone(),
+                        LiveBindMount::VirtioFs {
+                            guest_mount_path: guest_mp,
+                        },
+                    );
+                }
+                SessionBindBacking::ImageLayers {
+                    layers,
+                    virtual_size,
+                } => {
+                    let mut lower_layers: Vec<PathBuf> = Vec::new();
+                    for l in layers {
+                        let spec = PathBuf::from(l.storage_spec());
+                        if l.is_external() && lower_layers.last() == Some(&spec) {
+                            continue;
+                        }
+                        lower_layers.push(spec);
+                    }
+                    if lower_layers.is_empty() {
+                        bail!("bind mount '{}' resolved to zero image layers", bm.id);
+                    }
+                    let mask_obd = scratch_dir.join(format!("isc-mask-{}.zstd.obd", bm.id));
+                    let mask_layers = lower_layers.clone();
+                    let vsize = *virtual_size;
+                    if let Ok(Ok(Some(masked))) = tokio::task::spawn_blocking(move || {
+                        maybe_create_isc_mask_delta(&mask_layers, vsize, &mask_obd)
+                    })
+                    .await
+                    {
+                        lower_layers.push(masked);
+                    }
+                    let source_path = lower_layers[0].clone();
+                    specs.push(MountSpec::Disk(DiskMountSpec {
+                        id: bm.id.clone(),
+                        volume_name: None,
+                        source_path,
+                        guest_path: None,
+                        backend: Some(DiskBackendKind::OverlayBd),
+                        mode: DiskMountMode::ReadOnly,
+                        snapshot: false,
+                        fs_type: None,
+                        overlaybd_lower_layers: lower_layers,
+                        copy_up: false,
+                    }));
+                    live_map.insert(
+                        bm.id.clone(),
+                        LiveBindMount::ApfsDisk {
+                            disk_id: bm.id.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        Ok((specs, live_map))
+    }
+}
+
 #[async_trait]
 impl VmRuntimeProvider for ManagerVmProvider {
     fn host_abi(&self) -> String {
@@ -410,14 +597,18 @@ impl VmRuntimeProvider for ManagerVmProvider {
         let scratch_dir = run_dir.join("build-scratch");
         std::fs::create_dir_all(&scratch_dir)?;
 
-        // Prepare any `RUN --mount=type=cache` APFS-formatted OverlayBD cache volume stacks upfront
-        // so both COW-fork and cold-boot paths attach the exact same cache disks.
-        let (mounts, cache_mounts_map, cache_records) =
+        // Prepare any `RUN --mount=type=cache` APFS cache volumes and `RUN --mount=type=bind`
+        // (zero-copy RO OverlayBD `virtio-blk` / `virtio-fs`) mounts upfront.
+        let (mut mounts, cache_mounts_map, cache_records) =
             self.build_cache_disk_mounts(&req.cache_mount_ids)?;
+        let (bind_specs, bind_mounts_map) = self
+            .build_bind_mount_specs(&req.bind_mounts, &scratch_dir)
+            .await?;
+        mounts.extend(bind_specs);
 
         // 1. Prefer instant COW fork when a valid Warm Builder Snapshot exists in SnapshotStore!
-        // If the stage needs cache disk mounts that the snapshot's fixed PCIe slots don't support,
-        // `fork_vm` returns an error and we cleanly fall through to cold boot with cache disks attached.
+        // If the stage needs cache/bind disk mounts that the snapshot's fixed PCIe slots don't support,
+        // `fork_vm` returns an error and we cleanly fall through to cold boot with all mounts attached.
         if let Some(ref snap_id) = req.warm_snapshot_id {
             if self.state.snapshots.load_manifest(snap_id).is_ok() {
                 let fork_res = self
@@ -454,6 +645,7 @@ impl VmRuntimeProvider for ManagerVmProvider {
                         virtiofs_slot: None,
                         forked_from_snapshot: true,
                         cache_mounts: cache_mounts_map,
+                        bind_mounts: bind_mounts_map,
                     });
                 }
             }
@@ -553,6 +745,7 @@ impl VmRuntimeProvider for ManagerVmProvider {
             virtiofs_slot: None,
             forked_from_snapshot: false,
             cache_mounts: cache_mounts_map,
+            bind_mounts: bind_mounts_map,
         })
     }
 
@@ -1270,5 +1463,76 @@ mod tests {
             Some("nai image init macos:26.5-25F71 --variant gui")
         );
         assert_eq!(suggest_image_init_command("ubuntu:24.04"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn maybe_create_isc_mask_delta_masks_p1_guid_and_preserves_crc32() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raw_path = tmp.path().join("src.raw");
+        let base_obd = tmp.path().join("base.zstd.obd");
+        let mask_obd = tmp.path().join("mask.zstd.obd");
+        let vsize: u64 = 4 * 1024 * 1024; // 4 MiB synthetic GPT disk
+        let total_lbas = vsize / 512;
+        let backup_lba = total_lbas - 1;
+        let backup_arr_lba = total_lbas - 33;
+
+        let mut disk = vec![0u8; vsize as usize];
+        // Partition entry 0 (LBA 2): Apple_APFS_ISC
+        let mut entries = vec![0u8; 128 * 128];
+        entries[0..16].copy_from_slice(&GPT_GUID_APPLE_APFS_ISC);
+        entries[32..40].copy_from_slice(&40u64.to_le_bytes());
+        entries[40..48].copy_from_slice(&200u64.to_le_bytes());
+        let entries_crc = gpt_crc32(&entries);
+
+        let write_hdr = |buf: &mut [u8], my_lba: u64, alt_lba: u64, arr_lba: u64| {
+            buf[0..8].copy_from_slice(b"EFI PART");
+            buf[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+            buf[12..16].copy_from_slice(&92u32.to_le_bytes());
+            buf[24..32].copy_from_slice(&my_lba.to_le_bytes());
+            buf[32..40].copy_from_slice(&alt_lba.to_le_bytes());
+            buf[40..48].copy_from_slice(&34u64.to_le_bytes());
+            buf[48..56].copy_from_slice(&(total_lbas - 34).to_le_bytes());
+            buf[72..80].copy_from_slice(&arr_lba.to_le_bytes());
+            buf[80..84].copy_from_slice(&128u32.to_le_bytes());
+            buf[84..88].copy_from_slice(&128u32.to_le_bytes());
+            buf[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+            let crc = gpt_crc32(&buf[0..92]);
+            buf[16..20].copy_from_slice(&crc.to_le_bytes());
+        };
+
+        write_hdr(&mut disk[512..1024], 1, backup_lba, 2);
+        disk[1024..1024 + entries.len()].copy_from_slice(&entries);
+        disk[(backup_arr_lba * 512) as usize..(backup_arr_lba * 512) as usize + entries.len()]
+            .copy_from_slice(&entries);
+        write_hdr(
+            &mut disk[(backup_lba * 512) as usize..(backup_lba * 512 + 512) as usize],
+            backup_lba,
+            1,
+            backup_arr_lba,
+        );
+        std::fs::write(&raw_path, &disk).unwrap();
+        nai_storage::import_raw_to_layer(&raw_path, &base_obd, "zstd").unwrap();
+
+        let created = maybe_create_isc_mask_delta(&[base_obd.clone()], vsize, &mask_obd)
+            .unwrap()
+            .expect("expected ISC mask delta to be generated");
+        assert!(created.is_file());
+
+        // Stacked read-only view must show GPT_GUID_BASIC_DATA + valid CRC32s in both primary & backup GPT!
+        let stacked = OverlayBdBackend::open_read_only(&[base_obd.clone(), created], 512, None).unwrap();
+        let mut pri = vec![0u8; 33 * 512];
+        stacked.read_at(512, &mut pri).unwrap();
+        assert_eq!(&pri[512..528], &GPT_GUID_BASIC_DATA);
+        let want_ecrc = gpt_crc32(&pri[512..512 + 128 * 128]);
+        assert_eq!(u32::from_le_bytes(pri[88..92].try_into().unwrap()), want_ecrc);
+        let saved_hcrc = u32::from_le_bytes(pri[16..20].try_into().unwrap());
+        pri[16..20].fill(0);
+        assert_eq!(gpt_crc32(&pri[0..92]), saved_hcrc);
+
+        // Original base layer alone MUST remain unmodified (`GPT_GUID_APPLE_APFS_ISC`)!
+        let orig = OverlayBdBackend::open_read_only(&[base_obd], 512, None).unwrap();
+        let mut orig_p1 = [0u8; 16];
+        orig.read_at(1024, &mut orig_p1).unwrap();
+        assert_eq!(&orig_p1, &GPT_GUID_APPLE_APFS_ISC);
     }
 }

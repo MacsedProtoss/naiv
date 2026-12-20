@@ -747,10 +747,22 @@ dock_apps = []
         assert!(kiosk_res.gui_coreservices_excludes.iter().any(|e| e == "Dock.app"));
         assert!(kiosk_res.launchd_disable.contains("com.apple.audio.coreaudiod"));
 
-        let apfs_pack = FeaturePack::load(&features_dir.join("apfs-tools")).unwrap();
-        assert_eq!(apfs_pack.name, "apfs-tools");
-        assert!(apfs_pack.smoke.as_ref().is_some_and(|s| s.script == "smoke.sh"));
-        let dag = resolve_feature_dag(&[apfs_pack], &["core"]).unwrap();
-        assert_eq!(dag.len(), 1);
+        for (fname, expected_base) in [
+            ("apfs-tools", "core"),
+            ("cjk-fonts", "gui-base"),
+            ("camera-uvc", "gui-base"),
+            ("audio", "gui-base"),
+        ] {
+            let fdir = features_dir.join(fname);
+            let pack = FeaturePack::load(&fdir).unwrap();
+            assert_eq!(pack.name, fname);
+            let smoke = pack.smoke.as_ref().expect("feature must define [smoke]");
+            assert!(
+                fdir.join(&smoke.script).is_file(),
+                "missing smoke script for feature '{fname}'"
+            );
+            let dag = resolve_feature_dag(&[pack], &[expected_base]).unwrap();
+            assert_eq!(dag.len(), 1);
+        }
     }
 }

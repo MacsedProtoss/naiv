@@ -36,10 +36,24 @@ impl BuildPlan {
                     dfs(dep, stages, visited, order);
                 }
                 for step in &stage.steps {
-                    if let BuildStep::Copy(cp) = step {
-                        if let CopySource::Stage { stage_idx, .. } = cp.source {
-                            dfs(stage_idx, stages, visited, order);
+                    match step {
+                        BuildStep::Copy(cp) => {
+                            if let CopySource::Stage { stage_idx, .. } = cp.source {
+                                dfs(stage_idx, stages, visited, order);
+                            }
                         }
+                        BuildStep::Run(run) => {
+                            for m in &run.mounts {
+                                if let RunMount::Bind {
+                                    from: BindSource::Stage { stage_idx },
+                                    ..
+                                } = m
+                                {
+                                    dfs(*stage_idx, stages, visited, order);
+                                }
+                            }
+                        }
+                        BuildStep::Meta(_) => {}
                     }
                 }
                 order.push(idx);
@@ -310,9 +324,57 @@ impl Default for CacheSharing {
     }
 }
 
+/// Source of a standard Docker BuildKit `RUN --mount=type=bind` mount.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BindSource {
+    /// Build context directory (default when `from=` is omitted).
+    Context,
+    /// Earlier stage in the same Dockerfile (`from=<stage-name|index>`).
+    Stage { stage_idx: usize },
+    /// External or local OCI image (`from=<image-ref>`, e.g. `from=macos:26.5-base`).
+    Image { reference: String },
+}
+
+impl BindSource {
+    /// Deterministic short slot identifier (`<= 18` ASCII bytes, fitting safely within
+    /// `VIRTIO_BLK_ID_BYTES = 20` for VirtIO-BLK serial matching and `virtio-fs` tags).
+    pub fn slot_id(&self, readonly: bool) -> String {
+        match self {
+            BindSource::Context => {
+                if readonly {
+                    "bind-ctx-ro".to_string()
+                } else {
+                    "bind-ctx-rw".to_string()
+                }
+            }
+            BindSource::Stage { stage_idx } => format!("bind-stg-{stage_idx}"),
+            BindSource::Image { reference } => {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(reference.as_bytes());
+                let digest = hex::encode(h.finalize());
+                format!("bind-img-{}", &digest[..8])
+            }
+        }
+    }
+}
+
+fn default_bind_readonly() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RunMount {
+    /// Standard Docker BuildKit `RUN --mount=type=bind[,from=...],source=...,target=...[,ro|rw]`.
+    Bind {
+        from: BindSource,
+        source: String,
+        target: String,
+        #[serde(default = "default_bind_readonly")]
+        readonly: bool,
+    },
     Cache {
         id: String,
         target: String,
@@ -360,6 +422,22 @@ impl RunOp {
         let mut prefix = String::from("RUN ");
         for m in &self.mounts {
             match m {
+                RunMount::Bind {
+                    from,
+                    source,
+                    target,
+                    readonly,
+                } => {
+                    let from_str = match from {
+                        BindSource::Context => String::new(),
+                        BindSource::Stage { stage_idx } => format!(",from=stage:{stage_idx}"),
+                        BindSource::Image { reference } => format!(",from={reference}"),
+                    };
+                    let mode_str = if *readonly { ",ro" } else { ",rw" };
+                    prefix.push_str(&format!(
+                        "--mount=type=bind{from_str},source={source},target={target}{mode_str} "
+                    ));
+                }
                 RunMount::Cache { id, target, .. } => {
                     prefix.push_str(&format!("--mount=type=cache,id={id},target={target} "));
                 }

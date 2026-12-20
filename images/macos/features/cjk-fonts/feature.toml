@@ -1,0 +1,20 @@
+name = "cjk-fonts"
+description = "Chinese, Japanese, and Korean system fonts (PingFang, Hiragino, AppleSDGothicNeo, STHeiti) for macOS GUI distros"
+requires = ["gui-base"]
+min_macos = "26.0"
+
+[files]
+fonts = [
+  "PingFang*",
+  "Hiragino*",
+  "AppleSDGothicNeo*",
+  "STHeiti*",
+]
+optional = [
+  "System/Library/Fonts/Supplemental/Songti.ttc",
+  "System/Library/Fonts/Supplemental/Kaiti.ttc",
+]
+
+[smoke]
+script = "smoke.sh"
+timeout_secs = 30

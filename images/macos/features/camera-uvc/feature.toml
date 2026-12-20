@@ -1,0 +1,30 @@
+name = "camera-uvc"
+description = "VirtIO-USB UVC virtual camera DriverKit extension, AVFCapture/CMIO frameworks, and cameracaptured daemon"
+requires = ["gui-base"]
+min_macos = "26.0"
+
+[files]
+dexts = [
+  "com.apple.DriverKit-AppleVirtIOUSB.dext",
+  "com.apple.DriverKit.AppleUserECM.dext",
+]
+frameworks = [
+  "System/Library/Frameworks/CoreMediaIO.framework",
+  "System/Library/Frameworks/AVFoundation.framework",
+  "System/Library/PrivateFrameworks/CMCapture.framework",
+]
+optional = [
+  "System/Library/Frameworks/CoreMediaIO.framework/Versions/A/Resources/UVCAssistant.systemextension",
+  "System/Library/PrivateFrameworks/AVFCapture.framework",
+]
+
+[launchd]
+enable = [
+  "com.apple.cmio.registerassistantservice",
+  "com.apple.cmio.uvcassistantextension",
+  "com.apple.cameracaptured",
+]
+
+[smoke]
+script = "smoke.sh"
+timeout_secs = 45

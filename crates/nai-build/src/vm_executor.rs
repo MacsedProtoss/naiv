@@ -846,6 +846,15 @@ impl VmmControlClient {
     */
 }
 
+/// Attached runtime backing inside a live Build VM for a `RUN --mount=type=bind` slot.
+#[derive(Clone, Debug)]
+pub enum LiveBindMount {
+    /// Host context directory mounted inside Guest via `virtio-fs` at `guest_mount_path`.
+    VirtioFs { guest_mount_path: String },
+    /// Read-only OverlayBD APFS image attached via `virtio-blk` with serial `disk_id`.
+    ApfsDisk { disk_id: String },
+}
+
 /// Handle to a live build VM spawned by [`VmRuntimeProvider`] (implemented by `nai-manager`).
 #[derive(Clone, Debug)]
 pub struct LiveBuildVm {
@@ -865,6 +874,8 @@ pub struct LiveBuildVm {
     pub forked_from_snapshot: bool,
     /// Optional cache volume mount map (`cache_id -> guest_mount_path`) attached as `virtio-blk`.
     pub cache_mounts: HashMap<String, String>,
+    /// Optional bind mount map (`slot_id -> LiveBindMount`) attached for `RUN --mount=type=bind`.
+    pub bind_mounts: HashMap<String, LiveBindMount>,
 }
 
 /// Host VM supervisor bridge implemented by `nai-manager` so `Stage1VmExecutor` can spawn, fork,
@@ -971,10 +982,10 @@ impl BuildExecutor for Stage1VmExecutor {
             };
             agent.apply_resume(&ctx).await?;
         }
-        if !vm.cache_mounts.is_empty() {
+        if !vm.cache_mounts.is_empty() || !vm.bind_mounts.is_empty() {
             if let Err(e) = self.provider.sync_build_vm_mounts(&vm.vm_id).await {
                 let _ = self.provider.destroy_build_vm(&vm.vm_id, false).await;
-                return Err(e.context("sync cache volume mounts in build VM"));
+                return Err(e.context("sync cache/bind volume mounts in build VM"));
             }
         }
         let vmm = VmmControlClient::new(vm.control_sock.clone());
@@ -1107,6 +1118,116 @@ impl Stage1VmSession {
         }
         Ok(())
     }
+
+    async fn unmount_bind_apfs_roots(&self, apfs_roots: &[String]) {
+        for base in apfs_roots {
+            let q_base = shell_single_quote(base);
+            let script = format!(
+                "for sub in preboot data sys; do \
+                   /sbin/umount -f -- {q_base}/$sub >/dev/null 2>&1 || true; \
+                 done; \
+                 /bin/rm -rf -- {q_base} >/dev/null 2>&1 || true"
+            );
+            let _ = self
+                .agent
+                .rpc_json(&serde_json::json!({
+                    "op": "exec",
+                    "cmd": "/bin/sh",
+                    "args": ["-c", script],
+                }))
+                .await;
+        }
+    }
+}
+
+/// Generate a zero-`diskutil` POSIX guest script that locates the read-only VirtIO-BLK APFS disk
+/// matching `disk_id` via `ioreg -r -c AppleVirtIOBlockStorageDevice -l`, mounts its synthesized
+/// `System`, `Data`, and `Preboot` APFS volumes read-only (`mount -t apfs -o rdonly,nobrowse`),
+/// resolves `src_rel` across the appropriate volume, and links `target_clean` to it.
+fn build_guest_apfs_bind_script(
+    disk_id: &str,
+    apfs_base: &str,
+    src_rel: &str,
+    target_clean: &str,
+    parent: &str,
+    stash: &str,
+) -> String {
+    let q_id = shell_single_quote(disk_id);
+    let q_base = shell_single_quote(apfs_base);
+    let q_rel = shell_single_quote(src_rel);
+    let q_target = shell_single_quote(target_clean);
+    let q_parent = shell_single_quote(parent);
+    let q_stash = shell_single_quote(stash);
+    format!(
+        r#"set -eu
+BASE={q_base}
+REL={q_rel}
+ID={q_id}
+/bin/mkdir -p -- "$BASE/sys" "$BASE/data" "$BASE/preboot"
+eval "$(/usr/sbin/ioreg -r -c AppleVirtIOBlockStorageDevice -l | /usr/bin/awk -v want="$ID" '
+  /<class AppleVirtIOBlockStorageDevice/ {{ in_dev=0; role=""; bsd="" }}
+  index($0, "\"" want "\"") > 0 || index($0, " " want " Media") > 0 {{ in_dev=1 }}
+  !in_dev {{ next }}
+  /<class AppleAPFSVolume,/ {{ in_vol=1; role=""; bsd="" }}
+  /\+-o / && !/<class AppleAPFSVolume,/ {{ in_vol=0 }}
+  in_vol && /"Role" =/ {{
+    if ($0 ~ /"System"/) role="SYS"
+    else if ($0 ~ /"Data"/) role="DATA"
+    else if ($0 ~ /"Preboot"/) role="PREBOOT"
+    else role=""
+  }}
+  in_vol && /"BSD Name" =/ {{
+    line=$0
+    sub(/.*"BSD Name" = "/, "", line)
+    sub(/".*/, "", line)
+    if (role == "SYS" && sys == "") sys="/dev/" line
+    else if (role == "DATA" && data == "") data="/dev/" line
+    else if (role == "PREBOOT" && preboot == "") preboot="/dev/" line
+    else if (first == "") first="/dev/" line
+  }}
+  END {{
+    if (sys == "" && data == "" && first != "") data=first
+    printf "SYS_DEV=\"%s\"; DATA_DEV=\"%s\"; PREBOOT_DEV=\"%s\"\n", sys, data, preboot
+  }}
+')"
+if [ -n "$SYS_DEV" ]; then /sbin/mount -t apfs -o rdonly,nobrowse "$SYS_DEV" "$BASE/sys" 2>/dev/null || true; fi
+if [ -n "$DATA_DEV" ]; then /sbin/mount -t apfs -o rdonly,nobrowse "$DATA_DEV" "$BASE/data" 2>/dev/null || true; fi
+if [ -n "$PREBOOT_DEV" ]; then /sbin/mount -t apfs -o rdonly,nobrowse "$PREBOOT_DEV" "$BASE/preboot" 2>/dev/null || true; fi
+RESOLVED=""
+case "$REL" in
+  System/Volumes/Preboot/*)
+    SUB="${{REL#System/Volumes/Preboot/}}"
+    if [ -e "$BASE/preboot/$SUB" ]; then RESOLVED="$BASE/preboot/$SUB"; fi
+    ;;
+  System/Volumes/Preboot)
+    RESOLVED="$BASE/preboot"
+    ;;
+  System/Volumes/Data/*)
+    SUB="${{REL#System/Volumes/Data/}}"
+    if [ -e "$BASE/data/$SUB" ]; then RESOLVED="$BASE/data/$SUB"; fi
+    ;;
+  System/Volumes/Data)
+    RESOLVED="$BASE/data"
+    ;;
+  ""|".")
+    if [ -n "$SYS_DEV" ]; then RESOLVED="$BASE/sys"; else RESOLVED="$BASE/data"; fi
+    ;;
+  *)
+    if [ -e "$BASE/sys/$REL" ]; then RESOLVED="$BASE/sys/$REL"
+    elif [ -e "$BASE/data/$REL" ]; then RESOLVED="$BASE/data/$REL"
+    elif [ -e "$BASE/preboot/$REL" ]; then RESOLVED="$BASE/preboot/$REL"
+    fi
+    ;;
+esac
+if [ -z "$RESOLVED" ]; then
+  echo "bind source '/$REL' not found in image disk '$ID' (sys=$SYS_DEV data=$DATA_DEV preboot=$PREBOOT_DEV)" >&2
+  exit 1
+fi
+/bin/mkdir -p -- {q_parent}
+if [ -L {q_target} ]; then /bin/rm -f -- {q_target}
+elif [ -e {q_target} ]; then /bin/rm -rf -- {q_stash} && /bin/mv -- {q_target} {q_stash}; fi
+/bin/ln -s -- "$RESOLVED" {q_target}"#
+    )
 }
 
 #[async_trait]
@@ -1484,6 +1605,109 @@ impl BuildSession for Stage1VmSession {
             }
         }
 
+        // 2b. Attach `RUN --mount=type=bind` mounts (zero-copy RO OverlayBD APFS disks for
+        // `from=<image|stage>` or `virtio-fs` for build context) right before RUN, and tear down
+        // all symlinks + temporary APFS mountpoints right after RUN so zero state leaks into upper!
+        let mut mounted_bind_apfs_roots: Vec<String> = Vec::new();
+        for mount in &op.mounts {
+            if let RunMount::Bind {
+                from,
+                source,
+                target,
+                readonly,
+            } = mount
+            {
+                let target_clean = target.trim_end_matches('/');
+                if target_clean.is_empty() || target_clean == "/" {
+                    continue;
+                }
+                let slot_id = from.slot_id(*readonly);
+                let live_bind = self.vm.bind_mounts.get(&slot_id).ok_or_else(|| {
+                    anyhow!(
+                        "bind mount slot '{slot_id}' (target '{target_clean}') was not attached to build VM"
+                    )
+                })?;
+                let parent = Path::new(target_clean)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "/".to_string());
+                let stash = format!("{target_clean}.nai-bind-orig-{}", ctx.step_index);
+                let q_target = shell_single_quote(target_clean);
+                let q_parent = shell_single_quote(&parent);
+                let q_stash = shell_single_quote(&stash);
+                let src_rel = source.trim_start_matches('/');
+
+                let bind_script = match live_bind {
+                    LiveBindMount::VirtioFs { guest_mount_path } => {
+                        let backing = if src_rel.is_empty() || src_rel == "." {
+                            guest_mount_path.clone()
+                        } else {
+                            format!("{}/{}", guest_mount_path.trim_end_matches('/'), src_rel)
+                        };
+                        let q_backing = shell_single_quote(&backing);
+                        format!(
+                            "test -e {q_backing} && /bin/mkdir -p -- {q_parent} && \
+                             if [ -L {q_target} ]; then /bin/rm -f -- {q_target}; \
+                             elif [ -e {q_target} ]; then /bin/rm -rf -- {q_stash} && /bin/mv -- {q_target} {q_stash}; fi && \
+                             /bin/ln -s -- {q_backing} {q_target}"
+                        )
+                    }
+                    LiveBindMount::ApfsDisk { disk_id } => {
+                        let apfs_base = format!("/tmp/.nai-bind-apfs-{disk_id}");
+                        mounted_bind_apfs_roots.push(apfs_base.clone());
+                        build_guest_apfs_bind_script(
+                            disk_id,
+                            &apfs_base,
+                            src_rel,
+                            target_clean,
+                            &parent,
+                            &stash,
+                        )
+                    }
+                };
+
+                let b_resp = self
+                    .agent
+                    .rpc_json(&serde_json::json!({
+                        "op": "exec",
+                        "cmd": "/bin/sh",
+                        "args": ["-c", bind_script],
+                    }))
+                    .await;
+                match b_resp {
+                    Ok(r) if r.ok => {
+                        mounted_cache_links.push((target_clean.to_string(), Some(stash)));
+                    }
+                    Ok(r) => {
+                        let _ = self
+                            .cleanup_run_mounts(
+                                secret_tmpfs_mount.as_deref(),
+                                &secret_symlinks,
+                                &mounted_cache_links,
+                            )
+                            .await;
+                        self.unmount_bind_apfs_roots(&mounted_bind_apfs_roots).await;
+                        bail!(
+                            "failed to mount bind '{slot_id}' (source '{source}' -> '{target_clean}'): {:?}",
+                            r.error
+                        );
+                    }
+                    Err(e) => {
+                        let _ = self
+                            .cleanup_run_mounts(
+                                secret_tmpfs_mount.as_deref(),
+                                &secret_symlinks,
+                                &mounted_cache_links,
+                            )
+                            .await;
+                        self.unmount_bind_apfs_roots(&mounted_bind_apfs_roots).await;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
         let (cmd, args) = match &op.command {
             RunCommand::Shell { script, shell } => {
                 let mut argv = shell.clone();
@@ -1550,7 +1774,7 @@ impl BuildSession for Stage1VmSession {
                 .await;
         }
 
-        // Unconditionally unmount RAM secret tmpfs & strip temporary cache symlinks after RUN!
+        // Unconditionally unmount RAM secret tmpfs, temporary APFS bind volumes & strip temporary symlinks!
         let _ = self
             .cleanup_run_mounts(
                 secret_tmpfs_mount.as_deref(),
@@ -1558,6 +1782,7 @@ impl BuildSession for Stage1VmSession {
                 &mounted_cache_links,
             )
             .await;
+        self.unmount_bind_apfs_roots(&mounted_bind_apfs_roots).await;
 
         run_res
     }

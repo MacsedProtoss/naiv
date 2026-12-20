@@ -338,6 +338,7 @@ impl VmRuntimeProvider for LocalAgentProvider {
             virtiofs_slot: None,
             forked_from_snapshot: false,
             cache_mounts: self.cache_mounts.clone(),
+            bind_mounts: HashMap::new(),
         })
     }
     async fn sync_build_vm_mounts(&self, _vm_id: &str) -> anyhow::Result<()> {
@@ -424,6 +425,7 @@ async fn stage1_vm_session_creates_missing_workdir_and_cleans_up_cache_symlink()
                 memory_mib: 1024,
                 warm_snapshot_id: None,
                 cache_mount_ids: vec!["mycache".to_string()],
+                bind_mounts: Vec::new(),
             },
             CancellationToken::new(),
         )

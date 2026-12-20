@@ -1,0 +1,25 @@
+name = "audio"
+description = "CoreAudio HAL, AudioToolbox, and coreaudiod/audiomxd daemons for audio playback and capture"
+requires = ["gui-base"]
+min_macos = "26.0"
+
+[files]
+frameworks = [
+  "System/Library/Frameworks/CoreAudio.framework",
+  "System/Library/Frameworks/AudioToolbox.framework",
+  "System/Library/Frameworks/AudioUnit.framework",
+]
+optional = [
+  "System/Library/Audio/Plug-Ins/HAL",
+  "usr/sbin/coreaudiod",
+]
+
+[launchd]
+enable = [
+  "com.apple.audio.coreaudiod",
+  "com.apple.audiomxd",
+]
+
+[smoke]
+script = "smoke.sh"
+timeout_secs = 45

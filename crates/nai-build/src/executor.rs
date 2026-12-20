@@ -76,6 +76,27 @@ pub trait BaseImageResolver: Send + Sync {
     async fn resolve_base_image(&self, reference: &str) -> Result<ResolvedBaseImage>;
 }
 
+/// Backing storage attached to a Build VM for a `RUN --mount=type=bind` instruction.
+#[derive(Clone, Debug)]
+pub enum SessionBindBacking {
+    /// Host directory (from build context) attached as a `virtio-fs` mount.
+    HostDir { path: PathBuf, readonly: bool },
+    /// Resolved OCI image or upstream build stage attached as a zero-copy read-only OverlayBD
+    /// `virtio-blk` disk (with `p1` `Apple_APFS_ISC` masked so Guest boot never collides!).
+    ImageLayers {
+        layers: Vec<LayerRef>,
+        virtual_size: u64,
+    },
+}
+
+/// One deduplicated `RUN --mount=type=bind` attachment passed in [`SessionStartReq`].
+#[derive(Clone, Debug)]
+pub struct SessionBindMount {
+    /// Deterministic bind slot ID matching `RunMount::Bind` (`bind-ctx`, `bind-stage-0`, `bind-img-<hash>`).
+    pub id: String,
+    pub backing: SessionBindBacking,
+}
+
 /// Parameters passed to [`BuildExecutor::start_session`] to materialize a build environment at a
 /// specific layer stack or Warm Builder Snapshot.
 #[derive(Clone, Debug)]
@@ -96,6 +117,8 @@ pub struct SessionStartReq {
     pub warm_snapshot_id: Option<String>,
     /// Cache mount IDs required by `RUN --mount=type=cache` steps in this stage.
     pub cache_mount_ids: Vec<String>,
+    /// Deduplicated `RUN --mount=type=bind` backings required by uncached `RUN` steps in this stage.
+    pub bind_mounts: Vec<SessionBindMount>,
 }
 
 /// Effective execution context for a single build step (`COPY` or `RUN`).

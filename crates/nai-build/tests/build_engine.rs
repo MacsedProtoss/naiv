@@ -316,6 +316,7 @@ struct MockExecutorState {
     observed_secrets: Mutex<Vec<(String, String)>>,
     last_copied_files: Mutex<BTreeMap<String, Vec<u8>>>,
     ensured_workdirs: Mutex<Vec<(String, Option<String>)>>,
+    observed_bind_mounts: Mutex<Vec<Vec<String>>>,
 }
 
 struct MockBuildExecutor {
@@ -331,6 +332,7 @@ impl MockBuildExecutor {
             observed_secrets: Mutex::new(Vec::new()),
             last_copied_files: Mutex::new(BTreeMap::new()),
             ensured_workdirs: Mutex::new(Vec::new()),
+            observed_bind_mounts: Mutex::new(Vec::new()),
         });
         (
             Self {
@@ -364,6 +366,8 @@ impl BuildExecutor for MockBuildExecutor {
                 .warm_snapshot_starts
                 .fetch_add(1, Ordering::SeqCst);
         }
+        let bm_ids: Vec<String> = req.bind_mounts.iter().map(|b| b.id.clone()).collect();
+        self.state.observed_bind_mounts.lock().unwrap().push(bm_ids);
         Ok(Box::new(MockSession {
             vm_id: format!("mock-vm-{n}"),
             state: Arc::clone(&self.state),
@@ -1360,4 +1364,129 @@ async fn build_inherits_lineage_and_detached_kernel_layer_across_from() {
         manifest_json["annotations"]["org.naios.kernel.digest"].as_str(),
         img.lineage.kernel_digest.as_deref()
     );
+}
+
+#[tokio::test]
+async fn orchestrator_run_mount_bind_from_image_attaches_layers_and_invalidates_cache_on_change() {
+    struct MultiImageResolver {
+        images: Arc<Mutex<BTreeMap<String, ResolvedBaseImage>>>,
+    }
+    #[async_trait]
+    impl BaseImageResolver for MultiImageResolver {
+        async fn resolve_base_image(&self, reference: &str) -> Result<ResolvedBaseImage> {
+            self.images
+                .lock()
+                .unwrap()
+                .get(reference)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("unknown image '{reference}'"))
+        }
+    }
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let gui_base = hybrid_base_image();
+    let mut stock_v1 = hybrid_base_image();
+    stock_v1.base_digest =
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string();
+
+    let images = Arc::new(Mutex::new(BTreeMap::from([
+        ("macos:26.5-gui-base".to_string(), gui_base),
+        ("macos:26.5-base".to_string(), stock_v1.clone()),
+    ])));
+
+    let (executor, exec_state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(
+        Arc::new(MultiImageResolver {
+            images: Arc::clone(&images),
+        }),
+        Arc::new(executor),
+    );
+
+    let df = r#"
+FROM macos:26.5-gui-base
+RUN --mount=type=bind,from=macos:26.5-base,source=/System/Library/Fonts,target=/mnt/fonts,ro \
+    echo copy-fonts
+"#;
+
+    // 1. Cold build: attaches `bind-img-*` RO OverlayBD disk to SessionStartReq
+    let out1 = orch
+        .execute(
+            BuildJob {
+                build_id: "b-bind-1".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    tags: vec!["ghostty:v1".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out1.executed_steps, 1);
+    assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 1);
+    let bms = exec_state.observed_bind_mounts.lock().unwrap().clone();
+    assert_eq!(bms.len(), 1);
+    assert_eq!(bms[0].len(), 1);
+    assert!(bms[0][0].starts_with("bind-img-"), "got {:?}", bms[0]);
+
+    // 2. Identical rebuild with same stock digest -> 0-VM full cache hit!
+    let out2 = orch
+        .execute(
+            BuildJob {
+                build_id: "b-bind-2".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    tags: vec!["ghostty:v2".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out2.executed_steps, 0);
+    assert_eq!(out2.cached_steps, 1);
+    assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 1);
+
+    // 3. Updating bound `macos:26.5-base` digest -> automatically invalidates cache & re-executes!
+    let mut stock_v2 = stock_v1;
+    stock_v2.base_digest =
+        "sha256:2222222222222222222222222222222222222222222222222222222222222222".to_string();
+    images
+        .lock()
+        .unwrap()
+        .insert("macos:26.5-base".to_string(), stock_v2);
+
+    let out3 = orch
+        .execute(
+            BuildJob {
+                build_id: "b-bind-3".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    tags: vec!["ghostty:v3".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out3.executed_steps, 1);
+    assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 2);
 }
