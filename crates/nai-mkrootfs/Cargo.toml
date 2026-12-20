@@ -1,0 +1,25 @@
+[package]
+name = "nai-mkrootfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+crc32fast = "1"
+globset.workspace = true
+hex.workspace = true
+hmac = "0.12"
+libc.workspace = true
+nai-protocol.workspace = true
+nai-storage.workspace = true
+plist = "1"
+rand.workspace = true
+rayon = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+uuid = { version = "1", features = ["v4", "v5", "serde"] }

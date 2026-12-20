@@ -14,6 +14,7 @@ members = [
     "crates/nai-vmm",
     "crates/nai-storaged",
     "crates/nai-manager",
+    "crates/nai-mkrootfs",
     "crates/nai-cli",
     "crates/nai-agent",
     "crates/nai-storage-ffi",
@@ -32,6 +33,7 @@ default-members = [
     "crates/nai-vmm",
     "crates/nai-storaged",
     "crates/nai-manager",
+    "crates/nai-mkrootfs",
     "crates/nai-cli",
     "crates/nai-agent",
 ]
@@ -96,6 +98,7 @@ nai-oci = { path = "crates/nai-oci" }
 nai-build = { path = "crates/nai-build" }
 nai-snapshot = { path = "crates/nai-snapshot" }
 nai-machine = { path = "crates/nai-machine" }
+nai-mkrootfs = { path = "crates/nai-mkrootfs" }
 
 # Upstream OverlayBD storage engine from kvcache-ai/AgentENV
 overlaybd = { git = "https://github.com/kvcache-ai/AgentENV.git", rev = "94118b72" }
