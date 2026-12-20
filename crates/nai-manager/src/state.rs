@@ -792,6 +792,8 @@ impl ManagerState {
                         .unwrap_or_default(),
                     kernel_override: None,
                     kernel_digest: manifest.kernel_digest.clone(),
+                    dax_mode: nai_protocol::DaxMode::Auto,
+                    dax_file: manifest.dax.as_ref().map(|d| d.path.clone()),
                     labels: params
                         .get("labels")
                         .map(|v| serde_json::from_value(v.clone()))
@@ -1284,6 +1286,17 @@ impl ManagerState {
                 persisted.config.kernel_override = img.kernel_path.clone();
                 if persisted.config.kernel_digest.is_none() {
                     persisted.config.kernel_digest = img.lineage.kernel_digest.clone();
+                }
+            }
+            if persisted.config.dax_mode == nai_protocol::DaxMode::Auto
+                && persisted.config.dax_file.is_none()
+            {
+                if let Some(dax_path) = nai_protocol::resolve_cached_dax_file(
+                    &self.data_dir,
+                    img.lineage.dyld_uuid.as_deref(),
+                    img.lineage.os_build.as_deref(),
+                ) {
+                    persisted.config.dax_file = Some(dax_path);
                 }
             }
         }
@@ -2262,6 +2275,11 @@ pub(crate) fn evaluate_warm_snapshot_eligibility(
             manifest.kernel_digest, effective_kernel_digest
         ));
     }
+    if manifest.dax.is_some() && config.dax_mode == nai_protocol::DaxMode::Disabled {
+        return Err(
+            "warm snapshot requires Split-Mapping DAX, but --no-dax was requested".to_string(),
+        );
+    }
     if opts.explicit_profile && config.profile != manifest.profile {
         return Err(format!(
             "profile mismatch (requested={:?}, snapshot={:?})",
@@ -2500,6 +2518,8 @@ mod tests {
             memory_reclaim: Default::default(),
             kernel_override: None,
             kernel_digest: None,
+            dax_mode: nai_protocol::DaxMode::Auto,
+            dax_file: None,
             labels: BTreeMap::new(),
         }
     }
@@ -2614,6 +2634,7 @@ mod tests {
             mount_slots: vec![],
             host_abi: Some(nai_protocol::current_host_abi()),
             kernel_digest: None,
+            dax: None,
         };
         st.snapshots
             .publish_snapshot(&manifest, SnapshotCommitMode::Sealed)
@@ -2876,6 +2897,7 @@ mod tests {
             }],
             host_abi: Some(local_abi.to_string()),
             kernel_digest: None,
+            dax: None,
         };
         let img = ImageRecord {
             name: "app:v1".to_string(),
@@ -3072,6 +3094,35 @@ mod tests {
         assert!(err.contains("kernel_digest mismatch"), "got: {err}");
         manifest.kernel_digest = None;
 
+        // 8. Warm snapshot with active Split-Mapping DAX rejects `--no-dax` (`DaxMode::Disabled`).
+        manifest.dax = Some(nai_protocol::DaxSnapshotInfo {
+            path: PathBuf::from("/tmp/dyld-cache-25F71.dax"),
+            gpa: 0x0c_0000_0000,
+            size: 16384,
+            dyld_uuid: None,
+            os_build: Some("25F71".to_string()),
+        });
+        assert!(evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            local_abi,
+            &cfg,
+            WarmForkOptions::default(),
+        )
+        .is_ok());
+        cfg.dax_mode = nai_protocol::DaxMode::Disabled;
+        let err = evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            local_abi,
+            &cfg,
+            WarmForkOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("--no-dax"), "got: {err}");
+        cfg.dax_mode = nai_protocol::DaxMode::Auto;
+        manifest.dax = None;
+
         cfg.kernel_override = Some(PathBuf::from("/tmp/custom-xnu.im4p"));
         let err = evaluate_warm_snapshot_eligibility(
             &manifest,
@@ -3130,6 +3181,7 @@ mod tests {
                 mount_slots: vec![],
                 host_abi,
                 kernel_digest: None,
+                dax: None,
             };
             st.snapshots
                 .publish_snapshot(&manifest, SnapshotCommitMode::Sealed)

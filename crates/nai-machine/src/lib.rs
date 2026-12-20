@@ -177,7 +177,19 @@ impl VmMachine {
             .context("init native HVF GICv3")?;
         let vm = Arc::new(hvf_vm);
 
-        let memory = Arc::new(MachineMemory::new(ram)?);
+        let effective_dax = match config.dax_mode {
+            nai_protocol::DaxMode::Disabled => None,
+            nai_protocol::DaxMode::Auto => config.dax_file.clone().or_else(|| {
+                std::env::var_os("NAIOS_DAX_FILE")
+                    .filter(|p| !p.is_empty())
+                    .map(std::path::PathBuf::from)
+            }),
+        };
+        let memory = Arc::new(MachineMemory::new_with_dax(
+            ram,
+            effective_dax.as_deref(),
+            memory::DYLD_DAX_BASE_GPA,
+        )?);
         memory.map_into_vm(&vm)?;
 
         let irq: Arc<dyn IrqSink> = Arc::new(HvfIrqSink {

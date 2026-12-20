@@ -274,6 +274,67 @@ async fn async_main(args: Args) -> Result<()> {
             )
         };
 
+    // 1b. Reconcile Split-Mapping DAX window with parent snapshot metadata (transparent restore).
+    if let Some(ref tip) = parent_manifest {
+        match tip.dax {
+            Some(ref snap_dax) => {
+                if config.dax_mode == nai_protocol::DaxMode::Disabled {
+                    anyhow::bail!(
+                        "snapshot '{}' requires Split-Mapping DAX ({}) and cannot be restored with dax_mode=disabled",
+                        tip.snapshot_id,
+                        snap_dax.path.display()
+                    );
+                }
+                let resolved = config
+                    .dax_file
+                    .clone()
+                    .filter(|p| p.is_file())
+                    .or_else(|| snap_dax.path.is_file().then(|| snap_dax.path.clone()))
+                    .or_else(|| {
+                        let data_root = snapshots_dir.parent().unwrap_or(&run_dir);
+                        nai_protocol::resolve_cached_dax_file(
+                            data_root,
+                            snap_dax.dyld_uuid.as_deref(),
+                            snap_dax.os_build.as_deref(),
+                        )
+                    })
+                    .with_context(|| {
+                        format!(
+                            "snapshot '{}' requires Split-Mapping DAX backing file '{}' (dyld_uuid={:?}, os_build={:?}), which was not found on this host",
+                            tip.snapshot_id,
+                            snap_dax.path.display(),
+                            snap_dax.dyld_uuid,
+                            snap_dax.os_build
+                        )
+                    })?;
+                let actual_size =
+                    (std::fs::metadata(&resolved)?.len() / nai_snapshot::PAGE_SIZE)
+                        * nai_snapshot::PAGE_SIZE;
+                anyhow::ensure!(
+                    actual_size == snap_dax.size,
+                    "Split-Mapping DAX file '{}' size mismatch for snapshot '{}': expected {} bytes, got {} bytes",
+                    resolved.display(),
+                    tip.snapshot_id,
+                    snap_dax.size,
+                    actual_size
+                );
+                tracing::info!(
+                    snapshot_id = %tip.snapshot_id,
+                    dax_file = %resolved.display(),
+                    gpa = snap_dax.gpa,
+                    size = snap_dax.size,
+                    "auto-attached Split-Mapping DAX from snapshot manifest"
+                );
+                config.dax_file = Some(resolved);
+            }
+            None => {
+                // Snapshot booted without Split-Mapping DAX; do not map an unused 5+ GiB DAX VMA.
+                config.dax_mode = nai_protocol::DaxMode::Disabled;
+                config.dax_file = None;
+            }
+        }
+    }
+
     // 2. Open COW block backend (OverlayBD or RawAPFS)
     let root_disk: Arc<dyn BlockBackend> = match config.disk_backend {
         DiskBackendKind::OverlayBd => {

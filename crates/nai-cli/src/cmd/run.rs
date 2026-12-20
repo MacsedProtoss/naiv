@@ -132,6 +132,9 @@ pub struct RunArgs {
     /// Minimum guest memory floor (e.g. `2G`, `1536M`); also enables elastic boot floor.
     #[arg(long, help_heading = "Advanced Memory Options")]
     pub memory_min: Option<String>,
+    /// Explicitly disable Split-Mapping DAX (`dyld_shared_cache` cross-VM sharing; enabled automatically by default).
+    #[arg(long = "no-dax", help_heading = "Advanced Memory Options")]
+    pub no_dax: bool,
 
     /// Optional command and arguments to execute inside the VM via `nai-agent`.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -207,6 +210,9 @@ pub struct CreateArgs {
     /// Minimum guest memory floor (e.g. `2G`, `1536M`); also enables elastic boot floor.
     #[arg(long, help_heading = "Advanced Memory Options")]
     pub memory_min: Option<String>,
+    /// Explicitly disable Split-Mapping DAX (`dyld_shared_cache` cross-VM sharing; enabled automatically by default).
+    #[arg(long = "no-dax", help_heading = "Advanced Memory Options")]
+    pub no_dax: bool,
 }
 
 #[derive(Args, Debug)]
@@ -357,6 +363,7 @@ fn build_vm_config(
     camera_label: Option<String>,
     memory_reclaim_str: &str,
     memory_min_str: Option<&str>,
+    no_dax: bool,
 ) -> Result<VmConfig> {
     let profile = parse_profile(profile_str)?;
     let (display_width, display_height) = parse_display(display_str)?;
@@ -413,6 +420,12 @@ fn build_vm_config(
         memory_reclaim: build_memory_reclaim_config(memory_reclaim_str, memory_min_str)?,
         kernel_override,
         kernel_digest: None,
+        dax_mode: if no_dax {
+            nai_protocol::DaxMode::Disabled
+        } else {
+            nai_protocol::DaxMode::Auto
+        },
+        dax_file: None,
         labels: std::collections::BTreeMap::new(),
     })
 }
@@ -443,6 +456,7 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
         args.camera_label,
         &args.memory_reclaim,
         args.memory_min.as_deref(),
+        args.no_dax,
     )?;
     let rec: VmRecord = client
         .post_typed("/v1/vms", &json!({ "config": cfg }))
@@ -731,6 +745,7 @@ async fn create_and_start_from_image(
         args.camera_label.clone(),
         &args.memory_reclaim,
         args.memory_min.as_deref(),
+        args.no_dax,
     )?;
     let req_body = json!({
         "config": cfg,

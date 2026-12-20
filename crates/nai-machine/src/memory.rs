@@ -81,11 +81,90 @@ pub fn coalesce_guest_ranges(ranges: &mut Vec<(u64, u64)>) {
     ranges.truncate(write_idx + 1);
 }
 
+/// Optional host-mapped read-only DAX file (`O_RDONLY + MAP_PRIVATE + MADV_RANDOM + HV_MEMORY_RWX`)
+/// exposed at `DYLD_DAX_BASE_GPA = 0x0c_0000_0000`.
+pub const DYLD_DAX_BASE_GPA: u64 = 0x0c_0000_0000;
+
+pub struct DaxMapping {
+    _file: std::fs::File,
+    path: std::path::PathBuf,
+    ptr: *mut std::ffi::c_void,
+    gpa: u64,
+    size: u64,
+}
+
+unsafe impl Send for DaxMapping {}
+unsafe impl Sync for DaxMapping {}
+
+impl DaxMapping {
+    pub fn open(path: &std::path::Path, gpa: u64) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("open NAIOS_DAX_FILE {}", path.display()))?;
+        let raw_len = file.metadata()?.len();
+        let size = (raw_len / PAGE_SIZE) * PAGE_SIZE;
+        anyhow::ensure!(
+            size > 0,
+            "NAIOS_DAX_FILE {} is smaller than 16 KiB",
+            path.display()
+        );
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            anyhow::bail!(
+                "mmap(MAP_PRIVATE) NAIOS_DAX_FILE {} failed: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+        unsafe {
+            let _ = libc::madvise(ptr, size as usize, libc::MADV_RANDOM);
+        }
+        tracing::info!(path = %path.display(), gpa, size, "opened NAIOS_DAX_FILE");
+        Ok(Self {
+            _file: file,
+            path: path.to_path_buf(),
+            ptr,
+            gpa,
+            size,
+        })
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub fn gpa(&self) -> u64 {
+        self.gpa
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+impl Drop for DaxMapping {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::munmap(self.ptr, self.size as usize);
+        }
+    }
+}
+
 /// Composite guest memory supporting RAM (`0x1_0000_0000+`), Firmware (`0x0010_0000`), and Config Block (`0x0040_0000`).
 pub struct MachineMemory {
     pub ram: CanonicalMemory,
     pub firmware: CanonicalMemory,
     pub config_block: CanonicalMemory,
+    pub dax: Option<DaxMapping>,
     guest_free_bitmap: Mutex<Option<GuestFreeBitmap>>,
     stage2_remap_lock: Mutex<()>,
     /// Whether file-backed COW segments may be replaced with fresh anonymous `vm_object`s
@@ -98,12 +177,25 @@ pub struct MachineMemory {
 
 impl MachineMemory {
     pub fn new(ram: CanonicalMemory) -> Result<Self> {
+        Self::new_with_dax(ram, None, DYLD_DAX_BASE_GPA)
+    }
+
+    pub fn new_with_dax(
+        ram: CanonicalMemory,
+        dax_file: Option<&std::path::Path>,
+        dax_gpa: u64,
+    ) -> Result<Self> {
         let firmware = CanonicalMemory::allocate(FIRMWARE_BASE, FIRMWARE_SIZE)?;
         let config_block = CanonicalMemory::allocate(CONFIG_BLOCK_BASE, CONFIG_BLOCK_SIZE)?;
+        let dax = match dax_file {
+            Some(path) => Some(DaxMapping::open(path, dax_gpa)?),
+            None => None,
+        };
         Ok(Self {
             ram,
             firmware,
             config_block,
+            dax,
             guest_free_bitmap: Mutex::new(None),
             stage2_remap_lock: Mutex::new(()),
             allow_cow_overwrite: AtomicBool::new(true),
@@ -256,6 +348,14 @@ impl MachineMemory {
                 self.config_block.size() as usize,
                 HV_MEMORY_READ | HV_MEMORY_WRITE,
             )?;
+            if let Some(ref dax) = self.dax {
+                vm.map_memory(dax.ptr, dax.gpa, dax.size as usize, rwx)?;
+                tracing::info!(
+                    gpa = dax.gpa,
+                    size = dax.size,
+                    "mapped NAIOS_DAX_FILE into HVF Stage-2 (MAP_PRIVATE + RWX)"
+                );
+            }
         }
         Ok(())
     }

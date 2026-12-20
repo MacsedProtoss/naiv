@@ -969,6 +969,8 @@ impl ManagerState {
             memory_reclaim: Default::default(),
             kernel_override: rec.kernel_path.clone(),
             kernel_digest: rec.lineage.kernel_digest.clone(),
+            dax_mode: nai_protocol::DaxMode::Auto,
+            dax_file: None,
             labels: warm_labels,
         };
 

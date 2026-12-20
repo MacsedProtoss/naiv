@@ -174,6 +174,7 @@ mod tests {
             mount_slots: Vec::new(),
             host_abi: Some(nai_protocol::current_host_abi()),
             kernel_digest: None,
+            dax: None,
         };
 
         store

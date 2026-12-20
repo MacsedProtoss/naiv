@@ -419,10 +419,80 @@ pub struct VmConfig {
     /// so Warm Snapshots are automatically invalidated when the image's kernel changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_digest: Option<String>,
+    /// Split-Mapping DAX mode for cross-VM `dyld_shared_cache` sharing (`auto` by default,
+    /// `disabled` when explicitly opted out via `--no-dax`).
+    #[serde(default)]
+    pub dax_mode: DaxMode,
+    /// Resolved host path to the flat 16 KiB-aligned `dyld-cache-*.dax` backing file mapped at
+    /// `DYLD_DAX_BASE_GPA` (`0x0c_0000_0000`). Automatically populated by `nai-manager` or snapshot
+    /// restoration when `dax_mode == DaxMode::Auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dax_file: Option<PathBuf>,
     /// Optional key-value labels attached to the VM (e.g., `com.docker.compose.project`,
     /// `com.docker.compose.service`, `com.docker.compose.config-hash`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+}
+
+/// Split-Mapping DAX policy for `dyld_shared_cache` cross-VM zero-copy sharing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DaxMode {
+    /// Automatically attach the host's cached `dyld-cache-*.dax` matching this VM's bloodline
+    /// (or parent snapshot) without requiring any user flags or environment variables.
+    #[default]
+    Auto,
+    /// Explicitly disable Split-Mapping DAX (`--no-dax`).
+    Disabled,
+}
+
+/// Split-Mapping DAX metadata recorded in `SnapshotManifest` when a snapshot was captured with an
+/// active DAX window. Restoring such a snapshot automatically re-attaches the matching host `.dax`
+/// file at `gpa` and fails fast if the backing file is missing or mismatched.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaxSnapshotInfo {
+    pub path: PathBuf,
+    pub gpa: u64,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dyld_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_build: Option<String>,
+}
+
+/// Locate a host-cached Split-Mapping DAX file (`dyld-cache-<uuid|build>.dax`) under
+/// `<data_dir>/cache/dax/` (falling back to `$HOME/.nai/cache/dax/` when `data_dir` differs).
+///
+/// Matches `dyld_uuid` first (exact cache identity), then `os_build` (e.g. `25F71`). Returns
+/// `None` when neither identifier is known or no matching file exists on disk.
+pub fn resolve_cached_dax_file(
+    data_dir: &std::path::Path,
+    dyld_uuid: Option<&str>,
+    os_build: Option<&str>,
+) -> Option<PathBuf> {
+    let mut candidate_dirs = vec![data_dir.join("cache").join("dax")];
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_dax = PathBuf::from(home).join(".nai").join("cache").join("dax");
+        if candidate_dirs.first() != Some(&home_dax) {
+            candidate_dirs.push(home_dax);
+        }
+    }
+    let mut names: Vec<String> = Vec::new();
+    if let Some(uuid) = dyld_uuid.map(str::trim).filter(|s| !s.is_empty()) {
+        names.push(format!("dyld-cache-{uuid}.dax"));
+    }
+    if let Some(build) = os_build.map(str::trim).filter(|s| !s.is_empty()) {
+        names.push(format!("dyld-cache-{build}.dax"));
+    }
+    for dir in candidate_dirs {
+        for name in &names {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 /// Snapshot disk layer artifact metadata.
@@ -485,6 +555,9 @@ pub struct SnapshotManifest {
     /// an image swaps its kernel layer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_digest: Option<String>,
+    /// Split-Mapping DAX window active when this snapshot was captured (`None` if DAX was inactive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dax: Option<DaxSnapshotInfo>,
 }
 
 /// Canonical local host ABI fingerprint (`<os>-<arch>-cpu<cpufamily>-<osbuild>` on macOS).
@@ -1050,5 +1123,37 @@ mod tests {
         let opted_out: BuildRequest =
             serde_json::from_str(r#"{"save_warm_snapshot": false}"#).unwrap();
         assert!(!opted_out.save_warm_snapshot);
+    }
+
+    #[test]
+    fn resolve_cached_dax_file_prefers_uuid_then_build() {
+        let unique = format!(
+            "nai-dax-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let tmp = std::env::temp_dir().join(unique);
+        let dax_dir = tmp.join("cache").join("dax");
+        std::fs::create_dir_all(&dax_dir).unwrap();
+        let by_build = dax_dir.join("dyld-cache-TESTBUILD1.dax");
+        let by_uuid = dax_dir.join("dyld-cache-TESTUUID1.dax");
+        std::fs::write(&by_build, b"build").unwrap();
+        assert_eq!(
+            resolve_cached_dax_file(&tmp, Some("TESTUUID1"), Some("TESTBUILD1")).as_deref(),
+            Some(by_build.as_path())
+        );
+        std::fs::write(&by_uuid, b"uuid").unwrap();
+        assert_eq!(
+            resolve_cached_dax_file(&tmp, Some("TESTUUID1"), Some("TESTBUILD1")).as_deref(),
+            Some(by_uuid.as_path())
+        );
+        assert_eq!(
+            resolve_cached_dax_file(&tmp, Some("NO_SUCH_UUID"), Some("NO_SUCH_BUILD")),
+            None
+        );
+        assert_eq!(DaxMode::default(), DaxMode::Auto);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

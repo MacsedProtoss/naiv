@@ -218,6 +218,13 @@ impl VmMachine {
             mount_slots: self.mount_slots_meta.clone(),
             host_abi: Some(nai_protocol::current_host_abi()),
             kernel_digest: self.config.kernel_digest.clone(),
+            dax: self.memory.dax.as_ref().map(|d| nai_protocol::DaxSnapshotInfo {
+                path: d.path().to_path_buf(),
+                gpa: d.gpa(),
+                size: d.size(),
+                dyld_uuid: None,
+                os_build: None,
+            }),
         };
         store.publish_snapshot(&manifest, mode)?;
         Ok(manifest)

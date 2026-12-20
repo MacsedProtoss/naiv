@@ -2829,6 +2829,8 @@ mod tests {
                 memory_reclaim: Default::default(),
                 kernel_override: None,
                 kernel_digest: None,
+                dax_mode: nai_protocol::DaxMode::Auto,
+                dax_file: None,
                 labels: std::collections::BTreeMap::new(),
             };
             state

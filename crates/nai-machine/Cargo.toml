@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+libc.workspace = true
 nai-devices.workspace = true
 nai-gpu.workspace = true
 nai-hvf.workspace = true

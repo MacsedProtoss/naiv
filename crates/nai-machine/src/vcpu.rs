@@ -538,6 +538,8 @@ impl VmMachine {
         const NAIOS_HVC_PING: u64 = 0;
         const NAIOS_HVC_FREE_RANGE: u64 = 1;
         const NAIOS_HVC_FREE_BATCH: u64 = 2;
+        const NAIOS_HVC_DAX_GPA: u64 = 3;
+        const NAIOS_HVC_DAX_SIZE: u64 = 4;
         const NAIOS_HVC_REGISTER_FREE_MASKS: u64 = 5;
         const NAIOS_HVC_VERSION: u64 = 0x4e42_0001;
         const MAX_BATCH: u64 = 512;
@@ -548,6 +550,12 @@ impl VmMachine {
                     self.reclaim.record_hvc_ping();
                 }
                 return NAIOS_HVC_VERSION;
+            }
+            NAIOS_HVC_DAX_GPA => {
+                return self.memory.dax.as_ref().map(|d| d.gpa()).unwrap_or(0);
+            }
+            NAIOS_HVC_DAX_SIZE => {
+                return self.memory.dax.as_ref().map(|d| d.size()).unwrap_or(0);
             }
             NAIOS_HVC_REGISTER_FREE_MASKS => {
                 let bitmap_bytes = x2 >> 32;
