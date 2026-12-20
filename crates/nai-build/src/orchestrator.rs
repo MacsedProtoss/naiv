@@ -731,6 +731,7 @@ impl BuildOrchestrator {
                                                     digest: Some(d.clone()),
                                                     size_bytes: Some(entry.layer_size_bytes),
                                                 });
+                                                warm_snapshot_candidate = None;
                                             }
                                         }
                                         if let Some(ref sid) = entry.builder_snapshot_id {
@@ -820,6 +821,7 @@ impl BuildOrchestrator {
                                         digest: Some(d.clone()),
                                         size_bytes: Some(entry.layer_size_bytes),
                                     });
+                                    warm_snapshot_candidate = None;
                                 }
                             }
                             if let Some(ref sid) = entry.builder_snapshot_id {
@@ -1319,16 +1321,19 @@ impl BuildOrchestrator {
                                 .chars()
                                 .take(12)
                                 .collect::<String>();
-                            // Never dump 8 GiB RAM builder checkpoints when `--no-snapshot` is
-                            // passed OR on transient `RUN --mount=type=disk` stages!
-                            let save_ckpt =
-                                req.save_warm_snapshot && !req.squash && !stage_has_disk_mounts;
+                            // Align with Docker/BuildKit & AgentENV: build steps cache `.obd` disk
+                            // layers only and NEVER capture per-step `builder-*` VM RAM snapshots
+                            // (which bloat disk by 2-5 GiB per step and create fragile parent_id
+                            // chains). When `--snapshot` (`save_warm_snapshot: true`) is explicitly
+                            // requested, `nai-manager` runs a clean standalone `warm_image` on the
+                            // final registered image after build completion.
+                            let _ = stage_has_disk_mounts;
                             let committed = match session
                                 .commit_layer(
                                     cache.blob_store(),
                                     CommitLayerOpts {
                                         final_clean: is_last_disk,
-                                        save_builder_checkpoint: save_ckpt,
+                                        save_builder_checkpoint: false,
                                         capture_aux: req.capture_aux && is_last_disk,
                                         compression: compression.clone(),
                                         checkpoint_tag: Some(tag_short),
@@ -1360,6 +1365,7 @@ impl BuildOrchestrator {
                                         digest: Some(d),
                                         size_bytes: Some(committed.size_bytes),
                                     });
+                                    warm_snapshot_candidate = None;
                                 }
                             }
                             if let Some((ref ad, ref abp)) = committed.captured_aux {

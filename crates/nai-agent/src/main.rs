@@ -584,19 +584,35 @@ fn trigger_poweroff() {
         nix::libc::sync();
         nix::libc::sync();
     }
-    // Prefer `/sbin/halt` (WITHOUT `-q`) over `/sbin/shutdown -h now`:
-    // - `/sbin/shutdown -h now` waits for `launchd` to stop every background daemon (often 10-30s).
-    // - `/sbin/halt -q` skips filesystem unmounting (leaves dirty APFS superblocks!).
-    // - `/sbin/halt` (no `-q`) goes directly into XNU `reboot(RB_HALT)` which terminates processes
-    //   quickly, cleanly flushes & unmounts all APFS volumes (`vfs_unmountall`), and triggers
-    //   `PSCI_SYSTEM_OFF` in ~0.5-2s!
-    let status = Command::new("/sbin/halt").status();
-    if !matches!(status, Ok(st) if st.success()) {
-        // Minimal headless macOS images strip `powerd` / `opendirectoryd`, causing `/sbin/halt`
-        // to return exit 1 immediately and `/sbin/shutdown -h now` to block >30s waiting on
-        // launchd. Invoke XNU `reboot(RB_HALT = 0x08)` directly (without `RB_NOSYNC`) so XNU
-        // cleanly flushes & unmounts all APFS volumes (`vfs_unmountall`) and triggers
-        // `PSCI_SYSTEM_OFF` in <0.5s!
+    // Prefer `/sbin/halt` (WITHOUT `-q`) with a bounded 3s wait before falling back to
+    // XNU `reboot(RB_HALT = 0x08)` directly:
+    // - On Stock macOS, `/sbin/halt` flushes APFS and halts within ~0.5-2s.
+    // - On Minimal headless macOS (where `powerd` / `opendirectoryd` are stripped or degraded),
+    //   `/sbin/halt` can either exit 1 immediately OR block >30s waiting on launchd.
+    // - Bounding `/sbin/halt` to 3s ensures we promptly invoke XNU `reboot(RB_HALT)` (without
+    //   `RB_NOSYNC`), which cleanly flushes & unmounts all APFS volumes (`vfs_unmountall`) and
+    //   triggers `PSCI_SYSTEM_OFF` in <0.5s!
+    let mut halted_ok = false;
+    if let Ok(mut child) = Command::new("/sbin/halt").spawn() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    halted_ok = st.success();
+                    break;
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
+    if !halted_ok {
         #[cfg(target_os = "macos")]
         unsafe {
             extern "C" {

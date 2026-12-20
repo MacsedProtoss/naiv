@@ -1211,6 +1211,7 @@ pub(crate) async fn build_start(
     let state_bg = Arc::clone(&state);
     let build_id_bg = build_id.clone();
     let cancel_bg = cancel.clone();
+    let should_warm = req.save_warm_snapshot;
     let should_push = req.push;
     let push_username = req.push_username.clone();
     let push_password = req.push_password.clone();
@@ -1259,8 +1260,59 @@ pub(crate) async fn build_start(
                 }
 
                 let mut summary = observer.take_done();
-                let mut push_failed = false;
-                if should_push {
+                let mut post_step_failed = false;
+
+                // When `--snapshot` (`save_warm_snapshot: true`) is explicitly requested, capture
+                // a single clean standalone root warm snapshot on the registered output image via
+                // `warm_image` instead of reusing dirty post-build builder VM memory.
+                if should_warm && !registered.is_empty() && registered[0].warm_snapshot_id.is_none()
+                {
+                    let target_name = registered[0].name.clone();
+                    let _ = tx.send(BuildEvent::StepLog {
+                        step_index: summary.as_ref().map(|s| s.steps_executed).unwrap_or(0),
+                        stream: "stdout".to_string(),
+                        data: format!(
+                            "Capturing clean standalone warm snapshot for {target_name}...\n"
+                        ),
+                    });
+                    match state_bg
+                        .warm_image(&target_name, json!({ "force": true }))
+                        .await
+                    {
+                        Ok(warm_val) => {
+                            if let Some(sid) = warm_val
+                                .get("warm_snapshot_id")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                            {
+                                if let Some(ref mut s) = summary {
+                                    s.warm_snapshot_id = Some(sid.clone());
+                                }
+                                let _ = tx.send(BuildEvent::StepLog {
+                                    step_index: summary
+                                        .as_ref()
+                                        .map(|s| s.steps_executed)
+                                        .unwrap_or(0),
+                                    stream: "stdout".to_string(),
+                                    data: format!("Warm snapshot ready: {sid}\n"),
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BuildEvent::Error {
+                                message: format!(
+                                    "warm snapshot for built image '{target_name}' failed: {e:#}"
+                                ),
+                                step_index: None,
+                                exit_code: None,
+                                kept_vm_id: None,
+                            });
+                            post_step_failed = true;
+                        }
+                    }
+                }
+
+                if !post_step_failed && should_push {
                     if registered.is_empty() {
                         let _ = tx.send(BuildEvent::Error {
                             message: "--push requires at least one `-t <registry/repo:tag>` output tag"
@@ -1269,7 +1321,7 @@ pub(crate) async fn build_start(
                             exit_code: None,
                             kept_vm_id: None,
                         });
-                        push_failed = true;
+                        post_step_failed = true;
                     } else {
                         for rec in &registered {
                             let _ = tx.send(BuildEvent::StepLog {
@@ -1310,7 +1362,7 @@ pub(crate) async fn build_start(
                                         exit_code: None,
                                         kept_vm_id: None,
                                     });
-                                    push_failed = true;
+                                    post_step_failed = true;
                                     break;
                                 }
                             }
@@ -1318,7 +1370,7 @@ pub(crate) async fn build_start(
                     }
                 }
 
-                if !push_failed {
+                if !post_step_failed {
                     if let Some(done_summary) = summary {
                         let _ = tx.send(BuildEvent::Done {
                             summary: done_summary,
@@ -1341,6 +1393,12 @@ pub(crate) async fn build_start(
         if let Some(dir) = cleanup_ctx_dir {
             let _ = std::fs::remove_dir_all(&dir);
         }
+        // Trigger lightweight adaptive post-build auto-LRU GC asynchronously (high 90% -> low 70%
+        // watermark, plus low free-space guard) without delaying build completion.
+        let gc_state = Arc::clone(&state_bg);
+        tokio::spawn(async move {
+            run_post_build_auto_lru(&gc_state).await;
+        });
     });
 
     let stream = CancelOnDropStream {
@@ -1476,41 +1534,109 @@ pub(crate) async fn build_cancel(
     }
 }
 
-/// `POST /v1/builder/prune` — prune build cache entries, unreferenced blobs, and builder snapshots
-/// while strictly protecting live `BuildLease` locks and registered `images.json` references.
+/// Collect root protected artifact sets from `images.json` + `vms.json` and expand transitive
+/// snapshot `parent_id` chains so Mark-and-Sweep GC never deletes an ancestor snapshot or blob.
+fn collect_protected_artifacts(
+    state: &ManagerState,
+) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
+    let mut blobs = HashSet::new();
+    let mut snaps = HashSet::new();
+    for img in state.images.lock().values() {
+        for lref in img.effective_layer_refs() {
+            if let Some(d) = lref.digest() {
+                blobs.insert(d.to_string());
+            }
+        }
+        if let Some(ref ad) = img.aux_digest {
+            blobs.insert(ad.clone());
+        }
+        if let Some(ref smd) = img.startup_manifest_digest {
+            blobs.insert(smd.clone());
+        }
+        if let Some(ref kd) = img.lineage.kernel_digest {
+            blobs.insert(kd.clone());
+        }
+        if let Some(ref sid) = img.warm_snapshot_id {
+            snaps.insert(sid.clone());
+        }
+    }
+    let mut registered_vm_ids = HashSet::new();
+    for (vm_id, vm) in state.vms.lock().iter() {
+        registered_vm_ids.insert(vm_id.clone());
+        if let Some(ref sid) = vm.record.parent_snapshot {
+            snaps.insert(sid.clone());
+        }
+    }
+    nai_build::expand_protected_snapshot_closure(&state.data_dir, &mut snaps, &mut blobs);
+    (blobs, snaps, registered_vm_ids)
+}
+
+/// Lightweight adaptive post-build auto-LRU GC: checks whether managed build cache exceeds
+/// the 90% high watermark (or available disk drops below the free-space floor) and evicts down
+/// to the 70% low watermark while honoring active leases and registered images/VMs.
+async fn run_post_build_auto_lru(state: &Arc<ManagerState>) {
+    let Some(limits) = nai_build::resolve_auto_lru_limits(&state.data_dir) else {
+        return;
+    };
+    let data_dir = state.data_dir.clone();
+    let (protected_blobs, protected_snaps, registered_vm_ids) = collect_protected_artifacts(state);
+    let res = tokio::task::spawn_blocking(move || -> Result<Option<(nai_protocol::BuilderPruneReport, Vec<String>)>> {
+        let cache = BuildCache::open(&data_dir)?;
+        let current =
+            cache.estimate_managed_cache_bytes(&data_dir, &protected_blobs, &protected_snaps)?;
+        if !limits.should_evict(current) {
+            return Ok(None);
+        }
+        let req = BuilderPruneRequest {
+            all: false,
+            keep_storage_bytes: Some(limits.low_watermark_bytes),
+            dry_run: false,
+        };
+        let (mut report, snaps_to_delete) =
+            cache.prune(&data_dir, &req, &protected_blobs, &protected_snaps)?;
+        let (_removed_runs, run_bytes) =
+            nai_build::prune_unregistered_build_runs(&data_dir, &registered_vm_ids, false);
+        report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(run_bytes);
+        Ok(Some((report, snaps_to_delete)))
+    })
+    .await;
+
+    if let Ok(Ok(Some((report, snaps_to_delete)))) = res {
+        for sid in &snaps_to_delete {
+            let _ = state.snapshots.delete_snapshot(sid);
+        }
+        tracing::info!(
+            entries_removed = report.entries_removed,
+            layers_removed = report.layers_removed,
+            snapshots_removed = snaps_to_delete.len(),
+            bytes_reclaimed = report.bytes_reclaimed,
+            capacity_bytes = limits.capacity_bytes,
+            low_watermark_bytes = limits.low_watermark_bytes,
+            "post-build adaptive auto-LRU GC reclaimed build cache"
+        );
+    }
+}
+
+/// `POST /v1/builder/prune` — full Mark-and-Sweep GC across build cache entries, orphan blobs,
+/// orphan managed snapshots (`builder-*`/`warm-*`), unreferenced stage disks/exports, and dead
+/// `run/build-*` directories while strictly protecting active `BuildLease` locks, registered
+/// images/VMs, and transitive snapshot `parent_id` chains.
 pub(crate) async fn builder_prune(
     State(state): State<Arc<ManagerState>>,
     Json(req): Json<BuilderPruneRequest>,
 ) -> Response {
     let data_dir = state.data_dir.clone();
-    let (protected_blobs, protected_snaps) = {
-        let mut blobs = HashSet::new();
-        let mut snaps = HashSet::new();
-        for img in state.images.lock().values() {
-            for lref in img.effective_layer_refs() {
-                if let Some(d) = lref.digest() {
-                    blobs.insert(d.to_string());
-                }
-            }
-            if let Some(ref ad) = img.aux_digest {
-                blobs.insert(ad.clone());
-            }
-            if let Some(ref smd) = img.startup_manifest_digest {
-                blobs.insert(smd.clone());
-            }
-            if let Some(ref kd) = img.lineage.kernel_digest {
-                blobs.insert(kd.clone());
-            }
-            if let Some(ref sid) = img.warm_snapshot_id {
-                snaps.insert(sid.clone());
-            }
-        }
-        (blobs, snaps)
-    };
+    let (protected_blobs, protected_snaps, registered_vm_ids) = collect_protected_artifacts(&state);
 
+    let dry_run = req.dry_run;
     let res = tokio::task::spawn_blocking(move || {
         let cache = BuildCache::open(&data_dir)?;
-        cache.prune(&data_dir, &req, &protected_blobs, &protected_snaps)
+        let (mut report, snaps_to_delete) =
+            cache.prune(&data_dir, &req, &protected_blobs, &protected_snaps)?;
+        let (_removed_runs, run_bytes) =
+            nai_build::prune_unregistered_build_runs(&data_dir, &registered_vm_ids, dry_run);
+        report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(run_bytes);
+        Ok::<_, anyhow::Error>((report, snaps_to_delete))
     })
     .await;
 

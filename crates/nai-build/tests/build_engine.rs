@@ -767,8 +767,8 @@ CMD ["/bin/sh"]
     assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 2);
     assert_eq!(
         exec_state.warm_snapshot_starts.load(Ordering::SeqCst),
-        1,
-        "partial prefix hit must fork from cached Warm Builder Snapshot!"
+        0,
+        "partial prefix hit reuses cached .obd layers via cold boot without per-step builder RAM snapshots"
     );
     assert_eq!(out3.executed_steps, 1);
 
@@ -1180,7 +1180,8 @@ async fn default_build_saves_warm_snapshot_and_no_snapshot_opts_out() {
         Arc::new(executor),
     );
 
-    // 1. Default BuildRequest (`save_warm_snapshot: true`) attaches a warm_snapshot_id!
+    // 1. Default BuildRequest (`save_warm_snapshot: false`) emits `.obd` layers only and NEVER
+    //    captures intermediate `builder-*` RAM checkpoints or attaches a dirty warm_snapshot_id!
     let out_default = orch
         .execute(
             BuildJob {
@@ -1188,7 +1189,9 @@ async fn default_build_saves_warm_snapshot_and_no_snapshot_opts_out() {
                 node_id: "local".to_string(),
                 data_dir: data_dir.path().to_path_buf(),
                 request: BuildRequest {
-                    dockerfile_inline: Some("FROM base:26.5\nRUN echo hello-warm\n".to_string()),
+                    dockerfile_inline: Some(
+                        "FROM base:26.5\nRUN echo step-1\nRUN echo step-2\n".to_string(),
+                    ),
                     tags: vec!["warm-app:default".to_string()],
                     ..Default::default()
                 },
@@ -1201,21 +1204,23 @@ async fn default_build_saves_warm_snapshot_and_no_snapshot_opts_out() {
         .await
         .unwrap();
     assert!(
-        out_default.primary_image.warm_snapshot_id.is_some(),
-        "default build should record warm_snapshot_id for sub-second `nai run` COW forks"
+        out_default.primary_image.warm_snapshot_id.is_none(),
+        "default build must emit .obd layers only without attaching a builder warm_snapshot_id"
     );
 
-    // 2. Explicit opt-out (`save_warm_snapshot: false`, `--no-snapshot`) omits warm_snapshot_id!
-    let out_no_snap = orch
+    // 2. Even when `save_warm_snapshot: true` (`--snapshot`), `BuildOrchestrator` must NOT save
+    //    dirty per-step `builder-*` checkpoints (clean warming is performed post-registration by
+    //    `nai-manager::warm_image`, or inherited only on metadata-only builds).
+    let out_opt_in = orch
         .execute(
             BuildJob {
-                build_id: "b-warm-optout".to_string(),
+                build_id: "b-warm-optin".to_string(),
                 node_id: "local".to_string(),
                 data_dir: data_dir.path().to_path_buf(),
                 request: BuildRequest {
-                    dockerfile_inline: Some("FROM base:26.5\nRUN echo hello-no-snap\n".to_string()),
-                    tags: vec!["warm-app:nosnap".to_string()],
-                    save_warm_snapshot: false,
+                    dockerfile_inline: Some("FROM base:26.5\nRUN echo hello-snap\n".to_string()),
+                    tags: vec!["warm-app:snap".to_string()],
+                    save_warm_snapshot: true,
                     ..Default::default()
                 },
                 context_dir: None,
@@ -1227,9 +1232,71 @@ async fn default_build_saves_warm_snapshot_and_no_snapshot_opts_out() {
         .await
         .unwrap();
     assert!(
-        out_no_snap.primary_image.warm_snapshot_id.is_none(),
-        "save_warm_snapshot=false must not attach warm_snapshot_id"
+        out_opt_in.primary_image.warm_snapshot_id.is_none(),
+        "disk-mutating orchestrator build must not attach dirty builder-* snapshot; nai-manager warms post-build"
     );
+
+    // 3. Partial cache hit on a later step must NOT erroneously fork the stale base warm snapshot
+    //    over newer cached `.obd` layers.
+    let mut base_with_warm = hybrid_base_image();
+    base_with_warm.warm_snapshot_id = Some("warm-base-0".to_string());
+    let (exec2, exec2_state) = MockBuildExecutor::new();
+    let orch2 = BuildOrchestrator::new(
+        Arc::new(MockResolver {
+            base: base_with_warm,
+        }),
+        Arc::new(exec2),
+    );
+    let _ = orch2
+        .execute(
+            BuildJob {
+                build_id: "b-partial-1".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(
+                        "FROM base:26.5\nRUN echo cached-prefix\nRUN echo tail-v1\n".to_string(),
+                    ),
+                    tags: vec!["partial:v1".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    // First build started at step 0 (before any new disk layer), so it forked `warm-base-0`.
+    assert_eq!(exec2_state.sessions_started.load(Ordering::SeqCst), 1);
+    assert_eq!(exec2_state.warm_snapshot_starts.load(Ordering::SeqCst), 1);
+
+    let _ = orch2
+        .execute(
+            BuildJob {
+                build_id: "b-partial-2".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(
+                        "FROM base:26.5\nRUN echo cached-prefix\nRUN echo tail-v2\n".to_string(),
+                    ),
+                    tags: vec!["partial:v2".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    // Second build hit `cached-prefix` (.obd layer) and missed `tail-v2`, so it cold-booted
+    // WITHOUT erroneously forking the stale base snapshot `warm-base-0`.
+    assert_eq!(exec2_state.sessions_started.load(Ordering::SeqCst), 2);
+    assert_eq!(exec2_state.warm_snapshot_starts.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

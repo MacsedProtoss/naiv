@@ -1182,17 +1182,17 @@ mod tests {
 
         let default_req = BuildRequest::default();
         assert!(
-            default_req.save_warm_snapshot,
-            "BuildRequest::default() should default save_warm_snapshot to true"
+            !default_req.save_warm_snapshot,
+            "BuildRequest::default() should default save_warm_snapshot to false"
         );
         let from_empty_json: BuildRequest = serde_json::from_str("{}").unwrap();
         assert!(
-            from_empty_json.save_warm_snapshot,
-            "JSON without save_warm_snapshot must default to true"
+            !from_empty_json.save_warm_snapshot,
+            "JSON without save_warm_snapshot must default to false"
         );
-        let opted_out: BuildRequest =
-            serde_json::from_str(r#"{"save_warm_snapshot": false}"#).unwrap();
-        assert!(!opted_out.save_warm_snapshot);
+        let opted_in: BuildRequest =
+            serde_json::from_str(r#"{"save_warm_snapshot": true}"#).unwrap();
+        assert!(opted_in.save_warm_snapshot);
     }
 
     #[test]

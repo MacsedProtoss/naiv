@@ -1793,10 +1793,11 @@ impl ManagerState {
         }
     }
 
-    /// Return all snapshot IDs protected from GC: active build leases, image warm snapshots, and
-    /// cached builder checkpoints in `build-cache/index.json`.
+    /// Return all snapshot IDs protected from GC: active build leases, image warm snapshots,
+    /// VM parent snapshots, cached builder checkpoints, and their transitive `parent_id` ancestors.
     pub(crate) fn protected_snapshot_ids(&self) -> std::collections::HashSet<String> {
         let mut protected = std::collections::HashSet::new();
+        let mut dummy_blobs = std::collections::HashSet::new();
         if let Ok((_blobs, snaps)) = nai_build::scan_active_leases(&self.data_dir) {
             protected.extend(snaps);
         }
@@ -1810,6 +1811,16 @@ impl ManagerState {
                 protected.insert(sid.clone());
             }
         }
+        for vm in self.vms.lock().values() {
+            if let Some(ref sid) = vm.record.parent_snapshot {
+                protected.insert(sid.clone());
+            }
+        }
+        nai_build::expand_protected_snapshot_closure(
+            &self.data_dir,
+            &mut protected,
+            &mut dummy_blobs,
+        );
         protected
     }
 

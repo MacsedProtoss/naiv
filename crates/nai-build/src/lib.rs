@@ -17,8 +17,10 @@ pub mod vm_executor;
 
 #[cfg(feature = "engine")]
 pub use cache::{
-    compute_copy_content_hash, compute_step_cache_key, scan_active_leases, BlobStore, BuildCache,
-    BuildLease, CacheEntry, CacheKeyInput,
+    compute_adaptive_cache_limits, compute_copy_content_hash, compute_step_cache_key,
+    expand_protected_snapshot_closure, prune_unregistered_build_runs, resolve_auto_lru_limits,
+    scan_active_leases, AutoLruThresholds, BlobStore, BuildCache, BuildLease, CacheEntry,
+    CacheKeyInput,
 };
 pub use dockerfile::{
     is_nai_dockerfile_name, parse_dockerfile, resolve_default_dockerfile, ParseOptions,

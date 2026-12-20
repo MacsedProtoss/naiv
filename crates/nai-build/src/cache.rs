@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use nai_protocol::{BuilderPruneReport, BuilderPruneRequest, RootfsFsKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -509,8 +509,9 @@ impl BuildCache {
         })
     }
 
-    /// Prune build cache entries, unreferenced local blobs, and candidate builder snapshots while
-    /// strictly honoring active [`BuildLease`] locks and `protected_blobs` (e.g., `images.json`).
+    /// Prune build cache entries, unreferenced local blobs, orphan managed snapshots (`builder-*` /
+    /// `warm-*`), and unreferenced stage disks/exports while strictly honoring active [`BuildLease`]
+    /// locks, `protected_blobs`, and transitive `parent_id` chains of `protected_snapshots`.
     pub fn prune(
         &self,
         data_dir: &Path,
@@ -524,6 +525,13 @@ impl BuildCache {
         pinned_blobs.extend(leased_blobs);
         let mut pinned_snaps = protected_snapshots.clone();
         pinned_snaps.extend(leased_snaps);
+        // Protect transitive `parent_id` ancestor chains and blobs referenced by any protected snapshot.
+        expand_protected_snapshot_closure(data_dir, &mut pinned_snaps, &mut pinned_blobs);
+
+        // Precompute physical disk footprint per cache-key prefix so `keep_storage_bytes` LRU
+        // accounts for real stage disks, exports, and legacy builder checkpoints — not just `.obd` blobs.
+        let disk_bytes_by_prefix = scan_stage_disk_bytes_by_prefix(data_dir);
+        let export_bytes_by_prefix = scan_stage_export_bytes_by_prefix(data_dir);
 
         let mut removed_entries = 0usize;
         let mut candidate_snaps: HashSet<String> = HashSet::new();
@@ -534,13 +542,26 @@ impl BuildCache {
 
         self.with_locked_index(!req.dry_run, |idx| {
             // Sort keys by `last_used_at` ascending (oldest first) for `keep_storage_bytes` LRU eviction.
-            let mut entries_vec: Vec<CacheEntry> = idx.entries.values().cloned().collect();
-            entries_vec.sort_by_key(|e| e.last_used_at);
+            let mut entries_vec: Vec<(CacheEntry, u64)> = idx
+                .entries
+                .values()
+                .cloned()
+                .map(|e| {
+                    let bytes = entry_physical_bytes(
+                        data_dir,
+                        &e,
+                        &disk_bytes_by_prefix,
+                        &export_bytes_by_prefix,
+                    );
+                    (e, bytes)
+                })
+                .collect();
+            entries_vec.sort_by_key(|(e, _)| e.last_used_at);
 
-            let mut total_kept_bytes: u64 = entries_vec.iter().map(|e| e.layer_size_bytes).sum();
+            let mut total_kept_bytes: u64 = entries_vec.iter().map(|(_, b)| *b).sum();
             let mut to_remove: HashSet<String> = HashSet::new();
 
-            for e in &entries_vec {
+            for (e, entry_bytes) in &entries_vec {
                 let blob_leased = e
                     .layer_digest
                     .as_ref()
@@ -562,7 +583,7 @@ impl BuildCache {
 
                 if eligible_by_policy && !snap_leased {
                     to_remove.insert(e.cache_key.clone());
-                    total_kept_bytes = total_kept_bytes.saturating_sub(e.layer_size_bytes);
+                    total_kept_bytes = total_kept_bytes.saturating_sub(*entry_bytes);
                 }
             }
 
@@ -596,8 +617,19 @@ impl BuildCache {
             Ok(())
         })?;
 
+        // Also protect transitive ancestors/blobs of any surviving cached builder snapshots.
+        expand_protected_snapshot_closure(
+            data_dir,
+            &mut remaining_cache_snaps,
+            &mut remaining_cache_blobs,
+        );
+
+        let live_lease = has_any_live_lease(data_dir);
         let mut reclaimed_bytes = 0u64;
         let mut removed_blobs = 0usize;
+        let mut reclaimed_blob_set: HashSet<String> = HashSet::new();
+
+        // 1. Reclaim candidate blobs dropped from `index.json`.
         for digest in candidate_blobs {
             if pinned_blobs.contains(&digest) || remaining_cache_blobs.contains(&digest) {
                 continue;
@@ -608,14 +640,72 @@ impl BuildCache {
                     if req.dry_run || std::fs::remove_file(&path).is_ok() {
                         removed_blobs += 1;
                         reclaimed_bytes += len;
+                        reclaimed_blob_set.insert(digest);
                     }
                 }
             }
         }
 
-        // Reclaim unreferenced `# syntax=ghcr.io/nai-vm/syntax:1` cached stage raw disks (`build-cache/disks/`)
-        // and exported stage slots (`build-cache/exports/`) when no live build lease is active.
-        if !has_any_live_lease(data_dir) {
+        // 2. Full Mark-and-Sweep when no live build lease is active:
+        //    - Orphan `blobs/sha256/<hex>` files unreferenced by images, snapshots, or remaining cache;
+        //    - Orphan managed snapshots (`builder-*` / `warm-*`) unreferenced and not leased;
+        //    - Unreferenced `# syntax=ghcr.io/nai-vm/syntax:1` stage raw disks & export directories.
+        let mut orphan_snaps: HashSet<String> = HashSet::new();
+        if !live_lease {
+            let blobs_root = self.blob_store.root();
+            if blobs_root.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(blobs_root) {
+                    for ent in rd.flatten() {
+                        let fname = ent.file_name().to_string_lossy().to_string();
+                        if fname.starts_with('.') || fname.len() != 64 || !fname.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            continue;
+                        }
+                        let digest = format!("sha256:{}", fname.to_ascii_lowercase());
+                        if pinned_blobs.contains(&digest)
+                            || remaining_cache_blobs.contains(&digest)
+                            || reclaimed_blob_set.contains(&digest)
+                        {
+                            continue;
+                        }
+                        let p = ent.path();
+                        if let Ok(meta) = std::fs::metadata(&p) {
+                            if !meta.is_file() {
+                                continue;
+                            }
+                            let len = meta.len();
+                            if req.dry_run || std::fs::remove_file(&p).is_ok() {
+                                removed_blobs += 1;
+                                reclaimed_bytes += len;
+                                reclaimed_blob_set.insert(digest);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let snaps_root = data_dir.join("snapshots");
+            if snaps_root.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&snaps_root) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if !p.is_dir() {
+                            continue;
+                        }
+                        let sid = ent.file_name().to_string_lossy().to_string();
+                        if !is_managed_cache_snapshot_id(&sid) {
+                            continue;
+                        }
+                        if pinned_snaps.contains(&sid) || remaining_cache_snaps.contains(&sid) {
+                            continue;
+                        }
+                        if snapshot_has_live_lease(&p) {
+                            continue;
+                        }
+                        orphan_snaps.insert(sid);
+                    }
+                }
+            }
+
             let disks_dir = data_dir.join("build-cache").join("disks");
             if disks_dir.is_dir() {
                 if let Ok(rd) = std::fs::read_dir(&disks_dir) {
@@ -650,13 +740,27 @@ impl BuildCache {
             }
         }
 
+        let mut all_deletable_snaps: HashSet<String> = candidate_snaps
+            .into_iter()
+            .filter(|s| !pinned_snaps.contains(s) && !remaining_cache_snaps.contains(s))
+            .filter(|s| !snapshot_has_live_lease(&data_dir.join("snapshots").join(s)))
+            .collect();
+        all_deletable_snaps.extend(orphan_snaps);
+
+        // Account for physical snapshot bytes reclaimed (including in `--dry-run` estimates).
+        for sid in &all_deletable_snaps {
+            let sdir = data_dir.join("snapshots").join(sid);
+            if sdir.is_dir() {
+                reclaimed_bytes += dir_bytes_recursive(&sdir);
+            }
+        }
+
         let snapshots_to_delete: Vec<String> = if req.dry_run {
             Vec::new()
         } else {
-            candidate_snaps
-                .into_iter()
-                .filter(|s| !pinned_snaps.contains(s) && !remaining_cache_snaps.contains(s))
-                .collect()
+            let mut list: Vec<String> = all_deletable_snaps.into_iter().collect();
+            list.sort();
+            list
         };
 
         let report = BuilderPruneReport {
@@ -668,6 +772,335 @@ impl BuildCache {
         };
         Ok((report, snapshots_to_delete))
     }
+
+    /// Estimate total physical storage currently consumed by build-cache artifacts (`index.json`
+    /// entries, `build-cache/disks`, `build-cache/exports`, orphan `blobs/sha256`, and unpinned
+    /// managed snapshots `builder-*`/`warm-*`) to decide whether post-build auto-LRU should trigger.
+    pub fn estimate_managed_cache_bytes(
+        &self,
+        data_dir: &Path,
+        protected_blobs: &HashSet<String>,
+        protected_snapshots: &HashSet<String>,
+    ) -> Result<u64> {
+        let mut pinned_blobs = protected_blobs.clone();
+        let mut pinned_snaps = protected_snapshots.clone();
+        expand_protected_snapshot_closure(data_dir, &mut pinned_snaps, &mut pinned_blobs);
+
+        let mut total = 0u64;
+        // 1. All unpinned blobs in `blobs/sha256/`
+        let blobs_root = self.blob_store.root();
+        if blobs_root.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(blobs_root) {
+                for ent in rd.flatten() {
+                    let fname = ent.file_name().to_string_lossy().to_string();
+                    if fname.starts_with('.') || fname.len() != 64 || !fname.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        continue;
+                    }
+                    let digest = format!("sha256:{}", fname.to_ascii_lowercase());
+                    if !pinned_blobs.contains(&digest) {
+                        total += physical_file_bytes(&ent.path());
+                    }
+                }
+            }
+        }
+        // 2. Stage disks and exports under `build-cache/`
+        total += dir_bytes_recursive(&data_dir.join("build-cache").join("disks"));
+        total += dir_bytes_recursive(&data_dir.join("build-cache").join("exports"));
+        // 3. Unpinned managed snapshots (`builder-*` / `warm-*`)
+        let snaps_root = data_dir.join("snapshots");
+        if snaps_root.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&snaps_root) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if !p.is_dir() {
+                        continue;
+                    }
+                    let sid = ent.file_name().to_string_lossy().to_string();
+                    if is_managed_cache_snapshot_id(&sid) && !pinned_snaps.contains(&sid) {
+                        total += dir_bytes_recursive(&p);
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
+}
+
+/// Adaptive post-build auto-LRU thresholds (aligned with Docker BuildKit `gcpolicy` + AgentENV).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoLruThresholds {
+    pub capacity_bytes: u64,
+    pub high_watermark_bytes: u64,
+    pub low_watermark_bytes: u64,
+    pub min_free_bytes: u64,
+    pub fs_avail_bytes: u64,
+}
+
+impl AutoLruThresholds {
+    pub fn should_evict(&self, current_cache_bytes: u64) -> bool {
+        current_cache_bytes > self.high_watermark_bytes
+            || (self.fs_avail_bytes > 0 && self.fs_avail_bytes < self.min_free_bytes)
+    }
+}
+
+/// Compute adaptive build-cache LRU thresholds from filesystem geometry and optional env override:
+/// - Default capacity = `clamp(fs_total * 10%, 4 GiB, 20 GiB)`
+/// - `env_override = Some(0)` explicitly disables auto-LRU (`None`)
+/// - High watermark = `90%` of capacity; Low watermark = `70%` of capacity
+/// - Low free-space guard = `min(15 GiB, fs_total * 10%)`
+pub fn compute_adaptive_cache_limits(
+    fs_total_bytes: u64,
+    fs_avail_bytes: u64,
+    env_override: Option<u64>,
+) -> Option<AutoLruThresholds> {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let capacity_bytes = match env_override {
+        Some(0) => return None,
+        Some(explicit) => explicit,
+        None => (fs_total_bytes / 10).clamp(4 * GIB, 20 * GIB),
+    };
+    let high_watermark_bytes = capacity_bytes.saturating_mul(90) / 100;
+    let low_watermark_bytes = capacity_bytes.saturating_mul(70) / 100;
+    let min_free_bytes = (15 * GIB).min(fs_total_bytes / 10);
+    Some(AutoLruThresholds {
+        capacity_bytes,
+        high_watermark_bytes,
+        low_watermark_bytes,
+        min_free_bytes,
+        fs_avail_bytes,
+    })
+}
+
+/// Query filesystem capacity & available bytes for `path` and resolve [`AutoLruThresholds`],
+/// respecting `NAI_BUILD_CACHE_MAX_BYTES` (`0` disables auto-LRU).
+pub fn resolve_auto_lru_limits(data_dir: &Path) -> Option<AutoLruThresholds> {
+    let env_override = std::env::var("NAI_BUILD_CACHE_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let (fs_total, fs_avail) = fs_space_stats(data_dir).unwrap_or((200 * 1024 * 1024 * 1024, 0));
+    compute_adaptive_cache_limits(fs_total, fs_avail, env_override)
+}
+
+/// Expand `protected_snapshots` transitively over every `manifest.json` `parent_id` chain, and add
+/// all `blobs/sha256/<hex>` digests referenced by protected snapshots' `base_lower_layers` or
+/// `data_disks` into `protected_blobs`.
+pub fn expand_protected_snapshot_closure(
+    data_dir: &Path,
+    protected_snapshots: &mut HashSet<String>,
+    protected_blobs: &mut HashSet<String>,
+) {
+    let snaps_root = data_dir.join("snapshots");
+    if !snaps_root.is_dir() {
+        return;
+    }
+    let mut queue: VecDeque<String> = protected_snapshots.iter().cloned().collect();
+    let mut visited: HashSet<String> = protected_snapshots.iter().cloned().collect();
+
+    while let Some(sid) = queue.pop_front() {
+        let manifest_path = snaps_root.join(&sid).join("manifest.json");
+        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+
+        if let Some(pid) = val.get("parent_id").and_then(|v| v.as_str()) {
+            if !pid.is_empty() && visited.insert(pid.to_string()) {
+                protected_snapshots.insert(pid.to_string());
+                queue.push_back(pid.to_string());
+            }
+        }
+
+        let mut layer_paths: Vec<&str> = Vec::new();
+        if let Some(arr) = val
+            .get("disk_artifact")
+            .and_then(|d| d.get("base_lower_layers"))
+            .and_then(|v| v.as_array())
+        {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    layer_paths.push(s);
+                }
+            }
+        }
+        if let Some(disks) = val.get("data_disks").and_then(|v| v.as_array()) {
+            for disk in disks {
+                if let Some(arr) = disk.get("base_lower_layers").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            layer_paths.push(s);
+                        }
+                    }
+                }
+            }
+        }
+
+        for p in layer_paths {
+            if let Some(idx) = p.find("blobs/sha256/") {
+                let tail = &p[idx + "blobs/sha256/".len()..];
+                let hex = tail.split('/').next().unwrap_or("");
+                if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    protected_blobs.insert(format!("sha256:{}", hex.to_ascii_lowercase()));
+                }
+            }
+            if let Some(idx) = p.find("snapshots/") {
+                let tail = &p[idx + "snapshots/".len()..];
+                let parent_sid = tail.split('/').next().unwrap_or("");
+                if !parent_sid.is_empty() && visited.insert(parent_sid.to_string()) {
+                    protected_snapshots.insert(parent_sid.to_string());
+                    queue.push_back(parent_sid.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Reclaim dead leftover `<data_dir>/run/build-*` directories not owned by any registered VM
+/// (preserving `--keep-failed-vm` VMs and running builds when a live `BuildLease` exists).
+pub fn prune_unregistered_build_runs(
+    data_dir: &Path,
+    registered_vm_ids: &HashSet<String>,
+    dry_run: bool,
+) -> (usize, u64) {
+    if has_any_live_lease(data_dir) {
+        return (0, 0);
+    }
+    let run_root = data_dir.join("run");
+    let Ok(rd) = std::fs::read_dir(&run_root) else {
+        return (0, 0);
+    };
+    let mut removed = 0usize;
+    let mut bytes = 0u64;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = ent.file_name().to_string_lossy().to_string();
+        if !name.starts_with("build-") || registered_vm_ids.contains(&name) {
+            continue;
+        }
+        let phys = dir_bytes_recursive(&p);
+        if dry_run || std::fs::remove_dir_all(&p).is_ok() {
+            removed += 1;
+            bytes += phys;
+        }
+    }
+    (removed, bytes)
+}
+
+fn is_managed_cache_snapshot_id(sid: &str) -> bool {
+    sid.starts_with("builder-") || sid.starts_with("warm-")
+}
+
+fn snapshot_has_live_lease(snap_dir: &Path) -> bool {
+    let lock_path = snap_dir.join("lease.lock");
+    if !lock_path.exists() {
+        return false;
+    }
+    let Ok(f) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return false;
+    };
+    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        unsafe {
+            let _ = libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+        }
+        false
+    } else {
+        true
+    }
+}
+
+fn scan_stage_disk_bytes_by_prefix(data_dir: &Path) -> HashMap<String, u64> {
+    let mut map = HashMap::new();
+    let disks_dir = data_dir.join("build-cache").join("disks");
+    let Ok(rd) = std::fs::read_dir(&disks_dir) else {
+        return map;
+    };
+    for ent in rd.flatten() {
+        let fname = ent.file_name().to_string_lossy().to_string();
+        if fname.contains(".raw.tmp.") {
+            continue;
+        }
+        if let Some(prefix) = fname.split('-').next() {
+            if !prefix.is_empty() {
+                *map.entry(prefix.to_string()).or_insert(0) += physical_file_bytes(&ent.path());
+            }
+        }
+    }
+    map
+}
+
+fn scan_stage_export_bytes_by_prefix(data_dir: &Path) -> HashMap<String, u64> {
+    let mut map = HashMap::new();
+    let exports_dir = data_dir.join("build-cache").join("exports");
+    let Ok(rd) = std::fs::read_dir(&exports_dir) else {
+        return map;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            let fname = ent.file_name().to_string_lossy().to_string();
+            *map.entry(fname).or_insert(0) += dir_bytes_recursive(&p);
+        }
+    }
+    map
+}
+
+fn entry_physical_bytes(
+    data_dir: &Path,
+    entry: &CacheEntry,
+    disk_bytes_by_prefix: &HashMap<String, u64>,
+    export_bytes_by_prefix: &HashMap<String, u64>,
+) -> u64 {
+    let clean = entry
+        .cache_key
+        .strip_prefix("sha256:")
+        .unwrap_or(&entry.cache_key);
+    let prefix = &clean[..clean.len().min(24)];
+    let mut total = entry.layer_size_bytes;
+    if let Some(&db) = disk_bytes_by_prefix.get(prefix) {
+        total = total.saturating_add(db);
+    }
+    if let Some(&eb) = export_bytes_by_prefix.get(prefix) {
+        total = total.saturating_add(eb);
+    }
+    if let Some(ref sid) = entry.builder_snapshot_id {
+        let sdir = data_dir.join("snapshots").join(sid);
+        if sdir.is_dir() {
+            total = total.saturating_add(dir_bytes_recursive(&sdir));
+        }
+    }
+    total
+}
+
+fn fs_space_stats(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let probe = if path.exists() {
+            path
+        } else {
+            path.parent().unwrap_or(Path::new("/"))
+        };
+        let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+        if rc == 0 {
+            let frsize = if st.f_frsize > 0 {
+                st.f_frsize as u64
+            } else {
+                st.f_bsize as u64
+            };
+            let total = (st.f_blocks as u64).saturating_mul(frsize);
+            let avail = (st.f_bavail as u64).saturating_mul(frsize);
+            return Some((total, avail));
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -934,5 +1367,131 @@ mod prune_disks_tests {
         assert!(!stale_tmp.exists(), "stale tmp disk must be pruned");
         assert!(!exports_dir.join(dead_prefix).exists(), "dead export must be pruned");
         assert!(rep.bytes_reclaimed > 0);
+    }
+
+    #[test]
+    fn prune_sweeps_orphan_blobs_managed_snapshots_and_preserves_parent_chain_and_user_snaps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let cache = BuildCache::open(data_dir).unwrap();
+
+        let blobs_dir = data_dir.join("blobs/sha256");
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+        let parent_blob_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+        let orphan_blob_hex = "2222222222222222222222222222222222222222222222222222222222222222";
+        std::fs::write(blobs_dir.join(parent_blob_hex), vec![0xAA; 4096]).unwrap();
+        std::fs::write(blobs_dir.join(orphan_blob_hex), vec![0xBB; 8192]).unwrap();
+        // Hidden staging temp file must never be deleted by orphan blob sweep.
+        std::fs::write(blobs_dir.join(".ingest-abc.tmp"), vec![0xCC; 1024]).unwrap();
+
+        // Snapshot chain: warm-child -> builder-parent (which references parent_blob_hex!)
+        let snaps_dir = data_dir.join("snapshots");
+        let parent_dir = snaps_dir.join("builder-parent0001");
+        let child_dir = snaps_dir.join("warm-child000001");
+        let orphan_warm = snaps_dir.join("warm-orphan00001");
+        let orphan_bldr = snaps_dir.join("builder-orphan01");
+        let user_snap = snaps_dir.join("my-custom-snap");
+        for d in [&parent_dir, &child_dir, &orphan_warm, &orphan_bldr, &user_snap] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            parent_dir.join("manifest.json"),
+            serde_json::json!({
+                "snapshot_id": "builder-parent0001",
+                "parent_id": null,
+                "disk_artifact": {
+                    "base_lower_layers": [
+                        format!("/tmp/blobs/sha256/{parent_blob_hex}")
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            child_dir.join("manifest.json"),
+            serde_json::json!({
+                "snapshot_id": "warm-child000001",
+                "parent_id": "builder-parent0001"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(orphan_warm.join("ram.base"), vec![1u8; 4096]).unwrap();
+        std::fs::write(orphan_bldr.join("ram.base"), vec![2u8; 4096]).unwrap();
+        std::fs::write(user_snap.join("ram.base"), vec![3u8; 4096]).unwrap();
+
+        let protected_snaps = HashSet::from(["warm-child000001".to_string()]);
+        let req = BuilderPruneRequest {
+            all: false,
+            keep_storage_bytes: None,
+            dry_run: false,
+        };
+        let (rep, snaps_to_delete) = cache
+            .prune(data_dir, &req, &HashSet::new(), &protected_snaps)
+            .unwrap();
+
+        // Transitive parent snapshot + its referenced blob MUST be preserved!
+        assert!(
+            blobs_dir.join(parent_blob_hex).exists(),
+            "blob referenced by transitive parent snapshot must survive prune"
+        );
+        assert!(
+            !blobs_dir.join(orphan_blob_hex).exists(),
+            "unreferenced orphan blob must be swept"
+        );
+        assert!(
+            blobs_dir.join(".ingest-abc.tmp").exists(),
+            "hidden ingest temp file must not be touched"
+        );
+        assert_eq!(
+            snaps_to_delete,
+            vec![
+                "builder-orphan01".to_string(),
+                "warm-orphan00001".to_string()
+            ],
+            "only unreferenced managed builder-*/warm-* snapshots may be marked for deletion"
+        );
+        assert!(rep.layers_removed >= 1);
+        assert!(rep.bytes_reclaimed >= 8192);
+    }
+
+    #[test]
+    fn prune_lru_keep_storage_accounts_for_stage_disks_and_adaptive_limits_clamp() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // 500 GiB disk -> 10% = 50 GiB, clamped to 20 GiB max; 90% high / 70% low.
+        let lim = compute_adaptive_cache_limits(500 * GIB, 100 * GIB, None).unwrap();
+        assert_eq!(lim.capacity_bytes, 20 * GIB);
+        assert_eq!(lim.high_watermark_bytes, 18 * GIB);
+        assert_eq!(lim.low_watermark_bytes, 14 * GIB);
+        assert!(!lim.should_evict(17 * GIB));
+        assert!(lim.should_evict(19 * GIB));
+
+        // Low free space guard triggers eviction even when cache is below high watermark.
+        let tight = compute_adaptive_cache_limits(500 * GIB, 10 * GIB, None).unwrap();
+        assert!(tight.should_evict(2 * GIB));
+
+        // Small 20 GiB disk -> 10% = 2 GiB, clamped up to 4 GiB floor.
+        let small = compute_adaptive_cache_limits(20 * GIB, 10 * GIB, None).unwrap();
+        assert_eq!(small.capacity_bytes, 4 * GIB);
+
+        // Explicit 0 disables auto-LRU.
+        assert!(compute_adaptive_cache_limits(500 * GIB, 100 * GIB, Some(0)).is_none());
+
+        // Dead `run/build-*` cleanup preserves registered `--keep-failed-vm` and non-build VMs.
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("run");
+        std::fs::create_dir_all(run_dir.join("build-dead0001")).unwrap();
+        std::fs::create_dir_all(run_dir.join("build-kept0002")).unwrap();
+        std::fs::create_dir_all(run_dir.join("nai-uservm01")).unwrap();
+        std::fs::write(run_dir.join("build-dead0001/upper.data"), vec![7u8; 4096]).unwrap();
+
+        let registered = HashSet::from(["build-kept0002".to_string()]);
+        let (removed, bytes) = prune_unregistered_build_runs(tmp.path(), &registered, false);
+        assert_eq!(removed, 1);
+        assert!(bytes > 0);
+        assert!(!run_dir.join("build-dead0001").exists());
+        assert!(run_dir.join("build-kept0002").exists());
+        assert!(run_dir.join("nai-uservm01").exists());
     }
 }

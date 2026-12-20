@@ -288,10 +288,6 @@ pub struct BuildContextUploadResp {
     pub sha256: String,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// Request body for `POST /v1/build` (unified local UDS & cluster `nai-gateway` build API).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildRequest {
@@ -332,9 +328,9 @@ pub struct BuildRequest {
     /// Optional per-step compression (`"zstd"` | `"lz4"` | `"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compression: Option<String>,
-    /// Save a warm snapshot at build completion (default `true`; opt out via `--no-snapshot`)
-    /// for sub-second `nai run` COW forks.
-    #[serde(default = "default_true")]
+    /// Capture a clean standalone warm snapshot of the final output image at build completion
+    /// (`--snapshot`; defaults to `false` so builds emit `.obd` disk layers only).
+    #[serde(default)]
     pub save_warm_snapshot: bool,
     /// Optional network mode for build VM (`--network`, default `"nat"`, or `"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -392,7 +388,7 @@ impl Default for BuildRequest {
             cpus: None,
             memory_mib: None,
             compression: None,
-            save_warm_snapshot: true,
+            save_warm_snapshot: false,
             network_mode: None,
             step_timeout_secs: None,
             squash: false,

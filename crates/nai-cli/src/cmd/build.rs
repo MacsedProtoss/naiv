@@ -60,10 +60,10 @@ pub struct BuildArgs {
     /// Squash all changes relative to `FROM` into a single `.zstd.obd` delta layer.
     #[arg(long)]
     pub squash: bool,
-    /// Save a warm snapshot at build completion for sub-second `nai run` forks (default behavior; kept for compatibility).
+    /// Capture a clean standalone warm snapshot of the final output image after build completes.
     #[arg(long, conflicts_with = "no_snapshot")]
     pub snapshot: bool,
-    /// Skip saving a warm snapshot at build completion (`nai run` will cold-boot until warmed).
+    /// Skip saving a warm snapshot at build completion (default behavior; kept for compatibility).
     #[arg(long, conflicts_with = "snapshot")]
     pub no_snapshot: bool,
     /// Type of progress output (`auto`, `plain`, `tty`, `json`).
@@ -313,7 +313,7 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         cpus: args.cpus,
         memory_mib,
         compression: args.compression.clone(),
-        save_warm_snapshot: !args.no_snapshot,
+        save_warm_snapshot: args.snapshot && !args.no_snapshot,
         network_mode: args.network.clone(),
         step_timeout_secs: args.timeout,
         squash: args.squash,

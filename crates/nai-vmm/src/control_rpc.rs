@@ -65,7 +65,7 @@ async fn request_agent_quiesce_trim_ubc(dial_sock: &std::path::Path) {
     {
         let mut line = String::new();
         let mut reader = BufReader::new(stream);
-        let _ = tokio::time::timeout(Duration::from_millis(1500), reader.read_line(&mut line))
+        let _ = tokio::time::timeout(Duration::from_millis(5000), reader.read_line(&mut line))
             .await;
     }
 }
@@ -875,12 +875,11 @@ async fn handle_control_rpc(
                         MemoryReclaimMode::Balloon | MemoryReclaimMode::Hvc
                     )
                 });
-            let reclaim_timeout_ms = req
+            let reclaim_timeout = req
                 .params
                 .get("reclaim_timeout_ms")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(3000)
-                .clamp(200, 15000);
+                .map(|ms| Duration::from_millis(ms.clamp(200, 60_000)));
 
             let was_paused = machine.control.is_paused();
             let dial_sock = if machine.config.dial_sock.as_os_str().is_empty() {
@@ -888,6 +887,18 @@ async fn handle_control_rpc(
             } else {
                 machine.config.dial_sock.clone()
             };
+            // Flush cold guest UBC file cache (`vm.naios_reclaim_now=1` on `naios-xnu`, or
+            // `/usr/sbin/purge` on Stock macOS) BEFORE querying `mem_stats` and inflating Balloon
+            // so newly freed pages are immediately visible and reclaimable.
+            if !was_paused
+                && reclaim_before_save
+                && matches!(
+                    machine.reclaim.active_mode(),
+                    MemoryReclaimMode::Hvc | MemoryReclaimMode::Balloon
+                )
+            {
+                request_agent_quiesce_trim_ubc(&dial_sock).await;
+            }
             let pre_save_agent_stats = if !was_paused
                 && reclaim_before_save
                 && machine.reclaim.active_mode() == MemoryReclaimMode::Balloon
@@ -896,12 +907,6 @@ async fn handle_control_rpc(
             } else {
                 None
             };
-            if !was_paused
-                && reclaim_before_save
-                && machine.reclaim.active_mode() == MemoryReclaimMode::Hvc
-            {
-                request_agent_quiesce_trim_ubc(&dial_sock).await;
-            }
 
             let m = Arc::clone(machine);
             let s = Arc::clone(store);
@@ -911,7 +916,7 @@ async fn handle_control_rpc(
                     reclaim_before_save,
                     was_paused,
                     pre_save_agent_stats.as_ref(),
-                    Duration::from_millis(reclaim_timeout_ms),
+                    reclaim_timeout,
                 );
                 if !was_paused {
                     tracing::info!(snapshot_id = %snap_id, "pausing all vCPUs for live snapshot");

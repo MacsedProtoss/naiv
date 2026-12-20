@@ -628,15 +628,28 @@ impl MemoryReclaimCoordinator {
             .min(self.max_balloon_bytes())
     }
 
+    /// Compute adaptive pre-snapshot balloon reclaim timeout from actual bytes to inflate:
+    /// measured throughput is ~520 MiB/s; budget 4 ms/MiB (~256 MiB/s, 2x safety margin) + 2s base,
+    /// clamped to `[3s, 60s]` so small VMs return swiftly while 16+ GiB VMs are never truncated at 3s.
+    pub fn compute_pre_save_reclaim_timeout(to_inflate_bytes: u64) -> Duration {
+        let to_inflate_mib = to_inflate_bytes / MIB;
+        let ms = 2_000u64
+            .saturating_add(to_inflate_mib.saturating_mul(4))
+            .clamp(3_000, 60_000);
+        Duration::from_millis(ms)
+    }
+
     /// Execute optional pre-snapshot balloon reclaim + Drain Barrier before `pause_all()`.
     ///
+    /// When `timeout` is `None`, dynamically scales the deadline from `target_bytes - cur_bytes`
+    /// via [`Self::compute_pre_save_reclaim_timeout`].
     /// Caller MUST call [`Self::finish_snapshot`] after `save_snapshot` / `resume_all()`.
     pub fn prepare_for_snapshot(
         &self,
         reclaim_before_save: bool,
         was_paused: bool,
         agent_stats: Option<&AgentMemStats>,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) {
         if was_paused || self.active_mode() != MemoryReclaimMode::Balloon {
             return;
@@ -681,7 +694,10 @@ impl MemoryReclaimCoordinator {
             return;
         }
 
-        let deadline = Instant::now() + timeout;
+        let effective_timeout = timeout.unwrap_or_else(|| {
+            Self::compute_pre_save_reclaim_timeout(target_bytes.saturating_sub(cur_bytes))
+        });
+        let deadline = Instant::now() + effective_timeout;
         let mut cur = cur_bytes;
         while cur < target_bytes && Instant::now() < deadline {
             let step_end = (cur + 256 * MIB).min(target_bytes);
@@ -911,5 +927,29 @@ mod tests {
         // Host pressure warn -> immediately wakes agent polling
         coord.set_host_pressure(HostPressureLevel::Warn);
         assert!(coord.needs_agent_poll());
+    }
+
+    #[test]
+    fn dynamic_pre_save_reclaim_timeout_scales_with_inflate_bytes() {
+        // Tiny inflate (< 250 MiB) -> 3s minimum floor.
+        assert_eq!(
+            MemoryReclaimCoordinator::compute_pre_save_reclaim_timeout(128 * MIB),
+            Duration::from_millis(3_000)
+        );
+        // 4 GiB VM reclaiming ~2 GiB -> 2s + 2048*4ms = 10.192s.
+        assert_eq!(
+            MemoryReclaimCoordinator::compute_pre_save_reclaim_timeout(2048 * MIB),
+            Duration::from_millis(10_192)
+        );
+        // 16 GiB VM reclaiming ~12 GiB -> 2s + 12288*4ms = 51.152s (not truncated at 3s/6s!).
+        assert_eq!(
+            MemoryReclaimCoordinator::compute_pre_save_reclaim_timeout(12_288 * MIB),
+            Duration::from_millis(51_152)
+        );
+        // Huge 32 GiB VM reclaiming 24 GiB -> capped at 60s.
+        assert_eq!(
+            MemoryReclaimCoordinator::compute_pre_save_reclaim_timeout(24_576 * MIB),
+            Duration::from_millis(60_000)
+        );
     }
 }
