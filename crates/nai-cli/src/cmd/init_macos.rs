@@ -249,6 +249,7 @@ pub fn handle_internal_mkrootfs(cmd: InternalMkrootfsCmd) -> Result<()> {
                 compression,
                 raw_only,
                 keep_raw,
+                profile: None,
             })?;
             if let Some(p) = meta_out.parent() {
                 fs::create_dir_all(p)?;
@@ -1338,6 +1339,7 @@ async fn run_init_inner(
                         compression: "zstd".to_string(),
                         raw_only: false,
                         keep_raw: false,
+                        profile: None,
                     })?
                 }
                 ExecMode::HostSudo => {

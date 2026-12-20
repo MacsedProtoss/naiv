@@ -8,21 +8,22 @@
 
 use crate::apfs::{
     create_sparse_gpt_disk, find_container_and_volumes, format_fresh_apfs_volumes,
-    hdiutil_attach_dmg, hdiutil_attach_raw, hdiutil_detach, mount_apfs_ro, mount_apfs_rw, run_cmd,
-    set_gpt_p1_type_guid, sparse_copy_range, unmount_fsck_and_detach, CleanupGuard,
-    GPT_TYPE_APPLE_APFS_ISC, GPT_TYPE_BASIC_DATA, ISC_P1_LEN, ISC_P1_OFF,
+    hdiutil_attach_dmg, hdiutil_attach_raw, hdiutil_detach, mount_apfs_ro, mount_apfs_rw,
+    resolve_block_dev_spec, run_cmd, set_gpt_p1_type_guid, sparse_copy_range,
+    unmount_fsck_and_detach, CleanupGuard, GPT_TYPE_APPLE_APFS_ISC, GPT_TYPE_BASIC_DATA,
+    ISC_P1_LEN, ISC_P1_OFF,
 };
 use crate::config::{
     launchd_allow_exact_set, CORE_FILESYSTEMS, CORE_SYSLIB_EXCLUDES, CORE_SYSLIB_SUBS,
-    CRYPTEX_CURRENT_FILES, GUI_CORESERVICES_EXCLUDES, GUI_DRIVER_EXTENSIONS,
-    GUI_EXTRA_LIBEXEC_BINS, GUI_FONT_PATTERNS, GUI_FRAMEWORKS_EXCLUDES, GUI_HID_PLUGINS,
-    GUI_LIBEXEC_ALLOW, GUI_METAL_EXTENSIONS, GUI_PRIVATEFRAMEWORKS_EXCLUDES,
-    GUI_REMOVE_LAUNCHD_PLISTS, GUI_RESTORE_PRIVATEFRAMEWORKS, GUI_SUPPORT_SUBS, LIBEXEC_ALLOW,
-    USR_CORE_EXCLUDES, USR_CORE_ONLY_EXCLUDES,
+    CRYPTEX_CURRENT_FILES, GUI_EXTRA_LIBEXEC_BINS, GUI_HID_PLUGINS, GUI_LIBEXEC_ALLOW,
+    GUI_METAL_EXTENSIONS, GUI_REMOVE_LAUNCHD_PLISTS, GUI_RESTORE_PRIVATEFRAMEWORKS,
+    GUI_SUPPORT_SUBS, LIBEXEC_ALLOW, USR_CORE_ONLY_EXCLUDES,
 };
 use crate::fs::{copy_tree, cow_clone_file, symlink_force, CopyOpts};
-use crate::gui_provision::provision_gui_data;
+use crate::gui_provision::{provision_gui_data_with_opts, GuiProvisionOpts};
+use crate::launchd_tune::{tune_launchd, LaunchdScope, LaunchdTuneArgs};
 use crate::macho::extract_dyld_uuid;
+use crate::profile::{FeaturePack, MkrootfsProfile, ProfileBase, ResolvedProfile};
 use crate::stock::{find_os_dmg, relink_nix_libiconv_if_needed};
 use crate::templates::{
     COM_NAIOS_AGENT_PLIST, NAI_INIT_SH, NAI_NETINIT_C, NAI_NETINIT_ENTITLEMENTS, RC_SERVER_CORE,
@@ -64,6 +65,8 @@ pub struct LayeredBuildArgs {
     pub compression: String,
     /// Stop after producing `fsck_apfs`-verified `.raw` disks (for Builder VM or sudo handoff).
     pub raw_only: bool,
+    /// Optional declarative `profile.toml` overriding built-in rules, features, and GUI provisioning.
+    pub profile: Option<PathBuf>,
     /// Keep `.raw` intermediate files after OverlayBD import.
     pub keep_raw: bool,
 }
@@ -581,6 +584,8 @@ fn setup_system_symlinks(src_sys: &Path, dst_sys: &Path, is_gui: bool) -> Result
 fn stage_core_system(
     src_sys: &Path,
     dst_sys: &Path,
+    dst_data: &Path,
+    profile: &ResolvedProfile,
     is_root: bool,
     strip_x86_64: bool,
 ) -> Result<usize> {
@@ -610,8 +615,10 @@ fn stage_core_system(
         stripped += copy_tree(&src_sys.join(d), &dst_sys.join(d), &bin_opts)?;
     }
 
-    let mut usr_excludes: Vec<&str> = USR_CORE_EXCLUDES.to_vec();
-    usr_excludes.extend_from_slice(USR_CORE_ONLY_EXCLUDES);
+    let mut usr_excludes_owned: Vec<String> = profile.usr_core_excludes.clone();
+    usr_excludes_owned.extend(USR_CORE_ONLY_EXCLUDES.iter().map(|&s| s.to_string()));
+    usr_excludes_owned.extend(profile.extra_exclude_globs.iter().cloned());
+    let usr_excludes: Vec<&str> = usr_excludes_owned.iter().map(String::as_str).collect();
     stripped += copy_tree(
         &src_sys.join("usr"),
         &dst_sys.join("usr"),
@@ -630,9 +637,15 @@ fn stage_core_system(
         }
     }
 
+    let mut syslib_ex_owned: Vec<String> = CORE_SYSLIB_EXCLUDES
+        .iter()
+        .map(|&s| s.to_string())
+        .collect();
+    syslib_ex_owned.extend(profile.extra_exclude_globs.iter().cloned());
+    let syslib_ex: Vec<&str> = syslib_ex_owned.iter().map(String::as_str).collect();
     let syslib_opts = CopyOpts {
         is_root,
-        excludes: CORE_SYSLIB_EXCLUDES,
+        excludes: &syslib_ex,
         ..Default::default()
     };
     for sub in CORE_SYSLIB_SUBS {
@@ -652,6 +665,20 @@ fn stage_core_system(
                     ..Default::default()
                 },
             )?;
+        }
+    }
+
+    // Apply profile extra include_paths & core-level feature packs if base is core/empty
+    if profile.base != ProfileBase::BuiltinGui {
+        for rel in &profile.extra_include_paths {
+            let sp = src_sys.join(rel);
+            if sp.symlink_metadata().is_ok() {
+                stripped += copy_tree(&sp, &dst_sys.join(rel), &bin_opts)?;
+            }
+        }
+        for pack in &profile.feature_packs {
+            let rep = apply_feature_to_root(src_sys, dst_sys, dst_data, pack, is_root, strip_x86_64)?;
+            stripped += rep.thinned_binaries;
         }
     }
     Ok(stripped)
@@ -700,6 +727,7 @@ fn stage_gui_layer2(
     src_sys: &Path,
     dst_sys: &Path,
     dst_data: &Path,
+    profile: &ResolvedProfile,
     is_root: bool,
     strip_x86_64: bool,
 ) -> Result<usize> {
@@ -728,8 +756,10 @@ fn stage_gui_layer2(
         }
     }
 
+    let extra_ex_refs: Vec<&str> = profile.extra_exclude_globs.iter().map(String::as_str).collect();
     let lproj_opts = CopyOpts {
         is_root,
+        excludes: &extra_ex_refs,
         strip_lproj: true,
         skip_existing: true,
         ..Default::default()
@@ -747,34 +777,54 @@ fn stage_gui_layer2(
         }
     }
 
+    let mut cs_ex: Vec<&str> = profile
+        .gui_coreservices_excludes
+        .iter()
+        .map(String::as_str)
+        .collect();
+    cs_ex.extend_from_slice(&extra_ex_refs);
     copy_tree(
         &src_sys.join("System/Library/CoreServices"),
         &dst_sys.join("System/Library/CoreServices"),
         &CopyOpts {
             is_root,
-            excludes: GUI_CORESERVICES_EXCLUDES,
+            excludes: &cs_ex,
             strip_lproj: true,
             skip_existing: true,
             ..Default::default()
         },
     )?;
+
+    let mut fw_ex: Vec<&str> = profile
+        .gui_frameworks_excludes
+        .iter()
+        .map(String::as_str)
+        .collect();
+    fw_ex.extend_from_slice(&extra_ex_refs);
     copy_tree(
         &src_sys.join("System/Library/Frameworks"),
         &dst_sys.join("System/Library/Frameworks"),
         &CopyOpts {
             is_root,
-            excludes: GUI_FRAMEWORKS_EXCLUDES,
+            excludes: &fw_ex,
             strip_lproj: true,
             skip_existing: true,
             ..Default::default()
         },
     )?;
+
+    let mut pfw_ex: Vec<&str> = profile
+        .gui_privateframeworks_excludes
+        .iter()
+        .map(String::as_str)
+        .collect();
+    pfw_ex.extend_from_slice(&extra_ex_refs);
     copy_tree(
         &src_sys.join("System/Library/PrivateFrameworks"),
         &dst_sys.join("System/Library/PrivateFrameworks"),
         &CopyOpts {
             is_root,
-            excludes: GUI_PRIVATEFRAMEWORKS_EXCLUDES,
+            excludes: &pfw_ex,
             strip_lproj: true,
             skip_existing: true,
             ..Default::default()
@@ -818,12 +868,13 @@ fn stage_gui_layer2(
         }
     }
 
-    // Fonts
+    // Fonts (configured by profile + merged feature packs)
     let fonts_src = src_sys.join("System/Library/Fonts");
     let fonts_dst = dst_sys.join("System/Library/Fonts");
     fs::create_dir_all(&fonts_dst)?;
     if fonts_src.is_dir() {
-        let matchers: Vec<globset::GlobMatcher> = GUI_FONT_PATTERNS
+        let matchers: Vec<globset::GlobMatcher> = profile
+            .gui_font_patterns
             .iter()
             .filter_map(|p| Glob::new(p).ok().map(|g| g.compile_matcher()))
             .collect();
@@ -848,17 +899,19 @@ fn stage_gui_layer2(
         }
     }
 
-    // Terminal.app + HID + DriverKit + extra libexec
-    let term_src = src_sys.join("System/Applications/Utilities/Terminal.app");
-    if term_src.is_dir() {
-        copy_tree(
-            &term_src,
-            &dst_sys.join("System/Applications/Utilities/Terminal.app"),
-            &CopyOpts {
-                is_root,
-                ..Default::default()
-            },
-        )?;
+    // Configurable system apps (legacy defaults to Terminal.app; `gui-base.toml` sets `[]`)
+    for app_rel in &profile.system_apps {
+        let app_src = src_sys.join(app_rel);
+        if app_src.is_dir() {
+            copy_tree(
+                &app_src,
+                &dst_sys.join(app_rel),
+                &CopyOpts {
+                    is_root,
+                    ..Default::default()
+                },
+            )?;
+        }
     }
     copy_tree(
         &src_sys.join("System/Library/HIDPlugins"),
@@ -885,7 +938,7 @@ fn stage_gui_layer2(
             )?;
         }
     }
-    for dext in GUI_DRIVER_EXTENSIONS {
+    for dext in &profile.gui_driver_extensions {
         let p = src_sys.join("System/Library/DriverExtensions").join(dext);
         if p.is_dir() {
             copy_tree(
@@ -962,6 +1015,15 @@ fn stage_gui_layer2(
                     }
                 }
             }
+            // Apply profile/feature launchd enable/disable overrides
+            for label in &profile.launchd_enable {
+                sys_disabled.insert(label.clone(), Value::Boolean(false));
+                u501_disabled.insert(label.clone(), Value::Boolean(false));
+            }
+            for label in &profile.launchd_disable {
+                sys_disabled.insert(label.clone(), Value::Boolean(true));
+                u501_disabled.insert(label.clone(), Value::Boolean(true));
+            }
             plist::to_file_xml(
                 dst_data.join("private/var/db/com.apple.xpc.launchd/disabled.plist"),
                 &Value::Dictionary(sys_disabled),
@@ -971,6 +1033,27 @@ fn stage_gui_layer2(
                 &Value::Dictionary(u501_disabled),
             )?;
         }
+    }
+
+    // Apply profile escape-hatch extra_include_paths and referenced feature packs
+    for rel in &profile.extra_include_paths {
+        let sp = src_sys.join(rel);
+        if sp.symlink_metadata().is_ok() {
+            stripped += copy_tree(
+                &sp,
+                &dst_sys.join(rel),
+                &CopyOpts {
+                    is_root,
+                    strip_lproj: true,
+                    strip_x86_64,
+                    ..Default::default()
+                },
+            )?;
+        }
+    }
+    for pack in &profile.feature_packs {
+        let rep = apply_feature_to_root(src_sys, dst_sys, dst_data, pack, is_root, strip_x86_64)?;
+        stripped += rep.thinned_binaries;
     }
     Ok(stripped)
 }
@@ -1160,6 +1243,25 @@ pub fn build_layered(args: &LayeredBuildArgs) -> Result<LayeredBuildResult> {
             .map(str::to_string);
     }
 
+    let core_profile = match &args.profile {
+        Some(p) => {
+            let loaded = MkrootfsProfile::load(p)?;
+            if loaded.base_kind()? == ProfileBase::BuiltinGui {
+                ResolvedProfile::builtin_legacy(ProfileBase::BuiltinCore, args.strip_rosetta)
+            } else {
+                ResolvedProfile::from_profile(&loaded, os_version.as_deref(), &[], args.strip_rosetta)?
+            }
+        }
+        None => ResolvedProfile::builtin_legacy(ProfileBase::BuiltinCore, args.strip_rosetta),
+    };
+    let gui_profile = match &args.profile {
+        Some(p) => {
+            let loaded = MkrootfsProfile::load(p)?;
+            ResolvedProfile::from_profile(&loaded, os_version.as_deref(), &[], args.strip_rosetta)?
+        }
+        None => ResolvedProfile::builtin_legacy(ProfileBase::BuiltinGui, args.strip_rosetta),
+    };
+
     // ==================== Layer 1: Headless Core ====================
     let t_l1 = std::time::Instant::now();
     eprintln!("[nai-mkrootfs] Layer 1: streaming headless core directly into APFS...");
@@ -1188,7 +1290,14 @@ pub fn build_layered(args: &LayeredBuildArgs) -> Result<LayeredBuildResult> {
         }
     }
 
-    let thinned_core = stage_core_system(&src_sys_mp, &dst_sys_mp_l1, is_root, args.strip_rosetta)?;
+    let thinned_core = stage_core_system(
+        &src_sys_mp,
+        &dst_sys_mp_l1,
+        &dst_data_mp_l1,
+        &core_profile,
+        is_root,
+        core_profile.strip_rosetta,
+    )?;
     eprintln!("[nai-mkrootfs] Layer 1: thinned x86_64 from {thinned_core} universal binaries");
     install_agent_bootstrap(
         &args.agent_bin,
@@ -1279,11 +1388,12 @@ pub fn build_layered(args: &LayeredBuildArgs) -> Result<LayeredBuildResult> {
             &src_sys_mp,
             &dst_sys_mp_l2,
             &dst_data_mp_l2,
+            &gui_profile,
             is_root,
-            args.strip_rosetta,
+            gui_profile.strip_rosetta,
         )?;
         eprintln!("[nai-mkrootfs] Layer 2: thinned x86_64 from {thinned_gui} GUI binaries");
-        if args.strip_rosetta {
+        if gui_profile.strip_rosetta {
             merge_os_cryptex_into_sys(
                 &src_preboot_mp,
                 &dst_sys_mp_l2,
@@ -1308,12 +1418,18 @@ pub fn build_layered(args: &LayeredBuildArgs) -> Result<LayeredBuildResult> {
             true,
             false,
         )?;
-        provision_gui_data(
+        let eff_user = gui_profile.user.as_deref().unwrap_or(&args.gui_user);
+        let eff_pass = gui_profile.password.as_deref().unwrap_or(&args.gui_password);
+        provision_gui_data_with_opts(
             &dst_data_mp_l2,
             &dst_sys_mp_l2,
-            &args.gui_user,
-            &args.gui_password,
+            eff_user,
+            eff_pass,
             is_root,
+            &GuiProvisionOpts {
+                autologin: gui_profile.autologin,
+                dock_apps: &gui_profile.dock_apps,
+            },
         )?;
         materialize_data_into_sys(&dst_data_mp_l2, &dst_sys_mp_l2, is_root)?;
         unmount_fsck_and_detach(&l2_mps, &dst_cont_l2, Some(&attached_l2), &guard)?;
@@ -1403,4 +1519,822 @@ pub fn build_layered(args: &LayeredBuildArgs) -> Result<LayeredBuildResult> {
         gui_obd: gui_obd_out,
         virtual_size_bytes,
     })
+}
+
+// =================================================================================================
+// Phase M1 Atomic Stage Primitives (`stage-preboot`, `stage-core`, `stage-gui`, `stage-addon`,
+// `apply-feature`) — composable building blocks for multi-stage `layered.Dockerfile` & Layer 3.
+// =================================================================================================
+
+/// Report returned by `apply_feature_to_root`.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct FeatureApplyReport {
+    pub feature: String,
+    pub copied_paths: usize,
+    pub copied_fonts: usize,
+    pub skipped_optional: usize,
+    pub thinned_binaries: usize,
+}
+
+/// Apply one `FeaturePack` onto a staged or live root filesystem (`dst_sys` & `dst_data`).
+///
+/// Works both offline during `stage-addon`/`stage-gui` (separate System/Data mountpoints) and
+/// online inside a Layer 3 Dockerfile (`dst_sys == dst_data == Path::new("/")`).
+pub fn apply_feature_to_root(
+    src_sys: &Path,
+    dst_sys: &Path,
+    dst_data: &Path,
+    pack: &FeaturePack,
+    is_root: bool,
+    strip_x86_64: bool,
+) -> Result<FeatureApplyReport> {
+    let mut rep = FeatureApplyReport {
+        feature: pack.name.clone(),
+        ..Default::default()
+    };
+    let opts = CopyOpts {
+        is_root,
+        strip_lproj: true,
+        strip_x86_64,
+        ..Default::default()
+    };
+
+    for rel in pack.required_rel_paths() {
+        let sp = src_sys.join(&rel);
+        if sp.symlink_metadata().is_err() {
+            bail!(
+                "feature pack '{}' requires source path '{}', which does not exist under '{}'",
+                pack.name,
+                rel,
+                src_sys.display()
+            );
+        }
+        rep.thinned_binaries += copy_tree(&sp, &dst_sys.join(&rel), &opts)?;
+        rep.copied_paths += 1;
+    }
+
+    for rel in pack.optional_rel_paths() {
+        let sp = src_sys.join(&rel);
+        if sp.symlink_metadata().is_ok() {
+            rep.thinned_binaries += copy_tree(&sp, &dst_sys.join(&rel), &opts)?;
+            rep.copied_paths += 1;
+        } else {
+            rep.skipped_optional += 1;
+        }
+    }
+
+    if !pack.files.fonts.is_empty() {
+        let fonts_src = src_sys.join("System/Library/Fonts");
+        let fonts_dst = dst_sys.join("System/Library/Fonts");
+        fs::create_dir_all(&fonts_dst)?;
+        if fonts_src.is_dir() {
+            let matchers: Vec<globset::GlobMatcher> = pack
+                .files
+                .fonts
+                .iter()
+                .filter_map(|p| Glob::new(p).ok().map(|g| g.compile_matcher()))
+                .collect();
+            for ent in fs::read_dir(&fonts_src)?.flatten() {
+                let name = ent.file_name();
+                let ns = name.to_string_lossy();
+                if matchers.iter().any(|m| m.is_match(ns.as_ref())) {
+                    copy_tree(
+                        &ent.path(),
+                        &fonts_dst.join(&name),
+                        &CopyOpts {
+                            is_root,
+                            ..Default::default()
+                        },
+                    )?;
+                    rep.copied_fonts += 1;
+                }
+            }
+        }
+    }
+
+    if !pack.launchd.enable.is_empty() || !pack.launchd.disable.is_empty() {
+        tune_launchd(&LaunchdTuneArgs {
+            root: dst_data.to_path_buf(),
+            enable: pack.launchd.enable.clone(),
+            disable: pack.launchd.disable.clone(),
+            user_uid: 501,
+            scope: LaunchdScope::Both,
+        })?;
+    }
+
+    Ok(rep)
+}
+
+/// How an atomic stage reads its macOS source volumes.
+#[derive(Clone, Debug)]
+pub enum StageSourceSpec {
+    LiveRoot,
+    RawImage(PathBuf),
+    BlockDev(PathBuf),
+}
+
+/// How an atomic stage targets its output disk (either a sparse `.raw` file or an already-attached
+/// `virtio-blk` device such as `$NAI_DISK_PREBOOT`).
+#[derive(Clone, Debug)]
+pub struct StageTargetDisk {
+    pub path: PathBuf,
+    pub is_block_dev: bool,
+}
+
+fn attach_target_disk(
+    target: &StageTargetDisk,
+    guard: &CleanupGuard,
+) -> Result<(String, Option<String>)> {
+    if target.is_block_dev {
+        let resolved = resolve_block_dev_spec(&target.path)?;
+        Ok((resolved, None))
+    } else {
+        let dev = hdiutil_attach_raw(&target.path, false, guard)?;
+        Ok((dev.clone(), Some(dev)))
+    }
+}
+
+fn read_os_version_and_build(src_sys: &Path) -> (Option<String>, Option<String>) {
+    let sv_p = src_sys.join("System/Library/CoreServices/SystemVersion.plist");
+    let mut os_version = None;
+    let mut os_build = None;
+    if let Ok(Value::Dictionary(d)) = plist::from_file::<_, Value>(&sv_p) {
+        os_version = d
+            .get("ProductVersion")
+            .and_then(|v| v.as_string())
+            .map(str::to_string);
+        os_build = d
+            .get("ProductBuildVersion")
+            .and_then(|v| v.as_string())
+            .map(str::to_string);
+    }
+    (os_version, os_build)
+}
+
+#[derive(Clone, Debug)]
+pub struct StagePrebootArgs {
+    pub source: StageSourceSpec,
+    pub target: StageTargetDisk,
+    pub virtual_size_gib: u64,
+    pub strip_rosetta: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct StagePrebootResult {
+    pub os_version: Option<String>,
+    pub os_build: Option<String>,
+    pub dyld_uuid: Option<String>,
+    pub volume_group_uuid: String,
+    pub virtual_size_bytes: u64,
+}
+
+/// Atomic Stage 1: Format target disk, populate `Preboot` + `Cryptexes/OS`, finalize `p1` ISC,
+/// and return `os_version` / `os_build` / `dyld_uuid` lineage metadata.
+pub fn stage_preboot(args: &StagePrebootArgs) -> Result<StagePrebootResult> {
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let work_dir = tempfile::tempdir().context("create stage-preboot tempdir")?;
+    let work_mnt = work_dir.path();
+    let guard = CleanupGuard::new();
+
+    let (src_preboot_mp, src_sys_ver, src_detach, src_mounted, isc_src_path, isc_src_off) =
+        match &args.source {
+            StageSourceSpec::LiveRoot => {
+                let (v, b) = read_os_version_and_build(Path::new("/"));
+                (
+                    PathBuf::from("/System/Volumes/Preboot"),
+                    (v, b),
+                    None,
+                    false,
+                    find_live_root_isc_rdev()?,
+                    0u64,
+                )
+            }
+            StageSourceSpec::RawImage(p) => {
+                let d = hdiutil_attach_raw(p, true, &guard)?;
+                let (_, roles, _) = find_container_and_volumes(&d, "Apple_APFS")?;
+                let pb = roles
+                    .get("Preboot")
+                    .ok_or_else(|| anyhow!("source Preboot volume not found"))?
+                    .clone();
+                let pb_mp = work_mnt.join("src_preboot");
+                mount_apfs_ro(&pb, &pb_mp, &guard)?;
+                let ver = if let Some(sys) = roles.get("System") {
+                    let s_mp = work_mnt.join("src_sys_ver");
+                    mount_apfs_ro(sys, &s_mp, &guard)?;
+                    let vb = read_os_version_and_build(&s_mp);
+                    let _ = Command::new("umount").args(["-f"]).arg(&s_mp).output();
+                    guard.unregister_mount(&s_mp);
+                    vb
+                } else {
+                    (None, None)
+                };
+                (pb_mp, ver, Some(d), true, p.clone(), ISC_P1_OFF)
+            }
+            StageSourceSpec::BlockDev(p) => {
+                let dev = resolve_block_dev_spec(p)?;
+                let (_, roles, _) = find_container_and_volumes(&dev, "Apple_APFS")?;
+                let pb = roles
+                    .get("Preboot")
+                    .ok_or_else(|| anyhow!("source Preboot volume not found"))?
+                    .clone();
+                let pb_mp = work_mnt.join("src_preboot");
+                mount_apfs_ro(&pb, &pb_mp, &guard)?;
+                let ver = if let Some(sys) = roles.get("System") {
+                    let s_mp = work_mnt.join("src_sys_ver");
+                    mount_apfs_ro(sys, &s_mp, &guard)?;
+                    let vb = read_os_version_and_build(&s_mp);
+                    let _ = Command::new("umount").args(["-f"]).arg(&s_mp).output();
+                    guard.unregister_mount(&s_mp);
+                    vb
+                } else {
+                    (None, None)
+                };
+                let rdev = dev.replacen("/dev/disk", "/dev/rdisk", 1);
+                (pb_mp, ver, None, true, PathBuf::from(rdev), ISC_P1_OFF)
+            }
+        };
+
+    let target_write_path = if args.target.is_block_dev {
+        PathBuf::from(resolve_block_dev_spec(&args.target.path)?)
+    } else {
+        args.target.path.clone()
+    };
+    create_sparse_gpt_disk(&target_write_path, args.virtual_size_gib, true)?;
+    let (attached, cont, vols) = format_fresh_apfs_volumes(&target_write_path, &guard)?;
+    let dst_pb_mp = work_mnt.join("dst_preboot");
+    mount_apfs_rw(&vols.preboot_dev, &dst_pb_mp, &guard)?;
+
+    let (src_uuid, dyld_uuid) = stage_preboot_from_source(
+        &src_preboot_mp,
+        &dst_pb_mp,
+        work_mnt,
+        &vols.volume_group_uuid,
+        is_root,
+        args.strip_rosetta,
+        &guard,
+    )?;
+
+    unmount_fsck_and_detach(&[dst_pb_mp], &cont, Some(&attached), &guard)?;
+
+    if src_mounted {
+        let _ = Command::new("umount")
+            .args(["-f"])
+            .arg(&src_preboot_mp)
+            .output();
+        guard.unregister_mount(&src_preboot_mp);
+    }
+    if let Some(ref sd) = src_detach {
+        hdiutil_detach(sd, true, 3, &guard)?;
+    }
+
+    finalize_isc_partition(
+        &target_write_path,
+        &isc_src_path,
+        isc_src_off,
+        &src_uuid,
+        &vols.volume_group_uuid,
+        work_mnt,
+        is_root,
+        &guard,
+    )?;
+
+    Ok(StagePrebootResult {
+        os_version: src_sys_ver.0,
+        os_build: src_sys_ver.1,
+        dyld_uuid,
+        volume_group_uuid: vols.volume_group_uuid,
+        virtual_size_bytes: args.virtual_size_gib * 1024 * 1024 * 1024,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct StageCoreArgs {
+    pub source: StageSourceSpec,
+    pub target: StageTargetDisk,
+    pub profile: Option<PathBuf>,
+    pub strip_rosetta: bool,
+    pub agent_bin: PathBuf,
+    pub netinit_bin: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct StageCoreResult {
+    pub os_version: Option<String>,
+    pub os_build: Option<String>,
+    pub thinned_binaries: usize,
+}
+
+/// Atomic Stage 2: Populate headless `core` onto an APFS disk cloned from `stage-preboot`.
+pub fn stage_core(args: &StageCoreArgs) -> Result<StageCoreResult> {
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let work_dir = tempfile::tempdir().context("create stage-core tempdir")?;
+    let work_mnt = work_dir.path();
+    let guard = CleanupGuard::new();
+
+    // Temporarily mask p1 ISC GUID while mounting target disk (prevents Apple_APFS_ISC collision)
+    if !args.target.is_block_dev {
+        set_gpt_p1_type_guid(&args.target.path, GPT_TYPE_BASIC_DATA)?;
+    }
+
+    let (src_sys_mp, src_data_mp, src_preboot_mp, src_detach, src_mounted) =
+        mount_stage_source(&args.source, work_mnt, &guard)?;
+    let (os_version, os_build) = read_os_version_and_build(&src_sys_mp);
+
+    let profile = match &args.profile {
+        Some(p) => {
+            let loaded = MkrootfsProfile::load(p)?;
+            ResolvedProfile::from_profile(&loaded, os_version.as_deref(), &[], args.strip_rosetta)?
+        }
+        None => ResolvedProfile::builtin_legacy(ProfileBase::BuiltinCore, args.strip_rosetta),
+    };
+
+    let (dst_dev, dst_detach) = attach_target_disk(&args.target, &guard)?;
+    let (dst_cont, dst_roles, _) = find_container_and_volumes(&dst_dev, "Apple_APFS")?;
+    let dst_sys_mp = work_mnt.join("dst_sys");
+    let dst_data_mp = work_mnt.join("dst_data");
+    mount_apfs_rw(
+        dst_roles
+            .get("System")
+            .ok_or_else(|| anyhow!("target System volume missing"))?,
+        &dst_sys_mp,
+        &guard,
+    )?;
+    mount_apfs_rw(
+        dst_roles
+            .get("Data")
+            .ok_or_else(|| anyhow!("target Data volume missing"))?,
+        &dst_data_mp,
+        &guard,
+    )?;
+    let mut mps = vec![dst_sys_mp.clone(), dst_data_mp.clone()];
+    let mut cached_os = None;
+    if profile.strip_rosetta {
+        if let Some(pb) = dst_roles.get("Preboot") {
+            let pb_mp = work_mnt.join("dst_pb_ro");
+            mount_apfs_ro(pb, &pb_mp, &guard)?;
+            mps.push(pb_mp.clone());
+            cached_os = Some(pb_mp.join("Cryptexes/OS"));
+        }
+    }
+
+    let thinned = stage_core_system(
+        &src_sys_mp,
+        &dst_sys_mp,
+        &dst_data_mp,
+        &profile,
+        is_root,
+        profile.strip_rosetta,
+    )?;
+    install_agent_bootstrap(
+        &args.agent_bin,
+        args.netinit_bin.as_deref(),
+        work_mnt,
+        &dst_sys_mp,
+        &dst_data_mp,
+        false,
+        true,
+    )?;
+    setup_system_symlinks(&src_sys_mp, &dst_sys_mp, false)?;
+    if profile.strip_rosetta {
+        merge_os_cryptex_into_sys(
+            &src_preboot_mp,
+            &dst_sys_mp,
+            cached_os.as_deref(),
+            &["usr/lib", "System/Library/CoreServices"],
+            true,
+            is_root,
+            work_mnt,
+            &guard,
+        )?;
+    }
+    stage_base_data(&src_data_mp, &dst_data_mp, is_root)?;
+    unmount_fsck_and_detach(&mps, &dst_cont, dst_detach.as_deref(), &guard)?;
+    if !args.target.is_block_dev {
+        set_gpt_p1_type_guid(&args.target.path, GPT_TYPE_APPLE_APFS_ISC)?;
+    }
+    unmount_stage_source(
+        &src_sys_mp,
+        &src_data_mp,
+        &src_preboot_mp,
+        src_detach.as_deref(),
+        src_mounted,
+        &guard,
+    )?;
+
+    Ok(StageCoreResult {
+        os_version,
+        os_build,
+        thinned_binaries: thinned,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct StageGuiArgs {
+    pub source: StageSourceSpec,
+    pub target: StageTargetDisk,
+    pub profile: Option<PathBuf>,
+    pub strip_rosetta: bool,
+    pub agent_bin: PathBuf,
+    pub netinit_bin: Option<PathBuf>,
+    pub gui_user: String,
+    pub gui_password: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct StageGuiResult {
+    pub os_version: Option<String>,
+    pub os_build: Option<String>,
+    pub thinned_binaries: usize,
+    pub system_apps_count: usize,
+    pub dock_apps_count: usize,
+}
+
+/// Atomic Stage 3: Overlay minimal GUI userland + provisioning onto an APFS disk cloned from `stage-core`.
+pub fn stage_gui(args: &StageGuiArgs) -> Result<StageGuiResult> {
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let work_dir = tempfile::tempdir().context("create stage-gui tempdir")?;
+    let work_mnt = work_dir.path();
+    let guard = CleanupGuard::new();
+
+    if !args.target.is_block_dev {
+        set_gpt_p1_type_guid(&args.target.path, GPT_TYPE_BASIC_DATA)?;
+    }
+
+    let (src_sys_mp, src_data_mp, src_preboot_mp, src_detach, src_mounted) =
+        mount_stage_source(&args.source, work_mnt, &guard)?;
+    let (os_version, os_build) = read_os_version_and_build(&src_sys_mp);
+
+    let profile = match &args.profile {
+        Some(p) => {
+            let loaded = MkrootfsProfile::load(p)?;
+            ResolvedProfile::from_profile(&loaded, os_version.as_deref(), &[], args.strip_rosetta)?
+        }
+        None => ResolvedProfile::builtin_legacy(ProfileBase::BuiltinGui, args.strip_rosetta),
+    };
+
+    let (dst_dev, dst_detach) = attach_target_disk(&args.target, &guard)?;
+    let (dst_cont, dst_roles, _) = find_container_and_volumes(&dst_dev, "Apple_APFS")?;
+    let dst_sys_mp = work_mnt.join("dst_sys");
+    let dst_data_mp = work_mnt.join("dst_data");
+    mount_apfs_rw(
+        dst_roles
+            .get("System")
+            .ok_or_else(|| anyhow!("target System volume missing"))?,
+        &dst_sys_mp,
+        &guard,
+    )?;
+    mount_apfs_rw(
+        dst_roles
+            .get("Data")
+            .ok_or_else(|| anyhow!("target Data volume missing"))?,
+        &dst_data_mp,
+        &guard,
+    )?;
+    let mut mps = vec![dst_sys_mp.clone(), dst_data_mp.clone()];
+    let mut cached_os = None;
+    if profile.strip_rosetta {
+        if let Some(pb) = dst_roles.get("Preboot") {
+            let pb_mp = work_mnt.join("dst_pb_ro");
+            mount_apfs_ro(pb, &pb_mp, &guard)?;
+            mps.push(pb_mp.clone());
+            cached_os = Some(pb_mp.join("Cryptexes/OS"));
+        }
+    }
+
+    for rel in [
+        "Library",
+        "Users",
+        "Applications",
+        "private/etc",
+        "private/var",
+        "private/tmp",
+    ] {
+        let p = dst_sys_mp.join(rel);
+        if p.symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    for rel in GUI_REMOVE_LAUNCHD_PLISTS {
+        let p = dst_sys_mp.join(rel);
+        if p.symlink_metadata().is_ok() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+
+    let thinned = stage_gui_layer2(
+        &src_sys_mp,
+        &dst_sys_mp,
+        &dst_data_mp,
+        &profile,
+        is_root,
+        profile.strip_rosetta,
+    )?;
+    if profile.strip_rosetta {
+        merge_os_cryptex_into_sys(
+            &src_preboot_mp,
+            &dst_sys_mp,
+            cached_os.as_deref(),
+            &[
+                "System/Library/CoreServices",
+                "System/Library/Frameworks",
+                "System/Library/PrivateFrameworks",
+            ],
+            false,
+            is_root,
+            work_mnt,
+            &guard,
+        )?;
+    }
+    install_agent_bootstrap(
+        &args.agent_bin,
+        args.netinit_bin.as_deref(),
+        work_mnt,
+        &dst_sys_mp,
+        &dst_data_mp,
+        true,
+        false,
+    )?;
+    let eff_user = profile.user.as_deref().unwrap_or(&args.gui_user);
+    let eff_pass = profile.password.as_deref().unwrap_or(&args.gui_password);
+    provision_gui_data_with_opts(
+        &dst_data_mp,
+        &dst_sys_mp,
+        eff_user,
+        eff_pass,
+        is_root,
+        &GuiProvisionOpts {
+            autologin: profile.autologin,
+            dock_apps: &profile.dock_apps,
+        },
+    )?;
+    materialize_data_into_sys(&dst_data_mp, &dst_sys_mp, is_root)?;
+    unmount_fsck_and_detach(&mps, &dst_cont, dst_detach.as_deref(), &guard)?;
+    if !args.target.is_block_dev {
+        set_gpt_p1_type_guid(&args.target.path, GPT_TYPE_APPLE_APFS_ISC)?;
+    }
+    unmount_stage_source(
+        &src_sys_mp,
+        &src_data_mp,
+        &src_preboot_mp,
+        src_detach.as_deref(),
+        src_mounted,
+        &guard,
+    )?;
+
+    Ok(StageGuiResult {
+        os_version,
+        os_build,
+        thinned_binaries: thinned,
+        system_apps_count: profile.system_apps.len(),
+        dock_apps_count: profile.dock_apps.len(),
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct StageAddonArgs {
+    pub source: StageSourceSpec,
+    pub target: StageTargetDisk,
+    pub feature_paths: Vec<PathBuf>,
+    pub strip_rosetta: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct StageAddonResult {
+    pub os_version: Option<String>,
+    pub applied: Vec<FeatureApplyReport>,
+}
+
+/// Atomic Add-on Stage: overlay one or more `feature.toml` capability packs onto an existing APFS
+/// target disk (e.g. `core + apfs-tools` -> `< 2s` `apfs-builder`).
+pub fn stage_addon(args: &StageAddonArgs) -> Result<StageAddonResult> {
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let work_dir = tempfile::tempdir().context("create stage-addon tempdir")?;
+    let work_mnt = work_dir.path();
+    let guard = CleanupGuard::new();
+
+    if !args.target.is_block_dev {
+        set_gpt_p1_type_guid(&args.target.path, GPT_TYPE_BASIC_DATA)?;
+    }
+
+    let (src_sys_mp, src_data_mp, src_preboot_mp, src_detach, src_mounted) =
+        mount_stage_source(&args.source, work_mnt, &guard)?;
+    let (os_version, _) = read_os_version_and_build(&src_sys_mp);
+
+    let mut packs = Vec::with_capacity(args.feature_paths.len());
+    for fp in &args.feature_paths {
+        packs.push(FeaturePack::load(fp)?.with_macos_major_overlay(os_version.as_deref()));
+    }
+    let ordered =
+        crate::profile::resolve_feature_dag(&packs, &["core", "headless", "gui", "gui-base"])?;
+
+    let (dst_dev, dst_detach) = attach_target_disk(&args.target, &guard)?;
+    let (dst_cont, dst_roles, _) = find_container_and_volumes(&dst_dev, "Apple_APFS")?;
+    let dst_sys_mp = work_mnt.join("dst_sys");
+    let dst_data_mp = work_mnt.join("dst_data");
+    mount_apfs_rw(
+        dst_roles
+            .get("System")
+            .ok_or_else(|| anyhow!("target System volume missing"))?,
+        &dst_sys_mp,
+        &guard,
+    )?;
+    mount_apfs_rw(
+        dst_roles
+            .get("Data")
+            .ok_or_else(|| anyhow!("target Data volume missing"))?,
+        &dst_data_mp,
+        &guard,
+    )?;
+
+    let mut applied = Vec::with_capacity(ordered.len());
+    for pack in &ordered {
+        applied.push(apply_feature_to_root(
+            &src_sys_mp,
+            &dst_sys_mp,
+            &dst_data_mp,
+            pack,
+            is_root,
+            args.strip_rosetta,
+        )?);
+    }
+
+    unmount_fsck_and_detach(
+        &[dst_sys_mp, dst_data_mp],
+        &dst_cont,
+        dst_detach.as_deref(),
+        &guard,
+    )?;
+    if !args.target.is_block_dev {
+        set_gpt_p1_type_guid(&args.target.path, GPT_TYPE_APPLE_APFS_ISC)?;
+    }
+    unmount_stage_source(
+        &src_sys_mp,
+        &src_data_mp,
+        &src_preboot_mp,
+        src_detach.as_deref(),
+        src_mounted,
+        &guard,
+    )?;
+
+    Ok(StageAddonResult {
+        os_version,
+        applied,
+    })
+}
+
+fn mount_stage_source(
+    source: &StageSourceSpec,
+    work_mnt: &Path,
+    guard: &CleanupGuard,
+) -> Result<(PathBuf, PathBuf, PathBuf, Option<String>, bool)> {
+    match source {
+        StageSourceSpec::LiveRoot => Ok((
+            PathBuf::from("/"),
+            PathBuf::from("/System/Volumes/Data"),
+            PathBuf::from("/System/Volumes/Preboot"),
+            None,
+            false,
+        )),
+        StageSourceSpec::RawImage(p) => {
+            let d = hdiutil_attach_raw(p, true, guard)?;
+            let (_, roles, _) = find_container_and_volumes(&d, "Apple_APFS")?;
+            let s_mp = work_mnt.join("src_sys");
+            let d_mp = work_mnt.join("src_data");
+            let pb_mp = work_mnt.join("src_preboot");
+            mount_apfs_ro(
+                roles
+                    .get("System")
+                    .ok_or_else(|| anyhow!("source System volume not found"))?,
+                &s_mp,
+                guard,
+            )?;
+            mount_apfs_ro(
+                roles
+                    .get("Data")
+                    .ok_or_else(|| anyhow!("source Data volume not found"))?,
+                &d_mp,
+                guard,
+            )?;
+            mount_apfs_ro(
+                roles
+                    .get("Preboot")
+                    .ok_or_else(|| anyhow!("source Preboot volume not found"))?,
+                &pb_mp,
+                guard,
+            )?;
+            Ok((s_mp, d_mp, pb_mp, Some(d), true))
+        }
+        StageSourceSpec::BlockDev(p) => {
+            let dev = resolve_block_dev_spec(p)?;
+            let (_, roles, _) = find_container_and_volumes(&dev, "Apple_APFS")?;
+            let s_mp = work_mnt.join("src_sys");
+            let d_mp = work_mnt.join("src_data");
+            let pb_mp = work_mnt.join("src_preboot");
+            mount_apfs_ro(
+                roles
+                    .get("System")
+                    .ok_or_else(|| anyhow!("source System volume not found"))?,
+                &s_mp,
+                guard,
+            )?;
+            mount_apfs_ro(
+                roles
+                    .get("Data")
+                    .ok_or_else(|| anyhow!("source Data volume not found"))?,
+                &d_mp,
+                guard,
+            )?;
+            mount_apfs_ro(
+                roles
+                    .get("Preboot")
+                    .ok_or_else(|| anyhow!("source Preboot volume not found"))?,
+                &pb_mp,
+                guard,
+            )?;
+            Ok((s_mp, d_mp, pb_mp, None, true))
+        }
+    }
+}
+
+fn unmount_stage_source(
+    src_sys: &Path,
+    src_data: &Path,
+    src_preboot: &Path,
+    src_detach: Option<&str>,
+    mounted: bool,
+    guard: &CleanupGuard,
+) -> Result<()> {
+    if mounted {
+        for mp in [src_preboot, src_data, src_sys] {
+            let _ = Command::new("umount").args(["-f"]).arg(mp).output();
+            guard.unregister_mount(mp);
+        }
+    }
+    if let Some(sd) = src_detach {
+        hdiutil_detach(sd, true, 3, guard)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_feature_to_root_copies_files_fonts_skips_missing_optional_and_tunes_launchd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst_sys = tmp.path().join("dst_sys");
+        let dst_data = tmp.path().join("dst_data");
+        fs::create_dir_all(src.join("usr/bin")).unwrap();
+        fs::create_dir_all(src.join("System/Library/PrivateFrameworks/APFS.framework")).unwrap();
+        fs::create_dir_all(src.join("System/Library/Fonts")).unwrap();
+        fs::write(src.join("usr/bin/hdiutil"), b"#!/bin/sh\n").unwrap();
+        fs::write(
+            src.join("System/Library/PrivateFrameworks/APFS.framework/APFS"),
+            b"lib",
+        )
+        .unwrap();
+        fs::write(src.join("System/Library/Fonts/PingFang.ttc"), b"font").unwrap();
+        fs::write(src.join("System/Library/Fonts/Other.ttf"), b"font").unwrap();
+
+        let feat_dir = tmp.path().join("apfs-tools");
+        fs::create_dir_all(&feat_dir).unwrap();
+        fs::write(
+            feat_dir.join("feature.toml"),
+            r#"
+name = "apfs-tools"
+requires = ["core"]
+
+[files]
+binaries = ["usr/bin/hdiutil"]
+frameworks = ["System/Library/PrivateFrameworks/APFS.framework"]
+fonts = ["PingFang*"]
+optional = ["usr/libexec/nonexistent_helper"]
+
+[launchd]
+enable = ["com.apple.diskimagesiod"]
+disable = ["com.apple.unused.agent"]
+"#,
+        )
+        .unwrap();
+
+        let pack = FeaturePack::load(&feat_dir).unwrap();
+        let rep = apply_feature_to_root(&src, &dst_sys, &dst_data, &pack, false, false).unwrap();
+        assert_eq!(rep.copied_paths, 2);
+        assert_eq!(rep.copied_fonts, 1);
+        assert_eq!(rep.skipped_optional, 1);
+        assert!(dst_sys.join("usr/bin/hdiutil").is_file());
+        assert!(dst_sys
+            .join("System/Library/PrivateFrameworks/APFS.framework/APFS")
+            .is_file());
+        assert!(dst_sys.join("System/Library/Fonts/PingFang.ttc").is_file());
+        assert!(!dst_sys.join("System/Library/Fonts/Other.ttf").exists());
+
+        let (sys_ld, _) = crate::launchd_tune::list_launchd_overrides(&dst_data, 501).unwrap();
+        assert_eq!(sys_ld.get("com.apple.diskimagesiod"), Some(&false));
+        assert_eq!(sys_ld.get("com.apple.unused.agent"), Some(&true));
+    }
 }

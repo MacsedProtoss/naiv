@@ -1,0 +1,26 @@
+# Clean, unbiased Minimal GUI Base profile (Layer 2, ~1.86 GiB delta over Layer 1 core).
+#
+# Designed as the universal shared base layer for custom macOS GUI distributions:
+# - Omits opinionated apps (no Terminal.app) and leaves Dock empty so Layer 3 distros
+#   (e.g. Ghostty, Playwright, Desktop Agent) share 100% of Layer 0 + Layer 1 + Layer 2.
+# - Strips bare-metal physical GPU bundles unused under ParavirtualizedGraphics (PVG).
+inherits = "builtin:gui"
+strip_rosetta = true
+features = []
+drop_features = ["terminal"]
+
+[extra]
+include_paths = []
+exclude_globs = [
+  "AGXMetal*.bundle",
+  "AMDRadeon*.bundle",
+  "AppleIntel*.bundle",
+]
+launchd_enable = []
+launchd_disable = []
+
+[provision]
+user = "nai"
+autologin = true
+system_apps = []
+dock_apps = []

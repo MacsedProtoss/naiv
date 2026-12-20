@@ -79,14 +79,79 @@ fn dict_from_pairs(pairs: Vec<(&str, Value)>) -> Dictionary {
     d
 }
 
+/// Optional overrides for `provision_gui_data_with_opts`.
+#[derive(Clone, Debug)]
+pub struct GuiProvisionOpts<'a> {
+    /// Whether to configure macOS automatic login (`autoLoginUser` + `/private/etc/kcpassword`).
+    pub autologin: bool,
+    /// App paths pinned in initial `com.apple.dock.plist` `persistent-apps`
+    /// (e.g. `["/Applications/Ghostty.app"]`; empty slice `&[]` writes a clean empty Dock).
+    pub dock_apps: &'a [String],
+}
+
+fn build_dock_tile(app_path: &str) -> Value {
+    let trimmed = app_path.trim().trim_end_matches('/');
+    let norm = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    let url = format!("file://{norm}/");
+    let label = Path::new(&norm)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("App")
+        .to_string();
+    Value::Dictionary(dict_from_pairs(vec![
+        (
+            "tile-data",
+            Value::Dictionary(dict_from_pairs(vec![
+                (
+                    "file-data",
+                    Value::Dictionary(dict_from_pairs(vec![
+                        ("_CFURLString", Value::String(url)),
+                        ("_CFURLStringType", Value::Integer(15.into())),
+                    ])),
+                ),
+                ("file-label", Value::String(label)),
+                ("file-type", Value::Integer(41.into())),
+            ])),
+        ),
+        ("tile-type", Value::String("file-tile".to_string())),
+    ]))
+}
+
 /// Provision GUI auto-login (`user` / `password`, uid 501), `dslocal`, `SetupAssistant` bypass,
-/// PowerManagement, and Dock preferences onto `stage_data`.
+/// PowerManagement, and default Terminal Dock preferences onto `stage_data`.
 pub fn provision_gui_data(
     stage_data: &Path,
     stage_sys: &Path,
     user: &str,
     password: &str,
     is_root: bool,
+) -> Result<()> {
+    let default_dock = vec![crate::profile::DEFAULT_DOCK_APP_TERMINAL.to_string()];
+    provision_gui_data_with_opts(
+        stage_data,
+        stage_sys,
+        user,
+        password,
+        is_root,
+        &GuiProvisionOpts {
+            autologin: true,
+            dock_apps: &default_dock,
+        },
+    )
+}
+
+/// Provision GUI userland preferences with configurable `autologin` and `dock_apps`.
+pub fn provision_gui_data_with_opts(
+    stage_data: &Path,
+    stage_sys: &Path,
+    user: &str,
+    password: &str,
+    is_root: bool,
+    opts: &GuiProvisionOpts<'_>,
 ) -> Result<()> {
     let dslocal_dir = stage_data.join("private/var/db/dslocal");
     if dslocal_dir.exists() {
@@ -298,18 +363,8 @@ pub fn provision_gui_data(
         dump_binary_plist(&gp, &g, 0o600)?;
     }
 
-    // /private/etc/kcpassword
-    let kcp = stage_data.join("private/etc/kcpassword");
-    if let Some(p) = kcp.parent() {
-        fs::create_dir_all(p)?;
-    }
-    fs::write(&kcp, encode_kcpassword(password))?;
-    let _ = fs::set_permissions(&kcp, fs::Permissions::from_mode(0o600));
-
-    // LoginWindow, screensaver, PowerManagement, keyboardtype
-    let lw_dict = dict_from_pairs(vec![
-        ("autoLoginUser", Value::String(user.to_string())),
-        ("autoLoginUserUID", Value::Integer(uid.into())),
+    // /private/etc/kcpassword & LoginWindow (respecting opts.autologin)
+    let mut lw_pairs = vec![
         ("GuestEnabled", Value::Boolean(false)),
         ("lastUser", Value::String("loggedIn".to_string())),
         ("lastUserName", Value::String(user.to_string())),
@@ -317,7 +372,18 @@ pub fn provision_gui_data(
         ("DisableScreenLockImmediate", Value::Boolean(true)),
         ("TALLogoutSavesState", Value::Boolean(false)),
         ("LoginwindowLaunchesRelaunchApps", Value::Boolean(false)),
-    ]);
+    ];
+    if opts.autologin {
+        let kcp = stage_data.join("private/etc/kcpassword");
+        if let Some(p) = kcp.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::write(&kcp, encode_kcpassword(password))?;
+        let _ = fs::set_permissions(&kcp, fs::Permissions::from_mode(0o600));
+        lw_pairs.insert(0, ("autoLoginUserUID", Value::Integer(uid.into())));
+        lw_pairs.insert(0, ("autoLoginUser", Value::String(user.to_string())));
+    }
+    let lw_dict = dict_from_pairs(lw_pairs);
     dump_binary_plist(
         &stage_data.join("Library/Preferences/com.apple.loginwindow.plist"),
         &lw_dict,
@@ -509,34 +575,13 @@ pub fn provision_gui_data(
         0o644,
     )?;
 
-    let term_tile = Value::Dictionary(dict_from_pairs(vec![
-        (
-            "tile-data",
-            Value::Dictionary(dict_from_pairs(vec![
-                (
-                    "file-data",
-                    Value::Dictionary(dict_from_pairs(vec![
-                        (
-                            "_CFURLString",
-                            Value::String(
-                                "file:///System/Applications/Utilities/Terminal.app/".to_string(),
-                            ),
-                        ),
-                        ("_CFURLStringType", Value::Integer(15.into())),
-                    ])),
-                ),
-                ("file-label", Value::String("Terminal".to_string())),
-                ("file-type", Value::Integer(41.into())),
-            ])),
-        ),
-        ("tile-type", Value::String("file-tile".to_string())),
-    ]));
+    let persistent_apps: Vec<Value> = opts.dock_apps.iter().map(|p| build_dock_tile(p)).collect();
     dump_binary_plist(
         &home.join("Library/Preferences/com.apple.dock.plist"),
         &dict_from_pairs(vec![
             ("version", Value::Integer(1.into())),
             ("loc", Value::String("en_US:US".to_string())),
-            ("persistent-apps", Value::Array(vec![term_tile])),
+            ("persistent-apps", Value::Array(persistent_apps)),
             ("persistent-others", Value::Array(vec![])),
             ("recent-apps", Value::Array(vec![])),
             ("show-recents", Value::Boolean(false)),
@@ -690,6 +735,72 @@ mod tests {
         assert_eq!(
             sa.as_dictionary().unwrap()["LastSeenBuddyBuildVersion"].as_string(),
             Some("25F71")
+        );
+    }
+
+    #[test]
+    fn provision_gui_data_with_opts_supports_empty_gui_base_dock_and_custom_apps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let sys = tmp.path().join("sys");
+        fs::create_dir_all(sys.join("System/Library/CoreServices")).unwrap();
+        fs::create_dir_all(data.join("private/etc")).unwrap();
+        fs::write(
+            data.join("private/etc/passwd"),
+            "root:*:0:0:System Administrator:/var/root:/bin/sh\n",
+        )
+        .unwrap();
+
+        // 1. Clean gui-base: empty dock_apps + autologin disabled
+        provision_gui_data_with_opts(
+            &data,
+            &sys,
+            "nai",
+            "nai",
+            false,
+            &GuiProvisionOpts {
+                autologin: false,
+                dock_apps: &[],
+            },
+        )
+        .unwrap();
+        assert!(!data.join("private/etc/kcpassword").exists());
+        let dock: Value =
+            plist::from_file(data.join("Users/nai/Library/Preferences/com.apple.dock.plist"))
+                .unwrap();
+        assert!(dock.as_dictionary().unwrap()["persistent-apps"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        // 2. Custom Ghostty distro dock tile
+        let apps = vec!["/Applications/Ghostty.app".to_string()];
+        provision_gui_data_with_opts(
+            &data,
+            &sys,
+            "nai",
+            "nai",
+            false,
+            &GuiProvisionOpts {
+                autologin: true,
+                dock_apps: &apps,
+            },
+        )
+        .unwrap();
+        assert!(data.join("private/etc/kcpassword").is_file());
+        let dock2: Value =
+            plist::from_file(data.join("Users/nai/Library/Preferences/com.apple.dock.plist"))
+                .unwrap();
+        let pa = dock2.as_dictionary().unwrap()["persistent-apps"]
+            .as_array()
+            .unwrap();
+        assert_eq!(pa.len(), 1);
+        assert_eq!(
+            pa[0].as_dictionary().unwrap()["tile-data"]
+                .as_dictionary()
+                .unwrap()["file-label"]
+                .as_string(),
+            Some("Ghostty")
         );
     }
 }

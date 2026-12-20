@@ -1,0 +1,31 @@
+name = "apfs-tools"
+description = "hdiutil, newfs_apfs, fsck_apfs, and DiskImages2 frameworks for fast <2s minimal headless Builder VMs"
+requires = ["core"]
+min_macos = "26.0"
+
+[files]
+binaries = [
+  "usr/bin/hdiutil",
+  "sbin/newfs_apfs",
+  "sbin/fsck_apfs",
+]
+frameworks = [
+  "System/Library/PrivateFrameworks/APFS.framework",
+  "System/Library/PrivateFrameworks/DiskImages.framework",
+  "System/Library/PrivateFrameworks/DiskImages2.framework",
+  "System/Library/PrivateFrameworks/MediaKit.framework",
+]
+optional = [
+  "usr/libexec/diskimagesiod",
+  "usr/libexec/diskarbitrationd",
+]
+
+[launchd]
+enable = [
+  "com.apple.diskimagesiod",
+  "com.apple.diskarbitrationd",
+]
+
+[smoke]
+script = "smoke.sh"
+timeout_secs = 60
