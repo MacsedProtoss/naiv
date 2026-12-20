@@ -365,6 +365,16 @@ pub struct BuildRequest {
     /// Ephemeral build secrets (`id -> base64 bytes`) used ONLY in-memory for `RUN --mount=type=secret`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub secrets: std::collections::BTreeMap<String, String>,
+    /// Push built tag(s) directly from the builder Mac node to the target OCI registry before
+    /// emitting `BuildEvent::Done` (aligned with `aenv build` & BuildKit `push=true`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub push: bool,
+    /// Optional ephemeral registry username forwarded for server-side `--push` (never persisted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_username: Option<String>,
+    /// Optional ephemeral registry password forwarded for server-side `--push` (never persisted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_password: Option<String>,
 }
 
 impl Default for BuildRequest {
@@ -391,6 +401,9 @@ impl Default for BuildRequest {
             no_startup_manifest: false,
             kernel: None,
             secrets: std::collections::BTreeMap::new(),
+            push: false,
+            push_username: None,
+            push_password: None,
         }
     }
 }

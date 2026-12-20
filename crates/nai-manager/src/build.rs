@@ -17,11 +17,11 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
 use nai_build::{
-    AgentEndpoint, BaseImageResolver, BuildCache, BuildJob, BuildOrchestrator, ChannelObserver,
-    LiveBindMount, LiveBuildVm, ResolvedBaseImage, SessionBindBacking, SessionBindMount,
-    SessionDiskMount, SessionStartReq, Stage1VmExecutor, VmRuntimeProvider,
+    AgentEndpoint, BaseImageResolver, BuildCache, BuildJob, BuildOrchestrator, LiveBindMount,
+    LiveBuildVm, ResolvedBaseImage, SessionBindBacking, SessionBindMount, SessionDiskMount,
+    SessionStartReq, Stage1VmExecutor, VmRuntimeProvider,
 };
-use nai_oci::{pull_oci_image, PullArgs};
+use nai_oci::{pull_oci_image, push_oci_image, PullArgs, PushArgs};
 use nai_protocol::{
     BindMountSpec, BootMode, BuildContextUploadResp, BuildEvent, BuildRequest,
     BuilderPruneRequest, DiskBackendKind, DiskMountMode, DiskMountSpec, MountSpec, NetworkMode,
@@ -1195,11 +1195,14 @@ pub(crate) async fn build_start(
         .insert(build_id.clone(), cancel.clone());
 
     let (tx, rx) = mpsc::unbounded_channel::<BuildEvent>();
-    let observer = Arc::new(ChannelObserver::new(tx.clone()));
+    let observer = Arc::new(DeferDoneObserver::new(tx.clone()));
 
     let state_bg = Arc::clone(&state);
     let build_id_bg = build_id.clone();
     let cancel_bg = cancel.clone();
+    let should_push = req.push;
+    let push_username = req.push_username.clone();
+    let push_password = req.push_password.clone();
     let network_mode = NetworkMode::DynamicProxy;
     let base_airgapped = req
         .network_mode
@@ -1229,16 +1232,86 @@ pub(crate) async fn build_start(
                     context_dir,
                     secret_values: BTreeMap::new(),
                 },
-                observer,
+                Arc::clone(&observer) as Arc<dyn nai_build::BuildObserver>,
                 cancel_bg,
             )
             .await;
 
         match res {
             Ok(outcome) => {
+                let mut registered = Vec::with_capacity(outcome.tagged_images.len());
                 for rec in outcome.tagged_images {
-                    if let Err(e) = state_bg.upsert_image(rec) {
+                    if let Err(e) = state_bg.upsert_image(rec.clone()) {
                         tracing::error!(build_id = %build_id_bg, error = %e, "failed to register built image");
+                    }
+                    registered.push(rec);
+                }
+
+                let mut summary = observer.take_done();
+                let mut push_failed = false;
+                if should_push {
+                    if registered.is_empty() {
+                        let _ = tx.send(BuildEvent::Error {
+                            message: "--push requires at least one `-t <registry/repo:tag>` output tag"
+                                .to_string(),
+                            step_index: None,
+                            exit_code: None,
+                            kept_vm_id: None,
+                        });
+                        push_failed = true;
+                    } else {
+                        for rec in &registered {
+                            let _ = tx.send(BuildEvent::StepLog {
+                                step_index: summary
+                                    .as_ref()
+                                    .map(|s| s.steps_executed)
+                                    .unwrap_or(0),
+                                stream: "stdout".to_string(),
+                                data: format!("Pushing {} from builder node to OCI registry...\n", rec.name),
+                            });
+                            match push_built_image_record(
+                                &state_bg.data_dir,
+                                rec,
+                                push_username.clone(),
+                                push_password.clone(),
+                            )
+                            .await
+                            {
+                                Ok(digest) => {
+                                    let _ = tx.send(BuildEvent::StepLog {
+                                        step_index: summary
+                                            .as_ref()
+                                            .map(|s| s.steps_executed)
+                                            .unwrap_or(0),
+                                        stream: "stdout".to_string(),
+                                        data: format!("Pushed {} ({digest})\n", rec.name),
+                                    });
+                                    if !digest.is_empty() {
+                                        if let Some(ref mut s) = summary {
+                                            s.manifest_digest = Some(digest);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(BuildEvent::Error {
+                                        message: format!("push built image '{}': {e:#}", rec.name),
+                                        step_index: None,
+                                        exit_code: None,
+                                        kept_vm_id: None,
+                                    });
+                                    push_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !push_failed {
+                    if let Some(done_summary) = summary {
+                        let _ = tx.send(BuildEvent::Done {
+                            summary: done_summary,
+                        });
                     }
                 }
             }
@@ -1279,6 +1352,93 @@ pub(crate) async fn build_start(
         );
     }
     resp
+}
+
+/// Observer wrapper that forwards all live build events immediately while holding `BuildEvent::Done`
+/// until `build_start` finishes registering `tagged_images` and optional server-side `--push`.
+struct DeferDoneObserver {
+    tx: mpsc::UnboundedSender<BuildEvent>,
+    deferred_done: parking_lot::Mutex<Option<nai_protocol::api::BuildSummary>>,
+}
+
+impl DeferDoneObserver {
+    fn new(tx: mpsc::UnboundedSender<BuildEvent>) -> Self {
+        Self {
+            tx,
+            deferred_done: parking_lot::Mutex::new(None),
+        }
+    }
+
+    fn take_done(&self) -> Option<nai_protocol::api::BuildSummary> {
+        self.deferred_done.lock().take()
+    }
+}
+
+impl nai_build::BuildObserver for DeferDoneObserver {
+    fn on_event(&self, event: BuildEvent) {
+        match event {
+            BuildEvent::Done { summary } => {
+                *self.deferred_done.lock() = Some(summary);
+            }
+            other => {
+                let _ = self.tx.send(other);
+            }
+        }
+    }
+}
+
+async fn push_built_image_record(
+    data_dir: &Path,
+    rec: &nai_protocol::ImageRecord,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<String> {
+    let push_ref = rec
+        .oci_reference
+        .clone()
+        .or_else(|| rec.name.contains('/').then(|| rec.name.clone()))
+        .with_context(|| {
+            format!(
+                "cannot --push built image '{}': tag must include a registry repository (e.g. `registry.example.com/nai/app:v1`)",
+                rec.name
+            )
+        })?;
+    let layers: Vec<PathBuf> = if rec.layers.is_empty() {
+        vec![rec.root_path.clone()]
+    } else {
+        rec.layers.clone()
+    };
+    let runtime_config = (!rec.runtime_config.is_empty()).then(|| rec.runtime_config.clone());
+    let resp = push_oci_image(
+        data_dir,
+        PushArgs {
+            reference: push_ref,
+            extra_tags: Vec::new(),
+            layers,
+            layer_refs: rec.effective_layer_refs(),
+            aux_disk: rec.aux_path.clone(),
+            ecid: rec.ecid,
+            boot_args: rec.boot_args.clone(),
+            profile: rec.profile.as_str().to_string(),
+            runtime_config,
+            image_kind: rec.kind,
+            rootfs_fs: rec.rootfs_fs,
+            boot_contract: rec.boot_contract,
+            block_size_hint: rec.storage_block_size,
+            prefetch_hint: rec.storage_prefetch.clone(),
+            startup_manifest_path: rec.startup_manifest_path.clone(),
+            kernel_path: rec.kernel_path.clone(),
+            lineage: rec.lineage.clone(),
+            username,
+            password,
+        },
+    )
+    .await?;
+    Ok(resp
+        .get("manifest_digest")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string())
 }
 
 /// `DELETE /v1/builds/{id}` — cancel an in-flight build cleanly.

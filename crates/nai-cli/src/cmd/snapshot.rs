@@ -68,9 +68,19 @@ pub enum SnapshotCmd {
     /// Display snapshot lineage tree (snapshots + forked VMs).
     Tree,
     /// Promote a `sealed` snapshot to `committed` (computes SHA-256 checksums + F_FULLFSYNC).
-    Promote { snapshot_id: String },
+    Promote {
+        snapshot_id: String,
+        /// Optional cluster node ID when disambiguating snapshots in remote cluster mode.
+        #[arg(long)]
+        node: Option<String>,
+    },
     /// Inspect detailed metadata and lease state of a snapshot.
-    Inspect { snapshot_id: String },
+    Inspect {
+        snapshot_id: String,
+        /// Optional cluster node ID when disambiguating snapshots in remote cluster mode.
+        #[arg(long)]
+        node: Option<String>,
+    },
     /// Remove one or more unleased snapshots.
     #[command(visible_alias = "delete")]
     Rm {
@@ -79,12 +89,18 @@ pub enum SnapshotCmd {
         /// Remove even if referenced by stopped VM records (never deletes live leased snapshots).
         #[arg(short = 'f', long)]
         force: bool,
+        /// Optional cluster node ID when disambiguating snapshots in remote cluster mode.
+        #[arg(long)]
+        node: Option<String>,
     },
     /// Reclaim incomplete or unleased orphan snapshots.
     Prune {
         /// Report what would be reclaimed without deleting.
         #[arg(long)]
         dry_run: bool,
+        /// Optional cluster node ID (omit to prune across all reachable cluster nodes).
+        #[arg(long)]
+        node: Option<String>,
     },
 }
 
@@ -170,8 +186,11 @@ pub async fn handle(client: &NaiClient, sub: SnapshotCmd, out: OutputCtx) -> Res
             let tree: SnapshotTree = client.get_typed("/v1/snapshots/tree").await?;
             render_snapshot_tree(out, &tree)
         }
-        SnapshotCmd::Promote { snapshot_id } => {
-            let url = format!("/v1/snapshots/{}/promote", percent_encode(&snapshot_id));
+        SnapshotCmd::Promote { snapshot_id, node } => {
+            let mut url = format!("/v1/snapshots/{}/promote", percent_encode(&snapshot_id));
+            if let Some(ref n) = node {
+                url.push_str(&format!("?node_id={}", percent_encode(n)));
+            }
             let accepted: TaskAccepted = client.post_typed(&url, &json!({})).await?;
             let task = client
                 .wait_for_task(&accepted.task_id, !out.is_json())
@@ -185,20 +204,30 @@ pub async fn handle(client: &NaiClient, sub: SnapshotCmd, out: OutputCtx) -> Res
             }
             Ok(())
         }
-        SnapshotCmd::Inspect { snapshot_id } => {
-            let url = format!("/v1/snapshots/{}", percent_encode(&snapshot_id));
+        SnapshotCmd::Inspect { snapshot_id, node } => {
+            let mut url = format!("/v1/snapshots/{}", percent_encode(&snapshot_id));
+            if let Some(ref n) = node {
+                url.push_str(&format!("?node_id={}", percent_encode(n)));
+            }
             let val = client.get_json(&url).await?;
             out.print_value(&val)
         }
-        SnapshotCmd::Rm { snapshots, force } => {
+        SnapshotCmd::Rm {
+            snapshots,
+            force,
+            node,
+        } => {
             let mut results: Vec<Value> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
             for snap_id in snapshots {
-                let url = format!(
+                let mut url = format!(
                     "/v1/snapshots/{}?force={}",
                     percent_encode(&snap_id),
                     force
                 );
+                if let Some(ref n) = node {
+                    url.push_str(&format!("&node_id={}", percent_encode(n)));
+                }
                 match client.delete_json(&url).await {
                     Ok(v) => {
                         if !out.is_json() {
@@ -221,9 +250,13 @@ pub async fn handle(client: &NaiClient, sub: SnapshotCmd, out: OutputCtx) -> Res
             }
             Ok(())
         }
-        SnapshotCmd::Prune { dry_run } => {
+        SnapshotCmd::Prune { dry_run, node } => {
+            let url = match node.as_deref() {
+                Some(n) => format!("/v1/snapshots/prune?node_id={}", percent_encode(n)),
+                None => "/v1/snapshots/prune".to_string(),
+            };
             let report: GcReport = client
-                .post_typed("/v1/snapshots/prune", &json!({ "dry_run": dry_run }))
+                .post_typed(&url, &json!({ "dry_run": dry_run }))
                 .await?;
             render_gc_report(out, &report)
         }

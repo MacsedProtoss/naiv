@@ -597,7 +597,7 @@ mod tests {
         assert!(matches!(
             c.cmd,
             Cmd::Snapshot {
-                sub: SnapshotCmd::Prune { dry_run: true }
+                sub: SnapshotCmd::Prune { dry_run: true, .. }
             }
         ));
     }
@@ -836,7 +836,7 @@ mod tests {
         assert!(matches!(c.cmd, Cmd::Snapshot { sub: SnapshotCmd::Tree }));
         let c = Cli::try_parse_from(["nai", "snapshot", "promote", "snap1"]).unwrap();
         assert!(
-            matches!(c.cmd, Cmd::Snapshot { sub: SnapshotCmd::Promote { snapshot_id } } if snapshot_id == "snap1")
+            matches!(c.cmd, Cmd::Snapshot { sub: SnapshotCmd::Promote { snapshot_id, .. } } if snapshot_id == "snap1")
         );
 
         // `nai image materialize` & `nai image cache-prune`

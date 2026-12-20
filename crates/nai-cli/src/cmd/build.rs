@@ -289,6 +289,16 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         (Some(uploaded.context_id), None)
     };
 
+    // In remote cluster mode, execute `--push` directly on the builder Mac node inside the same
+    // atomic `POST /v1/build` SSE stream (aligned with `aenv build` & BuildKit `push=true`),
+    // forwarding client-saved registry credentials if present for the target tag's registry host.
+    let remote_push = args.push && client.is_remote();
+    let (push_username, push_password) = if remote_push {
+        resolve_client_push_auth(client.data_dir(), &args.tags)
+    } else {
+        (None, None)
+    };
+
     // Step 2: Invoke `POST /v1/build` and stream real-time SSE `BuildEvent`s!
     let req = BuildRequest {
         context_id,
@@ -312,6 +322,9 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         no_startup_manifest: args.no_startup_manifest,
         kernel: args.kernel.clone(),
         secrets,
+        push: remote_push,
+        push_username,
+        push_password,
     };
 
     let header_refs: Vec<(&str, &str)> = extra_headers_owned
@@ -390,7 +403,7 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         }
     }
 
-    if args.push {
+    if args.push && !remote_push {
         for tag in &summary.image_names {
             handle_push(
                 client,
@@ -423,6 +436,20 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
     }
 
     Ok(())
+}
+
+fn resolve_client_push_auth(data_dir: &Path, tags: &[String]) -> (Option<String>, Option<String>) {
+    let Some(first_tag) = tags.first() else {
+        return (None, None);
+    };
+    let cfg = nai_oci::load_nai_config(data_dir);
+    let Ok(parsed) = nai_oci::ImageRef::parse_with_config(first_tag, &cfg) else {
+        return (None, None);
+    };
+    match nai_oci::resolve_auth(&parsed.host, &cfg, None, None) {
+        Some(auth) => (Some(auth.username), Some(auth.password)),
+        None => (None, None),
+    }
 }
 
 fn render_build_event(ev: &BuildEvent) {

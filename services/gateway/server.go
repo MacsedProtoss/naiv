@@ -221,9 +221,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 7. Snapshots cluster catalog (`/v1/snapshots*`).
+	// 7. Snapshots cluster catalog & lifecycle (`/v1/snapshots*`) + async task routing (`/v1/tasks*`).
 	if r.URL.Path == "/v1/snapshots" || strings.HasPrefix(r.URL.Path, "/v1/snapshots/") {
 		s.handleSnapshots(rec, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/v1/tasks/") {
+		s.handleTasks(rec, r)
 		return
 	}
 
@@ -402,27 +406,6 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleSnapshots(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/v1/snapshots" && r.Method == http.MethodGet {
-		snaps, err := s.sched.ListSnapshots(r.Context())
-		if err != nil {
-			writeSchedulerError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"snapshots": snaps})
-		return
-	}
-	if strings.HasPrefix(r.URL.Path, "/v1/snapshots/") {
-		tail := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/snapshots/"), "/")
-		parts := strings.Split(tail, "/")
-		if len(parts) == 2 && parts[1] == "fork" && r.Method == http.MethodPost {
-			s.handleForkSnapshot(w, r, parts[0])
-			return
-		}
-	}
-	writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
-}
-
 func (s *Server) handleForkSnapshot(w http.ResponseWriter, r *http.Request, snapshotID string) {
 	hintBody, err := captureRequestBody(r)
 	if err != nil {
@@ -432,6 +415,11 @@ func (s *Server) handleForkSnapshot(w http.ResponseWriter, r *http.Request, snap
 
 	schedReq := parseCreateScheduleHint(r, hintBody)
 	schedReq.SnapshotID = snapshotID
+	if schedReq.PreferNodeID == "" {
+		if aff, ok, aErr := s.sched.GetAffinity(r.Context(), snapshotAffinityPrefix+snapshotID); aErr == nil && ok {
+			schedReq.PreferNodeID = aff.NodeID
+		}
+	}
 
 	decision, err := s.sched.Schedule(r.Context(), schedReq)
 	if err != nil {
@@ -525,10 +513,26 @@ func (s *Server) handleVms(w http.ResponseWriter, r *http.Request, prefix string
 		}
 	}
 
+	var snapshotAffinity *affinityRecordHint
+	if len(parts) == 2 && parts[1] == "snapshots" && r.Method == http.MethodPost {
+		snapshotAffinity = &affinityRecordHint{
+			keyPrefix: snapshotAffinityPrefix,
+			jsonField: "snapshot_id",
+			ttl:       snapshotAffinityTTL,
+			entry: model.BuildAffinity{
+				NodeID:        placement.NodeID,
+				Endpoint:      placement.Endpoint,
+				Connectivity:  placement.Connectivity,
+				RelayEndpoint: placement.RelayEndpoint,
+			},
+		}
+	}
+
 	s.proxyToNode(w, r, targetBase, upstreamPath, placement.NodeID, proxyOpts{
 		injectNodeAuth:  true,
 		relayAddr:       relayAddr,
 		upstreamRawPath: upstreamRawPath,
+		recordAffinity:  snapshotAffinity,
 		onStatus: func(status int) {
 			if deleteAfterSuccess && (status < 300 || status == http.StatusNotFound) {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1012,6 +1016,7 @@ type proxyOpts struct {
 	upstreamRawPath string
 	extraHeaders    map[string]string
 	recordCreation  *creationRecordHint
+	recordAffinity  *affinityRecordHint
 	onStatus        func(status int)
 }
 
@@ -1056,6 +1061,11 @@ func (s *Server) proxyToNode(
 			resp.Header.Set(HeaderNodeID, nodeID)
 			if opts.recordCreation != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				if err := s.recordCreationFromResponse(resp, opts.recordCreation); err != nil {
+					return err
+				}
+			}
+			if opts.recordAffinity != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				if err := s.recordAffinityFromResponse(resp, opts.recordAffinity); err != nil {
 					return err
 				}
 			}

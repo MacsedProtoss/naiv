@@ -255,6 +255,11 @@ pub async fn handle_pull(client: &NaiClient, args: PullCmdArgs, out: OutputCtx) 
 }
 
 pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) -> Result<()> {
+    if client.is_remote() && args.layers.is_empty() {
+        bail!(
+            "remote cluster images are pushed directly from the builder node via `nai build -t <registry/repo:tag> --push <context>` (or pass `--layer <PATH>` to push local `.obd` files directly)"
+        );
+    }
     let (
         push_ref,
         layers,

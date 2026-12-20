@@ -193,11 +193,21 @@ func normalizeGatewayRoute(path string) string {
 		return "/v1/nodes/{id}/*"
 	case strings.HasPrefix(trimmed, "/v1/snapshots/"):
 		tail := strings.TrimPrefix(trimmed, "/v1/snapshots/")
+		if tail == "prune" {
+			return "/v1/snapshots/prune"
+		}
 		parts := strings.Split(tail, "/")
-		if len(parts) == 2 && parts[1] == "fork" {
-			return "/v1/snapshots/{id}/fork"
+		if len(parts) == 2 && (parts[1] == "fork" || parts[1] == "promote") {
+			return "/v1/snapshots/{id}/" + parts[1]
 		}
 		return "/v1/snapshots/{id}"
+	case strings.HasPrefix(trimmed, "/v1/tasks/"):
+		tail := strings.TrimPrefix(trimmed, "/v1/tasks/")
+		parts := strings.Split(tail, "/")
+		if len(parts) == 2 && parts[1] == "events" {
+			return "/v1/tasks/{id}/events"
+		}
+		return "/v1/tasks/{id}"
 	case strings.HasPrefix(trimmed, "/v1/vms/"):
 		return normalizeVmSubpath("/v1/vms", strings.TrimPrefix(trimmed, "/v1/vms/"))
 	case strings.HasPrefix(trimmed, "/sandboxes/"):

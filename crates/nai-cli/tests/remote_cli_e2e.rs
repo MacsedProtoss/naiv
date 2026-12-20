@@ -19,6 +19,7 @@ struct MockState {
     seen_requests: Vec<(String, String)>,
     last_create_vm_body: Option<Value>,
     last_create_vm_headers: HashMap<String, String>,
+    last_build_body: Option<Value>,
     uploaded_cp_tar: Option<Vec<u8>>,
     uploaded_build_ctx_tar: Option<Vec<u8>>,
     auth_header_ok: bool,
@@ -212,6 +213,25 @@ async fn handle_mock_request(
                 json!({ "snapshot_id": "snap-gw-1", "vms": [mock_vm_record(&vm_id)] }),
             )
         }
+        ("GET", "/v1/snapshots/snap-gw-1") => json_resp(
+            StatusCode::OK,
+            json!({ "snapshot_id": "snap-gw-1", "published": true }),
+        ),
+        ("DELETE", "/v1/snapshots/snap-gw-1") => json_resp(
+            StatusCode::OK,
+            json!({ "snapshot_id": "snap-gw-1", "deleted": true }),
+        ),
+        ("POST", "/v1/snapshots/prune") => json_resp(
+            StatusCode::OK,
+            json!({
+                "dry_run": true,
+                "scanned": 2,
+                "live_leased": [],
+                "referenced_by_child": [],
+                "reclaimed": ["orphan-1"],
+                "bytes_reclaimed": 4096
+            }),
+        ),
         ("POST", "/v1/vms/vm-remote-1/snapshots") => {
             let parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or(json!({}));
             let snap_id = parsed["snapshot_id"].as_str().unwrap_or("snap-1");
@@ -292,6 +312,8 @@ async fn handle_mock_request(
             )
         }
         ("POST", "/v1/build") => {
+            let parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or(json!({}));
+            state.lock().unwrap().last_build_body = Some(parsed);
             let done_ev = json!({
                 "type": "done",
                 "summary": {
@@ -451,6 +473,14 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
         .iter()
         .any(|(m, p)| m == "POST" && p == "/v1/snapshots/snap-gw-1/fork"));
 
+    // 5b. `nai snapshot inspect`, `nai snapshot rm`, and `nai snapshot prune --dry-run`
+    let out = run_nai_remote(&endpoint, &token, &["snapshot", "inspect", "snap-gw-1"]);
+    assert!(out.status.success(), "snap inspect stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let out = run_nai_remote(&endpoint, &token, &["snapshot", "rm", "snap-gw-1"]);
+    assert!(out.status.success(), "snap rm stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let out = run_nai_remote(&endpoint, &token, &["snapshot", "prune", "--dry-run"]);
+    assert!(out.status.success(), "snap prune stderr: {}", String::from_utf8_lossy(&out.stderr));
+
     // 6. `nai cp` directory upload (with rename!) and download round-trip via pure-Rust tar
     let tmp = tempfile::tempdir().unwrap();
     let src_dir = tmp.path().join("local_proj");
@@ -522,9 +552,16 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
     let out = run_nai_remote(
         &endpoint,
         &token,
-        &["build", "-t", "app:v1", ctx_dir.to_str().unwrap()],
+        &["build", "--push", "-t", "registry.example.com/nai/app:v1", ctx_dir.to_str().unwrap()],
     );
-    assert!(out.status.success(), "build stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "build --push stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let build_body = state
+        .lock()
+        .unwrap()
+        .last_build_body
+        .clone()
+        .expect("POST /v1/build body");
+    assert_eq!(build_body["push"], true);
     let build_tar = state
         .lock()
         .unwrap()
@@ -693,60 +730,93 @@ async fn cp_upload_preserves_server_error_over_packer_broken_pipe() {
     let endpoint = format!("http://{addr}");
 
     tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
+            let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
             tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-                let svc = service_fn(|req: Request<Incoming>| async move {
-                    let method = req.method().as_str().to_string();
-                    let path = req.uri().path().to_string();
-                    let resp = match (method.as_str(), path.as_str()) {
-                        ("GET", "/v1/vms/vm-err") => {
-                            json_resp(StatusCode::OK, json!({ "record": mock_vm_record("vm-err") }))
-                        }
-                        ("GET", "/v1/vms/vm-err/cp/stat") => json_resp(
-                            StatusCode::OK,
-                            json!({
-                                "ok": true,
-                                "stat": {
-                                    "exists": true,
-                                    "is_dir": true,
-                                    "is_file": false,
-                                    "is_symlink": false,
-                                    "size": 0,
-                                    "mode": 0o755,
-                                    "basename": "tmp",
-                                    "parent_exists": true,
-                                    "parent_is_dir": true,
-                                    "raw_file_cp": true
-                                }
-                            }),
-                        ),
-                        ("PUT", "/v1/vms/vm-err/cp") => {
-                            // Reject immediately without draining the large tar stream!
-                            json_resp(
-                                StatusCode::FORBIDDEN,
-                                json!({ "error": "forbidden-from-gateway" }),
-                            )
-                        }
-                        _ => json_resp(StatusCode::NOT_FOUND, json!({ "error": "not found" })),
+                let mut buf = vec![0u8; 4096];
+                let mut n_total = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut buf[n_total..]).await else {
+                        return;
                     };
-                    Ok::<_, std::convert::Infallible>(resp)
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(io, svc)
-                    .await;
+                    if n == 0 {
+                        return;
+                    }
+                    n_total += n;
+                    if buf[..n_total].windows(4).any(|w| w == b"\r\n\r\n")
+                        || n_total == buf.len()
+                    {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..n_total]);
+                let (status, body) = if head.starts_with("GET /v1/vms/vm-err ") {
+                    (
+                        "200 OK",
+                        serde_json::to_vec(&json!({ "record": mock_vm_record("vm-err") })).unwrap(),
+                    )
+                } else if head.starts_with("GET /v1/vms/vm-err/cp/stat") {
+                    (
+                        "200 OK",
+                        serde_json::to_vec(&json!({
+                            "ok": true,
+                            "stat": {
+                                "exists": true,
+                                "is_dir": true,
+                                "is_file": false,
+                                "is_symlink": false,
+                                "size": 0,
+                                "mode": 0o755,
+                                "basename": "tmp",
+                                "parent_exists": true,
+                                "parent_is_dir": true,
+                                "raw_file_cp": true
+                            }
+                        }))
+                        .unwrap(),
+                    )
+                } else if head.starts_with("PUT /v1/vms/vm-err/cp") {
+                    // Send 403 immediately and keep draining client bytes until client closes so
+                    // Linux loopback never sends TCP RST before client reads the 403 response,
+                    // while client dropping `tar_reader` still triggers packer BrokenPipe!
+                    let err_body = br#"{"error":"forbidden-from-gateway"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        err_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(err_body).await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                    let mut drain = [0u8; 8192];
+                    while let Ok(n) = stream.read(&mut drain).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    return;
+                } else {
+                    ("404 Not Found", br#"{"error":"not found"}"#.to_vec())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.flush().await;
             });
         }
     });
 
-    // Create a > 1.5 MiB directory so `ChannelWriter` blocks on backpressure when server closes early.
+    // Create a 4 MiB directory so `ChannelWriter` blocks on backpressure when client drops `rx`.
     let tmp = tempfile::tempdir().unwrap();
     let big_dir = tmp.path().join("big_dir");
     std::fs::create_dir_all(&big_dir).unwrap();
-    std::fs::write(big_dir.join("payload.bin"), vec![0x42u8; 2 * 1024 * 1024]).unwrap();
+    std::fs::write(big_dir.join("payload.bin"), vec![0x42u8; 4 * 1024 * 1024]).unwrap();
 
     let out = run_nai_remote(
         &endpoint,
