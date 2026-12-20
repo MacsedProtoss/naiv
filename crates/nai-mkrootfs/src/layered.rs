@@ -7,10 +7,11 @@
 //!   disks inside Guest root, leaving OverlayBD compression to the host with full CPU + `F_LOG2PHYS_EXT`).
 
 use crate::apfs::{
-    create_sparse_gpt_disk, find_container_and_volumes, format_fresh_apfs_volumes,
-    hdiutil_attach_dmg, hdiutil_attach_raw, hdiutil_detach, mount_apfs_ro, mount_apfs_rw,
-    resolve_block_dev_spec, run_cmd, set_gpt_p1_type_guid, sparse_copy_range,
-    unmount_fsck_and_detach, CleanupGuard, GPT_TYPE_APPLE_APFS_ISC, GPT_TYPE_BASIC_DATA,
+    create_isolated_isc_gpt_disk, create_sparse_gpt_disk, find_container_and_volumes,
+    format_fresh_apfs_volumes, format_fresh_apfs_volumes_on_block_dev, hdiutil_attach_dmg,
+    hdiutil_attach_raw, hdiutil_detach, mount_apfs_ro, mount_apfs_rw, resolve_block_dev_spec,
+    run_cmd, set_gpt_p1_type_guid, sparse_copy_range, unmount_fsck_and_detach,
+    write_gpt_to_block_dev, CleanupGuard, GPT_TYPE_APPLE_APFS_ISC, GPT_TYPE_BASIC_DATA,
     ISC_P1_LEN, ISC_P1_OFF,
 };
 use crate::config::{
@@ -1754,13 +1755,16 @@ pub fn stage_preboot(args: &StagePrebootArgs) -> Result<StagePrebootResult> {
             }
         };
 
-    let target_write_path = if args.target.is_block_dev {
-        PathBuf::from(resolve_block_dev_spec(&args.target.path)?)
+    let (target_write_path, attached_opt, cont, vols) = if args.target.is_block_dev {
+        let whole_dev = resolve_block_dev_spec(&args.target.path)?;
+        write_gpt_to_block_dev(&whole_dev, args.virtual_size_gib, true)?;
+        let (c, v) = format_fresh_apfs_volumes_on_block_dev(&whole_dev)?;
+        (PathBuf::from(&whole_dev), None, c, v)
     } else {
-        args.target.path.clone()
+        create_sparse_gpt_disk(&args.target.path, args.virtual_size_gib, true)?;
+        let (att, c, v) = format_fresh_apfs_volumes(&args.target.path, &guard)?;
+        (args.target.path.clone(), Some(att), c, v)
     };
-    create_sparse_gpt_disk(&target_write_path, args.virtual_size_gib, true)?;
-    let (attached, cont, vols) = format_fresh_apfs_volumes(&target_write_path, &guard)?;
     let dst_pb_mp = work_mnt.join("dst_preboot");
     mount_apfs_rw(&vols.preboot_dev, &dst_pb_mp, &guard)?;
 
@@ -1774,7 +1778,7 @@ pub fn stage_preboot(args: &StagePrebootArgs) -> Result<StagePrebootResult> {
         &guard,
     )?;
 
-    unmount_fsck_and_detach(&[dst_pb_mp], &cont, Some(&attached), &guard)?;
+    unmount_fsck_and_detach(&[dst_pb_mp], &cont, attached_opt.as_deref(), &guard)?;
 
     if src_mounted {
         let _ = Command::new("umount")
@@ -1787,16 +1791,121 @@ pub fn stage_preboot(args: &StagePrebootArgs) -> Result<StagePrebootResult> {
         hdiutil_detach(sd, true, 3, &guard)?;
     }
 
-    finalize_isc_partition(
-        &target_write_path,
-        &isc_src_path,
-        isc_src_off,
-        &src_uuid,
-        &vols.volume_group_uuid,
-        work_mnt,
-        is_root,
-        &guard,
-    )?;
+    if args.target.is_block_dev {
+        let whole_dev = target_write_path.to_string_lossy().to_string();
+        let dev_leaf = whole_dev.strip_prefix("/dev/").unwrap_or(&whole_dev);
+        let dst_p1_rdev = PathBuf::from(format!("/dev/r{dev_leaf}s1"));
+        // Wrap the 500 MiB ISC partition in an isolated single-partition GPT disk image so
+        // `hdiutil` synthesizes `Apple_APFS_ISC` cleanly (never reopening `/dev/rdiskN` EBUSY!),
+        // copy `LocalPolicy/<src_uuid> -> <dst_vg_uuid>` with fail-fast verification, fsck,
+        // detach, and sparse-copy `[ISC_P1_OFF..ISC_P1_OFF+ISC_P1_LEN)` into `/dev/rdiskNs1`!
+        let isc_stage_raw = work_mnt.join("isc-stage.raw");
+        create_isolated_isc_gpt_disk(&isc_stage_raw)?;
+        {
+            let mut src = fs::File::open(&isc_src_path)
+                .with_context(|| format!("open ISC source '{}'", isc_src_path.display()))?;
+            if isc_src_off > 0 {
+                std::io::Seek::seek(&mut src, std::io::SeekFrom::Start(isc_src_off))?;
+            }
+            let mut tmp = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&isc_stage_raw)?;
+            let mut buf = vec![0u8; 1024 * 1024];
+            let mut rem = ISC_P1_LEN;
+            let mut cur = 0u64;
+            while rem > 0 {
+                let want = (rem as usize).min(buf.len());
+                let n = std::io::Read::read(&mut src, &mut buf[..want])?;
+                if n == 0 {
+                    break;
+                }
+                if buf[..n].iter().any(|&b| b != 0) {
+                    std::io::Seek::seek(&mut tmp, std::io::SeekFrom::Start(ISC_P1_OFF + cur))?;
+                    std::io::Write::write_all(&mut tmp, &buf[..n])?;
+                }
+                cur += n as u64;
+                rem -= n as u64;
+            }
+            tmp.sync_all()?;
+        }
+        let isc_att = hdiutil_attach_raw(&isc_stage_raw, false, &guard)?;
+        let (isc_cont, roles, _) = find_container_and_volumes(&isc_att, "Apple_APFS_ISC")
+            .context("isolated ISC GPT image failed to synthesize Apple_APFS_ISC")?;
+        let isc_vol = roles
+            .get("Preboot")
+            .or_else(|| roles.values().next())
+            .ok_or_else(|| anyhow!("isolated ISC container '{isc_cont}' has no APFS volume"))?
+            .clone();
+        let isc_mp = work_mnt.join("dst_isc_l0");
+        mount_apfs_rw(&isc_vol, &isc_mp, &guard)?;
+        let old_dir = isc_mp.join(&src_uuid);
+        let new_dir = isc_mp.join(&vols.volume_group_uuid);
+        if !old_dir.is_dir() {
+            bail!(
+                "source ISC LocalPolicy directory '{}' missing (available entries: {:?})",
+                old_dir.display(),
+                fs::read_dir(&isc_mp)
+                    .ok()
+                    .map(|rd| rd.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+            );
+        }
+        if src_uuid != vols.volume_group_uuid {
+            copy_tree(
+                &old_dir,
+                &new_dir,
+                &CopyOpts {
+                    is_root,
+                    ..Default::default()
+                },
+            )?;
+        }
+        if !new_dir.is_dir() {
+            bail!("failed to populate ISC LocalPolicy '{}'", new_dir.display());
+        }
+        unmount_fsck_and_detach(&[isc_mp], &isc_cont, Some(&isc_att), &guard)?;
+
+        // Copy finalized ISC partition bytes `[ISC_P1_OFF..]` straight into `/dev/rdiskNs1`
+        // (p1 stays masked BASIC_DATA on the raw disk; host `FromScratchAssembler` restores
+        // `Apple_APFS_ISC` cleanly before OverlayBD sealing!).
+        {
+            let mut src = fs::File::open(&isc_stage_raw)?;
+            std::io::Seek::seek(&mut src, std::io::SeekFrom::Start(ISC_P1_OFF))?;
+            let mut dst = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&dst_p1_rdev)
+                .with_context(|| format!("open target p1 '{}'", dst_p1_rdev.display()))?;
+            let mut buf = vec![0u8; 1024 * 1024];
+            let mut rem = ISC_P1_LEN;
+            let mut cur = 0u64;
+            while rem > 0 {
+                let want = (rem as usize).min(buf.len());
+                let n = std::io::Read::read(&mut src, &mut buf[..want])?;
+                if n == 0 {
+                    break;
+                }
+                if buf[..n].iter().any(|&b| b != 0) {
+                    std::io::Seek::seek(&mut dst, std::io::SeekFrom::Start(cur))?;
+                    std::io::Write::write_all(&mut dst, &buf[..n])?;
+                }
+                cur += n as u64;
+                rem -= n as u64;
+            }
+        }
+        let _ = fs::remove_file(&isc_stage_raw);
+    } else {
+        finalize_isc_partition(
+            &target_write_path,
+            &isc_src_path,
+            isc_src_off,
+            &src_uuid,
+            &vols.volume_group_uuid,
+            work_mnt,
+            is_root,
+            &guard,
+        )?;
+    }
 
     Ok(StagePrebootResult {
         os_version: src_sys_ver.0,

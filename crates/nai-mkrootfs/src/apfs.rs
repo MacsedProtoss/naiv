@@ -748,27 +748,11 @@ fn build_gpt_header(
     hdr
 }
 
-/// Create a fresh sparse GPT disk image with `p1` (500 MiB ISC slot) and `p2` (APFS main).
-/// When `defer_isc == true`, `p1` is initially tagged `GPT_TYPE_BASIC_DATA` so macOS never collides
-/// with the attached source image's `Apple_APFS_ISC` container UUID.
-pub fn create_sparse_gpt_disk(
-    dst_raw: &Path,
-    virtual_size_gib: u64,
-    defer_isc: bool,
-) -> Result<()> {
-    let total_bytes = virtual_size_gib * 1024 * 1024 * 1024;
+fn write_gpt_layout(f: &mut File, total_bytes: u64, defer_isc: bool) -> Result<()> {
     let sectors = total_bytes / 512;
     if sectors < 2_048_000 {
-        bail!("virtual_size_gib ({virtual_size_gib}) too small for macOS GPT layout");
+        bail!("disk size ({total_bytes} bytes) too small for macOS GPT layout");
     }
-    let mut f = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(true)
-        .open(dst_raw)
-        .with_context(|| format!("create sparse GPT disk '{}'", dst_raw.display()))?;
-    f.set_len(total_bytes)?;
 
     // Protective MBR at LBA 0
     let mut mbr = [0u8; 512];
@@ -821,43 +805,181 @@ pub fn create_sparse_gpt_disk(
         entries_crc,
     );
 
+    // Combine LBA 0..34 into a single aligned 17 KiB write so raw character devices (`/dev/rdiskN`)
+    // always receive block-aligned I/O.
+    let mut head = Vec::with_capacity(34 * 512);
+    head.extend_from_slice(&mbr);
+    head.extend_from_slice(&pri_hdr);
+    head.extend_from_slice(&entries);
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(&head)?;
+
+    let mut tail = Vec::with_capacity(33 * 512);
+    tail.extend_from_slice(&entries);
+    tail.extend_from_slice(&sec_hdr);
+    f.seek(SeekFrom::Start((sectors - 33) * 512))?;
+    f.write_all(&tail)?;
+    // Note: raw macOS character devices (`/dev/rdiskN`) are unbuffered and return ENOTTY on F_FULLFSYNC.
+    let _ = f.sync_all();
+    Ok(())
+}
+
+/// Write a minimal single-partition GPT disk image (`p1` at LBA 40 = `ISC_P1_OFF`, length `ISC_P1_LEN`,
+/// Type = `GPT_TYPE_APPLE_APFS_ISC`) so an isolated ISC partition can be attached via `hdiutil`,
+/// updated with `LocalPolicy/<dst_vg_uuid>`, fsck'd, and copied back to `/dev/rdiskNs1` without ever
+/// reopening an active whole block device.
+pub fn create_isolated_isc_gpt_disk(dst_raw: &Path) -> Result<()> {
+    let p1_start: u64 = 40;
+    let p1_sectors: u64 = ISC_P1_LEN / 512;
+    let p1_end: u64 = p1_start + p1_sectors - 1;
+    let total_sectors: u64 = p1_end + 34;
+    let total_bytes: u64 = total_sectors * 512;
+
+    let mut f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(dst_raw)?;
+    f.set_len(total_bytes)?;
+
+    let mut mbr = [0u8; 512];
+    mbr[446 + 4] = 0xEE;
+    mbr[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+    let mbr_len = (total_sectors - 1).min(u32::MAX as u64) as u32;
+    mbr[446 + 12..446 + 16].copy_from_slice(&mbr_len.to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+
+    let p1_type = uuid_to_gpt_mixed_endian(GPT_TYPE_APPLE_APFS_ISC)?;
+    let p1_guid = uuid_to_gpt_mixed_endian(&Uuid::new_v4().to_string())?;
+    let disk_guid = uuid_to_gpt_mixed_endian(&Uuid::new_v4().to_string())?;
+
+    let mut entries = vec![0u8; 128 * 128];
+    entries[0..16].copy_from_slice(&p1_type);
+    entries[16..32].copy_from_slice(&p1_guid);
+    entries[32..40].copy_from_slice(&p1_start.to_le_bytes());
+    entries[40..48].copy_from_slice(&p1_end.to_le_bytes());
+    for (i, ch) in "iBootSystemContainer".encode_utf16().enumerate() {
+        let off = 56 + i * 2;
+        entries[off..off + 2].copy_from_slice(&ch.to_le_bytes());
+    }
+    let entries_crc = crc32fast::hash(&entries);
+    let pri_hdr = build_gpt_header(
+        1,
+        total_sectors - 1,
+        34,
+        total_sectors - 34,
+        &disk_guid,
+        2,
+        entries_crc,
+    );
+    let sec_hdr = build_gpt_header(
+        total_sectors - 1,
+        1,
+        34,
+        total_sectors - 34,
+        &disk_guid,
+        total_sectors - 33,
+        entries_crc,
+    );
+
     f.seek(SeekFrom::Start(0))?;
     f.write_all(&mbr)?;
     f.write_all(&pri_hdr)?;
     f.write_all(&entries)?;
-    f.seek(SeekFrom::Start((sectors - 33) * 512))?;
+    f.seek(SeekFrom::Start((total_sectors - 33) * 512))?;
     f.write_all(&entries)?;
     f.write_all(&sec_hdr)?;
+    f.sync_all()?;
     Ok(())
 }
 
+/// Create a fresh sparse GPT disk image with `p1` (500 MiB ISC slot) and `p2` (APFS main).
+/// When `defer_isc == true`, `p1` is initially tagged `GPT_TYPE_BASIC_DATA` so macOS never collides
+/// with the attached source image's `Apple_APFS_ISC` container UUID.
+pub fn create_sparse_gpt_disk(
+    dst_raw: &Path,
+    virtual_size_gib: u64,
+    defer_isc: bool,
+) -> Result<()> {
+    let total_bytes = virtual_size_gib * 1024 * 1024 * 1024;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(dst_raw)
+        .with_context(|| format!("create sparse GPT disk '{}'", dst_raw.display()))?;
+    f.set_len(total_bytes)?;
+    write_gpt_layout(&mut f, total_bytes, defer_isc)
+}
+
+/// Write a fresh macOS GPT layout (`p1` ISC + `p2` APFS) directly onto an attached raw block
+/// device (`/dev/diskN` -> writes to `/dev/rdiskN` without `ftruncate`) and wait for macOS
+/// `IOGUIDPartitionScheme` to expose `/dev/diskNs2`.
+pub fn write_gpt_to_block_dev(
+    whole_dev: &str,
+    virtual_size_gib: u64,
+    defer_isc: bool,
+) -> Result<()> {
+    let dev_leaf = whole_dev.strip_prefix("/dev/").unwrap_or(whole_dev);
+    let rdev = format!("/dev/r{dev_leaf}");
+    let total_bytes = virtual_size_gib * 1024 * 1024 * 1024;
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&rdev)
+            .with_context(|| format!("open raw block device '{rdev}'"))?;
+        write_gpt_layout(&mut f, total_bytes, defer_isc)?;
+    }
+    let p2 = PathBuf::from(format!("/dev/{dev_leaf}s2"));
+    for _ in 0..40 {
+        if p2.exists() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    bail!("partition '{}' did not appear after writing GPT to '{whole_dev}'", p2.display())
+}
+
 /// Update Partition 1's GPT Type GUID in both primary and backup GPT tables and recompute CRCs.
+/// Works on both regular `.raw` files AND raw macOS block devices (`/dev/diskN` -> `/dev/rdiskN`).
 pub fn set_gpt_p1_type_guid(raw_img: &Path, type_guid: &str) -> Result<()> {
     let guid_bytes = uuid_to_gpt_mixed_endian(type_guid)?;
-    let mut f = OpenOptions::new().read(true).write(true).open(raw_img)?;
-    let total_bytes = f.metadata()?.len();
-    let sectors = total_bytes / 512;
+    let s = raw_img.to_string_lossy();
+    let open_path = if s.starts_with("/dev/disk") {
+        PathBuf::from(s.replacen("/dev/disk", "/dev/rdisk", 1))
+    } else {
+        raw_img.to_path_buf()
+    };
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&open_path)
+        .with_context(|| format!("open '{}' for GPT p1 patch", open_path.display()))?;
 
-    let mut pri_hdr = [0u8; 512];
+    let mut pri = vec![0u8; 33 * 512];
     f.seek(SeekFrom::Start(512))?;
-    f.read_exact(&mut pri_hdr)?;
-    if &pri_hdr[0..8] != b"EFI PART" {
+    f.read_exact(&mut pri)?;
+    if &pri[0..8] != b"EFI PART" {
         bail!("'{}' does not have a valid primary GPT header", raw_img.display());
     }
-    let mut entries = vec![0u8; 128 * 128];
-    f.seek(SeekFrom::Start(1024))?;
-    f.read_exact(&mut entries)?;
-    entries[0..16].copy_from_slice(&guid_bytes);
-    let entries_crc = crc32fast::hash(&entries);
+    let backup_lba = u64::from_le_bytes(pri[32..40].try_into().unwrap());
+    let backup_arr_lba = backup_lba.saturating_sub(32);
+
+    pri[512..528].copy_from_slice(&guid_bytes);
+    let entries_crc = crc32fast::hash(&pri[512..512 + 128 * 128]);
 
     // Recompute primary header CRC
-    pri_hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
-    pri_hdr[16..20].fill(0);
-    let pri_crc = crc32fast::hash(&pri_hdr[0..92]);
-    pri_hdr[16..20].copy_from_slice(&pri_crc.to_le_bytes());
+    pri[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+    pri[16..20].fill(0);
+    let pri_crc = crc32fast::hash(&pri[0..92]);
+    pri[16..20].copy_from_slice(&pri_crc.to_le_bytes());
 
     let mut sec_hdr = [0u8; 512];
-    f.seek(SeekFrom::Start((sectors - 1) * 512))?;
+    f.seek(SeekFrom::Start(backup_lba * 512))?;
     f.read_exact(&mut sec_hdr)?;
     sec_hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
     sec_hdr[16..20].fill(0);
@@ -865,12 +987,43 @@ pub fn set_gpt_p1_type_guid(raw_img: &Path, type_guid: &str) -> Result<()> {
     sec_hdr[16..20].copy_from_slice(&sec_crc.to_le_bytes());
 
     f.seek(SeekFrom::Start(512))?;
-    f.write_all(&pri_hdr)?;
-    f.write_all(&entries)?;
-    f.seek(SeekFrom::Start((sectors - 33) * 512))?;
-    f.write_all(&entries)?;
-    f.write_all(&sec_hdr)?;
+    f.write_all(&pri)?;
+    let mut tail = Vec::with_capacity(33 * 512);
+    tail.extend_from_slice(&pri[512..512 + 128 * 128]);
+    tail.extend_from_slice(&sec_hdr);
+    f.seek(SeekFrom::Start(backup_arr_lba * 512))?;
+    f.write_all(&tail)?;
+    let _ = f.sync_all();
     Ok(())
+}
+
+/// Format `p2` directly on an already-attached whole block device (`/dev/diskN`, zero `hdiutil`),
+/// wait for `AppleAPFSContainer` synthesis, and create Data/System(grouped)/Preboot/VM via `APFS.framework`.
+pub fn format_fresh_apfs_volumes_on_block_dev(
+    whole_dev: &str,
+) -> Result<(String, CreatedApfsVolumes)> {
+    let dev_leaf = whole_dev.strip_prefix("/dev/").unwrap_or(whole_dev);
+    let raw_p2 = format!("/dev/r{dev_leaf}s2");
+    run_cmd("newfs_apfs", &["-C", &raw_p2])?;
+    // Trigger kernel partition/container synthesis by opening & closing whole raw device briefly
+    let _ = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/dev/r{dev_leaf}"));
+
+    let mut dst_cont = String::new();
+    for _ in 0..40 {
+        if let Ok((c, _, _)) = find_container_and_volumes(whole_dev, "Apple_APFS") {
+            dst_cont = c;
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    if dst_cont.is_empty() {
+        bail!("APFS container not synthesized under '{whole_dev}' after newfs_apfs -C");
+    }
+    let vols = create_apfs_volumes_fast(&dst_cont)?;
+    Ok((dst_cont, vols))
 }
 
 /// Sparse-copy byte range `[offset..offset+len)` from `src_raw` into `dst_raw` (skipping all-zero

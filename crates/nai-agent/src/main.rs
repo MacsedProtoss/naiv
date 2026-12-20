@@ -592,6 +592,19 @@ fn trigger_poweroff() {
     //   `PSCI_SYSTEM_OFF` in ~0.5-2s!
     let status = Command::new("/sbin/halt").status();
     if !matches!(status, Ok(st) if st.success()) {
+        // Minimal headless macOS images strip `powerd` / `opendirectoryd`, causing `/sbin/halt`
+        // to return exit 1 immediately and `/sbin/shutdown -h now` to block >30s waiting on
+        // launchd. Invoke XNU `reboot(RB_HALT = 0x08)` directly (without `RB_NOSYNC`) so XNU
+        // cleanly flushes & unmounts all APFS volumes (`vfs_unmountall`) and triggers
+        // `PSCI_SYSTEM_OFF` in <0.5s!
+        #[cfg(target_os = "macos")]
+        unsafe {
+            extern "C" {
+                fn reboot(howto: nix::libc::c_int) -> nix::libc::c_int;
+            }
+            const RB_HALT: nix::libc::c_int = 0x08;
+            let _ = reboot(RB_HALT);
+        }
         let _ = Command::new("/sbin/shutdown").args(["-h", "now"]).status();
     }
 }

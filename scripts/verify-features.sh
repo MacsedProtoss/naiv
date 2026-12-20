@@ -66,11 +66,10 @@ for fdir in "$FEATURES_DIR"/*; do
 
   cat > "$work_ctx/Dockerfile" <<EOF
 FROM ${base_img}
-COPY nai-mkrootfs /usr/bin/nai-mkrootfs
-COPY feat /tmp/feat
+COPY --chmod=0755 nai-mkrootfs /usr/local/bin/nai-mkrootfs
+COPY feat /var/db/nai-build/feat
 RUN --mount=type=bind,from=${STOCK_IMG},source=/,target=/mnt/stock,ro \
-    /bin/chmod 755 /usr/bin/nai-mkrootfs \
- && /usr/bin/nai-mkrootfs apply-feature --source-root /mnt/stock --target-sys / --feature /tmp/feat
+    /usr/local/bin/nai-mkrootfs apply-feature --source-root /mnt/stock --target-sys / --feature /var/db/nai-build/feat
 EOF
 
   echo "=== [verify-features] Testing feature '$fname' on base '$base_img' ==="
@@ -84,7 +83,7 @@ EOF
       fi
       sleep 1
     done
-    if [ "$ready" -eq 1 ] && "$NAI_BIN" "${NAI_ARGS[@]}" exec "$vm_name" -- /bin/sh /tmp/feat/smoke.sh; then
+    if [ "$ready" -eq 1 ] && "$NAI_BIN" "${NAI_ARGS[@]}" exec "$vm_name" -- /bin/sh /var/db/nai-build/feat/smoke.sh; then
       echo "[PASS] feature '$fname'"
       PASS=$((PASS + 1))
     else

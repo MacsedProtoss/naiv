@@ -1068,6 +1068,8 @@ impl BuildOrchestrator {
                     }
                 }
 
+                let stage_has_disk_mounts = !disk_mounts.is_empty();
+
                 // 5. Boot (or COW-fork) BuildSession at `[base_layers..., cached_layers...]`
                 let mut session = self
                     .executor
@@ -1310,8 +1312,10 @@ impl BuildOrchestrator {
                                 .chars()
                                 .take(12)
                                 .collect::<String>();
-                            let save_ckpt = (!req.squash && !is_last_disk)
-                                || (is_last_disk && (req.save_warm_snapshot || !req.squash));
+                            // Never dump 8 GiB RAM builder checkpoints when `--no-snapshot` is
+                            // passed OR on transient `RUN --mount=type=disk` stages!
+                            let save_ckpt =
+                                req.save_warm_snapshot && !req.squash && !stage_has_disk_mounts;
                             let committed = match session
                                 .commit_layer(
                                     cache.blob_store(),
@@ -1781,6 +1785,19 @@ impl BuildOrchestrator {
 
                         let tmp_obd =
                             scratch_tmp.path().join(format!("import-{local_idx}-{disk_id}.obd"));
+                        // For macOS bootable images (`kind != DataDisk`), ensure GPT `p1` is
+                        // restored from `BASIC_DATA` (masked during Builder VM runs) back to
+                        // `Apple_APFS_ISC` on a <1ms APFS CoW temp clone before OverlayBD sealing!
+                        let restore_isc_clone = |raw: &Path, tag: &str| -> Result<PathBuf> {
+                            if image_kind == ImageKind::DataDisk {
+                                return Ok(raw.to_path_buf());
+                            }
+                            let c = scratch_tmp.path().join(format!("isc-restored-{local_idx}-{tag}.raw"));
+                            cow_clone_raw_disk(raw, &c)?;
+                            let _ = restore_gpt_p1_apple_apfs_isc(&c);
+                            Ok(c)
+                        };
+                        let eff_target_raw = restore_isc_clone(target_raw, disk_id)?;
                         if let Some((base_s, ref base_id)) = imp.diff_base {
                             let base_dep = stage_results.get(&base_s).ok_or_else(|| {
                                 anyhow!("IMPORT diff-base stage {base_s} missing")
@@ -1791,10 +1808,11 @@ impl BuildOrchestrator {
                                         "IMPORT diff-base: stage {base_s} did not produce disk '{base_id}'"
                                     )
                                 })?;
+                            let eff_base_raw = restore_isc_clone(base_raw, base_id)?;
                             // NOTE: `import_raw_diff_to_layer(target_raw, base_raw, dest_obd, compression)`
                             nai_storage::import_raw_diff_to_layer(
-                                target_raw,
-                                base_raw,
+                                &eff_target_raw,
+                                &eff_base_raw,
                                 &tmp_obd,
                                 compression,
                             )
@@ -1802,7 +1820,7 @@ impl BuildOrchestrator {
                                 format!("host import_raw_diff_to_layer for disk '{disk_id}'")
                             })?;
                         } else {
-                            nai_storage::import_raw_to_layer(target_raw, &tmp_obd, compression)
+                            nai_storage::import_raw_to_layer(&eff_target_raw, &tmp_obd, compression)
                                 .with_context(|| {
                                     format!("host import_raw_to_layer for disk '{disk_id}'")
                                 })?;
@@ -2036,5 +2054,74 @@ fn copy_dir_recursive_simple(src: &Path, dst: &Path) -> Result<()> {
             std::fs::copy(&sp, &dp)?;
         }
     }
+    Ok(())
+}
+
+fn gpt_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Restore GPT Partition 1's Type GUID from `BASIC_DATA` (used to avoid `Apple_APFS_ISC` boot
+/// collisions inside Builder VMs) back to `Apple_APFS_ISC` before final OverlayBD sealing.
+fn restore_gpt_p1_apple_apfs_isc(raw_path: &Path) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    const GPT_GUID_APPLE_APFS_ISC: [u8; 16] = [
+        0x61, 0x69, 0x64, 0x69, 0x00, 0x67, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec,
+        0xac,
+    ];
+    const GPT_GUID_BASIC_DATA: [u8; 16] = [
+        0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99,
+        0xc7,
+    ];
+
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(raw_path)?;
+    let len = f.metadata()?.len();
+    if len < 68 * 512 {
+        return Ok(());
+    }
+    let mut pri = vec![0u8; 33 * 512];
+    f.seek(SeekFrom::Start(512))?;
+    f.read_exact(&mut pri)?;
+    if &pri[0..8] != b"EFI PART" || pri[512..528] != GPT_GUID_BASIC_DATA {
+        return Ok(());
+    }
+    let backup_lba = u64::from_le_bytes(pri[32..40].try_into().unwrap());
+    pri[512..528].copy_from_slice(&GPT_GUID_APPLE_APFS_ISC);
+    let ecrc = gpt_crc32(&pri[512..512 + 128 * 128]);
+    pri[88..92].copy_from_slice(&ecrc.to_le_bytes());
+    pri[16..20].fill(0);
+    let hcrc = gpt_crc32(&pri[0..92]);
+    pri[16..20].copy_from_slice(&hcrc.to_le_bytes());
+
+    f.seek(SeekFrom::Start(512))?;
+    f.write_all(&pri)?;
+
+    if backup_lba >= 33 && (backup_lba + 1) * 512 <= len {
+        let mut bk = [0u8; 512];
+        f.seek(SeekFrom::Start(backup_lba * 512))?;
+        if f.read_exact(&mut bk).is_ok() && &bk[0..8] == b"EFI PART" {
+            let bk_arr = backup_lba - 32;
+            f.seek(SeekFrom::Start(bk_arr * 512))?;
+            f.write_all(&pri[512..512 + 128 * 128])?;
+            bk[88..92].copy_from_slice(&ecrc.to_le_bytes());
+            bk[16..20].fill(0);
+            let bcrc = gpt_crc32(&bk[0..92]);
+            bk[16..20].copy_from_slice(&bcrc.to_le_bytes());
+            f.seek(SeekFrom::Start(backup_lba * 512))?;
+            f.write_all(&bk)?;
+        }
+    }
+    let _ = f.sync_all();
     Ok(())
 }

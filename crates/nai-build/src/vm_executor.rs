@@ -1068,7 +1068,7 @@ impl Stage1VmSession {
         &self,
         secret_tmpfs_mount: Option<&str>,
         secret_symlinks: &[String],
-        cache_links: &[(String, Option<String>)],
+        cache_links: &[(String, Option<String>, bool)],
     ) -> Result<()> {
         for sym in secret_symlinks {
             let q = shell_single_quote(sym);
@@ -1095,19 +1095,28 @@ impl Stage1VmSession {
                 }))
                 .await;
         }
-        for (target, stash) in cache_links {
+        for (target, stash, recreate_empty_dir) in cache_links {
             let q_target = shell_single_quote(target);
             let script = if let Some(st) = stash {
                 let q_stash = shell_single_quote(st);
-                format!(
-                    "if [ -L {q_target} ]; then /bin/rm -f -- {q_target}; fi; \
-                     if [ -e {q_stash} ]; then /bin/mv -- {q_stash} {q_target}; \
-                     else /bin/mkdir -p -- {q_target}; fi"
-                )
-            } else {
+                if *recreate_empty_dir {
+                    format!(
+                        "if [ -L {q_target} ]; then /bin/rm -f -- {q_target}; fi; \
+                         if [ -e {q_stash} ]; then /bin/mv -- {q_stash} {q_target}; \
+                         else /bin/mkdir -p -- {q_target}; fi"
+                    )
+                } else {
+                    format!(
+                        "if [ -L {q_target} ]; then /bin/rm -f -- {q_target}; fi; \
+                         if [ -e {q_stash} ]; then /bin/mv -- {q_stash} {q_target}; fi"
+                    )
+                }
+            } else if *recreate_empty_dir {
                 format!(
                     "if [ -L {q_target} ]; then /bin/rm -f -- {q_target} && /bin/mkdir -p -- {q_target}; fi"
                 )
+            } else {
+                format!("if [ -L {q_target} ]; then /bin/rm -f -- {q_target}; fi")
             };
             let _ = self
                 .agent
@@ -1142,10 +1151,11 @@ impl Stage1VmSession {
     }
 }
 
-/// Generate a zero-`diskutil` POSIX guest script that locates the read-only VirtIO-BLK APFS disk
-/// matching `disk_id` via `ioreg -r -c AppleVirtIOBlockStorageDevice -l`, mounts its synthesized
-/// `System`, `Data`, and `Preboot` APFS volumes read-only (`mount -t apfs -o rdonly,nobrowse`),
-/// resolves `src_rel` across the appropriate volume, and links `target_clean` to it.
+/// Generate a zero-`diskutil`, zero-`awk` pure POSIX `/bin/sh` guest script that locates the
+/// read-only VirtIO-BLK APFS disk matching `disk_id` via `ioreg -r -c AppleVirtIOBlockStorageDevice -l`,
+/// mounts its synthesized `System`, `Data`, and `Preboot` APFS volumes read-only
+/// (`mount -t apfs -o rdonly,nobrowse`), resolves `src_rel` across the appropriate volume,
+/// and links `target_clean` to it.
 fn build_guest_apfs_bind_script(
     disk_id: &str,
     apfs_base: &str,
@@ -1166,63 +1176,125 @@ BASE={q_base}
 REL={q_rel}
 ID={q_id}
 /bin/mkdir -p -- "$BASE/sys" "$BASE/data" "$BASE/preboot"
-eval "$(/usr/sbin/ioreg -r -c AppleVirtIOBlockStorageDevice -l | /usr/bin/awk -v want="$ID" '
-  /<class AppleVirtIOBlockStorageDevice/ {{ in_dev=0; role=""; bsd="" }}
-  index($0, "\"" want "\"") > 0 || index($0, " " want " Media") > 0 {{ in_dev=1 }}
-  !in_dev {{ next }}
-  /<class AppleAPFSVolume,/ {{ in_vol=1; role=""; bsd="" }}
-  /\+-o / && !/<class AppleAPFSVolume,/ {{ in_vol=0 }}
-  in_vol && /"Role" =/ {{
-    if ($0 ~ /"System"/) role="SYS"
-    else if ($0 ~ /"Data"/) role="DATA"
-    else if ($0 ~ /"Preboot"/) role="PREBOOT"
-    else role=""
-  }}
-  in_vol && /"BSD Name" =/ {{
-    line=$0
-    sub(/.*"BSD Name" = "/, "", line)
-    sub(/".*/, "", line)
-    if (role == "SYS" && sys == "") sys="/dev/" line
-    else if (role == "DATA" && data == "") data="/dev/" line
-    else if (role == "PREBOOT" && preboot == "") preboot="/dev/" line
-    else if (first == "") first="/dev/" line
-  }}
-  END {{
-    if (sys == "" && data == "" && first != "") data=first
-    printf "SYS_DEV=\"%s\"; DATA_DEV=\"%s\"; PREBOOT_DEV=\"%s\"\n", sys, data, preboot
-  }}
-')"
-if [ -n "$SYS_DEV" ]; then /sbin/mount -t apfs -o rdonly,nobrowse "$SYS_DEV" "$BASE/sys" 2>/dev/null || true; fi
-if [ -n "$DATA_DEV" ]; then /sbin/mount -t apfs -o rdonly,nobrowse "$DATA_DEV" "$BASE/data" 2>/dev/null || true; fi
-if [ -n "$PREBOOT_DEV" ]; then /sbin/mount -t apfs -o rdonly,nobrowse "$PREBOOT_DEV" "$BASE/preboot" 2>/dev/null || true; fi
+SYS_DEV=""; DATA_DEV=""; PREBOOT_DEV=""; FIRST_DEV=""
+IN_DEV=0; IN_VOL=0; ROLE=""; BSD=""
+flush_vol() {{
+  if [ "$IN_VOL" -eq 1 ] && [ -n "$BSD" ]; then
+    case "$ROLE" in
+      SYS) if [ -z "$SYS_DEV" ]; then SYS_DEV="/dev/$BSD"; fi ;;
+      DATA) if [ -z "$DATA_DEV" ]; then DATA_DEV="/dev/$BSD"; fi ;;
+      PREBOOT) if [ -z "$PREBOOT_DEV" ]; then PREBOOT_DEV="/dev/$BSD"; fi ;;
+      *) if [ -z "$FIRST_DEV" ]; then FIRST_DEV="/dev/$BSD"; fi ;;
+    esac
+  fi
+}}
+TMP_IOREG="$BASE/.ioreg.txt"
+/usr/sbin/ioreg -r -c AppleVirtIOBlockStorageDevice -l > "$TMP_IOREG"
+while IFS= read -r line; do
+  case "$line" in
+    *"<class AppleVirtIOBlockStorageDevice"*)
+      flush_vol; IN_DEV=0; IN_VOL=0; ROLE=""; BSD=""
+      ;;
+  esac
+  case "$line" in
+    *"\"$ID\""*|*" $ID Media"*)
+      IN_DEV=1
+      ;;
+  esac
+  if [ "$IN_DEV" -ne 1 ]; then continue; fi
+  case "$line" in
+    *"<class AppleAPFSVolume,"*)
+      flush_vol; IN_VOL=1; ROLE=""; BSD=""
+      continue
+      ;;
+    *"+-o "*)
+      flush_vol; IN_VOL=0; ROLE=""; BSD=""
+      continue
+      ;;
+  esac
+  if [ "$IN_VOL" -ne 1 ]; then continue; fi
+  case "$line" in
+    *'"Role" ='*'"System"'*) ROLE="SYS" ;;
+    *'"Role" ='*'"Data"'*) ROLE="DATA" ;;
+    *'"Role" ='*'"Preboot"'*) ROLE="PREBOOT" ;;
+    *'"Role" ='*) ROLE="" ;;
+    *'"BSD Name" = "'*)
+      v="${{line#*\"BSD Name\" = \"}}"
+      BSD="${{v%%\"*}}"
+      ;;
+  esac
+done < "$TMP_IOREG"
+flush_vol
+/bin/rm -f -- "$TMP_IOREG"
+if [ -z "$SYS_DEV" ] && [ -z "$DATA_DEV" ] && [ -n "$FIRST_DEV" ]; then DATA_DEV="$FIRST_DEV"; fi
+find_mounted_mp() {{
+  dev="$1"
+  [ -n "$dev" ] || return 0
+  /sbin/mount | while IFS= read -r ml; do
+    case "$ml" in
+      "$dev on "*)
+        rest="${{ml#"$dev on "}}"
+        echo "${{rest%% (apfs,*}}"
+        return 0
+        ;;
+    esac
+  done
+}}
+SYS_MP=""
+if [ -n "$SYS_DEV" ]; then
+  SYS_MP="$(find_mounted_mp "$SYS_DEV")"
+  if [ -z "$SYS_MP" ]; then
+    if /sbin/mount -t apfs -o rdonly,nobrowse "$SYS_DEV" "$BASE/sys" 2>/dev/null; then
+      SYS_MP="$BASE/sys"
+    fi
+  fi
+fi
+DATA_MP=""
+if [ -n "$DATA_DEV" ]; then
+  DATA_MP="$(find_mounted_mp "$DATA_DEV")"
+  if [ -z "$DATA_MP" ]; then
+    if /sbin/mount -t apfs -o rdonly,nobrowse "$DATA_DEV" "$BASE/data" 2>/dev/null; then
+      DATA_MP="$BASE/data"
+    fi
+  fi
+fi
+PREBOOT_MP=""
+if [ -n "$PREBOOT_DEV" ]; then
+  PREBOOT_MP="$(find_mounted_mp "$PREBOOT_DEV")"
+  if [ -z "$PREBOOT_MP" ]; then
+    if /sbin/mount -t apfs -o rdonly,nobrowse "$PREBOOT_DEV" "$BASE/preboot" 2>/dev/null; then
+      PREBOOT_MP="$BASE/preboot"
+    fi
+  fi
+fi
 RESOLVED=""
 case "$REL" in
   System/Volumes/Preboot/*)
     SUB="${{REL#System/Volumes/Preboot/}}"
-    if [ -e "$BASE/preboot/$SUB" ]; then RESOLVED="$BASE/preboot/$SUB"; fi
+    if [ -n "$PREBOOT_MP" ] && [ -e "$PREBOOT_MP/$SUB" ]; then RESOLVED="$PREBOOT_MP/$SUB"; fi
     ;;
   System/Volumes/Preboot)
-    RESOLVED="$BASE/preboot"
+    RESOLVED="$PREBOOT_MP"
     ;;
   System/Volumes/Data/*)
     SUB="${{REL#System/Volumes/Data/}}"
-    if [ -e "$BASE/data/$SUB" ]; then RESOLVED="$BASE/data/$SUB"; fi
+    if [ -n "$DATA_MP" ] && [ -e "$DATA_MP/$SUB" ]; then RESOLVED="$DATA_MP/$SUB"; fi
     ;;
   System/Volumes/Data)
-    RESOLVED="$BASE/data"
+    RESOLVED="$DATA_MP"
     ;;
   ""|".")
-    if [ -n "$SYS_DEV" ]; then RESOLVED="$BASE/sys"; else RESOLVED="$BASE/data"; fi
+    if [ -n "$SYS_MP" ]; then RESOLVED="$SYS_MP"; else RESOLVED="$DATA_MP"; fi
     ;;
   *)
-    if [ -e "$BASE/sys/$REL" ]; then RESOLVED="$BASE/sys/$REL"
-    elif [ -e "$BASE/data/$REL" ]; then RESOLVED="$BASE/data/$REL"
-    elif [ -e "$BASE/preboot/$REL" ]; then RESOLVED="$BASE/preboot/$REL"
+    if [ -n "$SYS_MP" ] && [ -e "$SYS_MP/$REL" ]; then RESOLVED="$SYS_MP/$REL"
+    elif [ -n "$DATA_MP" ] && [ -e "$DATA_MP/$REL" ]; then RESOLVED="$DATA_MP/$REL"
+    elif [ -n "$PREBOOT_MP" ] && [ -e "$PREBOOT_MP/$REL" ]; then RESOLVED="$PREBOOT_MP/$REL"
     fi
     ;;
 esac
 if [ -z "$RESOLVED" ]; then
-  echo "bind source '/$REL' not found in image disk '$ID' (sys=$SYS_DEV data=$DATA_DEV preboot=$PREBOOT_DEV)" >&2
+  echo "bind source '/$REL' not found in image disk '$ID' (sys=$SYS_DEV->$SYS_MP data=$DATA_DEV->$DATA_MP preboot=$PREBOOT_DEV->$PREBOOT_MP)" >&2
   exit 1
 fi
 /bin/mkdir -p -- {q_parent}
@@ -1529,7 +1601,7 @@ impl BuildSession for Stage1VmSession {
         // 2. Attach `RUN --mount=type=cache` symlinks as root right before RUN and unconditionally
         // tear them down right after RUN so ZERO dangling `/Volumes/nai-cache-*` symlinks leak into
         // the sealed OCI image layer!
-        let mut mounted_cache_links: Vec<(String, Option<String>)> = Vec::new();
+        let mut mounted_cache_links: Vec<(String, Option<String>, bool)> = Vec::new();
         for mount in &op.mounts {
             if let RunMount::Cache { id, target, .. } = mount {
                 let target_clean = target.trim_end_matches('/');
@@ -1567,7 +1639,7 @@ impl BuildSession for Stage1VmSession {
                         .await;
                     match c_resp {
                         Ok(r) if r.ok => {
-                            mounted_cache_links.push((target_clean.to_string(), Some(stash)));
+                            mounted_cache_links.push((target_clean.to_string(), Some(stash), true));
                         }
                         Ok(r) => {
                             let _ = self
@@ -1679,7 +1751,7 @@ impl BuildSession for Stage1VmSession {
                     .await;
                 match b_resp {
                     Ok(r) if r.ok => {
-                        mounted_cache_links.push((target_clean.to_string(), Some(stash)));
+                        mounted_cache_links.push((target_clean.to_string(), Some(stash), false));
                     }
                     Ok(r) => {
                         let _ = self
@@ -1691,8 +1763,9 @@ impl BuildSession for Stage1VmSession {
                             .await;
                         self.unmount_bind_apfs_roots(&mounted_bind_apfs_roots).await;
                         bail!(
-                            "failed to mount bind '{slot_id}' (source '{source}' -> '{target_clean}'): {:?}",
-                            r.error
+                            "failed to mount bind '{slot_id}' (source '{source}' -> '{target_clean}'): {:?} (output: {})",
+                            r.error,
+                            r.output.as_deref().unwrap_or("").trim()
                         );
                     }
                     Err(e) => {
@@ -1720,15 +1793,25 @@ impl BuildSession for Stage1VmSession {
                 })?;
                 let q_serial = shell_single_quote(serial);
                 let probe_script = format!(
-                    r#"/usr/sbin/ioreg -r -c AppleVirtIOBlockStorageDevice -l | /usr/bin/awk -v want={q_serial} '
-                      /<class AppleVirtIOBlockStorageDevice/ {{ in_dev=0 }}
-                      index($0, "\"" want "\"") > 0 || index($0, " " want " Media") > 0 {{ in_dev=1 }}
-                      in_dev && /"BSD Name" =/ {{
-                        line=$0
-                        sub(/.*"BSD Name" = "/, "", line)
-                        sub(/".*/, "", line)
-                        if (line ~ /^disk[0-9]+$/) {{ print "/dev/" line; exit 0 }}
-                      }}'"#
+                    r#"ID={q_serial}; IN_DEV=0
+/usr/sbin/ioreg -r -c AppleVirtIOBlockStorageDevice -l | while IFS= read -r line; do
+  case "$line" in
+    *"<class AppleVirtIOBlockStorageDevice"*) IN_DEV=0 ;;
+  esac
+  case "$line" in
+    *"\"$ID\""*|*" $ID Media"*) IN_DEV=1 ;;
+  esac
+  [ "$IN_DEV" -eq 1 ] || continue
+  case "$line" in
+    *'"BSD Name" = "disk'*)
+      v="${{line#*\"BSD Name\" = \"}}"
+      b="${{v%%\"*}}"
+      case "$b" in
+        disk[0-9]|disk[0-9][0-9]) echo "/dev/$b"; exit 0 ;;
+      esac
+      ;;
+  esac
+done"#
                 );
                 let resp = self
                     .agent

@@ -16,99 +16,112 @@ ARG DISK_SIZE=64G
 ARG STRIP_ROSETTA=true
 
 FROM ${BASE_IMAGE} AS builder
+COPY --chmod=0755 nai-mkrootfs /usr/local/bin/nai-mkrootfs
+COPY --chmod=0755 nai-netinit  /usr/local/bin/nai-netinit
 
 # ── Stage 1: Layer 0 — Preboot + Cryptexes/OS + ISC (100% shared across all targets) ──
 FROM builder AS l0-preboot
 ARG DISK_SIZE
 ARG STRIP_ROSETTA
 RUN --mount=type=disk,id=preboot,size=${DISK_SIZE} \
-    /bin/mkdir -p /out \
- && /usr/bin/nai-mkrootfs stage-preboot \
+    /bin/mkdir -p /tmp/nai-out \
+ && /usr/local/bin/nai-mkrootfs stage-preboot \
       --source-live-root \
       --target-disk "$NAI_DISK_PREBOOT" \
       --target-is-block-dev \
-      --strip-rosetta="${STRIP_ROSETTA}" \
-      --meta-out /out/lineage.json
+      --strip-rosetta \
+      --meta-out /tmp/nai-out/lineage.json
 
 # ── Stage 2: Layer 1 — Headless Core (CoW-cloned from l0-preboot) ──
 FROM builder AS l1-core
 ARG STRIP_ROSETTA
 COPY profiles/core.toml /tmp/core.toml
 RUN --mount=type=disk,id=core,from=l0-preboot:preboot,mode=cow \
-    /usr/bin/nai-mkrootfs stage-core \
+    /usr/local/bin/nai-mkrootfs stage-core \
       --source-live-root \
       --target-disk "$NAI_DISK_CORE" \
       --target-is-block-dev \
       --profile /tmp/core.toml \
-      --agent-bin /Library/Application\ Support/nai/nai-agent \
-      --strip-rosetta="${STRIP_ROSETTA}"
+      --agent-bin "/Library/Application Support/nai/nai-agent" \
+      --netinit-bin /usr/local/bin/nai-netinit \
+      --strip-rosetta
 
-# ── Stage 2b: Layer 1b — Ultra-fast APFS Headless Builder (~25 MiB delta over core) ──
+# ── Stage 2b: Layer 1b — Ultra-fast APFS Headless Builder (~3 MiB delta over core) ──
 FROM builder AS l1-apfs-builder
 ARG STRIP_ROSETTA
-COPY features/apfs-tools /tmp/feat-apfs
+COPY features/apfs-tools /var/db/nai-build/feat-apfs
 RUN --mount=type=disk,id=bldr,from=l1-core:core,mode=cow \
-    /usr/bin/nai-mkrootfs stage-addon \
+    /usr/local/bin/nai-mkrootfs stage-addon \
       --source-live-root \
       --target-disk "$NAI_DISK_BLDR" \
       --target-is-block-dev \
-      --feature /tmp/feat-apfs \
-      --strip-rosetta="${STRIP_ROSETTA}"
+      --feature /var/db/nai-build/feat-apfs \
+      --strip-rosetta
 
 # ── Stage 3a: Layer 2 — Pure Graphical Runtime (`gui-base`, no Dock/Finder/Terminal) ──
 FROM builder AS l2-gui-base
 ARG STRIP_ROSETTA
 ARG GUI_USER=nai
 ARG GUI_PASSWORD=nai
-COPY profiles/gui-base.toml /tmp/gui-base.toml
+COPY profiles/gui-base.toml /var/db/nai-build/gui-base.toml
 RUN --mount=type=disk,id=gui,from=l1-core:core,mode=cow \
-    /usr/bin/nai-mkrootfs stage-gui \
+    /usr/local/bin/nai-mkrootfs stage-gui \
       --source-live-root \
       --target-disk "$NAI_DISK_GUI" \
       --target-is-block-dev \
-      --profile /tmp/gui-base.toml \
-      --agent-bin /Library/Application\ Support/nai/nai-agent \
+      --profile /var/db/nai-build/gui-base.toml \
+      --agent-bin "/Library/Application Support/nai/nai-agent" \
+      --netinit-bin /usr/local/bin/nai-netinit \
       --user "${GUI_USER}" \
       --password "${GUI_PASSWORD}" \
-      --strip-rosetta="${STRIP_ROSETTA}"
+      --strip-rosetta
 
 # ── Stage 3b: Layer 2 — Minimal Interactive Desktop (`desktop-minimal`, Finder + Dock + Terminal) ──
 FROM builder AS l2-desktop-minimal
 ARG STRIP_ROSETTA
 ARG GUI_USER=nai
 ARG GUI_PASSWORD=nai
-COPY profiles/desktop-minimal.toml /tmp/desktop-minimal.toml
+COPY profiles/desktop-minimal.toml /var/db/nai-build/desktop-minimal.toml
 RUN --mount=type=disk,id=desktop,from=l1-core:core,mode=cow \
-    /usr/bin/nai-mkrootfs stage-gui \
+    /usr/local/bin/nai-mkrootfs stage-gui \
       --source-live-root \
       --target-disk "$NAI_DISK_DESKTOP" \
       --target-is-block-dev \
-      --profile /tmp/desktop-minimal.toml \
-      --agent-bin /Library/Application\ Support/nai/nai-agent \
+      --profile /var/db/nai-build/desktop-minimal.toml \
+      --agent-bin "/Library/Application Support/nai/nai-agent" \
+      --netinit-bin /usr/local/bin/nai-netinit \
       --user "${GUI_USER}" \
       --password "${GUI_PASSWORD}" \
-      --strip-rosetta="${STRIP_ROSETTA}"
+      --strip-rosetta
 
 # ── Zero-VM Host-Side OverlayBD Assembly Targets ──
 FROM scratch AS headless
-IMPORT --from=l0-preboot disk=preboot lineage=/out/lineage.json
+IMPORT --from=l0-preboot disk=preboot lineage=/tmp/nai-out/lineage.json
 IMPORT --from=l1-core    disk=core    diff-base=l0-preboot:preboot
-LABEL org.naios.variant="minimal" org.naios.profile="macos-headless"
+LABEL org.naios.variant="minimal" \
+      org.naios.profile="macos-headless" \
+      org.naios.boot_args="amfi_get_out_of_my_way=1 naios.unsealed_ssv=1 naios.free_page_report=1 naios.file_cache_max_mb=128 serial=3"
 
 FROM scratch AS apfs-builder
-IMPORT --from=l0-preboot      disk=preboot lineage=/out/lineage.json
+IMPORT --from=l0-preboot      disk=preboot lineage=/tmp/nai-out/lineage.json
 IMPORT --from=l1-core         disk=core    diff-base=l0-preboot:preboot
 IMPORT --from=l1-apfs-builder disk=bldr    diff-base=l1-core:core
-LABEL org.naios.variant="minimal" org.naios.profile="macos-headless"
+LABEL org.naios.variant="minimal" \
+      org.naios.profile="macos-headless" \
+      org.naios.boot_args="amfi_get_out_of_my_way=1 naios.unsealed_ssv=1 naios.free_page_report=1 naios.file_cache_max_mb=128 serial=3"
 
 FROM scratch AS gui-base
-IMPORT --from=l0-preboot  disk=preboot lineage=/out/lineage.json
+IMPORT --from=l0-preboot  disk=preboot lineage=/tmp/nai-out/lineage.json
 IMPORT --from=l1-core     disk=core    diff-base=l0-preboot:preboot
 IMPORT --from=l2-gui-base disk=gui     diff-base=l1-core:core
-LABEL org.naios.variant="minimal" org.naios.profile="macos-gui"
+LABEL org.naios.variant="minimal" \
+      org.naios.profile="macos-gui" \
+      org.naios.boot_args="amfi_get_out_of_my_way=1 naios.unsealed_ssv=1 naios.free_page_report=1 naios.file_cache_max_mb=128 serial=3"
 
 FROM scratch AS desktop-minimal
-IMPORT --from=l0-preboot         disk=preboot lineage=/out/lineage.json
+IMPORT --from=l0-preboot         disk=preboot lineage=/tmp/nai-out/lineage.json
 IMPORT --from=l1-core            disk=core    diff-base=l0-preboot:preboot
 IMPORT --from=l2-desktop-minimal disk=desktop diff-base=l1-core:core
-LABEL org.naios.variant="minimal" org.naios.profile="macos-gui"
+LABEL org.naios.variant="minimal" \
+      org.naios.profile="macos-gui" \
+      org.naios.boot_args="amfi_get_out_of_my_way=1 naios.unsealed_ssv=1 naios.free_page_report=1 naios.file_cache_max_mb=128 serial=3"
