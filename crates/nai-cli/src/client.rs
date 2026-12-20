@@ -237,6 +237,66 @@ impl HttpBodyReader {
         dst.flush().await?;
         Ok(total)
     }
+
+    /// Stream the entire body directly into a regular file on disk via a pipelined blocking writer
+    /// (8-slot channel overlapping network reads and APFS disk writes with zero `tar`/pipe overhead).
+    pub async fn copy_to_file_pipelined(
+        mut self,
+        target_path: &Path,
+        mode: Option<u32>,
+    ) -> Result<u64> {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let target = target_path.to_path_buf();
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&target)
+            .with_context(|| format!("create host file '{}'", target.display()))?;
+        if let Some(m) = mode {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(m & 0o7777));
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+        let writer_task = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+            let mut f = file;
+            let mut total = 0u64;
+            while let Some(chunk) = rx.blocking_recv() {
+                f.write_all(&chunk)?;
+                total += chunk.len() as u64;
+            }
+            Ok(total)
+        });
+
+        let mut read_err = None;
+        loop {
+            match self.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    if tx.send(chunk).await.is_err() {
+                        read_err = Some(anyhow!("host file writer stopped early"));
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    read_err = Some(e);
+                    break;
+                }
+            }
+        }
+        drop(tx);
+
+        let write_res = writer_task
+            .await
+            .context("host file writer join")?
+            .with_context(|| format!("write host file '{}'", target.display()));
+        if let Some(err) = read_err {
+            return Err(err);
+        }
+        write_res
+    }
 }
 
 /// Server-Sent Events (SSE) stream reader backed by `eventsource-stream` over `hyper`.
@@ -505,7 +565,7 @@ impl NaiClient {
         Ok((headers, reader))
     }
 
-    /// Stream an arbitrary `AsyncRead` body via HTTP/1.1 chunked `PUT` using `hyper` + `ReaderStream`.
+    /// Stream an arbitrary `AsyncRead` body via HTTP/1.1 chunked `PUT` using `hyper` + 256 KiB `ReaderStream`.
     pub async fn upload_stream<R: AsyncRead + Send + Unpin + 'static>(
         &self,
         path_and_query: &str,
@@ -514,12 +574,77 @@ impl NaiClient {
     ) -> Result<Value> {
         let stream = self.connect().await?;
         let uri = self.resolve_uri(path_and_query);
-        let body_stream = ReaderStream::with_capacity(reader, 64 * 1024).map_ok(Frame::data);
+        let body_stream = ReaderStream::with_capacity(reader, 256 * 1024).map_ok(Frame::data);
         let mut builder = Request::builder()
             .method(Method::PUT)
             .uri(&uri)
             .header(HOST, self.host_header())
             .header(CONTENT_TYPE, content_type)
+            .header(CONNECTION, "close");
+        if let Some(auth) = self.auth_header() {
+            builder = builder.header(AUTHORIZATION, auth);
+        }
+        let req = builder.body(StreamBody::new(body_stream))?;
+
+        let resp = send_hyper_request(stream, req).await?;
+        let status = resp.status().as_u16();
+        let headers = headers_to_map(resp.headers());
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .context("collect PUT response body")?
+            .to_bytes()
+            .to_vec();
+        decode_json_response(HttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    /// Stream a regular host file via HTTP/1.1 `PUT` with fixed `Content-Length` (zero chunked
+    /// encoding) using a pipelined 256 KiB blocking reader overlapping APFS reads & UDS writes.
+    pub async fn upload_file_fast(
+        &self,
+        path_and_query: &str,
+        file: std::fs::File,
+        content_length: u64,
+    ) -> Result<Value> {
+        use std::io::Read as _;
+
+        let stream = self.connect().await?;
+        let uri = self.resolve_uri(path_and_query);
+        let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Frame<Bytes>>>(8);
+        tokio::task::spawn_blocking(move || {
+            let mut f = file;
+            loop {
+                let mut buf = vec![0u8; 256 * 1024];
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        if tx.blocking_send(Ok(Frame::data(Bytes::from(buf)))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+
+        let mut builder = Request::builder()
+            .method(Method::PUT)
+            .uri(&uri)
+            .header(HOST, self.host_header())
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header(http::header::CONTENT_LENGTH, content_length.to_string())
             .header(CONNECTION, "close");
         if let Some(auth) = self.auth_header() {
             builder = builder.header(AUTHORIZATION, auth);
@@ -780,7 +905,9 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+    let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+        .max_buf_size(512 * 1024)
+        .handshake(io)
         .await
         .context("HTTP/1.1 handshake")?;
     tokio::spawn(async move {

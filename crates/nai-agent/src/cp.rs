@@ -5,13 +5,40 @@ use crate::exec::resolve_user_spec;
 use crate::{send_json_line, AgentResp};
 use anyhow::{bail, Context, Result};
 use nai_protocol::{AgentCopyFromPathParams, AgentPathStat};
-use std::os::unix::fs::MetadataExt;
+use std::io::{Read as StdRead, Write as StdWrite};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+const CP_IO_BUF_BYTES: usize = 256 * 1024;
+const CP_PIPELINE_SLOTS: usize = 8;
+
+/// Copy bytes between an `AsyncRead` and `AsyncWrite` using a 256 KiB buffer (32× larger than
+/// `tokio::io::copy`'s hardcoded 8 KiB buffer).
+async fn copy_large_buf<R, W>(reader: &mut R, writer: &mut W) -> std::io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; CP_IO_BUF_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).await?;
+        total += n as u64;
+    }
+    Ok(total)
+}
+
 /// Inspect a path inside the guest without failing when it does not exist.
+/// Also reports parent directory existence and `raw_file_cp: true` so `nai cp` avoids a second
+/// `stat_path` roundtrip and can select the zero-tar raw single-file fast path.
 pub(crate) fn stat_guest_path(path: &str, follow_link: bool) -> AgentPathStat {
     let p = Path::new(path);
     let meta = if follow_link {
@@ -23,6 +50,13 @@ pub(crate) fn stat_guest_path(path: &str, follow_link: bool) -> AgentPathStat {
         .file_name()
         .and_then(|s| s.to_str())
         .map(str::to_string);
+    let (parent_exists, parent_is_dir) = match p.parent() {
+        Some(par) if !par.as_os_str().is_empty() => match std::fs::metadata(par) {
+            Ok(pm) => (Some(true), Some(pm.is_dir())),
+            Err(_) => (Some(false), Some(false)),
+        },
+        _ => (Some(true), Some(true)),
+    };
     match meta {
         Ok(md) => AgentPathStat {
             exists: true,
@@ -32,6 +66,9 @@ pub(crate) fn stat_guest_path(path: &str, follow_link: bool) -> AgentPathStat {
             size: md.len(),
             mode: md.mode(),
             basename,
+            parent_exists,
+            parent_is_dir,
+            raw_file_cp: true,
         },
         Err(_) => AgentPathStat {
             exists: false,
@@ -41,7 +78,260 @@ pub(crate) fn stat_guest_path(path: &str, follow_link: bool) -> AgentPathStat {
             size: 0,
             mode: 0,
             basename,
+            parent_exists,
+            parent_is_dir,
+            raw_file_cp: true,
         },
+    }
+}
+
+/// Fast-path single-file download (`op: "cp_get_file"`): streams raw bytes directly from guest disk
+/// over a pipelined 256 KiB channel into `TcpStream` (zero `tar`, zero `pipe`, zero `fork+exec`).
+pub(crate) async fn handle_cp_get_file(
+    mut client: TcpStream,
+    path: &str,
+    follow_link: bool,
+    user: Option<&str>,
+) {
+    let _ = client.set_nodelay(true);
+    let stat = stat_guest_path(path, follow_link);
+    if !stat.exists {
+        let _ = send_json_line(
+            &mut client,
+            &AgentResp::err(format!("no such file or directory: {path}")),
+        )
+        .await;
+        return;
+    }
+    if !stat.is_file || (!follow_link && stat.is_symlink) {
+        let _ = send_json_line(
+            &mut client,
+            &AgentResp::err("not_regular_file: use cp_download tar stream"),
+        )
+        .await;
+        return;
+    }
+    if let Some(spec) = user {
+        if let Err(e) = resolve_user_spec(spec) {
+            let _ = send_json_line(&mut client, &AgentResp::err(e.to_string())).await;
+            return;
+        }
+    }
+
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = send_json_line(&mut client, &AgentResp::err(format!("open {path}: {e}"))).await;
+            return;
+        }
+    };
+
+    let mut ok = AgentResp::ok_empty();
+    ok.stat = Some(stat);
+    if send_json_line(&mut client, &ok).await.is_err() {
+        return;
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(CP_PIPELINE_SLOTS);
+    let reader_task = tokio::task::spawn_blocking(move || {
+        let mut f = file;
+        loop {
+            let mut buf = vec![0u8; CP_IO_BUF_BYTES];
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.truncate(n);
+                    if tx.blocking_send(Ok(buf)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+
+    while let Some(item) = rx.recv().await {
+        match item {
+            Ok(chunk) => {
+                if client.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = client.shutdown().await;
+    let _ = reader_task.await;
+}
+
+/// Fast-path single-file upload (`op: "cp_put_file"`): streams raw bytes directly from `TcpStream`
+/// through a pipelined 256 KiB channel onto guest disk (zero `tar`, zero `pipe`, zero `fork+exec`).
+pub(crate) async fn handle_cp_put_file(
+    mut client: TcpStream,
+    initial_buf: Vec<u8>,
+    path: &str,
+    expected_size: Option<u64>,
+    mode: Option<u32>,
+    _archive: bool,
+    user: Option<&str>,
+) {
+    let _ = client.set_nodelay(true);
+    let target = PathBuf::from(path);
+    if target.is_dir() {
+        let _ = send_json_line(
+            &mut client,
+            &AgentResp::err(format!("destination path '{}' is a directory", target.display())),
+        )
+        .await;
+        return;
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/"));
+    if !parent.is_dir() {
+        let _ = send_json_line(
+            &mut client,
+            &AgentResp::err(format!(
+                "destination parent directory '{}' does not exist",
+                parent.display()
+            )),
+        )
+        .await;
+        return;
+    }
+
+    let resolved_user = match user {
+        Some(spec) => match resolve_user_spec(spec) {
+            Ok(u) => Some(u),
+            Err(e) => {
+                let _ = send_json_line(&mut client, &AgentResp::err(e.to_string())).await;
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&target)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = send_json_line(
+                &mut client,
+                &AgentResp::err(format!("create '{}': {e}", target.display())),
+            )
+            .await;
+            return;
+        }
+    };
+    if let Some(m) = mode {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(m & 0o7777));
+    }
+    if let Some(ref u) = resolved_user {
+        unsafe {
+            let _ = libc::fchown(file.as_raw_fd(), u.uid, u.gid);
+        }
+    }
+
+    if send_json_line(&mut client, &AgentResp::ok_empty())
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let (mut sock_r, mut sock_w) = client.into_split();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(CP_PIPELINE_SLOTS);
+    let writer_task = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+        let mut f = file;
+        let mut written = 0u64;
+        while let Some(chunk) = rx.blocking_recv() {
+            f.write_all(&chunk)?;
+            written += chunk.len() as u64;
+        }
+        Ok(written)
+    });
+
+    let mut read_err: Option<String> = None;
+    let mut total_read = 0u64;
+    if !initial_buf.is_empty() {
+        let send_slice = match expected_size {
+            Some(lim) => {
+                let take = (lim as usize).min(initial_buf.len());
+                initial_buf[..take].to_vec()
+            }
+            None => initial_buf,
+        };
+        total_read += send_slice.len() as u64;
+        if tx.send(send_slice).await.is_err() {
+            read_err = Some("disk writer stopped early".to_string());
+        }
+    }
+
+    if read_err.is_none() {
+        loop {
+            if let Some(lim) = expected_size {
+                if total_read >= lim {
+                    break;
+                }
+            }
+            let max_chunk = match expected_size {
+                Some(lim) => ((lim - total_read) as usize).min(CP_IO_BUF_BYTES),
+                None => CP_IO_BUF_BYTES,
+            };
+            let mut buf = vec![0u8; max_chunk];
+            match sock_r.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.truncate(n);
+                    total_read += n as u64;
+                    if tx.send(buf).await.is_err() {
+                        read_err = Some("disk writer stopped early".to_string());
+                        break;
+                    }
+                }
+                Err(e) => {
+                    read_err = Some(format!("read cp_put_file stream: {e}"));
+                    break;
+                }
+            }
+        }
+    }
+    drop(tx);
+
+    let write_res = writer_task
+        .await
+        .map_err(|e| format!("writer task join: {e}"))
+        .and_then(|r| r.map_err(|e| format!("write '{}': {e}", target.display())));
+
+    let resp = match (read_err, write_res) {
+        (Some(err), _) => AgentResp::err(err),
+        (None, Err(err)) => AgentResp::err(err),
+        (None, Ok(written)) => {
+            if let Some(exp) = expected_size {
+                if written != exp {
+                    AgentResp::err(format!(
+                        "truncated cp_put_file upload: expected {exp} bytes, wrote {written}"
+                    ))
+                } else {
+                    AgentResp::ok_empty()
+                }
+            } else {
+                AgentResp::ok_empty()
+            }
+        }
+    };
+    if let Ok(mut line) = serde_json::to_vec(&resp) {
+        line.push(b'\n');
+        let _ = sock_w.write_all(&line).await;
+        let _ = sock_w.flush().await;
     }
 }
 
@@ -123,7 +413,7 @@ pub(crate) async fn handle_cp_download(
     }
 
     if let Some(mut stdout) = child.stdout.take() {
-        let _ = tokio::io::copy(&mut stdout, &mut client).await;
+        let _ = copy_large_buf(&mut stdout, &mut client).await;
     }
     let _ = client.shutdown().await;
     let _ = child.wait().await;
@@ -212,8 +502,8 @@ pub(crate) async fn handle_cp_upload(
         String::from_utf8_lossy(&buf).trim().to_string()
     });
 
-    let mut input = std::io::Cursor::new(initial_buf).chain(sock_r);
-    let copy_res = tokio::io::copy(&mut input, &mut tar_in).await;
+    let mut input = AsyncReadExt::chain(std::io::Cursor::new(initial_buf), sock_r);
+    let copy_res = copy_large_buf(&mut input, &mut tar_in).await;
     drop(tar_in);
 
     let status = child.wait().await;

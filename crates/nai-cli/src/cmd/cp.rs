@@ -210,6 +210,56 @@ async fn upload_to_vm(
 
     let dst_stat = stat_guest(client, vm_id, guest_dst, true).await?;
 
+    // Single-file zero-tar fast path: when source is a regular file (or dereferenced symlink with -L)
+    // and guest `nai-agent` advertises `raw_file_cp`, stream raw bytes directly with `Content-Length`
+    // (skipping 2nd stat RPC, double `/usr/bin/tar`, pipes, and HTTP chunked framing).
+    if md.is_file() && dst_stat.raw_file_cp {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let src_name = effective_src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("host source file has no filename")?;
+        let guest_file_path = if dst_stat.exists && dst_stat.is_dir {
+            format!("{}/{}", guest_dst.trim_end_matches('/'), src_name)
+        } else {
+            let parent_ok = match (dst_stat.parent_exists, dst_stat.parent_is_dir) {
+                (Some(ex), Some(is_d)) => ex && is_d,
+                _ => {
+                    let (guest_parent, _) = split_guest_parent_and_name(guest_dst)?;
+                    let ps = stat_guest(client, vm_id, &guest_parent, true).await?;
+                    ps.exists && ps.is_dir
+                }
+            };
+            if !parent_ok {
+                let (guest_parent, _) = split_guest_parent_and_name(guest_dst)?;
+                bail!("guest destination parent directory '{guest_parent}' does not exist");
+            }
+            guest_dst.to_string()
+        };
+
+        let mode = md.permissions().mode() & 0o7777;
+        let file_size = md.len();
+        let file = std::fs::File::open(&effective_src)
+            .with_context(|| format!("open host source '{}'", effective_src.display()))?;
+        let mut put_url = format!(
+            "/v1/vms/{}/cp?path={}&archive={}&size={}&mode={}",
+            percent_encode(vm_id),
+            percent_encode(&guest_file_path),
+            archive,
+            file_size,
+            mode
+        );
+        if let Some(u) = user {
+            put_url.push_str("&user=");
+            put_url.push_str(&percent_encode(u));
+        }
+        client
+            .upload_file_fast(&put_url, file, file_size)
+            .await?;
+        return Ok(());
+    }
+
     // Resolve (guest_extract_dir, tar_cwd, tar_entry, optional_rename_to)
     let (guest_dir, tar_cwd, tar_entry, rename_to): (String, PathBuf, String, Option<String>) =
         if md.is_dir() {
@@ -240,8 +290,14 @@ async fn upload_to_vm(
             } else {
                 // Guest destination does not exist -> copy into guest parent renamed to guest basename
                 let (guest_parent, guest_name) = split_guest_parent_and_name(guest_dst)?;
-                let parent_stat = stat_guest(client, vm_id, &guest_parent, true).await?;
-                if !parent_stat.exists || !parent_stat.is_dir {
+                let parent_ok = match (dst_stat.parent_exists, dst_stat.parent_is_dir) {
+                    (Some(ex), Some(is_d)) => ex && is_d,
+                    _ => {
+                        let parent_stat = stat_guest(client, vm_id, &guest_parent, true).await?;
+                        parent_stat.exists && parent_stat.is_dir
+                    }
+                };
+                if !parent_ok {
                     bail!("guest destination parent directory '{guest_parent}' does not exist");
                 }
                 let abs = std::fs::canonicalize(&effective_src)?;
@@ -274,8 +330,14 @@ async fn upload_to_vm(
                 (guest_dst.to_string(), parent, src_name, None)
             } else {
                 let (guest_parent, guest_name) = split_guest_parent_and_name(guest_dst)?;
-                let parent_stat = stat_guest(client, vm_id, &guest_parent, true).await?;
-                if !parent_stat.exists || !parent_stat.is_dir {
+                let parent_ok = match (dst_stat.parent_exists, dst_stat.parent_is_dir) {
+                    (Some(ex), Some(is_d)) => ex && is_d,
+                    _ => {
+                        let parent_stat = stat_guest(client, vm_id, &guest_parent, true).await?;
+                        parent_stat.exists && parent_stat.is_dir
+                    }
+                };
+                if !parent_ok {
                     bail!("guest destination parent directory '{guest_parent}' does not exist");
                 }
                 let rename = if src_name == guest_name {
@@ -366,7 +428,7 @@ async fn download_from_vm(
     };
 
     let mut get_url = format!(
-        "/v1/vms/{}/cp?path={}&follow_link={}",
+        "/v1/vms/{}/cp?path={}&follow_link={}&raw=true",
         percent_encode(vm_id),
         percent_encode(effective_guest_src),
         follow_link
@@ -377,6 +439,9 @@ async fn download_from_vm(
     }
 
     let (headers, body_reader) = client.open_download_stream(&get_url).await?;
+    let is_raw_file = headers
+        .get("content-type")
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/octet-stream"));
     let src_stat: AgentPathStat = match headers.get("x-nai-path-stat") {
         Some(raw) => serde_json::from_str(raw).context("parse X-Nai-Path-Stat header")?,
         None => stat_guest(client, vm_id, effective_guest_src, follow_link).await?,
@@ -384,6 +449,39 @@ async fn download_from_vm(
 
     let host_dst_exists = host_dst.exists();
     let host_dst_is_dir = host_dst.is_dir();
+
+    // Fast path: server returned raw regular-file stream (`application/octet-stream` + `Content-Length`)
+    // -> write straight to host disk via pipelined 256 KiB writer without spawning `/usr/bin/tar`!
+    if is_raw_file {
+        let final_path = if host_dst_exists && host_dst_is_dir {
+            let expected_name = src_stat
+                .basename
+                .clone()
+                .or_else(|| {
+                    Path::new(effective_guest_src)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_string)
+                })
+                .context("guest source file has no basename")?;
+            host_dst.join(expected_name)
+        } else {
+            let parent = host_dst
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if !parent.is_dir() {
+                bail!(
+                    "host destination parent directory '{}' does not exist",
+                    parent.display()
+                );
+            }
+            host_dst.to_path_buf()
+        };
+        let mode = (src_stat.mode != 0).then_some(src_stat.mode & 0o7777);
+        body_reader.copy_to_file_pipelined(&final_path, mode).await?;
+        return Ok(());
+    }
 
     enum ExtractPlan {
         Direct { dir: PathBuf, strip_one: bool },

@@ -514,10 +514,11 @@ impl AgentV2Client {
 
         // Stream tar payload directly over the socket without buffering multi-GiB archives in RAM.
         if let Some(archive_path) = unpack_single_archive {
-            let mut file = tokio::fs::File::open(archive_path)
+            let file = tokio::fs::File::open(archive_path)
                 .await
                 .with_context(|| format!("open archive '{}'", archive_path.display()))?;
-            tokio::io::copy(&mut file, br.get_mut()).await?;
+            let mut file_buf = tokio::io::BufReader::with_capacity(256 * 1024, file);
+            tokio::io::copy_buf(&mut file_buf, br.get_mut()).await?;
         } else if let Some(entries) = staged_entries {
             let mut tar_cmd = tokio::process::Command::new("/usr/bin/tar");
             tar_cmd
@@ -534,15 +535,16 @@ impl AgentV2Client {
             let mut child = tar_cmd
                 .spawn()
                 .context("spawn host /usr/bin/tar for streaming cp_upload")?;
-            let mut tar_stdout = child.stdout.take().expect("piped tar stdout");
+            let tar_stdout = child.stdout.take().expect("piped tar stdout");
             let mut tar_stderr = child.stderr.take().expect("piped tar stderr");
             let err_task = tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let _ = tar_stderr.read_to_end(&mut buf).await;
                 String::from_utf8_lossy(&buf).trim().to_string()
             });
-            let copy_res = tokio::io::copy(&mut tar_stdout, br.get_mut()).await;
-            drop(tar_stdout);
+            let mut tar_buf = tokio::io::BufReader::with_capacity(256 * 1024, tar_stdout);
+            let copy_res = tokio::io::copy_buf(&mut tar_buf, br.get_mut()).await;
+            drop(tar_buf);
             let status = child.wait().await?;
             let stderr_text = err_task.await.unwrap_or_default();
             copy_res?;
@@ -679,7 +681,7 @@ impl AgentV2Client {
             let _ = tar_stderr.read_to_end(&mut buf).await;
             String::from_utf8_lossy(&buf).trim().to_string()
         });
-        let copy_res = tokio::io::copy(&mut br, &mut tar_stdin).await;
+        let copy_res = tokio::io::copy_buf(&mut br, &mut tar_stdin).await;
         drop(tar_stdin);
         let status = child.wait().await?;
         let stderr_text = err_task.await.unwrap_or_default();

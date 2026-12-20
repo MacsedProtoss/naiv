@@ -211,7 +211,7 @@ pub struct AgentMemStats {
     pub vm_pressure_level: u32,
 }
 
-/// Metadata returned by `op: "stat_path"` and `op: "cp_download"` on `nai-agent`.
+/// Metadata returned by `op: "stat_path"`, `op: "cp_download"`, and `op: "cp_get_file"` on `nai-agent`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AgentPathStat {
     pub exists: bool,
@@ -222,6 +222,15 @@ pub struct AgentPathStat {
     pub mode: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basename: Option<String>,
+    /// Whether the parent directory of the queried path exists (saves a 2nd `stat_path` RPC on upload).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_exists: Option<bool>,
+    /// Whether the parent directory of the queried path is a directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_is_dir: Option<bool>,
+    /// True when the guest `nai-agent` supports zero-tar raw single-file streaming (`cp_put_file` / `cp_get_file`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_file_cp: bool,
 }
 
 #[cfg(test)]

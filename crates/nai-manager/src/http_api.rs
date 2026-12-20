@@ -492,6 +492,8 @@ struct CpDownloadQuery {
     archive: bool,
     #[serde(default)]
     follow_link: bool,
+    #[serde(default)]
+    raw: bool,
     user: Option<String>,
 }
 
@@ -500,6 +502,10 @@ struct CpUploadQuery {
     path: Option<String>,
     #[serde(default)]
     archive: bool,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    mode: Option<u32>,
     user: Option<String>,
 }
 
@@ -1860,6 +1866,8 @@ async fn vm_cp_stat(
     Ok(Json(val))
 }
 
+const CP_STREAM_BUF_BYTES: usize = 256 * 1024;
+
 async fn vm_cp_download(
     State(state): State<Arc<ManagerState>>,
     AxumPath(id): AxumPath<String>,
@@ -1873,6 +1881,63 @@ async fn vm_cp_download(
             "missing query parameter `path`",
         )
     })?;
+
+    // Fast path: when caller requests `raw=true`, attempt zero-tar `cp_get_file` first and
+    // transparently fall back to `cp_download` tar stream for directories or legacy `nai-agent`s.
+    if q.raw {
+        let stream = dial_agent_with_retry(&dial_sock).await?;
+        let (r, mut w) = stream.into_split();
+        let mut req = serde_json::to_vec(&json!({
+            "op": "cp_get_file",
+            "path": path,
+            "follow_link": q.follow_link,
+            "user": q.user,
+        }))
+        .map_err(anyhow::Error::from)?;
+        req.push(b'\n');
+        if w.write_all(&req).await.is_ok() {
+            let _ = w.flush().await;
+            let mut br = BufReader::with_capacity(CP_STREAM_BUF_BYTES, r);
+            let mut ack_line = String::new();
+            if let Ok(n) = br.read_line(&mut ack_line).await {
+                if n > 0 {
+                    if let Ok(ack) = serde_json::from_str::<Value>(ack_line.trim()) {
+                        if ack.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            let mut builder = Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "application/octet-stream");
+                            if let Some(stat) = ack.get("stat") {
+                                if let Some(sz) = stat.get("size").and_then(|v| v.as_u64()) {
+                                    builder = builder.header(
+                                        axum::http::header::CONTENT_LENGTH,
+                                        sz.to_string(),
+                                    );
+                                }
+                                if let Ok(stat_json) = serde_json::to_string(stat) {
+                                    if let Ok(hv) = HeaderValue::from_str(&stat_json) {
+                                        builder = builder
+                                            .header(HeaderName::from_static("x-nai-path-stat"), hv);
+                                    }
+                                }
+                            }
+                            let body =
+                                Body::from_stream(ReaderStream::with_capacity(br, CP_STREAM_BUF_BYTES));
+                            return builder
+                                .body(body)
+                                .map_err(|e| ApiErr::from_anyhow(anyhow!("{e}")));
+                        } else {
+                            let err_msg = ack.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                            // Only propagate definitive errors like ENOENT; fall back to tar on
+                            // directories (`not_regular_file`) or legacy agents (`unknown variant`).
+                            if err_msg.starts_with("no such file") {
+                                return Err(ApiErr::from_anyhow(anyhow!("{err_msg}")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let stream = dial_agent_with_retry(&dial_sock).await?;
     let (r, mut w) = stream.into_split();
@@ -1888,7 +1953,7 @@ async fn vm_cp_download(
     w.write_all(&req).await.map_err(anyhow::Error::from)?;
     let _ = w.flush().await;
 
-    let mut br = BufReader::new(r);
+    let mut br = BufReader::with_capacity(CP_STREAM_BUF_BYTES, r);
     let mut ack_line = String::new();
     let n = br.read_line(&mut ack_line).await.map_err(anyhow::Error::from)?;
     if n == 0 {
@@ -1918,8 +1983,8 @@ async fn vm_cp_download(
         }
     }
 
-    // Stream tar bytes directly out of `nai-agent` using `tokio_util::io::ReaderStream`.
-    let body = Body::from_stream(ReaderStream::with_capacity(br, 64 * 1024));
+    // Stream tar bytes directly out of `nai-agent` using 256 KiB `ReaderStream`.
+    let body = Body::from_stream(ReaderStream::with_capacity(br, CP_STREAM_BUF_BYTES));
     builder
         .body(body)
         .map_err(|e| ApiErr::from_anyhow(anyhow!("{e}")))
@@ -1929,6 +1994,7 @@ async fn vm_cp_upload(
     State(state): State<Arc<ManagerState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<CpUploadQuery>,
+    headers: axum::http::HeaderMap,
     body: Body,
 ) -> ApiResult<Json<Value>> {
     let dial_sock = state.running_vm_dial_sock(&id)?;
@@ -1940,20 +2006,43 @@ async fn vm_cp_upload(
         )
     })?;
 
+    let is_raw_file = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/octet-stream"));
+
+    let content_len = q.size.or_else(|| {
+        headers
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    });
+
     let stream = dial_agent_with_retry(&dial_sock).await?;
     let (r, mut w) = stream.into_split();
-    let mut req = serde_json::to_vec(&json!({
-        "op": "cp_upload",
-        "dest_dir": path,
-        "archive": q.archive,
-        "user": q.user,
-    }))
-    .map_err(anyhow::Error::from)?;
+    let req_json = if is_raw_file {
+        json!({
+            "op": "cp_put_file",
+            "path": path,
+            "size": content_len,
+            "mode": q.mode,
+            "archive": q.archive,
+            "user": q.user,
+        })
+    } else {
+        json!({
+            "op": "cp_upload",
+            "dest_dir": path,
+            "archive": q.archive,
+            "user": q.user,
+        })
+    };
+    let mut req = serde_json::to_vec(&req_json).map_err(anyhow::Error::from)?;
     req.push(b'\n');
     w.write_all(&req).await.map_err(anyhow::Error::from)?;
     let _ = w.flush().await;
 
-    let mut br = BufReader::new(r);
+    let mut br = BufReader::with_capacity(CP_STREAM_BUF_BYTES, r);
     let mut ready_line = String::new();
     let n = br
         .read_line(&mut ready_line)
@@ -1975,21 +2064,27 @@ async fn vm_cp_upload(
         return Err(ApiErr::from_anyhow(anyhow!("{msg}")));
     }
 
-    // Stream incoming HTTP body chunks (chunked or Content-Length) straight into `nai-agent`.
+    // Stream incoming HTTP body chunks straight into `nai-agent` through a 256 KiB BufWriter.
+    let mut bw = tokio::io::BufWriter::with_capacity(CP_STREAM_BUF_BYTES, w);
     let mut bytes_written = 0u64;
     let mut data_stream = body.into_data_stream();
     while let Some(chunk_res) = data_stream.next().await {
-        let chunk = chunk_res.map_err(|e| ApiErr::from_anyhow(anyhow!("read tar upload body: {e}")))?;
+        let chunk =
+            chunk_res.map_err(|e| ApiErr::from_anyhow(anyhow!("read cp upload body: {e}")))?;
         if !chunk.is_empty() {
-            w.write_all(&chunk)
+            bw.write_all(&chunk)
                 .await
-                .map_err(|e| ApiErr::from_anyhow(anyhow!("stream tar to nai-agent: {e}")))?;
+                .map_err(|e| ApiErr::from_anyhow(anyhow!("stream cp body to nai-agent: {e}")))?;
             bytes_written = bytes_written.saturating_add(chunk.len() as u64);
         }
     }
-    w.shutdown()
+    bw.flush()
         .await
-        .map_err(|e| ApiErr::from_anyhow(anyhow!("finish tar stream: {e}")))?;
+        .map_err(|e| ApiErr::from_anyhow(anyhow!("flush cp stream: {e}")))?;
+    bw.into_inner()
+        .shutdown()
+        .await
+        .map_err(|e| ApiErr::from_anyhow(anyhow!("finish cp stream: {e}")))?;
 
     let mut done_line = String::new();
     br.read_line(&mut done_line)
@@ -2298,7 +2393,13 @@ async fn handle_guest_connect(state: Arc<ManagerState>, mut req: Request) -> Res
         match on_upgrade.await {
             Ok(upgraded) => {
                 let mut client_io = TokioIo::new(upgraded);
-                let _ = tokio::io::copy_bidirectional(&mut client_io, &mut guest_stream).await;
+                let _ = tokio::io::copy_bidirectional_with_sizes(
+                    &mut client_io,
+                    &mut guest_stream,
+                    256 * 1024,
+                    256 * 1024,
+                )
+                .await;
             }
             Err(e) => {
                 tracing::debug!(error = %e, "CONNECT upgrade failed");
@@ -2481,7 +2582,13 @@ async fn proxy_to_guest_http(
                     Ok((c_io, u_io)) => {
                         let mut c = TokioIo::new(c_io);
                         let mut u = TokioIo::new(u_io);
-                        let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                        let _ = tokio::io::copy_bidirectional_with_sizes(
+                            &mut c,
+                            &mut u,
+                            256 * 1024,
+                            256 * 1024,
+                        )
+                        .await;
                     }
                     Err(e) => {
                         tracing::debug!(error = %e, "guest proxy 101 upgrade bridge failed");

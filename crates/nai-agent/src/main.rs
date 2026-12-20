@@ -77,6 +77,26 @@ enum AgentReq {
         #[serde(default)]
         user: Option<String>,
     },
+    /// Stream a single regular file directly from guest disk without tar/pipe overhead.
+    CpGetFile {
+        path: String,
+        #[serde(default)]
+        follow_link: bool,
+        #[serde(default)]
+        user: Option<String>,
+    },
+    /// Stream a single regular file directly onto guest disk without tar/pipe overhead.
+    CpPutFile {
+        path: String,
+        #[serde(default)]
+        size: Option<u64>,
+        #[serde(default)]
+        mode: Option<u32>,
+        #[serde(default)]
+        archive: bool,
+        #[serde(default)]
+        user: Option<String>,
+    },
     /// Trigger graceful OS shutdown (`shutdown -h now` -> `PSCI_SYSTEM_OFF`).
     Poweroff {
         #[serde(default)]
@@ -222,7 +242,13 @@ async fn handle_connection(stream: TcpStream) {
                     if !buffered.is_empty() && upstream.write_all(&buffered).await.is_err() {
                         return;
                     }
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    let _ = tokio::io::copy_bidirectional_with_sizes(
+                        &mut client,
+                        &mut upstream,
+                        256 * 1024,
+                        256 * 1024,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     let _ = send_json_line(
@@ -249,6 +275,31 @@ async fn handle_connection(stream: TcpStream) {
             user,
         } => {
             cp::handle_cp_upload(client, buffered, &dest_dir, archive, user.as_deref()).await;
+        }
+        AgentReq::CpGetFile {
+            path,
+            follow_link,
+            user,
+        } => {
+            cp::handle_cp_get_file(client, &path, follow_link, user.as_deref()).await;
+        }
+        AgentReq::CpPutFile {
+            path,
+            size,
+            mode,
+            archive,
+            user,
+        } => {
+            cp::handle_cp_put_file(
+                client,
+                buffered,
+                &path,
+                size,
+                mode,
+                archive,
+                user.as_deref(),
+            )
+            .await;
         }
         AgentReq::Poweroff { timeout_secs } => {
             let _ = send_json_line(
@@ -841,7 +892,50 @@ mod tests {
         let st = read_resp_line(&mut br).await;
         assert!(st.ok);
         let stat = st.stat.unwrap();
-        assert!(stat.exists && stat.is_file && stat.size == 16);
+        assert!(stat.exists && stat.is_file && stat.size == 16 && stat.raw_file_cp);
+        assert_eq!(stat.parent_exists, Some(true));
+        assert_eq!(stat.parent_is_dir, Some(true));
+
+        // Zero-tar single-file fast path (`cp_put_file` + `cp_get_file`)
+        let raw_payload = vec![0x42u8; 512 * 1024 + 13];
+        let raw_target = guest_dir.join("fast.bin");
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut br = BufReader::new(stream);
+        let req = serde_json::json!({
+            "op": "cp_put_file",
+            "path": raw_target,
+            "size": raw_payload.len(),
+            "mode": 0o755,
+            "archive": true
+        });
+        br.get_mut()
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let ready = read_resp_line(&mut br).await;
+        assert!(ready.ok, "cp_put_file ready err: {:?}", ready.error);
+        br.get_mut().write_all(&raw_payload).await.unwrap();
+        br.get_mut().shutdown().await.unwrap();
+        let done = read_resp_line(&mut br).await;
+        assert!(done.ok, "cp_put_file done err: {:?}", done.error);
+        assert_eq!(std::fs::read(&raw_target).unwrap(), raw_payload);
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut br = BufReader::new(stream);
+        let req = serde_json::json!({
+            "op": "cp_get_file",
+            "path": raw_target
+        });
+        br.get_mut()
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let hdr = read_resp_line(&mut br).await;
+        assert!(hdr.ok, "cp_get_file hdr err: {:?}", hdr.error);
+        assert_eq!(hdr.stat.unwrap().size, raw_payload.len() as u64);
+        let mut got = Vec::new();
+        br.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, raw_payload);
 
         // Download uploaded file
         let stream = TcpStream::connect(addr).await.unwrap();

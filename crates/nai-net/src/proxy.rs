@@ -470,13 +470,19 @@ async fn handle_hyper_proxy_req(
         }
     };
 
-    // HTTP CONNECT: upgrade connection and splice raw TCP bytes bidirectionally.
+    // HTTP CONNECT: upgrade connection and splice raw TCP bytes bidirectionally (256 KiB buffers).
     if connect_mode {
         tokio::spawn(async move {
             match hyper::upgrade::on(&mut req).await {
                 Ok(upgraded) => {
                     let mut io = TokioIo::new(upgraded);
-                    let _ = tokio::io::copy_bidirectional(&mut io, &mut guest_stream).await;
+                    let _ = tokio::io::copy_bidirectional_with_sizes(
+                        &mut io,
+                        &mut guest_stream,
+                        256 * 1024,
+                        256 * 1024,
+                    )
+                    .await;
                 }
                 Err(e) => tracing::debug!(error = %e, "CONNECT upgrade error"),
             }
@@ -550,7 +556,13 @@ async fn handle_hyper_proxy_req(
                         {
                             let mut c_io = TokioIo::new(c_up);
                             let mut u_io = TokioIo::new(u_up);
-                            let _ = tokio::io::copy_bidirectional(&mut c_io, &mut u_io).await;
+                            let _ = tokio::io::copy_bidirectional_with_sizes(
+                                &mut c_io,
+                                &mut u_io,
+                                256 * 1024,
+                                256 * 1024,
+                            )
+                            .await;
                         }
                     });
                 }

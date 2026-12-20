@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::PollSender;
 
 pub const BRIDGE_CHANNEL_CAPACITY: usize = 128;
-pub const HOST_READ_CHUNK_BYTES: usize = 64 * 1024;
+pub const HOST_READ_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Control & payload messages from a host Tokio task back into the `smoltcp` reactor.
 pub enum HostToGuestMsg {
