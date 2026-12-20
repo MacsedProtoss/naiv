@@ -121,7 +121,7 @@ impl VirtioPciDevice {
         // MSI-X Capability (Cap ID = 0x11, 12 bytes).
         // Right-size the advertised table to `next_power_of_two(num_queues + 1).clamp(4, MSIX_MAX_VECTORS)`
         // so 5+ VirtIO PCI devices (blk, net, avp-hid, input, vsock) fit comfortably inside the
-        // 64-vector vmapple GICv2m MSI pool instead of exhausting it after 4 devices.
+        // 128-vector vmapple GICv2m MSI pool instead of exhausting it after 8 devices.
         let msix_vectors = (backend.num_queues() + 1)
             .next_power_of_two()
             .clamp(4, MSIX_MAX_VECTORS);

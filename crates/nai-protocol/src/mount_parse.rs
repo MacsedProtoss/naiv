@@ -1046,7 +1046,7 @@ pub fn mounts_to_agent_directives(mounts: &[MountSpec]) -> Vec<AgentMountDirecti
 }
 
 /// Maximum number of additional mount PCIe devices (`virtio-fs` + data `virtio-blk` + reserved slots)
-/// that fit within the `vmapple` GICv2m 64-vector MSI-X budget and 31 PCIe Bus-0 slots.
+/// that fit within the `vmapple` GICv2m 128-vector MSI-X budget and 31 PCIe Bus-0 slots.
 ///
 /// Accounts for fixed base devices (`root`, `net`, optional `aux`, `virtio-balloon`) plus
 /// GUI-only devices (`avp-hid`, `virtio-input`, `xhci`).
@@ -1057,8 +1057,8 @@ pub fn max_mount_slots_for_profile(profile: MachineProfile, has_aux: bool) -> us
             MachineProfile::MacosHeadless => 0,
             MachineProfile::MacosGui => 3, // avp-hid + virtio-input + xhci
         };
-    // Each VirtIO/xHCI PCI device uses 4 MSI-X vectors.
-    let max_by_msix = (64usize.saturating_sub(base_devices * 4)) / 4;
+    // Each VirtIO/xHCI PCI device uses up to 4 MSI-X vectors; 128 vectors cover all 31 Bus-0 slots.
+    let max_by_msix = (128usize.saturating_sub(base_devices * 4)) / 4;
     let max_by_pcie = 31usize.saturating_sub(base_devices);
     max_by_msix.min(max_by_pcie)
 }
@@ -1231,13 +1231,13 @@ mod tests {
         assert!(long_tag.len() <= MAX_VIRTIO_FS_TAG_LEN);
         validate_virtiofs_tag(&long_tag).unwrap();
 
-        assert_eq!(max_mount_slots_for_profile(MachineProfile::MacosGui, true), 9);
+        assert_eq!(max_mount_slots_for_profile(MachineProfile::MacosGui, true), 24);
         assert_eq!(
             max_mount_slots_for_profile(MachineProfile::MacosHeadless, true),
-            12
+            27
         );
-        assert!(validate_mount_specs(MachineProfile::MacosGui, true, &[], 9).is_ok());
-        assert!(validate_mount_specs(MachineProfile::MacosGui, true, &[], 10).is_err());
+        assert!(validate_mount_specs(MachineProfile::MacosGui, true, &[], 24).is_ok());
+        assert!(validate_mount_specs(MachineProfile::MacosGui, true, &[], 25).is_err());
     }
 
     #[test]

@@ -46,8 +46,8 @@ const SPI_IOSFC: u32 = 32 + 0x10;
 const SPI_GFX: u32 = 32 + 0x11;
 const SPI_AES1: u32 = 32 + 0x12;
 const SPI_PCIE_BASE: u32 = 32 + 0x20;
-const MSI_SPI_OFFSET: u32 = 0x30; // INTID 80..143
-const MSI_SPI_COUNT: u32 = 64;
+const MSI_SPI_OFFSET: u32 = 0x30; // INTID 80..207
+const MSI_SPI_COUNT: u32 = 128;
 
 const PCIE_MMIO_WINDOW_SIZE: u64 = RAM_BASE_GPA - PCIE_MMIO_BASE; // 0xB000_0000
 
