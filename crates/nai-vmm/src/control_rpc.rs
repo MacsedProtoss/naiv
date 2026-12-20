@@ -75,6 +75,7 @@ pub(crate) async fn serve_control_sock(
     store: Arc<SnapshotStore>,
     run_dir: PathBuf,
     recorder: Arc<RecorderSupervisor>,
+    startup_recorder: Option<Arc<nai_storage::StartupTraceRecorder>>,
 ) {
     while !machine.shutdown_flag.load(Ordering::Relaxed) {
         let Ok((stream, _)) = listener.accept().await else {
@@ -84,6 +85,7 @@ pub(crate) async fn serve_control_sock(
         let store = Arc::clone(&store);
         let run_dir = run_dir.clone();
         let recorder = Arc::clone(&recorder);
+        let startup_recorder = startup_recorder.clone();
         tokio::spawn(async move {
             let (rd, mut wr) = stream.into_split();
             let mut lines = BufReader::new(rd).lines();
@@ -192,7 +194,15 @@ pub(crate) async fn serve_control_sock(
                     }
                     break;
                 }
-                let resp = handle_control_rpc(req, &machine, &store, &run_dir, &recorder).await;
+                let resp = handle_control_rpc(
+                    req,
+                    &machine,
+                    &store,
+                    &run_dir,
+                    &recorder,
+                    startup_recorder.as_ref(),
+                )
+                .await;
                 let _ = wr
                     .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes())
                     .await;
@@ -258,6 +268,7 @@ async fn handle_control_rpc(
     store: &Arc<SnapshotStore>,
     run_dir: &std::path::Path,
     recorder: &Arc<RecorderSupervisor>,
+    startup_recorder: Option<&Arc<nai_storage::StartupTraceRecorder>>,
 ) -> RpcResponse {
     match req.method.as_str() {
         "status" => {
@@ -1313,6 +1324,46 @@ async fn handle_control_rpc(
                 req.id,
                 serde_json::json!({ "ok": true, "level": level_str }),
             )
+        }
+        "export_startup_manifest" => {
+            let Some(rec) = startup_recorder else {
+                return RpcResponse::err(
+                    req.id,
+                    -32000,
+                    "startup manifest recording was not enabled on this VM",
+                );
+            };
+            let out_path = req
+                .params
+                .get("output_path")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| run_dir.join("startup-manifest.json"));
+            let manifest = rec.stop();
+            let ranges = manifest.ranges.len();
+            let covered_bytes = manifest.total_covered_bytes();
+            let tmp_path = out_path.with_extension("json.tmp");
+            match manifest.write_to_file(&tmp_path).and_then(|(digest, bytes)| {
+                std::fs::rename(&tmp_path, &out_path)?;
+                Ok((digest, bytes))
+            }) {
+                Ok((digest, bytes)) => RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({
+                        "ok": true,
+                        "path": out_path,
+                        "digest": digest,
+                        "bytes": bytes,
+                        "ranges": ranges,
+                        "covered_bytes": covered_bytes,
+                    }),
+                ),
+                Err(e) => RpcResponse::err(
+                    req.id,
+                    -32000,
+                    format!("export startup manifest failed: {e:#}"),
+                ),
+            }
         }
         "shutdown" => {
             machine.control.request_shutdown();

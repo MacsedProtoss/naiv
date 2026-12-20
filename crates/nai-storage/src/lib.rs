@@ -96,6 +96,81 @@ pub trait BlockBackend: Send + Sync {
     }
 }
 
+/// Thin `BlockBackend` wrapper that records every `read_at()` virtual byte range into a
+/// [`StartupTraceRecorder`] during cold-boot Startup Manifest capture (`nai image warm` / `init`).
+pub struct TracingBlockBackend {
+    inner: std::sync::Arc<dyn BlockBackend>,
+    recorder: std::sync::Arc<StartupTraceRecorder>,
+}
+
+impl TracingBlockBackend {
+    pub fn new(
+        inner: std::sync::Arc<dyn BlockBackend>,
+        recorder: std::sync::Arc<StartupTraceRecorder>,
+    ) -> Self {
+        Self { inner, recorder }
+    }
+}
+
+impl BlockBackend for TracingBlockBackend {
+    fn kind(&self) -> DiskBackendKind {
+        self.inner.kind()
+    }
+
+    fn capacity_bytes(&self) -> u64 {
+        self.inner.capacity_bytes()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.recorder.record_read(offset, buf.len());
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<()> {
+        self.inner.write_at(offset, data)
+    }
+
+    fn write_zeroes(&self, offset: u64, len: usize) -> Result<()> {
+        self.inner.write_zeroes(offset, len)
+    }
+
+    fn discard(&self, offset: u64, len: usize) -> Result<()> {
+        self.inner.discard(offset, len)
+    }
+
+    fn flush(&self) -> Result<()> {
+        self.inner.flush()
+    }
+
+    fn lower_layers(&self) -> Vec<PathBuf> {
+        self.inner.lower_layers()
+    }
+
+    fn repoint_lower_layer(&self, old_path: &Path, new_path: &Path) -> Result<bool> {
+        self.inner.repoint_lower_layer(old_path, new_path)
+    }
+
+    fn export_snapshot_layer(&self, dest_path: &Path) -> Result<()> {
+        self.inner.export_snapshot_layer(dest_path)
+    }
+
+    fn seal_layer(
+        &self,
+        dest_path: &Path,
+        compression_override: Option<&str>,
+    ) -> Result<SealResult> {
+        self.inner.seal_layer(dest_path, compression_override)
+    }
+}
+
 /// Issue macOS `F_FULLFSYNC` hardware flush barrier on a file descriptor.
 pub fn full_fsync(file: &File) -> Result<()> {
     file.sync_all()?;

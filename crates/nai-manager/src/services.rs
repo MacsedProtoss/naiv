@@ -918,6 +918,21 @@ impl ManagerState {
         let snap_id = format!("warm-{safe_slug}-{short}");
         let run_dir = self.data_dir.join("run").join(&warm_vm_id);
 
+        let layer_digests_csv: String = rec
+            .layer_refs
+            .iter()
+            .filter_map(|lr| lr.digest())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut warm_labels = std::collections::BTreeMap::new();
+        warm_labels.insert("nai.record_startup_manifest".to_string(), "1".to_string());
+        if !layer_digests_csv.is_empty() {
+            warm_labels.insert(
+                "nai.record_startup_manifest.layers".to_string(),
+                layer_digests_csv,
+            );
+        }
+
         let cfg = VmConfig {
             vm_id: warm_vm_id.clone(),
             name: warm_vm_id.clone(),
@@ -954,7 +969,7 @@ impl ManagerState {
             memory_reclaim: Default::default(),
             kernel_override: rec.kernel_path.clone(),
             kernel_digest: rec.lineage.kernel_digest.clone(),
-            labels: std::collections::BTreeMap::new(),
+            labels: warm_labels,
         };
 
         let _ = self
@@ -1016,6 +1031,68 @@ impl ManagerState {
                 }
             }
 
+            // For GUI images, wait briefly (up to 30s) for WindowServer + Dock so both the
+            // Startup Manifest and the GUI Warm Snapshot capture the full logged-in desktop.
+            if profile == MachineProfile::MacosGui {
+                let gui_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                while tokio::time::Instant::now() < gui_deadline {
+                    let check = crate::mounts::push_agent_request(
+                        &started.dial_sock,
+                        json!({
+                            "op": "exec",
+                            "cmd": "/bin/sh",
+                            "args": ["-c", "pgrep -x WindowServer >/dev/null && pgrep -x Dock >/dev/null"],
+                        }),
+                    )
+                    .await;
+                    let ready = check
+                        .ok()
+                        .and_then(|v| v.get("exit_code").and_then(|c| c.as_i64()))
+                        == Some(0);
+                    if ready {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+
+            // Export the cold-boot Startup Manifest BEFORE `reclaim_before_save` so memory reclaim
+            // activity never pollutes the boot read trace.
+            let sm_tmp = run_dir.join("startup-manifest.json");
+            let mut sm_recorded: Option<(PathBuf, String, u64, u64)> = None;
+            if let Ok(sm_val) = send_uds_rpc(
+                &started.control_sock,
+                "export_startup_manifest",
+                json!({ "output_path": sm_tmp }),
+            )
+            .await
+            {
+                let digest = sm_val
+                    .get("digest")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let ranges = sm_val.get("ranges").and_then(|v| v.as_u64()).unwrap_or(0);
+                let covered = sm_val
+                    .get("covered_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if let Some(dig) = digest {
+                    if ranges > 0 && sm_tmp.is_file() {
+                        let hex = dig.strip_prefix("sha256:").unwrap_or(&dig);
+                        let blobs_dir = self.data_dir.join("blobs").join("sha256");
+                        if std::fs::create_dir_all(&blobs_dir).is_ok() {
+                            let blob_path = blobs_dir.join(hex);
+                            if !blob_path.is_file() {
+                                let _ = std::fs::copy(&sm_tmp, &blob_path);
+                            }
+                            if blob_path.is_file() {
+                                sm_recorded = Some((blob_path, dig, ranges, covered));
+                            }
+                        }
+                    }
+                }
+            }
+
             let _ = self
                 .create_vm_snapshot(
                     &warm_vm_id,
@@ -1027,24 +1104,74 @@ impl ManagerState {
                 )
                 .await?;
 
+            // Persist `warm_snapshot_id` and `startup-manifest.json` onto `canonical_name` AND any
+            // alias tags pointing to the exact same layer stack + kernel_digest + profile.
+            let mut updated_names: Vec<String> = Vec::new();
             {
                 let mut imgs = self.images.lock();
-                if let Some(entry) = imgs.get_mut(&canonical_name) {
+                let target_layers = rec.layers.clone();
+                let target_kdig = rec.lineage.kernel_digest.clone();
+                let target_profile = rec.profile;
+                for (name, entry) in imgs.iter_mut() {
+                    let is_same = name == &canonical_name
+                        || (entry.layers == target_layers
+                            && entry.lineage.kernel_digest == target_kdig
+                            && entry.profile == target_profile);
+                    if !is_same {
+                        continue;
+                    }
                     entry.warm_snapshot_id = Some(snap_id.clone());
+                    if let Some((ref blob_path, ref dig, _, _)) = sm_recorded {
+                        let img_dir = entry
+                            .root_path
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| {
+                                self.data_dir.join("images").join(
+                                    name.replace(['/', ':', ' '], "_"),
+                                )
+                            });
+                        let link_path = img_dir.join("startup-manifest.json");
+                        let _ = std::fs::create_dir_all(&img_dir);
+                        if link_path.symlink_metadata().is_ok() {
+                            let _ = std::fs::remove_file(&link_path);
+                        }
+                        #[cfg(unix)]
+                        let linked = std::os::unix::fs::symlink(blob_path, &link_path).is_ok();
+                        #[cfg(not(unix))]
+                        let linked = std::fs::copy(blob_path, &link_path).is_ok();
+                        entry.startup_manifest_path = if linked {
+                            Some(link_path)
+                        } else {
+                            Some(blob_path.clone())
+                        };
+                        entry.startup_manifest_digest = Some(dig.clone());
+                        if entry.storage_prefetch.is_none() {
+                            entry.storage_prefetch = Some("startup-manifest".to_string());
+                        }
+                        if entry.storage_block_size.is_none() {
+                            entry.storage_block_size = Some(262_144);
+                        }
+                    }
+                    updated_names.push(name.clone());
                 }
             }
             self.persist_images()?;
-            if let Some(updated) = self.find_image_record(&canonical_name) {
-                let detail = self.image_detail(&updated);
-                if let Ok(val) = serde_json::to_value(&detail) {
-                    self.events
-                        .emit("image.updated", "image", &canonical_name, val);
+            for name in &updated_names {
+                if let Some(updated) = self.find_image_record(name) {
+                    let detail = self.image_detail(&updated);
+                    if let Ok(val) = serde_json::to_value(&detail) {
+                        self.events.emit("image.updated", "image", name, val);
+                    }
                 }
             }
 
             Ok(json!({
                 "image_id": canonical_name,
                 "warm_snapshot_id": snap_id,
+                "startup_manifest_digest": sm_recorded.as_ref().map(|(_, d, _, _)| d),
+                "startup_manifest_ranges": sm_recorded.as_ref().map(|(_, _, r, _)| *r),
+                "startup_manifest_covered_bytes": sm_recorded.as_ref().map(|(_, _, _, c)| *c),
                 "host_abi": local_abi,
                 "reused": false,
             }))

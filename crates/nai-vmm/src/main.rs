@@ -440,6 +440,43 @@ async fn async_main(args: Args) -> Result<()> {
         }
     };
 
+    // Optional cold-boot Startup Manifest recording (`nai image warm` / `nai image init`).
+    // Starts at millisecond 0 so Ambrosia early Preboot / TrustCache reads are included too.
+    let startup_recorder: Option<Arc<nai_storage::StartupTraceRecorder>> =
+        if config.labels.get("nai.record_startup_manifest").map(String::as_str) == Some("1") {
+            let rec = Arc::new(nai_storage::StartupTraceRecorder::new(
+                root_disk.capacity_bytes(),
+            ));
+            let layer_digests: Vec<String> = config
+                .labels
+                .get("nai.record_startup_manifest.layers")
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            rec.start(Some(262_144), layer_digests);
+            tracing::info!(
+                vm_id = %config.vm_id,
+                virtual_size = root_disk.capacity_bytes(),
+                "Startup Manifest cold-boot block trace recording armed"
+            );
+            Some(rec)
+        } else {
+            None
+        };
+    let root_disk: Arc<dyn BlockBackend> = if let Some(ref rec) = startup_recorder {
+        Arc::new(nai_storage::TracingBlockBackend::new(
+            root_disk,
+            Arc::clone(rec),
+        ))
+    } else {
+        root_disk
+    };
+
     let snap_aux = config.snapshot_parent_id.as_ref().and_then(|sid| {
         parent_manifest
             .as_ref()
@@ -665,6 +702,7 @@ async fn async_main(args: Args) -> Result<()> {
         run_dir.clone(),
     ));
     let ctrl_recorder = Arc::clone(&recorder_supervisor);
+    let ctrl_startup_recorder = startup_recorder.clone();
     tokio::spawn(async move {
         control_rpc::serve_control_sock(
             ctrl_listener,
@@ -672,6 +710,7 @@ async fn async_main(args: Args) -> Result<()> {
             ctrl_store,
             ctrl_run_dir,
             ctrl_recorder,
+            ctrl_startup_recorder,
         )
         .await;
     });
