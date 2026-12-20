@@ -6,12 +6,30 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
+hex.workspace = true
+hickory-proto.workspace = true
+hickory-resolver.workspace = true
+hmac.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+httparse.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+ipnetwork.workspace = true
+libc.workspace = true
+lru.workspace = true
 nai-devices.workspace = true
 nai-protocol.workspace = true
 parking_lot.workspace = true
+rand.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 smoltcp.workspace = true
+socket2.workspace = true
+tls-parser.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

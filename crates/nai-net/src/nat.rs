@@ -1,105 +1,146 @@
-//! Per-VM `smoltcp` userspace NAT (`10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`)
-//! plus internal `vm-<id>.dial.sock` (`DIAL tcp <port>\n` -> `OK\n`).
+//! Per-VM high-throughput event-driven userspace network orchestrator (`10.0.2.15/24`, gw `10.0.2.2`,
+//! DNS `10.0.2.3`) dispatching frames cleanly across:
+//! - `dhcp.rs` (`smoltcp::wire::DhcpRepr`)
+//! - `fragment.rs` (hardened bounded IPv4 fragment reassembler)
+//! - `conntrack.rs` (`lru::LruCache` 5-tuple `UdpConntrack` + ICMP PTB)
+//! - `icmp.rs` (`socket2` + `tokio::sync::Semaphore` unprivileged ICMP Echo)
+//! - `dns.rs` (unified `hickory-proto` + `hickory-resolver` UDP+TCP embedded DNS)
+//! - `egress_proxy.rs` (`hyper 1` per-request HTTP port-80 + `tls-parser` SNI/ECH port-443)
+//! - `engine.rs` (`TcpNatEngine` trait -> `SmoltcpEngine` with `FramePool` & TSO4 header support)
+//! - `tcp_bridge.rs` (unified non-blocking `BridgeIo` with TCP half-close & backpressure).
 
+use crate::conntrack::{GuestFrameSink, UdpConntrack};
+use crate::dhcp::maybe_build_dhcp_reply;
+use crate::dns::handle_dns_query;
+use crate::egress_proxy::{
+    default_domain_tcp_dial, extract_tls_sni, resolve_allowed_domain_target,
+    serve_http_domain_proxy, InspectSniResult, MAX_PREFACE_BYTES, PREFACE_TIMEOUT,
+    UPSTREAM_CONNECT_TIMEOUT,
+};
+use crate::engine::{FramePool, GuestOffloadSink, SmoltcpEngine, TcpNatEngine};
+use crate::fragment::Ipv4FragmentReassembler;
+use crate::icmp::spawn_external_icmp_echo;
+use crate::l3_nat::{
+    build_icmp_dest_unreachable, build_icmp_echo_reply, build_tcp_rst_frame,
+    build_udp_reply_frames, complete_virtio_tx_checksum,
+};
+use crate::policy::{
+    CompiledNetworkPolicy, EgressDecision, GUEST_DNS_IP, GUEST_GATEWAY_IP, GUEST_IP,
+};
+use crate::tcp_bridge::{relay_bridge_to_stream, BridgeIo, HOST_READ_CHUNK_BYTES};
 use anyhow::{bail, ensure, Context, Result};
-use nai_devices::NetFrameChannel;
-use parking_lot::Mutex;
-use smoltcp::iface::{Config, Interface, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp as smol_tcp;
-use smoltcp::time::Instant;
+use nai_devices::{NetFrameChannel, NetOffloadCaps};
+use nai_protocol::{VmNetworkPolicy, VmNetworkRoutingSnapshot, VmNetworkStats};
+use parking_lot::{Condvar, Mutex, RwLock};
 use smoltcp::wire::{
-    EthernetAddress, EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr,
-    IpListenEndpoint, IpProtocol, Ipv4Address, Ipv4Packet, TcpPacket, UdpPacket,
+    ArpPacket, EthernetAddress, EthernetFrame, EthernetProtocol, Icmpv4Message, Icmpv4Packet,
+    IpProtocol, Ipv4Packet, TcpPacket, UdpPacket,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpStream, UdpSocket, UnixListener, UnixStream};
+use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::sync::{mpsc, Notify};
 
-/// Virtual Ethernet device bridging `VirtioNet` (`NetFrameChannel`) into `smoltcp`.
+const GW_MAC: EthernetAddress = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x02, 0x02]);
+const DEFAULT_TCP_BUF_BYTES: usize = 512 * 1024;
+const MAX_RX_QUEUE_FRAMES: usize = 4096;
+
+fn configured_tcp_buf_bytes() -> usize {
+    std::env::var("NAI_NET_TCP_BUF_KB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|kb| kb.clamp(64, 4096) * 1024)
+        .unwrap_or(DEFAULT_TCP_BUF_BYTES)
+}
+
 #[derive(Default)]
 struct SharedQueues {
-    from_guest: VecDeque<Vec<u8>>,
-    to_guest: VecDeque<Vec<u8>>,
+    from_guest: VecDeque<([u8; 12], Vec<u8>)>,
+    to_guest: VecDeque<([u8; 12], Vec<u8>)>,
+    shutdown: bool,
 }
 
-struct VirtualNic {
-    queues: Arc<Mutex<SharedQueues>>,
+#[derive(Default)]
+struct NatCounters {
+    tx_frames: AtomicU64,
+    rx_frames: AtomicU64,
+    tcp_active_inbound: AtomicU64,
+    tcp_active_outbound: AtomicU64,
+    udp_active_flows: AtomicU64,
+    dns_queries: AtomicU64,
+    egress_denied_tcp: Arc<AtomicU64>,
+    egress_denied_udp: AtomicU64,
+    egress_denied_icmp: AtomicU64,
+    egress_denied_dns: AtomicU64,
+    udp_dropped_queue_full: AtomicU64,
+    udp_dropped_fragment: AtomicU64,
+    udp_icmp_ptb_sent: AtomicU64,
 }
 
-struct NicRxToken(Vec<u8>);
-impl RxToken for NicRxToken {
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&self.0)
-    }
-}
-
-struct NicTxToken(Arc<Mutex<SharedQueues>>);
-impl TxToken for NicTxToken {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let mut buf = vec![0u8; len];
-        let r = f(&mut buf);
-        self.0.lock().to_guest.push_back(buf);
-        r
-    }
-}
-
-impl Device for VirtualNic {
-    type RxToken<'a> = NicRxToken where Self: 'a;
-    type TxToken<'a> = NicTxToken where Self: 'a;
-
-    fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let frame = self.queues.lock().from_guest.pop_front()?;
-        Some((NicRxToken(frame), NicTxToken(Arc::clone(&self.queues))))
-    }
-
-    fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        Some(NicTxToken(Arc::clone(&self.queues)))
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ethernet;
-        caps.max_transmission_unit = 1500;
-        caps
-    }
-}
-
-/// Inbound dial command sent from `vm-<id>.dial.sock` handler into the `smoltcp` NAT loop.
 struct InboundDialReq {
     guest_port: u16,
     client_stream: UnixStream,
 }
 
-/// Per-VM userspace NAT engine exposing `NetFrameChannel` to `VirtioNet` and
-/// hosting the internal `vm-<id>.dial.sock` for `nai-manager` proxy / `nai tunnel`.
+struct DirectConnectResult {
+    flow: (Ipv4Addr, u16, u16),
+    syn_frame: Vec<u8>,
+    guest_mac: EthernetAddress,
+    guest_syn_seq: u32,
+    stream: Option<TcpStream>,
+}
+
+type DialActivityHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+/// Per-VM userspace NAT engine exposing `NetFrameChannel` to `VirtioNet`, hosting
+/// `vm-<id>.dial.sock`, and enforcing runtime-updatable `VmNetworkPolicy` rules.
 pub struct VmUserspaceNat {
     queues: Arc<Mutex<SharedQueues>>,
+    frame_pool: FramePool,
+    tx_notify: Arc<Notify>,
+    rx_ready: Arc<(Mutex<()>, Condvar)>,
     dial_sock_path: PathBuf,
-    /// Optional local TCP loopback target used in mock/test mode when no guest kernel is running.
     loopback_override: Arc<Mutex<HashMap<u16, SocketAddr>>>,
-    /// Optional callback invoked on external `DIAL` connections (`exec`, `cp`, `proxy`, port-forwards)
-    /// so `nai-vmm`'s memory reclaim controller can trigger proactive balloon deflate.
-    on_dial_activity: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    on_dial_activity: DialActivityHook,
+    snapshot: Arc<RwLock<VmNetworkRoutingSnapshot>>,
+    policy: Arc<RwLock<Arc<CompiledNetworkPolicy>>>,
+    terminate_outbound_flag: Arc<AtomicBool>,
+    offload_caps: Arc<RwLock<NetOffloadCaps>>,
+    guest_mtu_atomic: Arc<AtomicU64>,
+    counters: Arc<NatCounters>,
 }
 
 impl VmUserspaceNat {
     pub fn new(dial_sock_path: impl AsRef<Path>) -> Arc<Self> {
-        Arc::new(Self {
+        Self::with_snapshot(dial_sock_path, VmNetworkRoutingSnapshot::default())
+            .expect("default network routing snapshot must compile")
+    }
+
+    pub fn with_snapshot(
+        dial_sock_path: impl AsRef<Path>,
+        initial_snapshot: VmNetworkRoutingSnapshot,
+    ) -> Result<Arc<Self>> {
+        let compiled = Arc::new(CompiledNetworkPolicy::compile(&initial_snapshot)?);
+        Ok(Arc::new(Self {
             queues: Arc::new(Mutex::new(SharedQueues::default())),
+            frame_pool: FramePool::new(),
+            tx_notify: Arc::new(Notify::new()),
+            rx_ready: Arc::new((Mutex::new(()), Condvar::new())),
             dial_sock_path: dial_sock_path.as_ref().to_path_buf(),
             loopback_override: Arc::new(Mutex::new(HashMap::new())),
             on_dial_activity: Arc::new(Mutex::new(None)),
-        })
+            snapshot: Arc::new(RwLock::new(initial_snapshot)),
+            policy: Arc::new(RwLock::new(compiled)),
+            terminate_outbound_flag: Arc::new(AtomicBool::new(false)),
+            offload_caps: Arc::new(RwLock::new(NetOffloadCaps::default())),
+            guest_mtu_atomic: Arc::new(AtomicU64::new(1500)),
+            counters: Arc::new(NatCounters::default()),
+        }))
     }
 
     pub fn set_on_dial_activity(&self, cb: Arc<dyn Fn() + Send + Sync>) {
@@ -115,7 +156,96 @@ impl VmUserspaceNat {
         self.loopback_override.lock().insert(guest_port, target);
     }
 
-    /// Spawn the background `smoltcp` polling + `DIAL tcp <port>` listener task on Tokio.
+    /// Atomically replace the VM's routing snapshot & policy (used by `control_sock` `network_sync`).
+    pub fn sync_routing(&self, next: VmNetworkRoutingSnapshot) -> Result<()> {
+        let compiled = Arc::new(CompiledNetworkPolicy::compile(&next)?);
+        {
+            let mut snap = self.snapshot.write();
+            if next.generation > 0 && next.generation < snap.generation {
+                return Ok(());
+            }
+            *snap = next;
+        }
+        *self.policy.write() = compiled;
+        self.tx_notify.notify_one();
+        Ok(())
+    }
+
+    /// Atomically hot-update the VM's egress policy and optional airgapped flag
+    /// (used by `PUT /v1/vms/{id}/network` and `nai build` per-RUN `--network=none`).
+    pub fn update_policy(
+        &self,
+        new_policy: VmNetworkPolicy,
+        airgapped: Option<bool>,
+        terminate_existing: bool,
+    ) -> Result<VmNetworkRoutingSnapshot> {
+        let mut next = self.snapshot.read().clone();
+        next.generation = next.generation.saturating_add(1);
+        next.policy = new_policy;
+        if let Some(ag) = airgapped {
+            next.airgapped = ag;
+        }
+        let compiled = Arc::new(CompiledNetworkPolicy::compile(&next)?);
+        *self.snapshot.write() = next.clone();
+        *self.policy.write() = compiled;
+        if terminate_existing {
+            self.terminate_outbound_flag.store(true, Ordering::Release);
+        }
+        self.tx_notify.notify_one();
+        Ok(next)
+    }
+
+    pub fn current_policy(&self) -> Arc<CompiledNetworkPolicy> {
+        Arc::clone(&self.policy.read())
+    }
+
+    pub fn stats(&self) -> VmNetworkStats {
+        let caps = *self.offload_caps.read();
+        VmNetworkStats {
+            tx_frames: self.counters.tx_frames.load(Ordering::Relaxed),
+            rx_frames: self.counters.rx_frames.load(Ordering::Relaxed),
+            tcp_active_inbound: self.counters.tcp_active_inbound.load(Ordering::Relaxed),
+            tcp_active_outbound: self.counters.tcp_active_outbound.load(Ordering::Relaxed),
+            udp_active_flows: self.counters.udp_active_flows.load(Ordering::Relaxed),
+            dns_queries: self.counters.dns_queries.load(Ordering::Relaxed),
+            egress_denied_tcp: self.counters.egress_denied_tcp.load(Ordering::Relaxed),
+            egress_denied_udp: self.counters.egress_denied_udp.load(Ordering::Relaxed),
+            egress_denied_icmp: self.counters.egress_denied_icmp.load(Ordering::Relaxed),
+            egress_denied_dns: self.counters.egress_denied_dns.load(Ordering::Relaxed),
+            udp_dropped_queue_full: self.counters.udp_dropped_queue_full.load(Ordering::Relaxed),
+            udp_dropped_fragment: self.counters.udp_dropped_fragment.load(Ordering::Relaxed),
+            udp_icmp_ptb_sent: self.counters.udp_icmp_ptb_sent.load(Ordering::Relaxed),
+            negotiated_mtu: caps.mtu,
+            csum_offload: caps.csum || caps.guest_csum,
+            guest_tso4: caps.guest_tso4,
+        }
+    }
+
+    fn push_frame_to_guest(&self, frame: Vec<u8>) {
+        self.push_frame_with_hdr_to_guest([0u8; 12], frame);
+    }
+
+    fn push_frame_with_hdr_to_guest(&self, hdr: [u8; 12], frame: Vec<u8>) {
+        let dropped = {
+            let mut q = self.queues.lock();
+            let dropped = if q.to_guest.len() >= MAX_RX_QUEUE_FRAMES {
+                q.to_guest.pop_front().map(|(_, f)| f)
+            } else {
+                None
+            };
+            q.to_guest.push_back((hdr, frame));
+            dropped
+        };
+        if let Some(old) = dropped {
+            self.frame_pool.release(old);
+        }
+        self.counters.rx_frames.fetch_add(1, Ordering::Relaxed);
+        let (lock, cv) = &*self.rx_ready;
+        let _g = lock.lock();
+        cv.notify_one();
+    }
+
+    /// Spawn the background event-driven reactor + `DIAL tcp <port>` listener.
     pub fn spawn(self: &Arc<Self>) -> Result<tokio::task::JoinHandle<()>> {
         if self.dial_sock_path.exists() {
             let _ = std::fs::remove_file(&self.dial_sock_path);
@@ -127,11 +257,12 @@ impl VmUserspaceNat {
             format!("bind internal dial socket {}", self.dial_sock_path.display())
         })?;
         let nat = Arc::clone(self);
-        let (dial_tx, mut dial_rx) = tokio::sync::mpsc::channel::<InboundDialReq>(128);
+        let (dial_tx, mut dial_rx) = mpsc::channel::<InboundDialReq>(128);
 
-        // Task 1: accept `DIAL tcp <port>\n` on `vm-<id>.dial.sock`
+        // Task 1: accept `DIAL tcp <port>\n` / `DIAL_QUIET tcp <port>\n` on `vm-<id>.dial.sock`
         let overrides = Arc::clone(&nat.loopback_override);
         let on_activity = Arc::clone(&nat.on_dial_activity);
+        let dial_notify = Arc::clone(&nat.tx_notify);
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -140,240 +271,323 @@ impl VmUserspaceNat {
                 let tx = dial_tx.clone();
                 let ov = Arc::clone(&overrides);
                 let act = Arc::clone(&on_activity);
+                let notify = Arc::clone(&dial_notify);
                 tokio::spawn(async move {
-                    if let Err(e) = handle_dial_client(stream, tx, ov, act).await {
+                    if let Err(e) = handle_dial_client(stream, tx, ov, act, notify).await {
                         tracing::debug!(error = %e, "dial socket client ended");
                     }
                 });
             }
         });
 
-        // Task 2: smoltcp interface polling + DHCP + outbound UDP/DNS + outbound TCP NAT + inbound DIAL
-        let queues = Arc::clone(&nat.queues);
+        // Task 2: event-driven non-blocking reactor backed by `TcpNatEngine` (`SmoltcpEngine`)
         let handle = tokio::spawn(async move {
-            let mut nic = VirtualNic {
-                queues: Arc::clone(&queues),
-            };
-            let gw_mac = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x02, 0x02]);
-            let cfg = Config::new(HardwareAddress::Ethernet(gw_mac));
-            let mut iface = Interface::new(cfg, &mut nic, Instant::now());
-            iface.update_ip_addrs(|addrs| {
-                let _ = addrs.push(IpCidr::new(IpAddress::v4(10, 0, 2, 2), 24));
-                let _ = addrs.push(IpCidr::new(IpAddress::v4(10, 0, 2, 3), 24));
+            let nat_plain = Arc::clone(&nat);
+            let sink: GuestFrameSink = Arc::new(move |frame| {
+                nat_plain.push_frame_to_guest(frame);
             });
-            let _ = iface
-                .routes_mut()
-                .add_default_ipv4_route(Ipv4Address::new(10, 0, 2, 2));
-            iface.set_any_ip(true);
+            let nat_offload = Arc::clone(&nat);
+            let offload_sink: GuestOffloadSink = Arc::new(move |hdr, frame| {
+                nat_offload.push_frame_with_hdr_to_guest(hdr, frame);
+            });
 
-            let mut sockets = SocketSet::new(vec![]);
-            let mut active_bridges: Vec<(smoltcp::iface::SocketHandle, UnixStream)> = Vec::new();
-            let mut outbound_pending: HashMap<smoltcp::iface::SocketHandle, (Ipv4Addr, u16, u16)> =
-                HashMap::new();
-            let mut outbound_seen_flows: HashSet<(Ipv4Addr, u16, u16)> = HashSet::new();
-            let mut outbound_bridges: Vec<(
-                smoltcp::iface::SocketHandle,
-                (Ipv4Addr, u16, u16),
-                TcpStream,
-            )> = Vec::new();
-            let (out_tx, mut out_rx) =
-                tokio::sync::mpsc::channel::<(smoltcp::iface::SocketHandle, Option<TcpStream>)>(256);
+            let tcp_buf_bytes = configured_tcp_buf_bytes();
+            let initial_mtu = nat.guest_mtu_atomic.load(Ordering::Relaxed).max(1500) as usize;
+            let mut tcp_engine: Box<dyn TcpNatEngine + Send> = Box::new(SmoltcpEngine::new(
+                GW_MAC,
+                offload_sink,
+                nat.frame_pool.clone(),
+                initial_mtu,
+                tcp_buf_bytes,
+            ));
 
-            let mut next_ephemeral_port: u16 = 40000;
-            let mut tmp_buf = vec![0u8; 16384];
+            let mut pending_direct_flows: HashSet<(Ipv4Addr, u16, u16)> = HashSet::new();
+            let (direct_tx, mut direct_rx) = mpsc::channel::<DirectConnectResult>(256);
 
-            let mut tick = tokio::time::interval(std::time::Duration::from_millis(2));
+            let default_guest_mac = EthernetAddress(nai_protocol::GUEST_FIXED_MAC);
+            let mut udp_conntrack = UdpConntrack::new(
+                GW_MAC,
+                default_guest_mac,
+                Arc::clone(&sink),
+                Arc::clone(&nat.guest_mtu_atomic),
+            );
+            let mut frag_reasm = Ipv4FragmentReassembler::new();
+
+            let mut tmp_buf = vec![0u8; HOST_READ_CHUNK_BYTES];
+            let mut last_reap = std::time::Instant::now();
+
             loop {
-                tick.tick().await;
+                if nat.queues.lock().shutdown {
+                    break;
+                }
 
-                // Intercept DHCP, outbound UDP/DNS, and outbound TCP SYN frames from guest
-                {
-                    let mut q = queues.lock();
-                    let mut remaining = VecDeque::with_capacity(q.from_guest.len());
-                    while let Some(frame) = q.from_guest.pop_front() {
-                        if let Some(reply) = maybe_build_dhcp_reply(&frame, gw_mac) {
-                            q.to_guest.push_back(reply);
-                            continue;
+                tcp_engine.set_offload_caps(*nat.offload_caps.read());
+
+                if last_reap.elapsed() >= Duration::from_secs(5) {
+                    udp_conntrack.reap_idle();
+                    frag_reasm.reap_expired();
+                    nat.counters
+                        .udp_active_flows
+                        .store(udp_conntrack.active_flows() as u64, Ordering::Relaxed);
+                    nat.counters.udp_dropped_queue_full.store(
+                        udp_conntrack
+                            .counters
+                            .dropped_queue_full
+                            .load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                    nat.counters.udp_icmp_ptb_sent.store(
+                        udp_conntrack
+                            .counters
+                            .icmp_ptb_sent
+                            .load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                    last_reap = std::time::Instant::now();
+                }
+
+                if nat.terminate_outbound_flag.swap(false, Ordering::AcqRel) {
+                    tcp_engine.abort_all_outbound();
+                }
+
+                let cur_policy = nat.current_policy();
+
+                // 1. Drain guest TX frames & classify via `smoltcp::wire` before entering TCP engine.
+                let drained: Vec<([u8; 12], Vec<u8>)> = {
+                    let mut q = nat.queues.lock();
+                    q.from_guest.drain(..).collect()
+                };
+                for (hdr, mut frame) in drained {
+                    complete_virtio_tx_checksum(hdr, &mut frame);
+
+                    // 1a. DHCPv4 (`smoltcp::wire::DhcpRepr`)
+                    if let Some(reply) = maybe_build_dhcp_reply(&frame, GW_MAC) {
+                        (sink)(reply);
+                        nat.frame_pool.release(frame);
+                        continue;
+                    }
+
+                    // 1b. ARP: ignore self-DAD & random IPs; only allow gateway/DNS ARP into engine.
+                    if let Some(allow_arp) = classify_arp_frame(&frame) {
+                        if allow_arp {
+                            tcp_engine.push_guest_frame(frame);
+                        } else {
+                            nat.frame_pool.release(frame);
                         }
-                        // Never let `any_ip` answer guest ARP DAD probes for its own IP (10.0.2.15)
-                        if is_guest_self_arp(&frame) {
-                            continue;
-                        }
-                        if maybe_forward_outbound_udp(&frame, gw_mac, &queues) {
-                            continue;
-                        }
-                        if let Some((dst_ip, dst_port, src_port)) = parse_outbound_tcp_syn(&frame) {
+                        continue;
+                    }
+
+                    let Ok(eth) = EthernetFrame::new_checked(&frame) else {
+                        nat.frame_pool.release(frame);
+                        continue;
+                    };
+                    if eth.ethertype() != EthernetProtocol::Ipv4 {
+                        nat.frame_pool.release(frame);
+                        continue;
+                    }
+                    let guest_mac = eth.src_addr();
+                    let Ok(ip_pkt) = Ipv4Packet::new_checked(eth.payload()) else {
+                        nat.frame_pool.release(frame);
+                        continue;
+                    };
+                    let total_len = ip_pkt.total_len() as usize;
+                    if total_len < ip_pkt.header_len() as usize || total_len > eth.payload().len() {
+                        nat.frame_pool.release(frame);
+                        continue;
+                    }
+                    let ipv4_slice = &eth.payload()[..total_len];
+                    let proto = ip_pkt.next_header();
+                    let dst_ip = Ipv4Addr::from(ip_pkt.dst_addr().octets());
+
+                    // 1c. ICMP (100% intercepted before `smoltcp`: zero fake `any_ip` pings)
+                    if proto == IpProtocol::Icmp {
+                        handle_guest_icmp(
+                            ipv4_slice,
+                            dst_ip,
+                            guest_mac,
+                            &cur_policy,
+                            &nat.counters,
+                            &sink,
+                        );
+                        nat.frame_pool.release(frame);
+                        continue;
+                    }
+
+                    // 1d. UDP (100% intercepted before `smoltcp`: DNS or independent UdpConntrack)
+                    if proto == IpProtocol::Udp {
+                        handle_guest_udp(
+                            ipv4_slice,
+                            guest_mac,
+                            &cur_policy,
+                            &mut frag_reasm,
+                            &mut udp_conntrack,
+                            &nat.counters,
+                            &nat.guest_mtu_atomic,
+                            &sink,
+                        );
+                        nat.frame_pool.release(frame);
+                        continue;
+                    }
+
+                    // 1e. TCP: policy check on SYN before entering `TcpNatEngine`
+                    if proto == IpProtocol::Tcp {
+                        if let Some((dst_port, src_port, syn_seq)) =
+                            parse_outbound_tcp_syn_details(ipv4_slice, dst_ip)
+                        {
                             let flow = (dst_ip, dst_port, src_port);
-                            if !outbound_seen_flows.contains(&flow) {
-                                let rx_buf = smol_tcp::SocketBuffer::new(vec![0u8; 65536]);
-                                let tx_buf = smol_tcp::SocketBuffer::new(vec![0u8; 65536]);
-                                let mut sock = smol_tcp::Socket::new(rx_buf, tx_buf);
-                                let oct = dst_ip.octets();
-                                let listen_ep = IpListenEndpoint {
-                                    addr: Some(IpAddress::v4(oct[0], oct[1], oct[2], oct[3])),
-                                    port: dst_port,
-                                };
-                                if sock.listen(listen_ep).is_ok() {
-                                    tracing::debug!(%dst_ip, dst_port, src_port, "outbound TCP SYN intercepted");
-                                    let h = sockets.add(sock);
-                                    outbound_seen_flows.insert(flow);
-                                    outbound_pending.insert(h, flow);
-                                    let target_ip = if dst_ip == Ipv4Addr::new(10, 0, 2, 2) {
+                            if tcp_engine.has_active_outbound(&flow)
+                                || pending_direct_flows.contains(&flow)
+                            {
+                                nat.frame_pool.release(frame);
+                                continue;
+                            }
+
+                            // Embedded TCP-53 DNS at 10.0.2.3:53
+                            if dst_ip == GUEST_DNS_IP && dst_port == 53 {
+                                if let Some(io) = tcp_engine.accept_outbound_syn(
+                                    flow,
+                                    frame,
+                                    Arc::clone(&nat.tx_notify),
+                                ) {
+                                    spawn_tcp_dns_task(
+                                        io,
+                                        Arc::clone(&cur_policy),
+                                        Arc::clone(&nat.counters),
+                                    );
+                                }
+                                continue;
+                            }
+
+                            match cur_policy.decide_tcp(dst_ip, dst_port) {
+                                EgressDecision::Deny(_) => {
+                                    nat.counters
+                                        .egress_denied_tcp
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    let rst = build_tcp_rst_frame(
+                                        GW_MAC, guest_mac, dst_ip, GUEST_IP, dst_port, src_port,
+                                        syn_seq,
+                                    );
+                                    (sink)(rst);
+                                    nat.frame_pool.release(frame);
+                                }
+                                EgressDecision::AllowDirect | EgressDecision::AllowHostLoopback => {
+                                    let target_ip = if dst_ip == GUEST_GATEWAY_IP {
                                         Ipv4Addr::LOCALHOST
                                     } else {
                                         dst_ip
                                     };
-                                    let tx_done = out_tx.clone();
+                                    pending_direct_flows.insert(flow);
+                                    let tx_done = direct_tx.clone();
+                                    let notify = Arc::clone(&nat.tx_notify);
                                     tokio::spawn(async move {
-                                        let target = SocketAddr::V4(SocketAddrV4::new(
-                                            target_ip, dst_port,
-                                        ));
-                                        let res = tokio::time::timeout(
-                                            std::time::Duration::from_secs(10),
+                                        let target =
+                                            SocketAddr::V4(SocketAddrV4::new(target_ip, dst_port));
+                                        let stream = tokio::time::timeout(
+                                            Duration::from_secs(10),
                                             TcpStream::connect(target),
                                         )
-                                        .await;
-                                        let stream = match res {
-                                            Ok(Ok(s)) => {
-                                                tracing::debug!(%target, "outbound TCP connected");
-                                                Some(s)
-                                            }
-                                            Ok(Err(e)) => {
-                                                tracing::debug!(%target, error = %e, "outbound TCP connect error");
-                                                None
-                                            }
-                                            Err(_) => {
-                                                tracing::debug!(%target, "outbound TCP connect timeout");
-                                                None
-                                            }
-                                        };
-                                        let _ = tx_done.send((h, stream)).await;
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok());
+                                        let _ = tx_done
+                                            .send(DirectConnectResult {
+                                                flow,
+                                                syn_frame: frame,
+                                                guest_mac,
+                                                guest_syn_seq: syn_seq,
+                                                stream,
+                                            })
+                                            .await;
+                                        notify.notify_one();
                                     });
                                 }
+                                EgressDecision::InspectDomain { port } => {
+                                    if let Some(io) = tcp_engine.accept_outbound_syn(
+                                        flow,
+                                        frame,
+                                        Arc::clone(&nat.tx_notify),
+                                    ) {
+                                        spawn_domain_proxy_task(
+                                            io,
+                                            port,
+                                            Arc::clone(&cur_policy),
+                                            Arc::clone(&nat.counters.egress_denied_tcp),
+                                        );
+                                    }
+                                }
                             }
+                            continue;
                         }
-                        remaining.push_back(frame);
+                        // Non-SYN TCP packet: hand straight to TCP engine.
+                        tcp_engine.push_guest_frame(frame);
+                        continue;
                     }
-                    q.from_guest = remaining;
+
+                    nat.frame_pool.release(frame);
                 }
 
-                // Collect completed outbound host TCP connections
-                while let Ok((h, maybe_stream)) = out_rx.try_recv() {
-                    if let Some(flow) = outbound_pending.remove(&h) {
-                        match maybe_stream {
-                            Some(stream) => outbound_bridges.push((h, flow, stream)),
-                            None => {
-                                outbound_seen_flows.remove(&flow);
-                                sockets.remove(h);
+                // 2. Collect completed direct outbound host connects and attach unified `BridgeIo`.
+                while let Ok(res) = direct_rx.try_recv() {
+                    pending_direct_flows.remove(&res.flow);
+                    let (dst_ip, dst_port, src_port) = res.flow;
+                    match res.stream {
+                        Some(stream) => {
+                            let _ = stream.set_nodelay(true);
+                            if let Some(io) = tcp_engine.accept_outbound_syn(
+                                res.flow,
+                                res.syn_frame,
+                                Arc::clone(&nat.tx_notify),
+                            ) {
+                                tokio::spawn(relay_bridge_to_stream(io, stream));
                             }
+                        }
+                        None => {
+                            let rst = build_tcp_rst_frame(
+                                GW_MAC,
+                                res.guest_mac,
+                                dst_ip,
+                                GUEST_IP,
+                                dst_port,
+                                src_port,
+                                res.guest_syn_seq,
+                            );
+                            (sink)(rst);
+                            nat.frame_pool.release(res.syn_frame);
                         }
                     }
                 }
 
-                // Accept new inbound DIAL requests into smoltcp TCP sockets connecting to 10.0.2.15:<port>
+                // 3. Accept new inbound `dial.sock` connections via unified `BridgeIo`.
                 while let Ok(req) = dial_rx.try_recv() {
-                    let rx_buf = smol_tcp::SocketBuffer::new(vec![0u8; 65536]);
-                    let tx_buf = smol_tcp::SocketBuffer::new(vec![0u8; 65536]);
-                    let mut sock = smol_tcp::Socket::new(rx_buf, tx_buf);
-                    let local_port = next_ephemeral_port;
-                    next_ephemeral_port = if next_ephemeral_port >= 60000 {
-                        40000
-                    } else {
-                        next_ephemeral_port + 1
-                    };
-                    if sock
-                        .connect(
-                            iface.context(),
-                            (Ipv4Address::new(10, 0, 2, 15), req.guest_port),
-                            local_port,
-                        )
-                        .is_ok()
+                    if let Some(io) =
+                        tcp_engine.connect_inbound(req.guest_port, Arc::clone(&nat.tx_notify))
                     {
-                        let h = sockets.add(sock);
-                        active_bridges.push((h, req.client_stream));
+                        tokio::spawn(relay_bridge_to_stream(io, req.client_stream));
                     }
                 }
 
-                iface.poll(Instant::now(), &mut nic, &mut sockets);
+                // 4. Non-blocking TCP engine poll & full-window pump (zero `.await`!).
+                tcp_engine.poll_and_pump(&mut tmp_buf);
 
-                // Pump bytes between inbound UnixStream <-> smoltcp TCP sockets
-                let mut keep = Vec::with_capacity(active_bridges.len());
-                for (h, mut unix) in active_bridges {
-                    let sock = sockets.get_mut::<smol_tcp::Socket>(h);
-                    let mut alive = sock.is_open();
-                    if sock.can_recv() {
-                        if let Ok(n) = sock.recv_slice(&mut tmp_buf) {
-                            if n > 0 && unix.write_all(&tmp_buf[..n]).await.is_err() {
-                                alive = false;
-                            }
-                        }
-                    }
-                    if sock.can_send() {
-                        let avail = sock
-                            .send_capacity()
-                            .saturating_sub(sock.send_queue())
-                            .min(tmp_buf.len());
-                        if avail > 0 {
-                            match unix.try_read(&mut tmp_buf[..avail]) {
-                                Ok(0) => {
-                                    // Half-close TX toward guest (sends FIN) while keeping RX open
-                                    // so protocols like `cp_upload` can read the completion reply.
-                                    sock.close();
-                                }
-                                Ok(n) => {
-                                    let _ = sock.send_slice(&tmp_buf[..n]);
-                                }
-                                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                                Err(_) => alive = false,
-                            }
-                        }
-                    }
-                    if alive && sock.state() != smol_tcp::State::Closed {
-                        keep.push((h, unix));
-                    } else {
-                        sockets.remove(h);
-                    }
-                }
-                active_bridges = keep;
+                let (in_cnt, out_cnt) = tcp_engine.active_counts();
+                nat.counters
+                    .tcp_active_inbound
+                    .store(in_cnt, Ordering::Relaxed);
+                nat.counters
+                    .tcp_active_outbound
+                    .store(out_cnt, Ordering::Relaxed);
+                nat.counters
+                    .udp_active_flows
+                    .store(udp_conntrack.active_flows() as u64, Ordering::Relaxed);
 
-                // Pump bytes between outbound host TcpStream <-> smoltcp TCP sockets
-                let mut keep_out = Vec::with_capacity(outbound_bridges.len());
-                for (h, flow, mut tcp) in outbound_bridges {
-                    let sock = sockets.get_mut::<smol_tcp::Socket>(h);
-                    let mut alive = sock.is_open();
-                    if sock.can_recv() {
-                        if let Ok(n) = sock.recv_slice(&mut tmp_buf) {
-                            if n > 0 && tcp.write_all(&tmp_buf[..n]).await.is_err() {
-                                alive = false;
-                            }
-                        }
-                    }
-                    if sock.can_send() {
-                        let avail = sock
-                            .send_capacity()
-                            .saturating_sub(sock.send_queue())
-                            .min(tmp_buf.len());
-                        if avail > 0 {
-                            match tcp.try_read(&mut tmp_buf[..avail]) {
-                                Ok(0) => {
-                                    sock.close();
-                                }
-                                Ok(n) => {
-                                    let _ = sock.send_slice(&tmp_buf[..n]);
-                                }
-                                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                                Err(_) => alive = false,
-                            }
-                        }
-                    }
-                    if alive && sock.state() != smol_tcp::State::Closed {
-                        keep_out.push((h, flow, tcp));
-                    } else {
-                        outbound_seen_flows.remove(&flow);
-                        sockets.remove(h);
-                    }
+                // 5. Event-driven wait until next guest TX, host I/O event, or `smoltcp` timer.
+                if !nat.queues.lock().from_guest.is_empty() {
+                    continue;
                 }
-                outbound_bridges = keep_out;
+                let poll_wait = tcp_engine.poll_delay();
+                if !poll_wait.is_zero() {
+                    let _ = tokio::time::timeout(poll_wait, nat.tx_notify.notified()).await;
+                }
             }
         });
 
@@ -383,24 +597,351 @@ impl VmUserspaceNat {
 
 impl NetFrameChannel for VmUserspaceNat {
     fn send_from_guest(&self, frame: &[u8]) {
-        self.queues.lock().from_guest.push_back(frame.to_vec());
+        self.send_from_guest_with_hdr([0u8; 12], frame);
+    }
+
+    fn send_from_guest_with_hdr(&self, hdr: [u8; 12], frame: &[u8]) {
+        let mut buf = self.frame_pool.acquire(frame.len());
+        buf.copy_from_slice(frame);
+        self.queues.lock().from_guest.push_back((hdr, buf));
+        self.counters.tx_frames.fetch_add(1, Ordering::Relaxed);
+        self.tx_notify.notify_one();
     }
 
     fn recv_for_guest(&self) -> Option<Vec<u8>> {
+        self.queues.lock().to_guest.pop_front().map(|(_, f)| f)
+    }
+
+    fn recv_for_guest_with_hdr(&self) -> Option<([u8; 12], Vec<u8>)> {
         self.queues.lock().to_guest.pop_front()
+    }
+
+    fn wait_for_guest(&self, timeout: Duration) {
+        {
+            let q = self.queues.lock();
+            if !q.to_guest.is_empty() || q.shutdown {
+                return;
+            }
+        }
+        let (lock, cv) = &*self.rx_ready;
+        let mut g = lock.lock();
+        {
+            let q = self.queues.lock();
+            if !q.to_guest.is_empty() || q.shutdown {
+                return;
+            }
+        }
+        cv.wait_for(&mut g, timeout);
+    }
+
+    fn notify_shutdown(&self) {
+        self.queues.lock().shutdown = true;
+        self.tx_notify.notify_waiters();
+        let (lock, cv) = &*self.rx_ready;
+        let _g = lock.lock();
+        cv.notify_all();
+    }
+
+    fn on_negotiated_offloads(&self, caps: NetOffloadCaps) {
+        tracing::info!(
+            mtu = caps.mtu,
+            csum = caps.csum,
+            guest_csum = caps.guest_csum,
+            guest_tso4 = caps.guest_tso4,
+            host_tso4 = caps.host_tso4,
+            "virtio-net offloads negotiated"
+        );
+        *self.offload_caps.write() = caps;
+        self.guest_mtu_atomic
+            .store(caps.mtu.max(1500) as u64, Ordering::Relaxed);
+        self.tx_notify.notify_one();
+    }
+}
+
+/// Spawn domain-allowlist egress handler over unified `BridgeIo`:
+/// - Port 80: real `hyper 1` per-request HTTP/1.1 reverse proxy (handles Keep-Alive per-request auth!)
+/// - Port 443: `tls-parser` ClientHello SNI + ECH rejection + transparent stream relay via `relay_bridge_to_stream`.
+fn spawn_domain_proxy_task(
+    mut io: BridgeIo,
+    port: u16,
+    policy: Arc<CompiledNetworkPolicy>,
+    denied_counter: Arc<AtomicU64>,
+) {
+    if port == 80 {
+        tokio::spawn(async move {
+            serve_http_domain_proxy(io, policy, denied_counter, 80, default_domain_tcp_dial).await;
+        });
+        return;
+    }
+
+    // Port 443 HTTPS: transparent TLS SNI inspection (fail-closed on missing SNI or RFC 9849 ECH).
+    tokio::spawn(async move {
+        let mut preface = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + PREFACE_TIMEOUT;
+        let hostname = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break None;
+            }
+            match tokio::time::timeout(remaining, io.read(&mut chunk)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    if preface.len() + n > MAX_PREFACE_BYTES {
+                        break None;
+                    }
+                    preface.extend_from_slice(&chunk[..n]);
+                    match extract_tls_sni(&preface) {
+                        InspectSniResult::Found(host) => break Some(host),
+                        InspectSniResult::NeedMore => continue,
+                        InspectSniResult::Invalid => break None,
+                    }
+                }
+                _ => break None,
+            }
+        };
+
+        let Some(hostname) = hostname else {
+            denied_counter.fetch_add(1, Ordering::Relaxed);
+            io.abort().await;
+            return;
+        };
+
+        let Some(target_addr) = resolve_allowed_domain_target(&policy, &hostname, port).await
+        else {
+            tracing::debug!(%hostname, port, "TLS SNI egress denied by policy");
+            denied_counter.fetch_add(1, Ordering::Relaxed);
+            io.abort().await;
+            return;
+        };
+
+        let Ok(Ok(mut upstream)) =
+            tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(target_addr)).await
+        else {
+            io.abort().await;
+            return;
+        };
+        let _ = upstream.set_nodelay(true);
+        if upstream.write_all(&preface).await.is_err() {
+            io.abort().await;
+            return;
+        }
+        relay_bridge_to_stream(io, upstream).await;
+    });
+}
+
+/// Spawn embedded TCP-53 DNS server over unified `BridgeIo`.
+fn spawn_tcp_dns_task(
+    mut io: BridgeIo,
+    policy: Arc<CompiledNetworkPolicy>,
+    counters: Arc<NatCounters>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let mut len_buf = [0u8; 2];
+            if io.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            let msg_len = u16::from_be_bytes(len_buf) as usize;
+            if msg_len == 0 || msg_len > 65535 {
+                break;
+            }
+            let mut query = vec![0u8; msg_len];
+            if io.read_exact(&mut query).await.is_err() {
+                break;
+            }
+            counters.dns_queries.fetch_add(1, Ordering::Relaxed);
+            if let Some(reply) = handle_dns_query(&query, &policy).await {
+                if reply.denied {
+                    counters.egress_denied_dns.fetch_add(1, Ordering::Relaxed);
+                }
+                let hdr = (reply.wire.len() as u16).to_be_bytes();
+                if io.write_all(&hdr).await.is_err() || io.write_all(&reply.wire).await.is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = io.shutdown().await;
+    });
+}
+
+fn handle_guest_icmp(
+    ipv4_slice: &[u8],
+    dst_ip: Ipv4Addr,
+    guest_mac: EthernetAddress,
+    policy: &CompiledNetworkPolicy,
+    counters: &NatCounters,
+    sink: &GuestFrameSink,
+) {
+    let Ok(ip_pkt) = Ipv4Packet::new_checked(ipv4_slice) else {
+        return;
+    };
+    let Ok(icmp) = Icmpv4Packet::new_checked(ip_pkt.payload()) else {
+        return;
+    };
+    if icmp.msg_type() != Icmpv4Message::EchoRequest || icmp.msg_code() != 0 {
+        return;
+    }
+    let icmp_id = icmp.echo_ident();
+    let icmp_seq = icmp.echo_seq_no();
+    let payload = icmp.data();
+
+    if dst_ip == GUEST_GATEWAY_IP || dst_ip == GUEST_DNS_IP {
+        let reply = build_icmp_echo_reply(
+            GW_MAC, guest_mac, dst_ip, GUEST_IP, icmp_id, icmp_seq, payload,
+        );
+        (sink)(reply);
+        return;
+    }
+
+    match policy.decide_icmp(dst_ip) {
+        Ok(()) => {
+            spawn_external_icmp_echo(
+                GW_MAC,
+                guest_mac,
+                dst_ip,
+                icmp_id,
+                icmp_seq,
+                payload.to_vec(),
+                Arc::clone(sink),
+            );
+        }
+        Err(_) => {
+            counters.egress_denied_icmp.fetch_add(1, Ordering::Relaxed);
+            let unreach = build_icmp_dest_unreachable(
+                GW_MAC,
+                guest_mac,
+                GUEST_GATEWAY_IP,
+                GUEST_IP,
+                13,
+                0,
+                ipv4_slice,
+            );
+            (sink)(unreach);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_guest_udp(
+    ipv4_slice: &[u8],
+    guest_mac: EthernetAddress,
+    policy: &Arc<CompiledNetworkPolicy>,
+    frag_reasm: &mut Ipv4FragmentReassembler,
+    udp_conntrack: &mut UdpConntrack,
+    counters: &Arc<NatCounters>,
+    guest_mtu_atomic: &Arc<AtomicU64>,
+    sink: &GuestFrameSink,
+) {
+    let Ok(raw_ip) = Ipv4Packet::new_checked(ipv4_slice) else {
+        return;
+    };
+    let df_set = raw_ip.dont_frag();
+    let is_frag = raw_ip.more_frags() || raw_ip.frag_offset() > 0;
+
+    let owned_reassembled: Vec<u8>;
+    let ipv4 = if is_frag {
+        match frag_reasm.push(ipv4_slice) {
+            Ok(Some(full)) => {
+                owned_reassembled = full;
+                &owned_reassembled[..]
+            }
+            Ok(None) => return,
+            Err(_) => {
+                counters.udp_dropped_fragment.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    } else {
+        ipv4_slice
+    };
+
+    let Ok(ip_pkt) = Ipv4Packet::new_checked(ipv4) else {
+        return;
+    };
+    let dst_ip = Ipv4Addr::from(ip_pkt.dst_addr().octets());
+    if dst_ip.is_broadcast() || dst_ip.is_multicast() || dst_ip == GUEST_IP {
+        return;
+    }
+    let Ok(udp) = UdpPacket::new_checked(ip_pkt.payload()) else {
+        return;
+    };
+    let src_port = udp.src_port();
+    let dst_port = udp.dst_port();
+    if src_port == 68 && dst_port == 67 {
+        return;
+    }
+
+    if dst_ip == GUEST_DNS_IP && dst_port == 53 {
+        counters.dns_queries.fetch_add(1, Ordering::Relaxed);
+        let query = udp.payload().to_vec();
+        let pol = Arc::clone(policy);
+        let sink = Arc::clone(sink);
+        let counters = Arc::clone(counters);
+        let guest_mtu = Arc::clone(guest_mtu_atomic);
+        tokio::spawn(async move {
+            if let Some(reply) = handle_dns_query(&query, &pol).await {
+                if reply.denied {
+                    counters.egress_denied_dns.fetch_add(1, Ordering::Relaxed);
+                }
+                let mtu = guest_mtu.load(Ordering::Relaxed).max(1500) as usize;
+                let frames = build_udp_reply_frames(
+                    GW_MAC,
+                    guest_mac,
+                    GUEST_DNS_IP,
+                    GUEST_IP,
+                    53,
+                    src_port,
+                    &reply.wire,
+                    mtu,
+                );
+                for f in frames {
+                    (sink)(f);
+                }
+            }
+        });
+        return;
+    }
+
+    match policy.decide_udp(dst_ip, dst_port) {
+        EgressDecision::AllowDirect => {
+            udp_conntrack.forward_outbound(
+                src_port,
+                dst_ip,
+                dst_ip,
+                dst_port,
+                df_set,
+                ipv4,
+                udp.payload(),
+            );
+        }
+        EgressDecision::AllowHostLoopback => {
+            udp_conntrack.forward_outbound(
+                src_port,
+                dst_ip,
+                Ipv4Addr::LOCALHOST,
+                dst_port,
+                df_set,
+                ipv4,
+                udp.payload(),
+            );
+        }
+        EgressDecision::Deny(_) | EgressDecision::InspectDomain { .. } => {
+            counters.egress_denied_udp.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
 async fn handle_dial_client(
     stream: UnixStream,
-    dial_tx: tokio::sync::mpsc::Sender<InboundDialReq>,
+    dial_tx: mpsc::Sender<InboundDialReq>,
     overrides: Arc<Mutex<HashMap<u16, SocketAddr>>>,
-    on_activity: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    on_activity: DialActivityHook,
+    tx_notify: Arc<Notify>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).await?;
-    let parts: Vec<&str> = line.trim().split_whitespace().collect();
+    let parts: Vec<&str> = line.split_whitespace().collect();
     let is_quiet = parts.len() == 3 && parts[0] == "DIAL_QUIET" && parts[1] == "tcp";
     if parts.len() != 3 || (!is_quiet && parts[0] != "DIAL") || parts[1] != "tcp" {
         let mut s = reader.into_inner();
@@ -416,7 +957,6 @@ async fn handle_dial_client(
     let port: u16 = parts[2].parse().context("invalid port")?;
     let mut s = reader.into_inner();
 
-    // Check loopback override (for test/mock backends)
     let override_addr = overrides.lock().get(&port).copied();
     if let Some(addr) = override_addr {
         match TcpStream::connect(addr).await {
@@ -440,6 +980,7 @@ async fn handle_dial_client(
         })
         .await
         .map_err(|_| anyhow::anyhow!("NAT loop closed"))?;
+    tx_notify.notify_one();
     Ok(())
 }
 
@@ -479,254 +1020,31 @@ async fn dial_guest_tcp_with_cmd(
     Ok(stream)
 }
 
-/// Minimal DHCPv4 responder assigning fixed `10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`.
-fn maybe_build_dhcp_reply(frame: &[u8], gw_mac: EthernetAddress) -> Option<Vec<u8>> {
+/// Classify ARP frames via `smoltcp::wire::ArpPacket`:
+/// - `None` if not ARP;
+/// - `Some(true)` only for ARP targeting `10.0.2.2` (gateway) or `10.0.2.3` (DNS);
+/// - `Some(false)` for guest self-DAD (`10.0.2.15`) or arbitrary external IPs.
+fn classify_arp_frame(frame: &[u8]) -> Option<bool> {
     let eth = EthernetFrame::new_checked(frame).ok()?;
-    if eth.ethertype() != EthernetProtocol::Ipv4 {
-        return None;
-    }
-    let ip = Ipv4Packet::new_checked(eth.payload()).ok()?;
-    if ip.next_header() != IpProtocol::Udp {
-        return None;
-    }
-    let udp = UdpPacket::new_checked(ip.payload()).ok()?;
-    if udp.src_port() != 68 || udp.dst_port() != 67 {
-        return None;
-    }
-    let dhcp = udp.payload();
-    if dhcp.len() < 244 || dhcp[0] != 1 {
-        return None;
-    }
-    let xid = &dhcp[4..8];
-    let client_mac = &dhcp[28..34];
-    // Find DHCP message type option (53)
-    let mut msg_type = 1u8;
-    let mut i = 240;
-    while i + 2 <= dhcp.len() {
-        let opt = dhcp[i];
-        if opt == 255 {
-            break;
-        }
-        if opt == 0 {
-            i += 1;
-            continue;
-        }
-        let len = dhcp[i + 1] as usize;
-        if opt == 53 && len == 1 && i + 2 < dhcp.len() {
-            msg_type = dhcp[i + 2];
-        }
-        i += 2 + len;
-    }
-    let reply_type = match msg_type {
-        1 => 2u8, // DISCOVER -> OFFER
-        3 => 5u8, // REQUEST  -> ACK
-        _ => return None,
-    };
-
-    let mut bootp = vec![0u8; 300];
-    bootp[0] = 2; // BOOTREPLY
-    bootp[1] = 1; // Ethernet
-    bootp[2] = 6; // MAC len
-    bootp[4..8].copy_from_slice(xid);
-    bootp[16..20].copy_from_slice(&[10, 0, 2, 15]); // yiaddr
-    bootp[20..24].copy_from_slice(&[10, 0, 2, 2]);  // siaddr
-    bootp[28..34].copy_from_slice(client_mac);
-    bootp[236..240].copy_from_slice(&[99, 130, 83, 99]); // DHCP magic cookie
-    let opts: &[u8] = &[
-        53, 1, reply_type,
-        54, 4, 10, 0, 2, 2,       // Server ID
-        51, 4, 0, 1, 0x51, 0x80,  // Lease time 86400s
-        1, 4, 255, 255, 255, 0,   // Subnet mask
-        3, 4, 10, 0, 2, 2,        // Router
-        6, 4, 10, 0, 2, 3,        // DNS
-        255,
-    ];
-    bootp[240..240 + opts.len()].copy_from_slice(opts);
-
-    let udp_len = 8 + bootp.len();
-    let ip_len = 20 + udp_len;
-    let mut out = vec![0u8; 14 + ip_len];
-    // Ethernet header
-    out[0..6].copy_from_slice(&[0xff; 6]);
-    out[6..12].copy_from_slice(gw_mac.as_bytes());
-    out[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-    // IPv4 header
-    let ip_hdr = &mut out[14..34];
-    ip_hdr[0] = 0x45;
-    ip_hdr[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
-    ip_hdr[8] = 64;
-    ip_hdr[9] = 17; // UDP
-    ip_hdr[12..16].copy_from_slice(&[10, 0, 2, 2]);
-    ip_hdr[16..20].copy_from_slice(&[255, 255, 255, 255]);
-    let csum = ipv4_checksum(ip_hdr);
-    ip_hdr[10..12].copy_from_slice(&csum.to_be_bytes());
-    // UDP header
-    let udp_hdr = &mut out[34..42];
-    udp_hdr[0..2].copy_from_slice(&67u16.to_be_bytes());
-    udp_hdr[2..4].copy_from_slice(&68u16.to_be_bytes());
-    udp_hdr[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
-    out[42..].copy_from_slice(&bootp);
-    Some(out)
-}
-
-fn ipv4_checksum(hdr: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    for chunk in hdr.chunks_exact(2) {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn is_guest_self_arp(frame: &[u8]) -> bool {
-    let Ok(eth) = EthernetFrame::new_checked(frame) else {
-        return false;
-    };
     if eth.ethertype() != EthernetProtocol::Arp {
-        return false;
+        return None;
     }
-    let payload = eth.payload();
-    // Standard IPv4-over-Ethernet ARP packet is 28 bytes; target IPv4 is bytes 24..28.
-    payload.len() >= 28 && payload[24..28] == [10, 0, 2, 15]
+    let Ok(arp) = ArpPacket::new_checked(eth.payload()) else {
+        return Some(false);
+    };
+    let target = arp.target_protocol_addr();
+    Some(target == [10, 0, 2, 2] || target == [10, 0, 2, 3])
 }
 
-fn host_dns_server() -> Ipv4Addr {
-    if let Ok(contents) = std::fs::read_to_string("/etc/resolv.conf") {
-        for line in contents.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("nameserver") {
-                if let Ok(ip) = rest.trim().parse::<Ipv4Addr>() {
-                    if !ip.is_unspecified() {
-                        return ip;
-                    }
-                }
-            }
-        }
-    }
-    Ipv4Addr::new(8, 8, 8, 8)
-}
-
-fn parse_outbound_tcp_syn(frame: &[u8]) -> Option<(Ipv4Addr, u16, u16)> {
-    let eth = EthernetFrame::new_checked(frame).ok()?;
-    if eth.ethertype() != EthernetProtocol::Ipv4 {
+fn parse_outbound_tcp_syn_details(ipv4: &[u8], dst: Ipv4Addr) -> Option<(u16, u16, u32)> {
+    if dst == GUEST_IP || dst.is_broadcast() || dst.is_multicast() {
         return None;
     }
-    let ip = Ipv4Packet::new_checked(eth.payload()).ok()?;
-    if ip.next_header() != IpProtocol::Tcp {
-        return None;
-    }
-    let dst = Ipv4Addr::from(ip.dst_addr().octets());
-    if dst == Ipv4Addr::new(10, 0, 2, 15) || dst.is_broadcast() || dst.is_multicast() {
-        return None;
-    }
+    let ip = Ipv4Packet::new_checked(ipv4).ok()?;
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
     if tcp.syn() && !tcp.ack() {
-        Some((dst, tcp.dst_port(), tcp.src_port()))
+        Some((tcp.dst_port(), tcp.src_port(), tcp.seq_number().0 as u32))
     } else {
         None
     }
-}
-
-fn maybe_forward_outbound_udp(
-    frame: &[u8],
-    gw_mac: EthernetAddress,
-    queues: &Arc<Mutex<SharedQueues>>,
-) -> bool {
-    let Ok(eth) = EthernetFrame::new_checked(frame) else {
-        return false;
-    };
-    if eth.ethertype() != EthernetProtocol::Ipv4 {
-        return false;
-    }
-    let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
-        return false;
-    };
-    if ip.next_header() != IpProtocol::Udp {
-        return false;
-    }
-    let dst_ip = Ipv4Addr::from(ip.dst_addr().octets());
-    let src_ip = Ipv4Addr::from(ip.src_addr().octets());
-    if dst_ip.is_broadcast() || dst_ip.is_multicast() || dst_ip == Ipv4Addr::new(10, 0, 2, 15) {
-        return false;
-    }
-    let Ok(udp) = UdpPacket::new_checked(ip.payload()) else {
-        return false;
-    };
-    let src_port = udp.src_port();
-    let dst_port = udp.dst_port();
-    if src_port == 68 && dst_port == 67 {
-        return false;
-    }
-    let guest_mac = eth.src_addr();
-    let payload = udp.payload().to_vec();
-    let upstream_ip = if dst_ip == Ipv4Addr::new(10, 0, 2, 3) && dst_port == 53 {
-        host_dns_server()
-    } else if dst_ip == Ipv4Addr::new(10, 0, 2, 2) {
-        Ipv4Addr::LOCALHOST
-    } else {
-        dst_ip
-    };
-    let queues = Arc::clone(queues);
-    tokio::spawn(async move {
-        let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
-            return;
-        };
-        let target = SocketAddr::V4(SocketAddrV4::new(upstream_ip, dst_port));
-        if sock.send_to(&payload, target).await.is_err() {
-            return;
-        }
-        let mut resp = vec![0u8; 4096];
-        let Ok(Ok((n, _))) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), sock.recv_from(&mut resp)).await
-        else {
-            return;
-        };
-        let frame = build_udp_reply_frame(
-            gw_mac,
-            guest_mac,
-            dst_ip,
-            src_ip,
-            dst_port,
-            src_port,
-            &resp[..n],
-        );
-        queues.lock().to_guest.push_back(frame);
-    });
-    true
-}
-
-fn build_udp_reply_frame(
-    src_mac: EthernetAddress,
-    dst_mac: EthernetAddress,
-    src_ip: Ipv4Addr,
-    dst_ip: Ipv4Addr,
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
-) -> Vec<u8> {
-    let udp_len = 8 + payload.len();
-    let ip_len = 20 + udp_len;
-    let mut out = vec![0u8; 14 + ip_len];
-    out[0..6].copy_from_slice(dst_mac.as_bytes());
-    out[6..12].copy_from_slice(src_mac.as_bytes());
-    out[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-
-    let ip_hdr = &mut out[14..34];
-    ip_hdr[0] = 0x45;
-    ip_hdr[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
-    ip_hdr[8] = 64;
-    ip_hdr[9] = 17; // UDP
-    ip_hdr[12..16].copy_from_slice(&src_ip.octets());
-    ip_hdr[16..20].copy_from_slice(&dst_ip.octets());
-    let csum = ipv4_checksum(ip_hdr);
-    ip_hdr[10..12].copy_from_slice(&csum.to_be_bytes());
-
-    let udp_hdr = &mut out[34..42];
-    udp_hdr[0..2].copy_from_slice(&src_port.to_be_bytes());
-    udp_hdr[2..4].copy_from_slice(&dst_port.to_be_bytes());
-    udp_hdr[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
-    out[42..].copy_from_slice(payload);
-    out
 }

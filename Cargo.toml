@@ -58,11 +58,17 @@ eventsource-stream = "0.2"
 futures-util = "0.3"
 globset = "0.4"
 hex = "0.4"
+hickory-proto = "0.26"
+hickory-resolver = "0.26"
+hmac = "0.12"
 http = "1"
 http-body-util = "0.1"
+httparse = "1.10"
 hyper = { version = "1", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+ipnetwork = { version = "0.21", features = ["serde"] }
 libc = "0.2"
+lru = "0.16"
 nix = { version = "0.30", default-features = false, features = ["term", "user", "process", "ioctl", "fs", "signal"] }
 oci-spec = "0.10"
 parking_lot = "0.12"
@@ -74,11 +80,13 @@ rpassword = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns"] }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-ipv6", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns", "segmentation-offload"] }
+socket2 = "0.6"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 tabled = "0.16"
 tempfile = "3"
 thiserror = "2"
+tls-parser = "0.12"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 tokio-tungstenite = "0.29"
