@@ -521,14 +521,27 @@ async fn extract_tar_stream(
         String::from_utf8_lossy(&buf).trim().to_string()
     });
 
-    body_reader.copy_to(&mut tar_in).await?;
+    let copy_res = body_reader.copy_to(&mut tar_in).await;
     drop(tar_in);
     let status = child.wait().await?;
     let stderr_text = err_task.await.unwrap_or_default();
+    match copy_res {
+        Ok(_) => {}
+        Err(ref e) if status.success() && is_broken_pipe(e) => {}
+        Err(e) => return Err(e),
+    }
     if !status.success() {
         bail!("local tar extract failed: {stderr_text}");
     }
     Ok(())
+}
+
+fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::BrokenPipe)
+    })
 }
 
 #[cfg(test)]

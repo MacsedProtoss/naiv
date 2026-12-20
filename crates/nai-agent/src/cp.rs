@@ -221,7 +221,12 @@ pub(crate) async fn handle_cp_upload(
 
     let final_resp = match (copy_res, status) {
         (Ok(_), Ok(st)) if st.success() => AgentResp::ok_empty(),
-        (Ok(_), Ok(st)) => AgentResp::err(if stderr_text.is_empty() {
+        // BSD `tar -x` exits 0 immediately on reading end-of-archive zero blocks without draining
+        // trailing 10 KiB blocking-factor padding, which produces a benign BrokenPipe.
+        (Err(ref e), Ok(st)) if e.kind() == std::io::ErrorKind::BrokenPipe && st.success() => {
+            AgentResp::ok_empty()
+        }
+        (_, Ok(st)) => AgentResp::err(if stderr_text.is_empty() {
             format!("tar extract failed with status {st}")
         } else {
             format!("tar extract failed: {stderr_text}")
