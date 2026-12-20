@@ -38,8 +38,11 @@ RUN /usr/sbin/chown 501:20 /Users/${GUI_USER}/Library/Preferences/com.apple.dock
  && /usr/bin/plutil -convert binary1 /Users/${GUI_USER}/Library/Preferences/com.apple.dock.plist
 
 # 3. Disable unused audio & notification daemons in Layer 3 to save resident memory
-RUN if [ -x /usr/bin/nai-mkrootfs ]; then \
-      /usr/bin/nai-mkrootfs launchd-tune \
+RUN MKR="" \
+ && if [ -x /usr/local/bin/nai-mkrootfs ]; then MKR=/usr/local/bin/nai-mkrootfs; \
+    elif [ -x /usr/bin/nai-mkrootfs ]; then MKR=/usr/bin/nai-mkrootfs; fi \
+ && if [ -n "$MKR" ]; then \
+      "$MKR" launchd-tune \
         --disable com.apple.audio.coreaudiod \
         --disable com.apple.audiomxd \
         --disable com.apple.usernoted; \

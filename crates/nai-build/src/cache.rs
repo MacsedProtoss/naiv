@@ -530,6 +530,7 @@ impl BuildCache {
         let mut candidate_blobs: HashSet<String> = HashSet::new();
         let mut remaining_cache_blobs: HashSet<String> = HashSet::new();
         let mut remaining_cache_snaps: HashSet<String> = HashSet::new();
+        let mut remaining_key_prefixes: HashSet<String> = HashSet::new();
 
         self.with_locked_index(!req.dry_run, |idx| {
             // Sort keys by `last_used_at` ascending (oldest first) for `keep_storage_bytes` LRU eviction.
@@ -580,6 +581,8 @@ impl BuildCache {
                 }
             }
             for e in idx.entries.values() {
+                let clean = e.cache_key.strip_prefix("sha256:").unwrap_or(&e.cache_key);
+                remaining_key_prefixes.insert(clean[..clean.len().min(24)].to_string());
                 if let Some(ref d) = e.layer_digest {
                     remaining_cache_blobs.insert(d.clone());
                 }
@@ -605,6 +608,43 @@ impl BuildCache {
                     if req.dry_run || std::fs::remove_file(&path).is_ok() {
                         removed_blobs += 1;
                         reclaimed_bytes += len;
+                    }
+                }
+            }
+        }
+
+        // Reclaim unreferenced `# syntax=nai/dockerfile:1` cached stage raw disks (`build-cache/disks/`)
+        // and exported stage slots (`build-cache/exports/`) when no live build lease is active.
+        if !has_any_live_lease(data_dir) {
+            let disks_dir = data_dir.join("build-cache").join("disks");
+            if disks_dir.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&disks_dir) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        let fname = ent.file_name().to_string_lossy().to_string();
+                        let is_tmp = fname.contains(".raw.tmp.");
+                        let prefix = fname.split('-').next().unwrap_or("");
+                        if is_tmp || !remaining_key_prefixes.contains(prefix) {
+                            let phys = physical_file_bytes(&p);
+                            if req.dry_run || std::fs::remove_file(&p).is_ok() {
+                                reclaimed_bytes += phys;
+                            }
+                        }
+                    }
+                }
+            }
+            let exports_dir = data_dir.join("build-cache").join("exports");
+            if exports_dir.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&exports_dir) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        let fname = ent.file_name().to_string_lossy().to_string();
+                        if !remaining_key_prefixes.contains(&fname) {
+                            let phys = dir_bytes_recursive(&p);
+                            if req.dry_run || std::fs::remove_dir_all(&p).is_ok() {
+                                reclaimed_bytes += phys;
+                            }
+                        }
                     }
                 }
             }
@@ -759,4 +799,140 @@ pub fn scan_active_leases(data_dir: &Path) -> Result<(HashSet<String>, HashSet<S
         }
     }
     Ok((blobs, snaps))
+}
+
+/// Return true if any live `BuildLease` currently holds `flock(LOCK_SH)` under `build-cache/leases/`.
+fn has_any_live_lease(data_dir: &Path) -> bool {
+    let leases_dir = data_dir.join("build-cache").join("leases");
+    let Ok(rd) = std::fs::read_dir(&leases_dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("lock") {
+            continue;
+        }
+        if let Ok(f) = OpenOptions::new().read(true).write(true).open(&path) {
+            let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                unsafe {
+                    let _ = libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+                }
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Actual allocated physical bytes for a possibly sparse `.raw` disk file (`st_blocks * 512`).
+fn physical_file_bytes(path: &Path) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(md) = std::fs::metadata(path) {
+            return md.blocks().saturating_mul(512).min(md.len());
+        }
+    }
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn dir_bytes_recursive(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if let Ok(md) = std::fs::symlink_metadata(&p) {
+                if md.is_dir() {
+                    total += dir_bytes_recursive(&p);
+                } else if md.is_file() {
+                    total += physical_file_bytes(&p);
+                }
+            }
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod prune_disks_tests {
+    use super::*;
+
+    #[test]
+    fn prune_reclaims_unreferenced_stage_disks_and_exports_while_respecting_active_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let cache = BuildCache::open(data_dir).unwrap();
+
+        let kept_key = "sha256:aaaaaaaaaaaaaaaaaaaaaaaa1111111111111111111111111111111111111111";
+        let dead_key = "sha256:bbbbbbbbbbbbbbbbbbbbbbbb2222222222222222222222222222222222222222";
+        let kept_prefix = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        let dead_prefix = "bbbbbbbbbbbbbbbbbbbbbbbb";
+
+        cache
+            .put(CacheEntry {
+                cache_key: kept_key.to_string(),
+                layer_digest: Some("sha256:keptblob".to_string()),
+                layer_size_bytes: 1024,
+                empty_layer: false,
+                builder_snapshot_id: None,
+                host_abi: None,
+                aux_digest: None,
+                created_at: 0,
+                last_used_at: 0,
+                instruction: "RUN keep".to_string(),
+            })
+            .unwrap();
+        cache
+            .put(CacheEntry {
+                cache_key: dead_key.to_string(),
+                layer_digest: Some("sha256:deadblob".to_string()),
+                layer_size_bytes: 1024,
+                empty_layer: false,
+                builder_snapshot_id: None,
+                host_abi: None,
+                aux_digest: None,
+                created_at: 0,
+                last_used_at: 0,
+                instruction: "RUN dead".to_string(),
+            })
+            .unwrap();
+
+        let disks_dir = data_dir.join("build-cache/disks");
+        let exports_dir = data_dir.join("build-cache/exports");
+        std::fs::create_dir_all(&disks_dir).unwrap();
+        std::fs::create_dir_all(exports_dir.join(kept_prefix)).unwrap();
+        std::fs::create_dir_all(exports_dir.join(dead_prefix)).unwrap();
+        let kept_disk = disks_dir.join(format!("{kept_prefix}-preboot.raw"));
+        let dead_disk = disks_dir.join(format!("{dead_prefix}-core.raw"));
+        let stale_tmp = disks_dir.join("cccccccccccccccccccccccc-tmp.raw.tmp.12345678");
+        std::fs::write(&kept_disk, vec![1u8; 8192]).unwrap();
+        std::fs::write(&dead_disk, vec![2u8; 8192]).unwrap();
+        std::fs::write(&stale_tmp, vec![3u8; 4096]).unwrap();
+        std::fs::write(exports_dir.join(dead_prefix).join("lineage.json"), b"{}").unwrap();
+
+        let protected = HashSet::from(["sha256:keptblob".to_string()]);
+        let req = BuilderPruneRequest {
+            all: false,
+            keep_storage_bytes: None,
+            dry_run: false,
+        };
+
+        // 1. With an active BuildLease, stage disks MUST NOT be deleted mid-build!
+        let lease = BuildLease::acquire(data_dir, "live-build").unwrap();
+        let _ = cache.prune(data_dir, &req, &protected, &HashSet::new()).unwrap();
+        assert!(dead_disk.exists(), "active lease must protect stage disks");
+        drop(lease);
+
+        // 2. Once lease is dropped, pruning removes unreferenced dead disk, stale tmp, and dead export
+        //    while preserving the protected `kept_disk` and `kept_prefix` export dir!
+        let (rep, _) = cache.prune(data_dir, &req, &protected, &HashSet::new()).unwrap();
+        assert!(kept_disk.exists(), "kept disk must remain");
+        assert!(exports_dir.join(kept_prefix).is_dir(), "kept export must remain");
+        assert!(!dead_disk.exists(), "dead disk must be pruned");
+        assert!(!stale_tmp.exists(), "stale tmp disk must be pruned");
+        assert!(!exports_dir.join(dead_prefix).exists(), "dead export must be pruned");
+        assert!(rep.bytes_reclaimed > 0);
+    }
 }
