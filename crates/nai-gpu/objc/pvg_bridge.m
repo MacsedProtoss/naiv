@@ -54,6 +54,229 @@ typedef struct PGGuestPhysicalRange_s {
 - (void)reset;
 @end
 
+typedef struct {
+    uint64_t address;
+    uint64_t length;
+} NaiMTLAddressRange;
+
+@protocol NaiMTLResourceAddressRangeArray <NSObject>
+- (nullable instancetype)initWithRanges:(const NaiMTLAddressRange *)ranges count:(NSUInteger)count;
+@end
+
+@protocol NaiPGPageTableIterator <NSObject>
+- (void)visitPagesInRange:(uint64_t)offset
+                   length:(uint64_t)length
+                  visitor:(BOOL (^)(uint64_t virtualOffset, uint32_t physPage, uint32_t writable))visitor;
+@end
+
+@protocol NaiPGMemoryMap <NSObject>
+- (nullable void *)virtualAddressForPhysical:(uint64_t)phys length:(uint64_t)len;
+- (BOOL)write:(uint64_t)phys length:(uint64_t)len src:(const void *)src;
+@end
+
+@protocol NaiPGDevicePrivate <NSObject>
+- (nullable id<NaiPGMemoryMap>)memoryMap;
+@end
+
+@protocol NaiMTLDevicePrivate <NSObject>
+- (BOOL)supportsBufferWithAddressRanges;
+- (BOOL)supportsHeapWithAddressRanges;
+- (BOOL)supportsResourceDetachBacking;
+@end
+
+typedef void *(*NaiPGLocalInitFn)(void *, SEL, void *, uint32_t, uint64_t, uint32_t);
+static NaiPGLocalInitFn g_orig_pg_local_init = NULL;
+
+static void *nai_pg_local_init_with_device(
+    void *raw_self,
+    SEL _cmd,
+    void *raw_device,
+    uint32_t task_root,
+    uint64_t length,
+    uint32_t task_id
+) {
+    void *res = g_orig_pg_local_init(raw_self, _cmd, raw_device, task_root, length, task_id);
+    if (!res) {
+        return NULL;
+    }
+    id task = (__bridge id)res;
+    Class cls = object_getClass(task);
+    Ivar ivUsingMap = class_getInstanceVariable(cls, "_usingMemoryMap");
+    bool usingMap = ivUsingMap && (*(bool *)((uint8_t *)res + ivar_getOffset(ivUsingMap)));
+    id dev = (__bridge id)raw_device;
+    bool devIso = false;
+    if (dev) {
+        Ivar ivIso = class_getInstanceVariable(object_getClass(dev), "_enableProcessIsolation");
+        if (ivIso) {
+            devIso = *(bool *)((uint8_t *)raw_device + ivar_getOffset(ivIso));
+        }
+    }
+    if (usingMap && !devIso) {
+        Class baseCls = class_getSuperclass(cls);
+        Ivar ivMtl = baseCls ? class_getInstanceVariable(baseCls, "_mtlDevice") : NULL;
+        id mtl = ivMtl ? object_getIvar(task, ivMtl) : nil;
+        if (mtl) {
+            id<NaiMTLDevicePrivate> pmtl = (id<NaiMTLDevicePrivate>)mtl;
+            bool supBuf = [mtl respondsToSelector:@selector(supportsBufferWithAddressRanges)]
+                && [pmtl supportsBufferWithAddressRanges];
+            bool supHeap = [mtl respondsToSelector:@selector(supportsHeapWithAddressRanges)]
+                && [pmtl supportsHeapWithAddressRanges];
+            bool supDetach = [mtl respondsToSelector:@selector(supportsResourceDetachBacking)]
+                && [pmtl supportsResourceDetachBacking];
+            Ivar ivBuf = class_getInstanceVariable(baseCls, "_supportsBufferWithAddressRanges");
+            Ivar ivHeap = class_getInstanceVariable(baseCls, "_supportsHeapWithAddressRanges");
+            Ivar ivDetach = class_getInstanceVariable(baseCls, "_supportsResourceDetachBacking");
+            if (ivBuf) {
+                *(bool *)((uint8_t *)res + ivar_getOffset(ivBuf)) = supBuf;
+            }
+            if (ivHeap) {
+                *(bool *)((uint8_t *)res + ivar_getOffset(ivHeap)) = supHeap;
+            }
+            if (ivDetach) {
+                *(bool *)((uint8_t *)res + ivar_getOffset(ivDetach)) = supDetach;
+            }
+        }
+    }
+    return res;
+}
+
+static id nai_pg_local_address_ranges_for_vpage(
+    id self,
+    SEL _cmd,
+    uint32_t vpage,
+    uint64_t length,
+    bool *out_read_only
+) {
+    (void)_cmd;
+    uint64_t voff = ((uint64_t)vpage) << 14;
+    Class cls = object_getClass(self);
+    uint8_t *base = (uint8_t *)(__bridge void *)self;
+    Ivar ivLen = class_getInstanceVariable(cls, "_length");
+    Ivar ivRoot = class_getInstanceVariable(cls, "_taskRoot");
+    Ivar ivDev = class_getInstanceVariable(cls, "_device");
+    Ivar ivIter = class_getInstanceVariable(cls, "_pageTableIterator");
+    if (!ivLen || !ivRoot || !ivDev || !ivIter) {
+        return nil;
+    }
+    uint64_t taskLen = *(uint64_t *)(base + ivar_getOffset(ivLen));
+    void *taskRoot = *(void **)(base + ivar_getOffset(ivRoot));
+    if (!taskRoot || length == 0 || (length & 0x3fffULL) != 0 ||
+        voff + length < voff || voff + length > taskLen) {
+        return nil;
+    }
+    id dev = object_getIvar(self, ivDev);
+    id<NaiPGMemoryMap> memMap = dev ? [(id<NaiPGDevicePrivate>)dev memoryMap] : nil;
+    id<NaiPGPageTableIterator> iter = (id<NaiPGPageTableIterator>)object_getIvar(self, ivIter);
+    if (!memMap || !iter) {
+        return nil;
+    }
+
+    __block bool allWritable = true;
+    __block bool failed = false;
+    __block size_t cap = 16;
+    __block size_t count = 0;
+    __block NaiMTLAddressRange *ranges = (NaiMTLAddressRange *)malloc(cap * sizeof(NaiMTLAddressRange));
+    if (!ranges) {
+        return nil;
+    }
+
+    [iter visitPagesInRange:voff length:length visitor:^BOOL(uint64_t curVoff, uint32_t physPage, uint32_t writable) {
+        (void)curVoff;
+        if (!writable) {
+            allWritable = false;
+        }
+        void *hva = [memMap virtualAddressForPhysical:(((uint64_t)physPage) << 14) length:0x4000ULL];
+        if (!hva) {
+            failed = true;
+            return NO;
+        }
+        uint64_t addr = (uint64_t)(uintptr_t)hva;
+        if (count > 0 && ranges[count - 1].address + ranges[count - 1].length == addr) {
+            ranges[count - 1].length += 0x4000ULL;
+        } else {
+            if (count == cap) {
+                cap *= 2;
+                NaiMTLAddressRange *grown = (NaiMTLAddressRange *)realloc(ranges, cap * sizeof(NaiMTLAddressRange));
+                if (!grown) {
+                    failed = true;
+                    return NO;
+                }
+                ranges = grown;
+            }
+            ranges[count].address = addr;
+            ranges[count].length = 0x4000ULL;
+            count++;
+        }
+        return YES;
+    }];
+
+    if (failed) {
+        free(ranges);
+        return nil;
+    }
+    if (out_read_only) {
+        *out_read_only = !allWritable;
+    }
+    Class arrCls = objc_getClass("MTLResourceAddressRangeArray");
+    id result = arrCls
+        ? [(id<NaiMTLResourceAddressRangeArray>)[arrCls alloc] initWithRanges:ranges count:count]
+        : nil;
+    free(ranges);
+    return result;
+}
+
+static void nai_pg_local_write_to_virtual_offset(
+    id self,
+    SEL _cmd,
+    uint64_t offset,
+    uint64_t length,
+    const void *src
+) {
+    (void)_cmd;
+    if (length == 0 || !src) {
+        return;
+    }
+    Class cls = object_getClass(self);
+    uint8_t *base = (uint8_t *)(__bridge void *)self;
+    Ivar ivLen = class_getInstanceVariable(cls, "_length");
+    Ivar ivDev = class_getInstanceVariable(cls, "_device");
+    Ivar ivIter = class_getInstanceVariable(cls, "_pageTableIterator");
+    if (!ivLen || !ivDev || !ivIter) {
+        return;
+    }
+    uint64_t taskLen = *(uint64_t *)(base + ivar_getOffset(ivLen));
+    if (offset + length < offset || offset + length > taskLen) {
+        return;
+    }
+    id dev = object_getIvar(self, ivDev);
+    id<NaiPGMemoryMap> memMap = dev ? [(id<NaiPGDevicePrivate>)dev memoryMap] : nil;
+    id<NaiPGPageTableIterator> iter = (id<NaiPGPageTableIterator>)object_getIvar(self, ivIter);
+    if (!memMap || !iter) {
+        return;
+    }
+    uint64_t alignedStart = offset & ~0x3fffULL;
+    uint64_t alignedEnd = (offset + length + 0x3fffULL) & ~0x3fffULL;
+    __block uint64_t pageOff = offset & 0x3fffULL;
+    __block uint64_t remaining = length;
+    __block const uint8_t *srcPtr = (const uint8_t *)src;
+    [iter visitPagesInRange:alignedStart length:(alignedEnd - alignedStart) visitor:^BOOL(uint64_t curVoff, uint32_t physPage, uint32_t writable) {
+        (void)curVoff;
+        if (!writable || remaining == 0) {
+            return NO;
+        }
+        uint64_t avail = 0x4000ULL - pageOff;
+        uint64_t chunk = remaining < avail ? remaining : avail;
+        BOOL ok = [memMap write:((((uint64_t)physPage) << 14) + pageOff) length:chunk src:srcPtr];
+        if (!ok) {
+            return NO;
+        }
+        srcPtr += chunk;
+        remaining -= chunk;
+        pageOff = 0;
+        return remaining > 0;
+    }];
+}
+
 struct NaiPvgHandle {
     os_unfair_lock lock;
     NaiPvgConfig   cfg;
@@ -733,13 +956,14 @@ static bool build_devices_locked(
     }
 
     devDesc.memoryMapDescriptor = memMap;
-    // Default to Apple's production enableProcessIsolation=YES (PGRemoteTask).
-    // On macOS 26.5, Apple's in-process PGLocalTask path corrupts guest user-space
-    // Metal/RenderBox heaps (e.g., iconservicesagent crashing with free_list_checksum_botch
-    // and _Block_copy SIGSEGV, causing ~15-20s app-launch ANRs in Terminal/Finder).
-    // Opt out with NAI_PVG_PROCESS_ISOLATION=0 only for experimental memory testing.
+    // Default to in-process enableProcessIsolation=NO with the PGLocalTask Detach
+    // upgrade below (PGDetachBufferResource + PGDetachHeapResource via
+    // MTLResourceAddressRangeArray), eliminating ParavirtualizedGraphicsGPUTask XPC
+    // workers and xpc_shmem shadow-object pinning while keeping guest Metal/RenderBox
+    // heaps crash-free on macOS 26.5. Set NAI_PVG_PROCESS_ISOLATION=1 to restore XPC
+    // process isolation.
     const char *iso = getenv("NAI_PVG_PROCESS_ISOLATION");
-    bool use_process_isolation = !(iso && strcmp(iso, "0") == 0);
+    bool use_process_isolation = (iso && strcmp(iso, "1") == 0);
     bool applied_isolation = false;
     if ([devDesc respondsToSelector:@selector(setEnableProcessIsolation:)]) {
         devDesc.enableProcessIsolation = use_process_isolation ? YES : NO;
@@ -761,26 +985,21 @@ static bool build_devices_locked(
     }
 
     if (!use_process_isolation) {
-        // Work around two Apple ParavirtualizedGraphics bugs on macOS 26.5 when
-        // enableProcessIsolation=NO with a PGMemoryMapDescriptor:
-        // 1. -[_PGDevice initWithDescriptor:] sets _supportsLargeUserTasks and
-        //    _supportsLargeKernelTasks to (memoryMap != nil) without checking
-        //    enableProcessIsolation, causing in-process createTaskID to reject guest
-        //    tasks > 32 GiB ("Task size too large") and hang WindowServer.
-        // 2. PGLocalTask implements -cursorFromVirtualOffsetInternal:length:needWritable:
-        //    (which builds and returns a std::shared_ptr<PGWritableVirtualMemoryCursor>
-        //    in the exact arm64 indirect x8 ABI without reading the bool arg), yet omits
-        //    -writableCursorFromVirtualOffset:length:, falling through to PGBaseTask's
-        //    abort() stub on PGDeserializerInfoDecoder heap-texture queries.
-        // Fixing both keeps PVG 100% in-process (0 ParavirtualizedGraphicsGPUTask XPC
-        // workers, 0 xpc_shmem_map shadow-object pinning, zero wired-RAM bloat).
+        // Upgrade Apple's legacy in-process PGLocalTask on macOS 26.5 to match
+        // production ParavirtualizedGraphicsGPUTask (PGDetachBufferResource +
+        // PGDetachHeapResource + MTLResourceAddressRangeArray) while keeping PVG
+        // 100% in-process (0 XPC workers, 0 xpc_shmem shadow pinning).
         static dispatch_once_t patchOnce;
         dispatch_once(&patchOnce, ^{
             Class localTaskCls = objc_getClass("PGLocalTask");
+            Class baseTaskCls = localTaskCls ? class_getSuperclass(localTaskCls) : Nil;
             SEL writableSel = sel_registerName("writableCursorFromVirtualOffset:length:");
             SEL internalSel = sel_registerName("cursorFromVirtualOffsetInternal:length:needWritable:");
-            if (localTaskCls) {
-                Method mBase = class_getInstanceMethod(class_getSuperclass(localTaskCls), writableSel);
+            SEL addrRangesSel = sel_registerName("addressRangesForVirtualPage:length:readOnly:");
+            SEL writeVirtSel = sel_registerName("writeToVirtualOffset:length:src:");
+            SEL initSel = sel_registerName("initWithDevice:taskRoot:length:taskID:");
+            if (localTaskCls && baseTaskCls) {
+                Method mBase = class_getInstanceMethod(baseTaskCls, writableSel);
                 Method mLocal = class_getInstanceMethod(localTaskCls, writableSel);
                 Method mInternal = class_getInstanceMethod(localTaskCls, internalSel);
                 if (mInternal && mLocal == mBase) {
@@ -791,16 +1010,43 @@ static bool build_devices_locked(
                         mBase ? method_getTypeEncoding(mBase) : method_getTypeEncoding(mInternal)
                     );
                 }
+                Method mAddrBase = class_getInstanceMethod(baseTaskCls, addrRangesSel);
+                Method mAddrLocal = class_getInstanceMethod(localTaskCls, addrRangesSel);
+                if (mAddrBase && mAddrLocal == mAddrBase) {
+                    class_addMethod(
+                        localTaskCls,
+                        addrRangesSel,
+                        (IMP)nai_pg_local_address_ranges_for_vpage,
+                        method_getTypeEncoding(mAddrBase)
+                    );
+                }
+                Method mWriteBase = class_getInstanceMethod(baseTaskCls, writeVirtSel);
+                Method mWriteLocal = class_getInstanceMethod(localTaskCls, writeVirtSel);
+                if (mWriteBase && mWriteLocal == mWriteBase) {
+                    class_addMethod(
+                        localTaskCls,
+                        writeVirtSel,
+                        (IMP)nai_pg_local_write_to_virtual_offset,
+                        method_getTypeEncoding(mWriteBase)
+                    );
+                }
+                Method mInit = class_getInstanceMethod(localTaskCls, initSel);
+                if (mInit) {
+                    g_orig_pg_local_init = (NaiPGLocalInitFn)method_getImplementation(mInit);
+                    method_setImplementation(mInit, (IMP)nai_pg_local_init_with_device);
+                }
             }
         });
         Class pgCls = object_getClass(pgdev);
-        Ivar ivUser = class_getInstanceVariable(pgCls, "_supportsLargeUserTasks");
-        if (ivUser) {
-            *(bool *)((uint8_t *)(__bridge void *)pgdev + ivar_getOffset(ivUser)) = false;
-        }
-        Ivar ivKern = class_getInstanceVariable(pgCls, "_supportsLargeKernelTasks");
-        if (ivKern) {
-            *(bool *)((uint8_t *)(__bridge void *)pgdev + ivar_getOffset(ivKern)) = false;
+        const char *disableIvars[2] = {
+            "_supportsLargeUserTasks",
+            "_supportsLargeKernelTasks",
+        };
+        for (size_t i = 0; i < 2; i++) {
+            Ivar iv = class_getInstanceVariable(pgCls, disableIvars[i]);
+            if (iv) {
+                *(bool *)((uint8_t *)(__bridge void *)pgdev + ivar_getOffset(iv)) = false;
+            }
         }
     }
 
