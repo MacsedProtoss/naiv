@@ -428,6 +428,15 @@ pub enum BindSource {
     Image { reference: String },
 }
 
+fn fnv1a_64_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in input.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 impl BindSource {
     /// Deterministic short slot identifier (`<= 18` ASCII bytes, fitting safely within
     /// `VIRTIO_BLK_ID_BYTES = 20` for VirtIO-BLK serial matching and `virtio-fs` tags).
@@ -442,10 +451,7 @@ impl BindSource {
             }
             BindSource::Stage { stage_idx } => format!("bind-stg-{stage_idx}"),
             BindSource::Image { reference } => {
-                use sha2::{Digest, Sha256};
-                let mut h = Sha256::new();
-                h.update(reference.as_bytes());
-                let digest = hex::encode(h.finalize());
+                let digest = fnv1a_64_hex(reference);
                 format!("bind-img-{}", &digest[..8])
             }
         }
@@ -534,10 +540,7 @@ impl RunMount {
     pub fn disk_serial(disk_id: &str) -> String {
         let mut s = format!("disk-{disk_id}");
         if s.len() > 20 {
-            use sha2::{Digest, Sha256};
-            let mut h = Sha256::new();
-            h.update(disk_id.as_bytes());
-            let hex = hex::encode(h.finalize());
+            let hex = fnv1a_64_hex(disk_id);
             s = format!("disk-{}", &hex[..12]);
         }
         s
