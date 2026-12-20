@@ -218,6 +218,7 @@ impl VmMachine {
             mount_slots: self.mount_slots_meta.clone(),
             host_abi: Some(nai_protocol::current_host_abi()),
             kernel_digest: self.config.kernel_digest.clone(),
+            tools_digest: self.config.tools_digest.clone(),
             dax: self.memory.dax.as_ref().map(|d| nai_protocol::DaxSnapshotInfo {
                 path: d.path().to_path_buf(),
                 gpa: d.gpa(),

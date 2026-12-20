@@ -49,6 +49,9 @@ pub(crate) fn reconcile_fork_mounts(
     for (idx, slot) in parent_slots.iter().enumerate() {
         match slot.kind {
             MountSlotKind::VirtioFs => {
+                if slot.tag_or_id == nai_protocol::NAI_TOOLS_VIRTIOFS_TAG {
+                    continue;
+                }
                 let matched_pos = req_binds.iter().position(|opt| {
                     opt.as_ref().is_some_and(|b| {
                         b.tag == slot.tag_or_id
@@ -133,6 +136,9 @@ pub(crate) fn reconcile_fork_mounts(
     for (idx, slot) in parent_slots.iter().enumerate() {
         match slot.kind {
             MountSlotKind::VirtioFs => {
+                if slot.tag_or_id == nai_protocol::NAI_TOOLS_VIRTIOFS_TAG {
+                    continue;
+                }
                 if let Some(b) = slot_binds[idx].take() {
                     effective.push(MountSpec::Bind(b));
                 } else if !slot.reserved {

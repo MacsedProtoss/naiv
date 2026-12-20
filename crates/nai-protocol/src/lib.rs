@@ -449,6 +449,15 @@ pub struct VmConfig {
     /// so Warm Snapshots are automatically invalidated when the image's kernel changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_digest: Option<String>,
+    /// Resolved host path to the immutable, content-addressed `nai-tools` directory
+    /// (`<data_dir>/tools/macos-arm64/<sha256>/`, containing `bin/nai-agent` and optional `lib/`),
+    /// attached read-only via `virtio-fs` (`tag="nai-tools"`, guest path `/opt/nai`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_dir: Option<PathBuf>,
+    /// SHA-256 digest (`sha256:...`) of `tools_dir` recorded into `SnapshotManifest` so Warm
+    /// Snapshots are automatically invalidated when the host's `nai-agent`/tools change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_digest: Option<String>,
     /// Split-Mapping DAX mode for cross-VM `dyld_shared_cache` sharing (`auto` by default,
     /// `disabled` when explicitly opted out via `--no-dax`).
     #[serde(default)]
@@ -604,6 +613,10 @@ pub struct SnapshotManifest {
     /// an image swaps its kernel layer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_digest: Option<String>,
+    /// SHA-256 digest (`sha256:...`) of the host-injected `nai-tools` bundle active when the
+    /// snapshot was captured (`None` if no `nai-tools` share was attached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_digest: Option<String>,
     /// Split-Mapping DAX window active when this snapshot was captured (`None` if DAX was inactive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dax: Option<DaxSnapshotInfo>,

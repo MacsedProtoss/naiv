@@ -883,10 +883,12 @@ impl ManagerState {
                         && snap_dir.join(&m.ram_file).is_file();
                     let abi_ok = m.host_abi.as_deref().is_none_or(|a| a == local_abi);
                     let kernel_ok = m.kernel_digest == rec.lineage.kernel_digest;
+                    let tools_ok = m.tools_digest == self.resolve_tools().map(|t| t.digest);
                     if m.published
                         && files_ok
                         && abi_ok
                         && kernel_ok
+                        && tools_ok
                         && m.profile == profile
                         && m.cpus == cpus
                         && (m.memory_bytes / (1024 * 1024)) == memory_mib
@@ -973,6 +975,8 @@ impl ManagerState {
             memory_reclaim: Default::default(),
             kernel_override: rec.kernel_path.clone(),
             kernel_digest: rec.lineage.kernel_digest.clone(),
+            tools_dir: None,
+            tools_digest: None,
             dax_mode: nai_protocol::DaxMode::Auto,
             dax_file: None,
             labels: warm_labels,

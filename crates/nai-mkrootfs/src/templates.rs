@@ -52,8 +52,18 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
   fi
   /bin/sleep 0.1
 done
-echo "[naios] launching /usr/bin/nai-agent --listen 0.0.0.0:9900"
-exec /usr/bin/nai-agent --listen 0.0.0.0:9900
+echo "[naios] mounting host nai-tools at /opt/nai"
+/bin/mkdir -p /opt/nai
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  if [ -x /opt/nai/bin/nai-agent ]; then
+    break
+  fi
+  /sbin/mount_virtiofs -r nai-tools /opt/nai 2>/dev/null || true
+  [ -x /opt/nai/bin/nai-agent ] && break
+  /bin/sleep 0.1
+done
+echo "[naios] launching /opt/nai/bin/nai-agent --listen 0.0.0.0:9900"
+exec /opt/nai/bin/nai-agent --listen 0.0.0.0:9900
 "#;
 
 pub const RC_SERVER_GUI: &str = r#"#!/bin/sh
@@ -114,6 +124,26 @@ pub const COM_NAIOS_AGENT_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?
 </plist>
 "#;
 
+/// Minimal immutable bootstrap script installed onto Stock macOS Data volumes at
+/// `/Library/Application Support/nai/start-agent.sh`. Mounts the host-injected read-only
+/// `nai-tools` virtio-fs share at `/opt/nai` and execs `/opt/nai/bin/nai-agent` so user images
+/// never embed a `nai-agent` binary.
+pub const STOCK_NAI_AGENT_BOOTSTRAP_SH: &str = r#"#!/bin/sh
+/bin/mkdir -p /opt/nai
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  if [ -x /opt/nai/bin/nai-agent ]; then
+    exec /opt/nai/bin/nai-agent --listen 0.0.0.0:9900
+  fi
+  /sbin/mount_virtiofs -r nai-tools /opt/nai 2>/dev/null || true
+  if [ -x /opt/nai/bin/nai-agent ]; then
+    exec /opt/nai/bin/nai-agent --listen 0.0.0.0:9900
+  fi
+  /bin/sleep 0.2
+done
+echo "[nai] ERROR: /opt/nai/bin/nai-agent not found (nai-tools virtio-fs share missing?)" >&2
+exit 1
+"#;
+
 /// LaunchDaemon installed onto the APFS `Data` volume of a Stock (SSV-intact) macOS base image.
 pub const STOCK_NAI_AGENT_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -123,9 +153,8 @@ pub const STOCK_NAI_AGENT_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?
   <string>io.nai.agent</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Library/Application Support/nai/nai-agent</string>
-    <string>--listen</string>
-    <string>0.0.0.0:9900</string>
+    <string>/bin/sh</string>
+    <string>/Library/Application Support/nai/start-agent.sh</string>
   </array>
   <key>RunAtLoad</key>
   <true/>

@@ -73,6 +73,7 @@ pub(crate) struct VolumeRecord {
 pub(crate) struct ManagerState {
     pub(crate) data_dir: PathBuf,
     vmm_bin: PathBuf,
+    tools_source: Mutex<crate::tools::ToolsSource>,
     pub(crate) proxy_bind: SocketAddr,
     pub(crate) storaged_sock: Option<PathBuf>,
     pub(crate) api_token: Option<String>,
@@ -97,6 +98,21 @@ pub(crate) struct ManagerState {
 
 impl ManagerState {
     #[allow(dead_code)]
+    pub(crate) fn set_tools_source(&self, source: crate::tools::ToolsSource) {
+        *self.tools_source.lock() = source;
+    }
+
+    pub(crate) fn resolve_tools(&self) -> Option<crate::tools::ResolvedTools> {
+        let source = self.tools_source.lock().clone();
+        match crate::tools::materialize_tools_dir(&self.data_dir, &source) {
+            Ok(res) => res,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to materialize nai-tools dir");
+                None
+            }
+        }
+    }
+
     pub(crate) fn new(
         data_dir: PathBuf,
         vmm_bin: PathBuf,
@@ -138,6 +154,7 @@ impl ManagerState {
         Ok(Arc::new(Self {
             data_dir,
             vmm_bin,
+            tools_source: Mutex::new(crate::tools::ToolsSource::default()),
             proxy_bind,
             storaged_sock,
             api_token: api_token.filter(|t| !t.trim().is_empty()),
@@ -1065,6 +1082,8 @@ impl ManagerState {
                         .unwrap_or_default(),
                     kernel_override: None,
                     kernel_digest: manifest.kernel_digest.clone(),
+                    tools_dir: None,
+                    tools_digest: manifest.tools_digest.clone(),
                     dax_mode: nai_protocol::DaxMode::Auto,
                     dax_file: manifest.dax.as_ref().map(|d| d.path.clone()),
                     labels: params
@@ -1575,6 +1594,13 @@ impl ManagerState {
             }
         }
 
+        if persisted.config.tools_dir.is_none() {
+            if let Some(resolved) = self.resolve_tools() {
+                persisted.config.tools_dir = Some(resolved.dir);
+                persisted.config.tools_digest = Some(resolved.digest);
+            }
+        }
+
         let run_dir = self.data_dir.join("run").join(vm_id);
         std::fs::create_dir_all(&run_dir)?;
         let cfg_path = run_dir.join("config.json");
@@ -2005,8 +2031,12 @@ impl ManagerState {
         }
 
         let local_abi = nai_protocol::current_host_abi();
+        let mut cfg_for_check = config.clone();
+        if cfg_for_check.tools_digest.is_none() {
+            cfg_for_check.tools_digest = self.resolve_tools().map(|t| t.digest);
+        }
         if let Err(reason) =
-            evaluate_warm_snapshot_eligibility(&manifest, &img, &local_abi, config, opts)
+            evaluate_warm_snapshot_eligibility(&manifest, &img, &local_abi, &cfg_for_check, opts)
         {
             tracing::info!(
                 image = %img.name,
@@ -2708,6 +2738,12 @@ pub(crate) fn evaluate_warm_snapshot_eligibility(
             manifest.kernel_digest, effective_kernel_digest
         ));
     }
+    if manifest.tools_digest.as_deref() != config.tools_digest.as_deref() {
+        return Err(format!(
+            "tools_digest mismatch (snapshot={:?}, current={:?})",
+            manifest.tools_digest, config.tools_digest
+        ));
+    }
     if manifest.dax.is_some() && config.dax_mode == nai_protocol::DaxMode::Disabled {
         return Err(
             "warm snapshot requires Split-Mapping DAX, but --no-dax was requested".to_string(),
@@ -2957,6 +2993,8 @@ mod tests {
             memory_reclaim: Default::default(),
             kernel_override: None,
             kernel_digest: None,
+            tools_dir: None,
+            tools_digest: None,
             dax_mode: nai_protocol::DaxMode::Auto,
             dax_file: None,
             labels: BTreeMap::new(),
@@ -3073,6 +3111,7 @@ mod tests {
             mount_slots: vec![],
             host_abi: Some(nai_protocol::current_host_abi()),
             kernel_digest: None,
+            tools_digest: None,
             dax: None,
         };
         st.snapshots
@@ -3337,6 +3376,7 @@ mod tests {
             }],
             host_abi: Some(local_abi.to_string()),
             kernel_digest: None,
+            tools_digest: None,
             dax: None,
         };
         let img = ImageRecord {
@@ -3534,6 +3574,21 @@ mod tests {
         assert!(err.contains("kernel_digest mismatch"), "got: {err}");
         manifest.kernel_digest = None;
 
+        // 7b. Tools digest mismatch (host upgraded nai-agent) invalidates warm snapshot!
+        manifest.tools_digest = Some("sha256:oldtools".to_string());
+        cfg.tools_digest = Some("sha256:newtools".to_string());
+        let err = evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            local_abi,
+            &cfg,
+            WarmForkOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("tools_digest mismatch"), "got: {err}");
+        manifest.tools_digest = None;
+        cfg.tools_digest = None;
+
         // 8. Warm snapshot with active Split-Mapping DAX rejects `--no-dax` (`DaxMode::Disabled`).
         manifest.dax = Some(nai_protocol::DaxSnapshotInfo {
             path: PathBuf::from("/tmp/dyld-cache-25F71.dax"),
@@ -3621,6 +3676,7 @@ mod tests {
                 mount_slots: vec![],
                 host_abi,
                 kernel_digest: None,
+                tools_digest: None,
                 dax: None,
             };
             st.snapshots
@@ -3884,6 +3940,7 @@ mod tests {
             mount_slots: vec![],
             host_abi: Some("test-abi".to_string()),
             kernel_digest: None,
+            tools_digest: None,
             dax: None,
         };
         evaluate_warm_snapshot_eligibility(

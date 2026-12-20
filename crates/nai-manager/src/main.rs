@@ -16,6 +16,7 @@ mod revdial;
 mod services;
 mod state;
 mod tasks;
+mod tools;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -79,6 +80,15 @@ struct Args {
     /// Path to the signed `nai-vmm` binary (defaults to sibling of `nai-manager`).
     #[arg(long)]
     vmm_bin: Option<PathBuf>,
+
+    /// Path to host `nai-tools` directory (`bin/nai-agent`, optional `lib/*.dylib`) mounted read-only
+    /// at `/opt/nai` inside guest VMs via `virtio-fs` (`tag=nai-tools`).
+    #[arg(long, env = "NAI_TOOLS_DIR")]
+    tools_dir: Option<PathBuf>,
+
+    /// Path to the guest `nai-agent` binary (defaults to sibling `nai-agent` or `<prefix>/libexec/nai/nai-agent`).
+    #[arg(long, env = "NAI_AGENT_BIN")]
+    agent_bin: Option<PathBuf>,
 
     /// Path to node-level `nai-storaged` UNIX socket (defaults to `<data_dir>/storaged.sock`).
     #[arg(long, env = "NAI_STORAGED_SOCK")]
@@ -245,6 +255,10 @@ async fn main() -> Result<()> {
         node_network,
         args.access_token_seed.as_deref(),
     )?;
+    state.set_tools_source(tools::ToolsSource {
+        tools_dir: args.tools_dir,
+        agent_bin: args.agent_bin,
+    });
 
     // Start Mode A dynamic reverse proxy (agentenv-compatible + private ingress token enforcement)
     let proxy = DynamicProxyServer::new(args.proxy_bind, state.dial_registry.clone())

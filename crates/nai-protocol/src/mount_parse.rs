@@ -3,7 +3,7 @@
 use crate::mounts::{
     AgentMountDirective, AgentMountKind, BindMountSpec, DiskMountMode, DiskMountSpec, FsCacheMode,
     FsXattrMode, MountSpec, MAX_VIRTIO_BLK_SERIAL_LEN, MAX_VIRTIO_FS_TAG_LEN,
-    RESERVED_FS_SLOT_PREFIX,
+    NAI_TOOLS_GUEST_MOUNT_PATH, NAI_TOOLS_VIRTIOFS_TAG, RESERVED_FS_SLOT_PREFIX,
 };
 use crate::{DiskBackendKind, MachineProfile};
 use std::path::PathBuf;
@@ -1048,10 +1048,10 @@ pub fn mounts_to_agent_directives(mounts: &[MountSpec]) -> Vec<AgentMountDirecti
 /// Maximum number of additional mount PCIe devices (`virtio-fs` + data `virtio-blk` + reserved slots)
 /// that fit within the `vmapple` GICv2m 128-vector MSI-X budget and 31 PCIe Bus-0 slots.
 ///
-/// Accounts for fixed base devices (`root`, `net`, optional `aux`, `virtio-balloon`) plus
-/// GUI-only devices (`avp-hid`, `virtio-input`, `xhci`).
+/// Accounts for fixed base devices (`root`, `net`, optional `aux`, `virtio-balloon`, `nai-tools`)
+/// plus GUI-only devices (`avp-hid`, `virtio-input`, `xhci`).
 pub fn max_mount_slots_for_profile(profile: MachineProfile, has_aux: bool) -> usize {
-    let base_devices: usize = 3 /* root + net + balloon */
+    let base_devices: usize = 4 /* root + net + balloon + nai-tools */
         + usize::from(has_aux)
         + match profile {
             MachineProfile::MacosHeadless => 0,
@@ -1063,7 +1063,12 @@ pub fn max_mount_slots_for_profile(profile: MachineProfile, has_aux: bool) -> us
     max_by_msix.min(max_by_pcie)
 }
 
-/// Validate mount specs for uniqueness, valid tags/ids, and PCIe/MSI-X hardware budget.
+fn is_reserved_tools_path(path: &std::path::Path) -> bool {
+    let reserved = std::path::Path::new(NAI_TOOLS_GUEST_MOUNT_PATH);
+    path == reserved || path.starts_with(reserved)
+}
+
+/// Validate mount specs for uniqueness, valid tags/ids, reserved paths/tags, and PCIe/MSI-X hardware budget.
 pub fn validate_mount_specs(
     profile: MachineProfile,
     has_aux: bool,
@@ -1079,12 +1084,24 @@ pub fn validate_mount_specs(
         match m {
             MountSpec::Bind(b) => {
                 validate_virtiofs_tag(&b.tag)?;
+                if b.tag == NAI_TOOLS_VIRTIOFS_TAG {
+                    return Err(format!(
+                        "virtio-fs tag {:?} is reserved for host-injected runtime tools",
+                        b.tag
+                    ));
+                }
                 if !tags.insert(b.tag.clone()) {
                     return Err(format!("duplicate virtio-fs tag {:?}", b.tag));
                 }
                 if !b.guest_path.is_absolute() {
                     return Err(format!(
                         "bind mount guest path {} must be absolute",
+                        b.guest_path.display()
+                    ));
+                }
+                if is_reserved_tools_path(&b.guest_path) {
+                    return Err(format!(
+                        "guest mount path {} is reserved for host-injected runtime tools ({NAI_TOOLS_GUEST_MOUNT_PATH})",
                         b.guest_path.display()
                     ));
                 }
@@ -1104,6 +1121,12 @@ pub fn validate_mount_specs(
                     if !gp.is_absolute() {
                         return Err(format!(
                             "disk mount guest path {} must be absolute",
+                            gp.display()
+                        ));
+                    }
+                    if is_reserved_tools_path(gp) {
+                        return Err(format!(
+                            "guest mount path {} is reserved for host-injected runtime tools ({NAI_TOOLS_GUEST_MOUNT_PATH})",
                             gp.display()
                         ));
                     }
@@ -1231,13 +1254,21 @@ mod tests {
         assert!(long_tag.len() <= MAX_VIRTIO_FS_TAG_LEN);
         validate_virtiofs_tag(&long_tag).unwrap();
 
-        assert_eq!(max_mount_slots_for_profile(MachineProfile::MacosGui, true), 24);
+        assert_eq!(max_mount_slots_for_profile(MachineProfile::MacosGui, true), 23);
         assert_eq!(
             max_mount_slots_for_profile(MachineProfile::MacosHeadless, true),
-            27
+            26
         );
-        assert!(validate_mount_specs(MachineProfile::MacosGui, true, &[], 24).is_ok());
-        assert!(validate_mount_specs(MachineProfile::MacosGui, true, &[], 25).is_err());
+        assert!(validate_mount_specs(MachineProfile::MacosGui, true, &[], 23).is_ok());
+        assert!(validate_mount_specs(MachineProfile::MacosGui, true, &[], 24).is_err());
+
+        // Reserved nai-tools tag and /opt/nai path must be rejected for user mounts
+        let bad_tag = parse_mount_flag("type=bind,src=/tmp,dst=/mnt/x,tag=nai-tools").unwrap();
+        assert!(validate_mount_specs(MachineProfile::MacosHeadless, true, &[bad_tag], 0).is_err());
+        let bad_path = parse_mount_flag("type=bind,src=/tmp,dst=/opt/nai").unwrap();
+        assert!(validate_mount_specs(MachineProfile::MacosHeadless, true, &[bad_path], 0).is_err());
+        let bad_subpath = parse_mount_flag("type=disk,src=/tmp/a.raw,dst=/opt/nai/bin").unwrap();
+        assert!(validate_mount_specs(MachineProfile::MacosHeadless, true, &[bad_subpath], 0).is_err());
     }
 
     #[test]

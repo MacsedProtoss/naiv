@@ -11,6 +11,10 @@ pub const MAX_VIRTIO_FS_TAG_LEN: usize = 36;
 pub const MAX_VIRTIO_BLK_SERIAL_LEN: usize = 20;
 /// Prefix for pre-allocated rebindable VirtIO-FS PCIe slots (`nai-slot-0`, ...).
 pub const RESERVED_FS_SLOT_PREFIX: &str = "nai-slot-";
+/// Reserved VirtIO-FS mount tag for the host-injected read-only `nai-tools` bundle (`bin/nai-agent`, etc.).
+pub const NAI_TOOLS_VIRTIOFS_TAG: &str = "nai-tools";
+/// Reserved guest mount path for `nai-tools` inside macOS/Linux/PureDarwin guests.
+pub const NAI_TOOLS_GUEST_MOUNT_PATH: &str = "/opt/nai";
 
 /// FUSE metadata & data caching mode for `virtio-fs` mounts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -2030,6 +2030,7 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         mount_slots: vec![],
         host_abi: Some(nai_protocol::current_host_abi()),
         kernel_digest: None,
+        tools_digest: None,
         dax: None,
     };
     std::fs::write(

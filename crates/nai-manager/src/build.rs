@@ -758,6 +758,8 @@ impl VmRuntimeProvider for ManagerVmProvider {
             memory_reclaim: Default::default(),
             kernel_override: req.kernel_path.clone(),
             kernel_digest: req.kernel_digest.clone(),
+            tools_dir: None,
+            tools_digest: None,
             dax_mode: nai_protocol::DaxMode::Auto,
             dax_file: None,
             labels: BTreeMap::new(),

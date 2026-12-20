@@ -25,7 +25,7 @@ use crate::gui_provision::{provision_gui_data_with_opts, GuiProvisionOpts};
 use crate::launchd_tune::{tune_launchd, LaunchdScope, LaunchdTuneArgs};
 use crate::macho::extract_dyld_uuid;
 use crate::profile::{FeaturePack, MkrootfsProfile, ProfileBase, ResolvedProfile};
-use crate::stock::{find_os_dmg, relink_nix_libiconv_if_needed};
+use crate::stock::find_os_dmg;
 use crate::templates::{
     COM_NAIOS_AGENT_PLIST, NAI_INIT_SH, NAI_NETINIT_C, NAI_NETINIT_ENTITLEMENTS, RC_SERVER_CORE,
     RC_SERVER_GUI,
@@ -453,7 +453,7 @@ fn copy_binary_data_only(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn install_agent_bootstrap(
-    agent_bin: &Path,
+    _agent_bin: &Path,
     netinit_bin: Option<&Path>,
     work_mnt: &Path,
     dst_sys: &Path,
@@ -464,12 +464,8 @@ fn install_agent_bootstrap(
     if install_binaries {
         let usr_bin = dst_sys.join("usr/bin");
         fs::create_dir_all(&usr_bin)?;
-        let dst_agent = usr_bin.join("nai-agent");
-        copy_binary_data_only(agent_bin, &dst_agent)?;
-        fs::set_permissions(&dst_agent, fs::Permissions::from_mode(0o755))?;
-        relink_nix_libiconv_if_needed(&dst_agent);
-        chown_root(&dst_agent);
-
+        // `nai-agent` is injected at runtime via read-only `virtio-fs` (`tag=nai-tools` -> `/opt/nai`),
+        // so user images never embed the `nai-agent` binary.
         let dst_netinit = usr_bin.join("nai-netinit");
         if let Some(prebuilt) = netinit_bin.filter(|p| p.is_file()) {
             copy_binary_data_only(prebuilt, &dst_netinit)?;

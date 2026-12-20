@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use nai_machine::{MachineAttachments, MountSlotAttach};
 use nai_protocol::{
     DiskMountMode, DiskMountSpec, FsCacheMode, FsXattrMode, MountSlotKind, MountSpec,
-    SnapshotManifest, VmConfig,
+    SnapshotManifest, VmConfig, NAI_TOOLS_GUEST_MOUNT_PATH, NAI_TOOLS_VIRTIOFS_TAG,
 };
 use nai_snapshot::SnapshotStore;
 use nai_storage::{open_data_disk_with_remote, DataDiskRemoteCtx};
@@ -30,6 +30,24 @@ pub(crate) fn build_machine_attachments(
         for slot in &pm.mount_slots {
             match slot.kind {
                 MountSlotKind::VirtioFs => {
+                    if slot.tag_or_id == NAI_TOOLS_VIRTIOFS_TAG {
+                        let host_path = config
+                            .tools_dir
+                            .clone()
+                            .or_else(|| slot.host_path.clone());
+                        slots.push(MountSlotAttach::VirtioFs {
+                            tag: NAI_TOOLS_VIRTIOFS_TAG.to_string(),
+                            guest_path: Some(PathBuf::from(NAI_TOOLS_GUEST_MOUNT_PATH)),
+                            host_path,
+                            read_only: true,
+                            reserved: false,
+                            uid: None,
+                            gid: None,
+                            cache: FsCacheMode::Always,
+                            xattr: FsXattrMode::NoQuarantine,
+                        });
+                        continue;
+                    }
                     let matched_bind = config.mounts.iter().find_map(|m| match m {
                         MountSpec::Bind(b) if b.tag == slot.tag_or_id => Some(b),
                         _ => None,
@@ -137,6 +155,22 @@ pub(crate) fn build_machine_attachments(
         .map_err(|e| anyhow::anyhow!(e))?;
 
         let mut used_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Attach host-injected read-only `nai-tools` (`bin/nai-agent`, `lib/...`) at a fixed
+        // leading PCIe slot so guest bootstrap can mount `/opt/nai` immediately at boot.
+        if let Some(ref tools_dir) = config.tools_dir {
+            used_tags.insert(NAI_TOOLS_VIRTIOFS_TAG.to_string());
+            slots.push(MountSlotAttach::VirtioFs {
+                tag: NAI_TOOLS_VIRTIOFS_TAG.to_string(),
+                guest_path: Some(PathBuf::from(NAI_TOOLS_GUEST_MOUNT_PATH)),
+                host_path: Some(tools_dir.clone()),
+                read_only: true,
+                reserved: false,
+                uid: None,
+                gid: None,
+                cache: FsCacheMode::Always,
+                xattr: FsXattrMode::NoQuarantine,
+            });
+        }
         for mount in &config.mounts {
             match mount {
                 MountSpec::Disk(d) => {

@@ -12,7 +12,10 @@ use crate::apfs::{
     mount_apfs_ro, mount_apfs_rw, run_cmd, unmount_fsck_and_detach, CleanupGuard,
 };
 use crate::macho::extract_dyld_uuid;
-use crate::templates::{render_stock_firstboot_sh, STOCK_FIRSTBOOT_PLIST, STOCK_NAI_AGENT_PLIST};
+use crate::templates::{
+    render_stock_firstboot_sh, STOCK_FIRSTBOOT_PLIST, STOCK_NAI_AGENT_BOOTSTRAP_SH,
+    STOCK_NAI_AGENT_PLIST,
+};
 use anyhow::{anyhow, Context, Result};
 use std::ffi::CString;
 use std::fs;
@@ -153,10 +156,7 @@ pub fn prepare_stock_raw(args: &StockPrepareArgs) -> Result<StockPrepareResult> 
     }
 
     if args.inject_agent {
-        let agent_src = args
-            .agent_bin
-            .as_ref()
-            .ok_or_else(|| anyhow!("inject_agent=true requires agent_bin path"))?;
+        let _ = &args.agent_bin;
         let support_dir = data_mp.join("Library/Application Support/nai");
         let ld_dir = data_mp.join("Library/LaunchDaemons");
         let var_db = data_mp.join("private/var/db");
@@ -166,22 +166,12 @@ pub fn prepare_stock_raw(args: &StockPrepareArgs) -> Result<StockPrepareResult> 
         chown_root(&support_dir);
         chown_root(&ld_dir);
 
-        // 1. Copy arm64 `nai-agent` data-only (avoiding virtio-fs xattr EPERM) & fix any nix-store libiconv.
-        let dst_agent = support_dir.join("nai-agent");
-        {
-            let mut r = fs::File::open(agent_src)
-                .with_context(|| format!("open nai-agent '{}'", agent_src.display()))?;
-            let mut w = fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&dst_agent)
-                .with_context(|| format!("create nai-agent '{}'", dst_agent.display()))?;
-            std::io::copy(&mut r, &mut w)?;
-        }
-        fs::set_permissions(&dst_agent, fs::Permissions::from_mode(0o755))?;
-        relink_nix_libiconv_if_needed(&dst_agent);
-        chown_root(&dst_agent);
+        // 1. Write minimal immutable bootstrap script that mounts host-injected `nai-tools`
+        //    virtio-fs at `/opt/nai` and execs `/opt/nai/bin/nai-agent` (no binary baked in).
+        let start_sh = support_dir.join("start-agent.sh");
+        fs::write(&start_sh, STOCK_NAI_AGENT_BOOTSTRAP_SH)?;
+        fs::set_permissions(&start_sh, fs::Permissions::from_mode(0o755))?;
+        chown_root(&start_sh);
 
         // 2. Write io.nai.agent.plist (`root:wheel`, 0644)
         let agent_plist = ld_dir.join("io.nai.agent.plist");
@@ -215,6 +205,7 @@ pub fn prepare_stock_raw(args: &StockPrepareArgs) -> Result<StockPrepareResult> 
 
 /// If `bin` links a host `/nix/store/.../libiconv.2.dylib`, rewrite it to `/usr/lib/libiconv.2.dylib`
 /// and ad-hoc re-sign so it executes cleanly inside any macOS guest.
+#[allow(dead_code)]
 pub(crate) fn relink_nix_libiconv_if_needed(bin: &Path) {
     let bin_s = bin.to_string_lossy();
     let Ok(out) = Command::new("otool").args(["-L", &bin_s]).output() else {
