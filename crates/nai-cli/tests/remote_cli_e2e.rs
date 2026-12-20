@@ -366,6 +366,38 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
     assert!(create_body["config"]["serial_log"].is_null());
     assert!(create_body["config"]["overlaybd_upper_dir"].is_null());
     assert!(create_body["config"]["boot_mode"].get("firmware_path").is_none());
+    assert_eq!(create_body["pull_policy"], "missing");
+    assert_eq!(create_body["lazy"], true);
+
+    // 2b. Remote `nai run --pull always <oci-ref>` delegates pull policy to `POST /v1/vms`
+    // (never calls non-existent `/v1/images/pull` on the cluster gateway).
+    let out = run_nai_remote(
+        &endpoint,
+        &token,
+        &[
+            "-q",
+            "run",
+            "-d",
+            "--pull",
+            "always",
+            "--name",
+            "vm-remote-pull",
+            "oci+http://10.0.0.1:15000/nai/macos:26.5-gui",
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let pull_body = state
+        .lock()
+        .unwrap()
+        .last_create_vm_body
+        .clone()
+        .expect("POST /v1/vms body for --pull always");
+    assert_eq!(pull_body["pull_policy"], "always");
+    assert_eq!(pull_body["lazy"], true);
+    assert_eq!(
+        pull_body["config"]["image_id"],
+        "oci+http://10.0.0.1:15000/nai/macos:26.5-gui"
+    );
 
     // 3. Local `-v /tmp/local:/workspace` must fail fast in remote mode
     let out = run_nai_remote(

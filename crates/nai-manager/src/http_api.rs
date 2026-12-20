@@ -878,7 +878,30 @@ async fn vms_create(
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
     };
-    let config_val = val.get("config").cloned().unwrap_or(val);
+    let pull_policy = crate::state::PullPolicyMode::parse_opt(
+        val.get("pull_policy").and_then(|v| v.as_str()),
+    )?;
+    let lazy_pull = val.get("lazy").and_then(|v| v.as_bool()).unwrap_or(true);
+    let mut config_val = val.get("config").cloned().unwrap_or(val);
+
+    // On-demand node-side OCI image resolution (single-flight `--lazy` pull by default) plus
+    // server-side profile inheritance when the remote CLI omitted `--profile`.
+    if let Ok(mut cfg) = serde_json::from_value::<nai_protocol::VmConfig>(config_val.clone()) {
+        if cfg.snapshot_parent_id.is_none() && cfg.restore_from.is_none() {
+            if let Some(img_id) = cfg.image_id.clone() {
+                if let Some(img) = state
+                    .ensure_vm_image_ready(&img_id, pull_policy, lazy_pull)
+                    .await?
+                {
+                    cfg.image_id = Some(img.name.clone());
+                    if !warm_opts.explicit_profile {
+                        cfg.profile = img.profile;
+                    }
+                    config_val = serde_json::to_value(&cfg).map_err(anyhow::Error::from)?;
+                }
+            }
+        }
+    }
 
     if start_after && prefer_warm && !cold {
         if let Ok(cfg) = serde_json::from_value::<nai_protocol::VmConfig>(config_val.clone()) {
@@ -3326,6 +3349,185 @@ mod tests {
             String::from_utf8_lossy(&buf[..n])
         );
 
+        state.shutdown.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+    }
+
+    #[tokio::test]
+    async fn vms_create_auto_lazy_pulls_single_flight_and_inherits_profile() {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Start a minimal mock OCI Distribution v2 HTTP registry serving a GUI image manifest.
+        let cfg_bytes = serde_json::to_vec(&json!({
+            "architecture": "arm64",
+            "os": "darwin",
+            "config": {},
+            "nai": {
+                "profile": "macos-gui",
+                "virtualSizeBytes": 68719476736u64
+            }
+        }))
+        .unwrap();
+        let cfg_digest = format!("sha256:{}", hex::encode(Sha256::digest(&cfg_bytes)));
+        let layer_digest = format!("sha256:{}", hex::encode(Sha256::digest(b"mock-obd-layer")));
+        let manifest_bytes = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": cfg_digest,
+                "size": cfg_bytes.len()
+            },
+            "layers": [
+                {
+                    "mediaType": "application/vnd.nai.overlaybd.layer.v1",
+                    "digest": layer_digest,
+                    "size": 1024
+                }
+            ]
+        }))
+        .unwrap();
+        let manifest_digest = format!("sha256:{}", hex::encode(Sha256::digest(&manifest_bytes)));
+        let manifest_hits = Arc::new(AtomicUsize::new(0));
+
+        let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reg_addr = reg_listener.local_addr().unwrap();
+        let reg_hits = Arc::clone(&manifest_hits);
+        let reg_cfg_digest = cfg_digest.clone();
+        let reg_cfg_bytes = cfg_bytes.clone();
+        let reg_manifest_bytes = manifest_bytes.clone();
+        let reg_manifest_digest = manifest_digest.clone();
+        let reg_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = reg_listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&reg_hits);
+                let cd = reg_cfg_digest.clone();
+                let cb = reg_cfg_bytes.clone();
+                let mb = reg_manifest_bytes.clone();
+                let md = reg_manifest_digest.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.contains("/manifests/v1") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        // Small artificial delay so two concurrent `POST /v1/vms` overlap cleanly!
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\nDocker-Content-Digest: {md}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            mb.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(&mb).await;
+                    } else if first_line.contains(&format!("/blobs/{cd}")) {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.config.v1+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            cb.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(&cb).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        // 2. Start nai-manager HTTP API on loopback TCP.
+        let tmp = tempfile::tempdir().unwrap();
+        let state = ManagerState::new(
+            tmp.path().to_path_buf(),
+            PathBuf::from("/usr/bin/true"),
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(serve_tcp_listener(listener, Arc::clone(&state)));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let oci_ref = format!("oci+http://{reg_addr}/nai/gui-demo:v1");
+        let make_create_req = |vm_id: &str, pull_policy: &str, explicit_profile: bool| {
+            serde_json::to_vec(&json!({
+                "start": false,
+                "pull_policy": pull_policy,
+                "lazy": true,
+                "explicit_profile": explicit_profile,
+                "config": {
+                    "vm_id": vm_id,
+                    "name": vm_id,
+                    "profile": "macos-headless",
+                    "boot_mode": { "kind": "ambrosia" },
+                    "cpus": 4,
+                    "memory_mib": 4096,
+                    "disk_backend": "overlay-bd",
+                    "image_id": oci_ref,
+                }
+            }))
+            .unwrap()
+        };
+
+        let post_vms = |body: Vec<u8>| async move {
+            let mut s = TcpStream::connect(api_addr).await.unwrap();
+            let req = format!(
+                "POST /v1/vms HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            s.write_all(&body).await.unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            resp
+        };
+
+        // 3. `pull_policy=never` rejects missing OCI ref with 404 Not Found.
+        let r_never = post_vms(make_create_req("vm-never", "never", false)).await;
+        assert!(r_never.starts_with("HTTP/1.1 404"), "r_never={r_never}");
+        assert_eq!(manifest_hits.load(Ordering::SeqCst), 0);
+
+        // 4. Two concurrent `POST /v1/vms` (`pull_policy=missing`) single-flight into ONE pull
+        //    and BOTH inherit `profile == "macos-gui"` when `explicit_profile == false`!
+        let (r1, r2) = tokio::join!(
+            post_vms(make_create_req("vm-lazy-1", "missing", false)),
+            post_vms(make_create_req("vm-lazy-2", "missing", false)),
+        );
+        assert!(r1.starts_with("HTTP/1.1 201"), "r1={r1}");
+        assert!(r2.starts_with("HTTP/1.1 201"), "r2={r2}");
+        assert_eq!(
+            manifest_hits.load(Ordering::SeqCst),
+            1,
+            "single-flight pull must fetch manifest exactly once for concurrent cold creates"
+        );
+        let rec1: Value = serde_json::from_str(r1.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let rec2: Value = serde_json::from_str(r2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(rec1["profile"], "macos-gui");
+        assert_eq!(rec2["profile"], "macos-gui");
+        assert_eq!(rec1["image_id"], "gui-demo-v1");
+
+        // 5. Scheme-normalized `find_image_record` hits whether queried with `oci+http://`, `http://`, or bare.
+        assert!(state.find_image_record(&format!("http://{reg_addr}/nai/gui-demo:v1")).is_some());
+        assert!(state.find_image_record(&format!("{reg_addr}/nai/gui-demo:v1")).is_some());
+
+        // 6. Explicit `--profile headless` (`explicit_profile == true`) overrides image profile.
+        let r3 = post_vms(make_create_req("vm-explicit-headless", "missing", true)).await;
+        assert!(r3.starts_with("HTTP/1.1 201"), "r3={r3}");
+        let rec3: Value = serde_json::from_str(r3.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(rec3["profile"], "macos-headless");
+
+        // 7. `pull_policy=always` re-checks registry manifest (2nd hit).
+        let r4 = post_vms(make_create_req("vm-always", "always", false)).await;
+        assert!(r4.starts_with("HTTP/1.1 201"), "r4={r4}");
+        assert_eq!(manifest_hits.load(Ordering::SeqCst), 2);
+
+        reg_task.abort();
         state.shutdown.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
     }

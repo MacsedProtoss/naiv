@@ -25,6 +25,16 @@ pub enum PullPolicy {
     Never,
 }
 
+impl PullPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
 /// Optional cluster placement hints forwarded to `nai-gateway` (`X-Nai-Prefer-Region`,
 /// `X-Nai-Prefer-DC`, `X-Nai-Prefer-Node` and matching JSON body hints).
 #[derive(Args, Debug, Clone, Default)]
@@ -676,7 +686,11 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
         args.no_dax,
         &args.network,
     )?;
-    let mut req_body = json!({ "config": cfg });
+    let mut req_body = json!({
+        "config": cfg,
+        "pull_policy": "missing",
+        "lazy": client.is_remote(),
+    });
     let hdr_owned = args.placement.apply(client, &mut req_body);
     let hdr_refs: Vec<(&str, &str)> = hdr_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let rec: VmRecord = client
@@ -707,14 +721,24 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
         }
     }
 
-    let resolved = resolve_run_target(
-        &args.target,
-        args.from_snapshot,
-        args.from_image || args.cold,
-        args.pull,
-        &snap_ids,
-        &img_names,
-    )?;
+    let resolved = if client.is_remote()
+        && !args.from_snapshot
+        && !snap_ids.iter().any(|s| s == &args.target)
+    {
+        // In remote cluster mode, always delegate OCI pull policy (`missing` / `always` / `never`)
+        // to the scheduled Mac node via `POST /v1/vms` so only the selected node performs an
+        // on-demand `--lazy` pull instead of hitting a non-existent `/v1/images/pull` gateway route.
+        ResolvedTarget::LocalImage(args.target.clone())
+    } else {
+        resolve_run_target(
+            &args.target,
+            args.from_snapshot,
+            args.from_image || args.cold,
+            args.pull,
+            &snap_ids,
+            &img_names,
+        )?
+    };
 
     let rec: VmRecord = match resolved {
         ResolvedTarget::Snapshot(snapshot_id) => {
@@ -977,6 +1001,8 @@ async fn create_and_start_from_image(
         "explicit_cpus": args.cpus.is_some(),
         "explicit_memory": args.memory.is_some(),
         "explicit_profile": args.profile.is_some(),
+        "pull_policy": args.pull.as_str(),
+        "lazy": args.lazy || client.is_remote(),
     });
     let hdr_owned = args.placement.apply(client, &mut req_body);
     let hdr_refs: Vec<(&str, &str)> = hdr_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();

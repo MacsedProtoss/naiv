@@ -83,6 +83,8 @@ pub(crate) struct ManagerState {
     pub(crate) access_tokens: Arc<AccessTokenManager>,
     pub(crate) network_update_lock: tokio::sync::Mutex<()>,
     pub(crate) images: Mutex<HashMap<String, ImageRecord>>,
+    /// Per-reference single-flight locks serializing concurrent on-demand OCI pulls on this node.
+    pub(crate) pull_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) vms: Mutex<HashMap<String, PersistedVm>>,
     pub(crate) volumes: Mutex<HashMap<String, VolumeRecord>>,
     pub(crate) children: Mutex<HashMap<String, Child>>,
@@ -146,6 +148,7 @@ impl ManagerState {
             access_tokens,
             network_update_lock: tokio::sync::Mutex::new(()),
             images: Mutex::new(images),
+            pull_locks: Mutex::new(HashMap::new()),
             vms: Mutex::new(vms),
             volumes: Mutex::new(volumes),
             children: Mutex::new(HashMap::new()),
@@ -1518,15 +1521,11 @@ impl ManagerState {
         let resolved_img = if is_snapshot_restore {
             None
         } else {
-            persisted.config.image_id.as_ref().and_then(|img_id| {
-                let images = self.images.lock();
-                images.get(img_id).cloned().or_else(|| {
-                    images
-                        .values()
-                        .find(|rec| rec.oci_reference.as_deref() == Some(img_id.as_str()))
-                        .cloned()
-                })
-            })
+            persisted
+                .config
+                .image_id
+                .as_deref()
+                .and_then(|img_id| self.find_image_record(img_id))
         };
         if let Some(ref img) = resolved_img {
             if persisted.config.overlaybd_lower_layers.is_empty() {
@@ -1836,17 +1835,135 @@ impl ManagerState {
         }
     }
 
-    /// Look up a registered `ImageRecord` by exact image name or `oci_reference`.
+    /// Look up a registered `ImageRecord` by exact image name, exact `oci_reference`, or
+    /// scheme-normalized `oci_reference` (matching `oci+http://`, `oci://`, `http://`, `https://`,
+    /// and bare `host/repo:tag` interchangeably).
     pub(crate) fn find_image_record(&self, image_id: &str) -> Option<ImageRecord> {
         let images = self.images.lock();
+        if let Some(rec) = images.get(image_id) {
+            return Some(rec.clone());
+        }
+        if let Some(rec) = images
+            .values()
+            .find(|r| r.oci_reference.as_deref() == Some(image_id))
+        {
+            return Some(rec.clone());
+        }
+        let norm_target = strip_oci_scheme_for_match(image_id);
         images
-            .get(image_id)
-            .or_else(|| {
-                images
-                    .values()
-                    .find(|r| r.oci_reference.as_deref() == Some(image_id))
+            .values()
+            .find(|r| {
+                r.oci_reference
+                    .as_deref()
+                    .is_some_and(|ref_str| strip_oci_scheme_for_match(ref_str) == norm_target)
             })
             .cloned()
+    }
+
+    /// Ensure an image referenced by `POST /v1/vms` is registered on this Mac node according to
+    /// `policy` (`missing`, `always`, `never`), using per-reference single-flight locking so
+    /// concurrent cold starts for the same OCI image never race on disk writes.
+    pub(crate) async fn ensure_vm_image_ready(
+        &self,
+        image_id: &str,
+        policy: PullPolicyMode,
+        lazy: bool,
+    ) -> Result<Option<ImageRecord>> {
+        let trimmed = image_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+
+        if policy == PullPolicyMode::Never {
+            if let Some(existing) = self.find_image_record(trimmed) {
+                return Ok(Some(existing));
+            }
+            if looks_like_oci_image_ref(trimmed) {
+                bail!("image '{trimmed}' not found on this node (pull_policy=never)");
+            }
+            return Ok(None);
+        }
+
+        if policy == PullPolicyMode::Missing {
+            if let Some(existing) = self.find_image_record(trimmed) {
+                return Ok(Some(existing));
+            }
+        }
+
+        // Determine the remote OCI reference to pull (either directly an OCI ref, or an already
+        // registered image's `oci_reference` when `policy == Always`).
+        let pull_ref = if looks_like_oci_image_ref(trimmed) {
+            trimmed.to_string()
+        } else if policy == PullPolicyMode::Always {
+            if let Some(existing) = self.find_image_record(trimmed) {
+                match existing.oci_reference {
+                    Some(ref r) if looks_like_oci_image_ref(r) => r.clone(),
+                    _ => return Ok(Some(existing)),
+                }
+            } else {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        };
+
+        // Single-flight lock keyed by normalized OCI reference so N concurrent `POST /v1/vms`
+        // requests on the same node pull once and share the resulting registered ImageRecord.
+        let lock_key = strip_oci_scheme_for_match(&pull_ref).to_string();
+        let ref_lock = {
+            let mut locks = self.pull_locks.lock();
+            Arc::clone(
+                locks
+                    .entry(lock_key)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _guard = ref_lock.lock().await;
+
+        if policy == PullPolicyMode::Missing {
+            if let Some(existing) = self.find_image_record(trimmed) {
+                return Ok(Some(existing));
+            }
+        }
+
+        let prev = self.find_image_record(trimmed);
+        tracing::info!(
+            image = %pull_ref,
+            policy = ?policy,
+            lazy = lazy,
+            "auto-pulling OCI image on demand for POST /v1/vms"
+        );
+        let mut pulled = nai_oci::pull_oci_image(
+            &self.data_dir,
+            nai_oci::PullArgs {
+                reference: pull_ref.clone(),
+                local_name: prev.as_ref().map(|p| p.name.clone()),
+                username: None,
+                password: None,
+                lazy,
+            },
+        )
+        .await
+        .with_context(|| format!("auto-pull OCI image '{pull_ref}' (lazy={lazy})"))?;
+
+        // Preserve existing local Warm Snapshot when `--pull always` resolves the exact same
+        // manifest digest and kernel digest.
+        if let Some(ref prev_rec) = prev {
+            if prev_rec.oci_digest.is_some()
+                && prev_rec.oci_digest == pulled.oci_digest
+                && prev_rec.lineage.kernel_digest == pulled.lineage.kernel_digest
+            {
+                pulled.warm_snapshot_id = prev_rec.warm_snapshot_id.clone();
+            }
+        }
+
+        self.upsert_image(pulled.clone())?;
+        let detail = self.image_detail(&pulled);
+        if let Ok(detail_val) = serde_json::to_value(&detail) {
+            self.events
+                .emit("image.updated", "image", &pulled.name, detail_val);
+        }
+        Ok(Some(pulled))
     }
 
     /// Attempt to start a VM via its image's local APFS Warm Snapshot (`Template = Warm Snapshot
@@ -2505,6 +2622,40 @@ impl ManagerState {
         );
         Ok(out)
     }
+}
+
+/// Image pull behavior for `POST /v1/vms` on-demand OCI pulls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PullPolicyMode {
+    #[default]
+    Missing,
+    Always,
+    Never,
+}
+
+impl PullPolicyMode {
+    pub(crate) fn parse_opt(raw: Option<&str>) -> Result<Self> {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") | Some("missing") => Ok(Self::Missing),
+            Some("always") => Ok(Self::Always),
+            Some("never") => Ok(Self::Never),
+            Some(other) => bail!("invalid pull_policy '{other}' (expected missing, always, or never)"),
+        }
+    }
+}
+
+pub(crate) fn looks_like_oci_image_ref(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && !t.contains(' ') && (t.contains('/') || t.contains('@'))
+}
+
+fn strip_oci_scheme_for_match(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix("oci+http://")
+        .or_else(|| t.strip_prefix("oci://"))
+        .or_else(|| t.strip_prefix("https://"))
+        .or_else(|| t.strip_prefix("http://"))
+        .unwrap_or(t)
 }
 
 /// Caller override flags passed alongside `POST /v1/vms` when deciding whether an image's

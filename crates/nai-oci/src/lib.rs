@@ -424,6 +424,10 @@ impl ImageRef {
             (Some("https"), s)
         } else if let Some(s) = trimmed.strip_prefix("http://") {
             (Some("http"), s)
+        } else if let Some(s) = trimmed.strip_prefix("oci://") {
+            (Some("https"), s)
+        } else if let Some(s) = trimmed.strip_prefix("oci+http://") {
+            (Some("http"), s)
         } else {
             (None, trimmed)
         };
@@ -1833,6 +1837,18 @@ mod tests {
         assert_eq!(r2.repo, "ns/app");
         assert_eq!(r2.reference, "sha256:abcdef0123456789");
         assert_eq!(r2.default_local_name(), "app-abcdef012345");
+
+        let r3 = ImageRef::parse("oci+http://192.0.2.10:15000/nai/macos:26.5-headless").unwrap();
+        assert_eq!(r3.scheme, "http");
+        assert_eq!(r3.host, "192.0.2.10:15000");
+        assert_eq!(r3.repo, "nai/macos");
+        assert_eq!(r3.reference, "26.5-headless");
+
+        let r4 = ImageRef::parse("oci://ghcr.io/nai-vm/macos:26.5-gui").unwrap();
+        assert_eq!(r4.scheme, "https");
+        assert_eq!(r4.host, "ghcr.io");
+        assert_eq!(r4.repo, "nai-vm/macos");
+        assert_eq!(r4.reference, "26.5-gui");
     }
 
     #[test]
