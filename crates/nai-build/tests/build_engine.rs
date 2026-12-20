@@ -13,7 +13,7 @@ use nai_protocol::{
 };
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -368,21 +368,28 @@ impl BuildExecutor for MockBuildExecutor {
         }
         let bm_ids: Vec<String> = req.bind_mounts.iter().map(|b| b.id.clone()).collect();
         self.state.observed_bind_mounts.lock().unwrap().push(bm_ids);
+        let disk_mounts: BTreeMap<String, PathBuf> = req
+            .disk_mounts
+            .iter()
+            .map(|d| (d.id.clone(), d.host_raw_path.clone()))
+            .collect();
         Ok(Box::new(MockSession {
             vm_id: format!("mock-vm-{n}"),
             state: Arc::clone(&self.state),
             dirty_payload: Vec::new(),
             guest_files: BTreeMap::new(),
+            disk_mounts,
         }))
     }
 }
 
-struct MockSession {
-    vm_id: String,
-    state: Arc<MockExecutorState>,
-    dirty_payload: Vec<u8>,
-    guest_files: BTreeMap<String, Vec<u8>>,
-}
+    struct MockSession {
+        vm_id: String,
+        state: Arc<MockExecutorState>,
+        dirty_payload: Vec<u8>,
+        guest_files: BTreeMap<String, Vec<u8>>,
+        disk_mounts: BTreeMap<String, PathBuf>,
+    }
 
 #[async_trait]
 impl BuildSession for MockSession {
@@ -454,6 +461,32 @@ impl BuildSession for MockSession {
             RunCommand::Shell { script, .. } => script.clone(),
             RunCommand::Exec { argv } => argv.join(" "),
         };
+        if script.contains("MOCK_WRITE_DISK:") {
+            for tok in script.split_whitespace() {
+                if let Some(spec) = tok.strip_prefix("MOCK_WRITE_DISK:") {
+                    let parts: Vec<&str> = spec.split(':').collect();
+                    if parts.len() == 3 {
+                        if let Some(raw_path) = self.disk_mounts.get(parts[0]) {
+                            let off: u64 = parts[1].parse().unwrap_or(0);
+                            let byte = u8::from_str_radix(parts[2], 16).unwrap_or(0xaa);
+                            use std::io::{Seek, SeekFrom, Write};
+                            let mut f = std::fs::OpenOptions::new()
+                                .write(true)
+                                .open(raw_path)?;
+                            f.seek(SeekFrom::Start(off))?;
+                            f.write_all(&vec![byte; 4096])?;
+                            f.sync_all()?;
+                        }
+                    }
+                }
+                if let Some(spec) = tok.strip_prefix("MOCK_GUEST_FILE:") {
+                    if let Some((gp, content)) = spec.split_once('=') {
+                        self.guest_files
+                            .insert(gp.to_string(), content.as_bytes().to_vec());
+                    }
+                }
+            }
+        }
         observer.on_event(BuildEvent::StepLog {
             step_index: ctx.step_index,
             stream: "stdout".to_string(),
@@ -1489,4 +1522,237 @@ RUN --mount=type=bind,from=macos:26.5-base,source=/System/Library/Fonts,target=/
         .unwrap();
     assert_eq!(out3.executed_steps, 1);
     assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m3_layered_disk_stages_cow_cache_hit_and_from_scratch_import_real_overlaybd() {
+    use nai_storage::BlockBackend;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let (executor, exec_state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(
+        Arc::new(MockResolver {
+            base: hybrid_base_image(),
+        }),
+        Arc::new(executor),
+    );
+
+    let df_v1 = r#"# syntax=nai/dockerfile:1
+FROM base:26.5 AS builder
+
+FROM builder AS l0-preboot
+RUN --mount=type=disk,id=preboot,size=2M \
+    MOCK_WRITE_DISK:preboot:0:aa MOCK_GUEST_FILE:/out/lineage.json={"os_version":"26.5","os_build":"25F71","dyld_uuid":"46E0097F-F385-36C8-84A9-A40D315A32D1"}
+
+FROM builder AS l1-core
+RUN --mount=type=disk,id=core,from=l0-preboot:preboot,mode=cow \
+    MOCK_WRITE_DISK:core:4096:bb
+
+FROM scratch AS headless
+IMPORT --from=l0-preboot disk=preboot lineage=/out/lineage.json
+IMPORT --from=l1-core    disk=core    diff-base=l0-preboot:preboot
+LABEL org.naios.variant="minimal" org.naios.profile="macos-headless"
+"#;
+
+    // 1. Cold build: executes l0-preboot (VM 1) + l1-core (VM 2), then zero-VM FROM scratch!
+    let out1 = orch
+        .execute(
+            BuildJob {
+                build_id: "m3-layered-1".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df_v1.to_string()),
+                    tags: vec!["macos:26.5-headless".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 2);
+    assert_eq!(out1.primary_image.layer_refs.len(), 2);
+    assert_eq!(out1.primary_image.lineage.os_version.as_deref(), Some("26.5"));
+    assert_eq!(out1.primary_image.lineage.os_build.as_deref(), Some("25F71"));
+    assert_eq!(
+        out1.primary_image.lineage.dyld_uuid.as_deref(),
+        Some("46E0097F-F385-36C8-84A9-A40D315A32D1")
+    );
+    assert_eq!(out1.primary_image.lineage.variant.as_deref(), Some("minimal"));
+
+    // Verify the REAL host-compressed 2-layer OverlayBD stack byte-for-byte!
+    let layer_paths: Vec<PathBuf> = out1
+        .primary_image
+        .layer_refs
+        .iter()
+        .map(|l| match l {
+            LayerRef::Local { path, .. } => path.clone(),
+            _ => panic!("expected local OverlayBD layer"),
+        })
+        .collect();
+    let ro = nai_storage::OverlayBdBackend::open_read_only(&layer_paths, 512, None).unwrap();
+    let mut buf = vec![0u8; 8192];
+    ro.read_at(0, &mut buf).unwrap();
+    assert!(buf[0..4096].iter().all(|&b| b == 0xaa), "Layer 0 data mismatch");
+    assert!(buf[4096..8192].iter().all(|&b| b == 0xbb), "Layer 1 diff data mismatch");
+
+    // 2. Modify ONLY `l1-core` (`0xbb` -> `0xcc`): `l0-preboot` MUST hit 0-VM BuildCache!
+    let df_v2 = df_v1.replace("MOCK_WRITE_DISK:core:4096:bb", "MOCK_WRITE_DISK:core:4096:cc");
+    let out2 = orch
+        .execute(
+            BuildJob {
+                build_id: "m3-layered-2".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df_v2),
+                    tags: vec!["macos:26.5-headless-v2".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Only 1 new VM started (for l1-core); l0-preboot was a 0-VM cache hit!
+    assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 3);
+    let layer_paths2: Vec<PathBuf> = out2
+        .primary_image
+        .layer_refs
+        .iter()
+        .map(|l| match l {
+            LayerRef::Local { path, .. } => path.clone(),
+            _ => panic!("expected local OverlayBD layer"),
+        })
+        .collect();
+    let ro2 = nai_storage::OverlayBdBackend::open_read_only(&layer_paths2, 512, None).unwrap();
+    let mut buf2 = vec![0u8; 8192];
+    ro2.read_at(0, &mut buf2).unwrap();
+    assert!(buf2[0..4096].iter().all(|&b| b == 0xaa));
+    assert!(buf2[4096..8192].iter().all(|&b| b == 0xcc));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m3_kernel_dockerfile_zero_disk_rebuild_os_build_fail_fast_and_data_disk() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut gui_base = hybrid_base_image();
+    gui_base.lineage.os_version = Some("26.5".to_string());
+    gui_base.lineage.os_build = Some("25F71".to_string());
+    gui_base.profile = MachineProfile::MacosGui;
+
+    let (executor, exec_state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(
+        Arc::new(MockResolver {
+            base: gui_base.clone(),
+        }),
+        Arc::new(executor),
+    );
+
+    // Register two kernels under `<data_dir>/kernels/<build>/naios/kernelcache.im4p`
+    let good_kdir = data_dir.path().join("kernels/25F71/naios");
+    std::fs::create_dir_all(&good_kdir).unwrap();
+    std::fs::write(good_kdir.join("kernelcache.im4p"), b"IM4P-25F71-NAIOS").unwrap();
+
+    let bad_kdir = data_dir.path().join("kernels/25E99/wrongkernel");
+    std::fs::create_dir_all(&bad_kdir).unwrap();
+    std::fs::write(bad_kdir.join("kernelcache.im4p"), b"IM4P-25E99-WRONG").unwrap();
+
+    // 1. Orthogonal `--kernel naios` via FROM scratch zero-disk-rebuild inheritance
+    let df_rebind = r#"# syntax=nai/dockerfile:1
+FROM scratch AS custom
+IMPORT --from=macos:26.5-gui-base
+LABEL org.naios.boot_args="naios.free_page_report=1 serial=3"
+"#;
+    let out = orch
+        .execute(
+            BuildJob {
+                build_id: "m3-kern-ok".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df_rebind.to_string()),
+                    tags: vec!["macos:26.5-gui-naios".to_string()],
+                    kernel: Some("naios".to_string()),
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 0); // ZERO VMs!
+    assert_eq!(out.primary_image.layer_refs, gui_base.layer_refs); // 100% shared disk layers!
+    assert!(out.primary_image.kernel_path.is_some());
+    assert_eq!(
+        out.primary_image.lineage.kernel_type.as_deref(),
+        Some("naios-xnu")
+    );
+
+    // 2. Mismatched `os_build` kernel (`25E99` vs `25F71`) MUST fail fast!
+    let err = orch
+        .execute(
+            BuildJob {
+                build_id: "m3-kern-bad".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df_rebind.to_string()),
+                    tags: vec!["macos:26.5-gui-bad".to_string()],
+                    kernel: Some("wrongkernel".to_string()),
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("mismatched os_build kernel must fail fast");
+    assert!(err.to_string().contains("25F71"), "{err}");
+
+    // 3. Standalone `kind=data-disk` (`sim-disk.Dockerfile` pattern)
+    let df_data = r#"# syntax=nai/dockerfile:1
+FROM base:26.5 AS builder
+RUN --mount=type=disk,id=sim,size=2M MOCK_WRITE_DISK:sim:0:dd
+
+FROM scratch AS data-disk
+IMPORT --from=builder disk=sim kind=data-disk
+"#;
+    let out_data = orch
+        .execute(
+            BuildJob {
+                build_id: "m3-sim-disk".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df_data.to_string()),
+                    tags: vec!["ios-sim:26.5".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_data.primary_image.kind, ImageKind::DataDisk);
+    assert!(out_data.primary_image.aux_path.is_none());
+    assert!(out_data.primary_image.ecid.is_none());
+    assert_eq!(out_data.primary_image.layer_refs.len(), 1);
 }

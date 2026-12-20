@@ -739,13 +739,16 @@ dock_apps = []
         assert_eq!(gui_res.base, ProfileBase::BuiltinGui);
         assert!(gui_res.system_apps.is_empty(), "gui-base must not ship opinionated system apps");
         assert!(gui_res.dock_apps.is_empty(), "gui-base must keep an empty Dock");
+        assert!(gui_res.gui_coreservices_excludes.iter().any(|e| e == "Finder.app"));
+        assert!(gui_res.gui_coreservices_excludes.iter().any(|e| e == "Dock.app"));
         assert!(gui_res.extra_exclude_globs.iter().any(|g| g.contains("AGXMetal")));
 
-        let kiosk = MkrootfsProfile::load(&profiles_dir.join("gui-kiosk.toml")).unwrap();
-        let kiosk_res = ResolvedProfile::from_profile(&kiosk, Some("26.5"), &[features_dir.clone()], true).unwrap();
-        assert!(kiosk_res.gui_coreservices_excludes.iter().any(|e| e == "Finder.app"));
-        assert!(kiosk_res.gui_coreservices_excludes.iter().any(|e| e == "Dock.app"));
-        assert!(kiosk_res.launchd_disable.contains("com.apple.audio.coreaudiod"));
+        let desktop_min = MkrootfsProfile::load(&profiles_dir.join("desktop-minimal.toml")).unwrap();
+        let desktop_res = ResolvedProfile::from_profile(&desktop_min, Some("26.5"), &[features_dir.clone()], true).unwrap();
+        assert!(!desktop_res.gui_coreservices_excludes.iter().any(|e| e == "Finder.app"));
+        assert!(!desktop_res.gui_coreservices_excludes.iter().any(|e| e == "Dock.app"));
+        assert_eq!(desktop_res.system_apps, vec!["System/Applications/Utilities/Terminal.app"]);
+        assert_eq!(desktop_res.dock_apps, vec!["/System/Applications/Utilities/Terminal.app"]);
 
         for (fname, expected_base) in [
             ("apfs-tools", "core"),

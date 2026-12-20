@@ -714,13 +714,15 @@ pub struct ResumeContext {
     pub unmount_paths: Vec<PathBuf>,
 }
 
-/// Guest OS class of a registered image (macOS today; Linux reserved for future direct-kernel support).
+/// Guest OS / artifact class of a registered image (`macos` / `linux` bootable rootfs, or
+/// `data-disk` standalone read-only APFS data disk mounted via `--mount type=image`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ImageKind {
     #[default]
     Macos,
     Linux,
+    DataDisk,
 }
 
 /// Guest rootfs filesystem type.

@@ -876,6 +876,8 @@ pub struct LiveBuildVm {
     pub cache_mounts: HashMap<String, String>,
     /// Optional bind mount map (`slot_id -> LiveBindMount`) attached for `RUN --mount=type=bind`.
     pub bind_mounts: HashMap<String, LiveBindMount>,
+    /// Optional raw disk mount map (`disk_id -> virtio_blk_serial`) attached for `RUN --mount=type=disk`.
+    pub disk_mounts: HashMap<String, String>,
 }
 
 /// Host VM supervisor bridge implemented by `nai-manager` so `Stage1VmExecutor` can spawn, fork,
@@ -982,10 +984,10 @@ impl BuildExecutor for Stage1VmExecutor {
             };
             agent.apply_resume(&ctx).await?;
         }
-        if !vm.cache_mounts.is_empty() || !vm.bind_mounts.is_empty() {
+        if !vm.cache_mounts.is_empty() || !vm.bind_mounts.is_empty() || !vm.disk_mounts.is_empty() {
             if let Err(e) = self.provider.sync_build_vm_mounts(&vm.vm_id).await {
                 let _ = self.provider.destroy_build_vm(&vm.vm_id, false).await;
-                return Err(e.context("sync cache/bind volume mounts in build VM"));
+                return Err(e.context("sync cache/bind/disk volume mounts in build VM"));
             }
         }
         let vmm = VmmControlClient::new(vm.control_sock.clone());
@@ -1708,6 +1710,53 @@ impl BuildSession for Stage1VmSession {
             }
         }
 
+        // 2c. Resolve any `# syntax=nai/dockerfile:1` `RUN --mount=type=disk,id=<id>` raw block
+        // devices via `ioreg` by VirtIO-BLK serial and export `NAI_DISK_<UPPER_ID>=/dev/diskN`.
+        let mut disk_env_vars: Vec<(String, String)> = Vec::new();
+        for mount in &op.mounts {
+            if let RunMount::Disk { id, .. } = mount {
+                let serial = self.vm.disk_mounts.get(id).ok_or_else(|| {
+                    anyhow!("disk mount '{id}' was not attached to build VM")
+                })?;
+                let q_serial = shell_single_quote(serial);
+                let probe_script = format!(
+                    r#"/usr/sbin/ioreg -r -c AppleVirtIOBlockStorageDevice -l | /usr/bin/awk -v want={q_serial} '
+                      /<class AppleVirtIOBlockStorageDevice/ {{ in_dev=0 }}
+                      index($0, "\"" want "\"") > 0 || index($0, " " want " Media") > 0 {{ in_dev=1 }}
+                      in_dev && /"BSD Name" =/ {{
+                        line=$0
+                        sub(/.*"BSD Name" = "/, "", line)
+                        sub(/".*/, "", line)
+                        if (line ~ /^disk[0-9]+$/) {{ print "/dev/" line; exit 0 }}
+                      }}'"#
+                );
+                let resp = self
+                    .agent
+                    .rpc_json(&serde_json::json!({
+                        "op": "exec",
+                        "cmd": "/bin/sh",
+                        "args": ["-c", probe_script],
+                    }))
+                    .await?;
+                let dev_path = resp.output.as_deref().unwrap_or("").trim().to_string();
+                if !resp.ok || !dev_path.starts_with("/dev/disk") {
+                    let _ = self
+                        .cleanup_run_mounts(
+                            secret_tmpfs_mount.as_deref(),
+                            &secret_symlinks,
+                            &mounted_cache_links,
+                        )
+                        .await;
+                    self.unmount_bind_apfs_roots(&mounted_bind_apfs_roots).await;
+                    bail!(
+                        "failed to resolve VirtIO-BLK device for disk mount '{id}' (serial='{serial}'): {:?}",
+                        resp.error
+                    );
+                }
+                disk_env_vars.push((RunMount::disk_env_var(id), dev_path));
+            }
+        }
+
         let (cmd, args) = match &op.command {
             RunCommand::Shell { script, shell } => {
                 let mut argv = shell.clone();
@@ -1726,8 +1775,9 @@ impl BuildSession for Stage1VmSession {
             }
         };
 
-        let env_vec: Vec<(String, String)> =
+        let mut env_vec: Vec<(String, String)> =
             ctx.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        env_vec.extend(disk_env_vars);
         let params = AgentExecStreamParams {
             cmd,
             args,

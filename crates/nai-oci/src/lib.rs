@@ -1340,7 +1340,11 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
 
     let mut cfg = json!({
         "schemaVersion": 1,
-        "os": match args.image_kind { ImageKind::Macos => "macos", ImageKind::Linux => "linux" },
+        "os": match args.image_kind {
+            ImageKind::Macos => "macos",
+            ImageKind::Linux => "linux",
+            ImageKind::DataDisk => "data-disk",
+        },
         "architecture": "arm64",
         "profile": args.profile,
         "diskBackend": "overlaybd",

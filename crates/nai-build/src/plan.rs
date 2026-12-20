@@ -1,7 +1,7 @@
 //! Stage-DAG Intermediate Representation (`BuildPlan`) produced by the Dockerfile frontend and
 //! consumed by `BuildOrchestrator` + `BuildExecutor`.
 
-use nai_protocol::ImageRuntimeConfig;
+use nai_protocol::{ImageKind, ImageRuntimeConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -44,13 +44,29 @@ impl BuildPlan {
                         }
                         BuildStep::Run(run) => {
                             for m in &run.mounts {
-                                if let RunMount::Bind {
-                                    from: BindSource::Stage { stage_idx },
-                                    ..
-                                } = m
-                                {
-                                    dfs(*stage_idx, stages, visited, order);
+                                match m {
+                                    RunMount::Bind {
+                                        from: BindSource::Stage { stage_idx },
+                                        ..
+                                    } => {
+                                        dfs(*stage_idx, stages, visited, order);
+                                    }
+                                    RunMount::Disk {
+                                        source: DiskMountSource::FromStage { stage_idx, .. },
+                                        ..
+                                    } => {
+                                        dfs(*stage_idx, stages, visited, order);
+                                    }
+                                    _ => {}
                                 }
+                            }
+                        }
+                        BuildStep::Import(imp) => {
+                            if let ImportSource::Stage(stage_idx) = imp.from {
+                                dfs(stage_idx, stages, visited, order);
+                            }
+                            if let Some((base_stage_idx, _)) = &imp.diff_base {
+                                dfs(*base_stage_idx, stages, visited, order);
                             }
                         }
                         BuildStep::Meta(_) => {}
@@ -82,6 +98,79 @@ pub enum BaseSource {
     ImageRef { reference: String },
     /// Reference to an earlier stage in the same Dockerfile (`FROM <stage>`).
     Stage(usize),
+    /// Zero-VM host-side assembly stage (`FROM scratch`, requires `# syntax=nai/dockerfile:1`).
+    Scratch,
+}
+
+/// Source referenced by an `IMPORT` instruction under `# syntax=nai/dockerfile:1`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImportSource {
+    /// Build context directory (default when `--from=` is omitted).
+    Context,
+    /// Earlier stage in the same Dockerfile (`--from=<stage-name|index>`).
+    Stage(usize),
+    /// External or local registered image (`--from=<image-ref>`).
+    Image(String),
+}
+
+/// Host-side layer/artifact import instruction (`IMPORT` under `# syntax=nai/dockerfile:1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportOp {
+    pub from: ImportSource,
+    /// Optional disk ID produced by an upstream `RUN --mount=type=disk,id=<id>` stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<String>,
+    /// Optional diff base `(stage_idx, disk_id)` for host-side `import_raw_diff_to_layer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_base: Option<(usize, String)>,
+    /// Optional lineage JSON path exported from `from` stage (`os_version`, `os_build`, `dyld_uuid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<String>,
+    /// Optional NVRAM `aux.img` path exported from `from` stage or context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux: Option<String>,
+    /// Optional detached `kernelcache.im4p` path exported from `from` stage or context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<String>,
+    /// Optional output image kind override (`macos` or `data-disk`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ImageKind>,
+}
+
+impl ImportOp {
+    pub fn display_instruction(&self) -> String {
+        let mut parts = vec!["IMPORT".to_string()];
+        match &self.from {
+            ImportSource::Context => {}
+            ImportSource::Stage(s) => parts.push(format!("--from=stage:{s}")),
+            ImportSource::Image(r) => parts.push(format!("--from={r}")),
+        }
+        if let Some(ref d) = self.disk {
+            parts.push(format!("disk={d}"));
+        }
+        if let Some((bs, bd)) = &self.diff_base {
+            parts.push(format!("diff-base=stage:{bs}:{bd}"));
+        }
+        if let Some(ref l) = self.lineage {
+            parts.push(format!("lineage={l}"));
+        }
+        if let Some(ref a) = self.aux {
+            parts.push(format!("aux={a}"));
+        }
+        if let Some(ref k) = self.kernel {
+            parts.push(format!("kernel={k}"));
+        }
+        if let Some(kind) = self.kind {
+            let ks = match kind {
+                ImageKind::Macos => "macos",
+                ImageKind::Linux => "linux",
+                ImageKind::DataDisk => "data-disk",
+            };
+            parts.push(format!("kind={ks}"));
+        }
+        parts.join(" ")
+    }
 }
 
 /// One normalized build step inside a stage.
@@ -96,6 +185,8 @@ pub enum BuildStep {
     Copy(CopyOp),
     /// Command execution inside the build session (`RUN`).
     Run(RunOp),
+    /// Zero-VM host-side layer/metadata/kernel import (`IMPORT` under `# syntax=nai/dockerfile:1`).
+    Import(ImportOp),
 }
 
 impl BuildStep {
@@ -105,11 +196,12 @@ impl BuildStep {
             BuildStep::Meta(m) => m.display_instruction(),
             BuildStep::Copy(c) => c.display_instruction(),
             BuildStep::Run(r) => r.display_instruction(),
+            BuildStep::Import(i) => i.display_instruction(),
         }
     }
 
     pub fn mutates_disk(&self) -> bool {
-        !matches!(self, BuildStep::Meta(_))
+        !matches!(self, BuildStep::Meta(_) | BuildStep::Import(_))
     }
 }
 
@@ -364,6 +456,27 @@ fn default_bind_readonly() -> bool {
     true
 }
 
+/// Backing source of a `# syntax=nai/dockerfile:1` `RUN --mount=type=disk` block device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DiskMountSource {
+    /// Allocate a fresh host sparse raw disk of `size_bytes`.
+    NewSparse { size_bytes: u64 },
+    /// Derive from a disk artifact produced by an earlier stage (`from=<stage>:<disk_id>`).
+    FromStage { stage_idx: usize, disk_id: String },
+}
+
+/// Access mode for a `RUN --mount=type=disk` block device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskMountAccess {
+    #[default]
+    ReadWrite,
+    /// Host APFS `clonefile` CoW clone of the upstream stage disk before RW attachment.
+    Cow,
+    ReadOnly,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RunMount {
@@ -374,6 +487,13 @@ pub enum RunMount {
         target: String,
         #[serde(default = "default_bind_readonly")]
         readonly: bool,
+    },
+    /// `# syntax=nai/dockerfile:1` host sparse/CoW raw `virtio-blk` disk mount (`$NAI_DISK_<ID>`).
+    Disk {
+        id: String,
+        source: DiskMountSource,
+        #[serde(default)]
+        mode: DiskMountAccess,
     },
     Cache {
         id: String,
@@ -391,6 +511,37 @@ pub enum RunMount {
         #[serde(default)]
         required: bool,
     },
+}
+
+impl RunMount {
+    /// Environment variable name exposed to Guest `RUN` commands for a `type=disk` mount
+    /// (e.g. `id = "preboot"` -> `"NAI_DISK_PREBOOT"`).
+    pub fn disk_env_var(disk_id: &str) -> String {
+        let upper: String = disk_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        format!("NAI_DISK_{upper}")
+    }
+
+    /// VirtIO-BLK serial identifier for a `type=disk` mount (<= 20 bytes).
+    pub fn disk_serial(disk_id: &str) -> String {
+        let mut s = format!("disk-{disk_id}");
+        if s.len() > 20 {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(disk_id.as_bytes());
+            let hex = hex::encode(h.finalize());
+            s = format!("disk-{}", &hex[..12]);
+        }
+        s
+    }
 }
 
 fn default_secret_mode() -> String {
@@ -436,6 +587,24 @@ impl RunOp {
                     let mode_str = if *readonly { ",ro" } else { ",rw" };
                     prefix.push_str(&format!(
                         "--mount=type=bind{from_str},source={source},target={target}{mode_str} "
+                    ));
+                }
+                RunMount::Disk { id, source, mode } => {
+                    let src_str = match source {
+                        DiskMountSource::NewSparse { size_bytes } => {
+                            format!("size={size_bytes}")
+                        }
+                        DiskMountSource::FromStage { stage_idx, disk_id } => {
+                            format!("from=stage:{stage_idx}:{disk_id}")
+                        }
+                    };
+                    let mode_str = match mode {
+                        DiskMountAccess::ReadWrite => "rw",
+                        DiskMountAccess::Cow => "cow",
+                        DiskMountAccess::ReadOnly => "ro",
+                    };
+                    prefix.push_str(&format!(
+                        "--mount=type=disk,id={id},{src_str},mode={mode_str} "
                     ));
                 }
                 RunMount::Cache { id, target, .. } => {

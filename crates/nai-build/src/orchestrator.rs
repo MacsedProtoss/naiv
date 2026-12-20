@@ -11,16 +11,19 @@ use crate::dockerfile::{parse_dockerfile, ParseOptions};
 use crate::dockerignore::{collect_context_entries, stage_entries_to_dir, ContextEntry, DockerIgnore};
 use crate::executor::{
     BaseImageResolver, BuildExecutor, BuildObserver, CommitLayerOpts, ResolvedBaseImage,
-    SessionBindBacking, SessionBindMount, SessionStartReq, StepExecCtx,
+    SessionBindBacking, SessionBindMount, SessionDiskMount, SessionStartReq, StepExecCtx,
 };
 use crate::manifest::{
     assemble_image, utc_rfc3339_now, AssembleImageInput, AssembledImage, OciHistoryEntry,
 };
-use crate::plan::{BaseSource, BindSource, BuildStep, CopySource, MetaOp, RunMount};
+use crate::plan::{
+    BaseSource, BindSource, BuildStep, CopySource, DiskMountAccess, DiskMountSource, ImportOp,
+    ImportSource, MetaOp, RunMount,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use nai_protocol::{
-    BuildEvent, BuildRequest, BuildSummary, ImageBuildProvenance, ImageRecord, ImageRuntimeConfig,
-    LayerRef,
+    BootContractKind, BuildEvent, BuildRequest, BuildSummary, ImageBuildProvenance, ImageKind,
+    ImageLineage, ImageRecord, ImageRuntimeConfig, LayerRef, MachineProfile, RootfsFsKind,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -78,6 +81,153 @@ struct StageResult {
     exported_stage_dir: Option<tempfile::TempDir>,
     /// Map of exact guest source path -> isolated host slot directory (`export_tmp/p{idx}`).
     exported_stage_slots: HashMap<String, PathBuf>,
+    /// Host raw disk artifacts produced by `# syntax=nai/dockerfile:1` `RUN --mount=type=disk,id=<id>`.
+    exported_disks: HashMap<String, (PathBuf, u64)>,
+}
+
+fn cow_clone_raw_disk(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if dst.exists() {
+        let _ = std::fs::remove_file(dst);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let (Ok(c_src), Ok(c_dst)) = (
+            CString::new(src.as_os_str().as_bytes()),
+            CString::new(dst.as_os_str().as_bytes()),
+        ) {
+            let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
+    }
+    std::fs::copy(src, dst).with_context(|| {
+        format!(
+            "copy raw disk '{}' -> '{}'",
+            src.display(),
+            dst.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn cached_disk_path(data_dir: &Path, cache_key: &str, disk_id: &str) -> PathBuf {
+    let clean = cache_key.strip_prefix("sha256:").unwrap_or(cache_key);
+    let prefix = &clean[..clean.len().min(24)];
+    data_dir
+        .join("build-cache")
+        .join("disks")
+        .join(format!("{prefix}-{disk_id}.raw"))
+}
+
+fn cached_export_dir(data_dir: &Path, cache_key: &str) -> PathBuf {
+    let clean = cache_key.strip_prefix("sha256:").unwrap_or(cache_key);
+    let prefix = &clean[..clean.len().min(24)];
+    data_dir.join("build-cache").join("exports").join(prefix)
+}
+
+fn exported_file_in_slot(slot_dir: &Path, guest_path: &str) -> Result<PathBuf> {
+    let base = Path::new(guest_path)
+        .file_name()
+        .ok_or_else(|| anyhow!("invalid exported guest path '{guest_path}'"))?;
+    let direct = slot_dir.join(base);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    // Fallback: pick first regular file inside slot_dir
+    for ent in std::fs::read_dir(slot_dir)?.flatten() {
+        let p = ent.path();
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    bail!(
+        "exported file for '{guest_path}' not found inside slot '{}'",
+        slot_dir.display()
+    )
+}
+
+/// Resolve a kernel override spec (`NAME` under `<data_dir>/kernels/<build>/<name>/kernelcache.im4p`
+/// or explicit `.im4p` file path) and fail fast if its declared `os_build` disagrees with `target_build`.
+fn resolve_and_validate_kernel_spec(
+    data_dir: &Path,
+    spec: &str,
+    target_build: Option<&str>,
+) -> Result<(PathBuf, Option<String>)> {
+    let direct = PathBuf::from(spec);
+    if direct.is_file() {
+        let meta_build = direct
+            .parent()
+            .map(|p| p.join("metadata.json"))
+            .filter(|m| m.is_file())
+            .and_then(|m| std::fs::read(&m).ok())
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| {
+                v.get("os_build")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string)
+            });
+        validate_kernel_os_build(spec, meta_build.as_deref(), target_build)?;
+        return Ok((direct, meta_build));
+    }
+
+    let kernels_root = data_dir.join("kernels");
+    if let Some(tb) = target_build {
+        let exact = kernels_root.join(tb).join(spec).join("kernelcache.im4p");
+        if exact.is_file() {
+            return Ok((exact, Some(tb.to_string())));
+        }
+    }
+
+    // Scan registered kernels across all builds so we can produce an exact mismatch error!
+    let mut found_other_builds = Vec::new();
+    let mut single_hit: Option<(PathBuf, String)> = None;
+    if kernels_root.is_dir() {
+        for ent in std::fs::read_dir(&kernels_root)?.flatten() {
+            let b = ent.file_name().to_string_lossy().to_string();
+            let cand = ent.path().join(spec).join("kernelcache.im4p");
+            if cand.is_file() {
+                found_other_builds.push(b.clone());
+                single_hit = Some((cand, b));
+            }
+        }
+    }
+    if let Some(tb) = target_build {
+        if !found_other_builds.is_empty() {
+            bail!(
+                "kernel '{spec}' is registered for macOS Build(s) [{}], which does not match target image Build '{tb}'",
+                found_other_builds.join(", ")
+            );
+        }
+        bail!(
+            "kernel '{spec}' not found for macOS Build '{tb}' (expected '{}')",
+            kernels_root.join(tb).join(spec).join("kernelcache.im4p").display()
+        );
+    }
+    if let Some((path, b)) = single_hit {
+        return Ok((path, Some(b)));
+    }
+    bail!("kernel '{spec}' not found as file or under '{}'", kernels_root.display())
+}
+
+fn validate_kernel_os_build(
+    label: &str,
+    kernel_build: Option<&str>,
+    target_build: Option<&str>,
+) -> Result<()> {
+    if let (Some(kb), Some(tb)) = (kernel_build, target_build) {
+        if !kb.is_empty() && !tb.is_empty() && !kb.eq_ignore_ascii_case(tb) {
+            bail!(
+                "kernel '{label}' targets macOS Build '{kb}', which does not match target image Build '{tb}' (fail-fast to prevent boot panic)"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// High-level build engine orchestrating Dockerfile parsing, caching, multi-stage execution, and
@@ -149,19 +299,34 @@ impl BuildOrchestrator {
             .map(|&s| plan.stages[s].steps.len())
             .sum();
 
-        // Collect guest paths that downstream stages need via `COPY --from=<stage_idx>`
+        // Collect guest paths that downstream stages need via `COPY --from=<stage>` or `IMPORT --from=<stage>`
         let mut stage_export_paths: HashMap<usize, Vec<String>> = HashMap::new();
         for &s_idx in &required_stages {
             for step in &plan.stages[s_idx].steps {
-                if let BuildStep::Copy(cp) = step {
-                    if let CopySource::Stage { stage_idx, paths } = &cp.source {
-                        let slot = stage_export_paths.entry(*stage_idx).or_default();
-                        for p in paths {
-                            if !slot.contains(p) {
-                                slot.push(p.clone());
+                match step {
+                    BuildStep::Copy(cp) => {
+                        if let CopySource::Stage { stage_idx, paths } = &cp.source {
+                            let slot = stage_export_paths.entry(*stage_idx).or_default();
+                            for p in paths {
+                                if !slot.contains(p) {
+                                    slot.push(p.clone());
+                                }
                             }
                         }
                     }
+                    BuildStep::Import(imp) => {
+                        if let ImportSource::Stage(stage_idx) = imp.from {
+                            let slot = stage_export_paths.entry(stage_idx).or_default();
+                            for opt in [&imp.lineage, &imp.aux, &imp.kernel] {
+                                if let Some(p) = opt {
+                                    if !slot.contains(p) {
+                                        slot.push(p.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -210,6 +375,28 @@ impl BuildOrchestrator {
                 .clone()
                 .unwrap_or_else(|| format!("stage-{stage_idx}"));
 
+            // Zero-VM Host-Side Assembly Stage (`FROM scratch` under `# syntax=nai/dockerfile:1`)
+            if matches!(stage.base, BaseSource::Scratch) {
+                let scratch_res = self
+                    .execute_scratch_stage(
+                        stage,
+                        &stage_label,
+                        global_step_cursor,
+                        total_steps,
+                        &job,
+                        &stage_results,
+                        cache.blob_store(),
+                        &mut lease,
+                        &compression,
+                        observer.as_ref(),
+                    )
+                    .await?;
+                executed_steps += stage.steps.len();
+                stage_results.insert(stage_idx, scratch_res);
+                global_step_cursor += stage.steps.len();
+                continue;
+            }
+
             // Resolve base image or parent stage
             let base: ResolvedBaseImage = match &stage.base {
                 BaseSource::ImageRef { reference } => {
@@ -242,6 +429,7 @@ impl BuildOrchestrator {
                         warm_snapshot_id: parent.warm_snapshot_id.clone(),
                     }
                 }
+                BaseSource::Scratch => unreachable!("handled above"),
             };
 
             // Validate executor compatibility (`rootfs_fs` gate per §6.1)
@@ -350,14 +538,34 @@ impl BuildOrchestrator {
                     BuildStep::Run(run) => {
                         let mut bind_digest_parts: Vec<String> = Vec::new();
                         for m in &run.mounts {
-                            if let RunMount::Bind {
-                                from,
-                                source,
-                                target,
-                                readonly,
-                            } = m
-                            {
-                                match from {
+                            match m {
+                                RunMount::Disk { id, source, mode } => match source {
+                                    DiskMountSource::NewSparse { size_bytes } => {
+                                        bind_digest_parts.push(format!(
+                                            "disk:new:{id}:{size_bytes}:{mode:?}"
+                                        ));
+                                    }
+                                    DiskMountSource::FromStage {
+                                        stage_idx: src_s,
+                                        disk_id,
+                                    } => {
+                                        let dep = stage_results.get(src_s).ok_or_else(|| {
+                                            anyhow!(
+                                                "RUN --mount=type=disk,from=stage:{src_s}:{disk_id} has not been built"
+                                            )
+                                        })?;
+                                        bind_digest_parts.push(format!(
+                                            "disk:stage:{src_s}:{disk_id}:{}:{mode:?}",
+                                            dep.last_cache_key
+                                        ));
+                                    }
+                                },
+                                RunMount::Bind {
+                                    from,
+                                    source,
+                                    target,
+                                    readonly,
+                                } => match from {
                                     BindSource::Context => {
                                         let ctx_dir = job.context_dir.as_deref().ok_or_else(|| {
                                             anyhow!(
@@ -403,7 +611,8 @@ impl BuildOrchestrator {
                                             img.base_digest
                                         ));
                                     }
-                                }
+                                },
+                                _ => {}
                             }
                         }
                         if bind_digest_parts.is_empty() {
@@ -478,9 +687,12 @@ impl BuildOrchestrator {
             let mut layer_refs = base.layer_refs.clone();
             let mut effective_aux_path = base.aux_path.clone();
             let mut effective_aux_digest = base.aux_digest.clone();
+            let mut effective_kernel_path = base.kernel_path.clone();
+            let mut effective_lineage = base.lineage.clone();
             let mut history: Vec<OciHistoryEntry> = Vec::new();
             let mut warm_snapshot_candidate = base.warm_snapshot_id.clone();
             let mut first_miss_idx = stage.steps.len();
+            let mut exported_disks: HashMap<String, (PathBuf, u64)> = HashMap::new();
             // Track `WORKDIR` paths (with active user) that have not yet been materialized on disk
             // by a subsequent cached disk-mutating step (or a cached workdir-only commit).
             let mut unmaterialized_workdirs: Vec<(String, Option<String>, String)> = Vec::new();
@@ -530,6 +742,19 @@ impl BuildOrchestrator {
                                     }
                                 }
                             }
+                        } else if let BuildStep::Import(imp) = step {
+                            apply_non_scratch_import(
+                                imp,
+                                &job,
+                                &stage_results,
+                                cache.blob_store(),
+                                &mut lease,
+                                &mut effective_kernel_path,
+                                &mut effective_aux_path,
+                                &mut effective_aux_digest,
+                                &mut effective_lineage,
+                                &mut warm_snapshot_candidate,
+                            )?;
                         }
                         history.push(OciHistoryEntry {
                             created: utc_rfc3339_now(),
@@ -550,62 +775,89 @@ impl BuildOrchestrator {
                         continue;
                     }
 
-                    if let Some(entry) = cache.lookup(&prep.cache_key)? {
-                        observer.on_event(BuildEvent::StepStart {
-                            stage: stage_label.clone(),
-                            step_index: prep.global_idx,
-                            total_steps,
-                            instruction: step.display_instruction(),
-                        });
-                        if !entry.empty_layer {
-                            if let Some(ref d) = entry.layer_digest {
-                                let bp = cache.blob_store().blob_path(d)?;
-                                lease.pin_blob(d)?;
-                                layer_refs.push(LayerRef::Local {
-                                    path: bp,
-                                    digest: Some(d.clone()),
-                                    size_bytes: Some(entry.layer_size_bytes),
-                                });
+                    // For `RUN --mount=type=disk` steps, a cache hit requires BOTH the BuildCache
+                    // entry AND all cached host raw disk files `<data_dir>/build-cache/disks/<key>-<id>.raw`.
+                    let mut step_cached_disks: Vec<(String, PathBuf, u64)> = Vec::new();
+                    let mut disks_ready_in_cache = true;
+                    if let BuildStep::Run(r) = step {
+                        for m in &r.mounts {
+                            if let RunMount::Disk { id, .. } = m {
+                                let p = cached_disk_path(&job.data_dir, &prep.cache_key, id);
+                                if let Ok(md) = std::fs::metadata(&p) {
+                                    step_cached_disks.push((id.clone(), p, md.len()));
+                                } else {
+                                    disks_ready_in_cache = false;
+                                    break;
+                                }
                             }
                         }
-                        if let Some(ref sid) = entry.builder_snapshot_id {
-                            if entry.host_abi.as_deref() == Some(host_abi.as_str()) {
-                                lease.pin_snapshot(sid)?;
-                                warm_snapshot_candidate = Some(sid.clone());
-                            }
-                        }
-                        if let Some(ref ad) = entry.aux_digest {
-                            let abp = cache.blob_store().blob_path(ad)?;
-                            lease.pin_blob(ad)?;
-                            effective_aux_path = Some(abp);
-                            effective_aux_digest = Some(ad.clone());
-                        }
-                        // Any prior WORKDIRs were already materialized on disk by this cached step.
-                        unmaterialized_workdirs.clear();
-                        history.push(OciHistoryEntry {
-                            created: utc_rfc3339_now(),
-                            created_by: step.display_instruction(),
-                            empty_layer: entry.empty_layer,
-                        });
-                        observer.on_event(BuildEvent::StepCached {
-                            step_index: prep.global_idx,
-                            cache_key: prep.cache_key.clone(),
-                            layer_digest: entry.layer_digest.clone(),
-                        });
-                        observer.on_event(BuildEvent::StepDone {
-                            step_index: prep.global_idx,
-                            duration_ms: 0,
-                            cached: true,
-                        });
-                        cached_steps += 1;
-                    } else {
-                        first_miss_idx = i;
-                        break;
                     }
+
+                    if disks_ready_in_cache {
+                        if let Some(entry) = cache.lookup(&prep.cache_key)? {
+                            observer.on_event(BuildEvent::StepStart {
+                                stage: stage_label.clone(),
+                                step_index: prep.global_idx,
+                                total_steps,
+                                instruction: step.display_instruction(),
+                            });
+                            for (did, dp, dsz) in step_cached_disks {
+                                exported_disks.insert(did, (dp, dsz));
+                            }
+                            if !entry.empty_layer {
+                                if let Some(ref d) = entry.layer_digest {
+                                    let bp = cache.blob_store().blob_path(d)?;
+                                    lease.pin_blob(d)?;
+                                    layer_refs.push(LayerRef::Local {
+                                        path: bp,
+                                        digest: Some(d.clone()),
+                                        size_bytes: Some(entry.layer_size_bytes),
+                                    });
+                                }
+                            }
+                            if let Some(ref sid) = entry.builder_snapshot_id {
+                                if entry.host_abi.as_deref() == Some(host_abi.as_str()) {
+                                    lease.pin_snapshot(sid)?;
+                                    warm_snapshot_candidate = Some(sid.clone());
+                                }
+                            }
+                            if let Some(ref ad) = entry.aux_digest {
+                                let abp = cache.blob_store().blob_path(ad)?;
+                                lease.pin_blob(ad)?;
+                                effective_aux_path = Some(abp);
+                                effective_aux_digest = Some(ad.clone());
+                            }
+                            // Any prior WORKDIRs were already materialized on disk by this cached step.
+                            unmaterialized_workdirs.clear();
+                            history.push(OciHistoryEntry {
+                                created: utc_rfc3339_now(),
+                                created_by: step.display_instruction(),
+                                empty_layer: entry.empty_layer,
+                            });
+                            observer.on_event(BuildEvent::StepCached {
+                                step_index: prep.global_idx,
+                                cache_key: prep.cache_key.clone(),
+                                layer_digest: entry.layer_digest.clone(),
+                            });
+                            observer.on_event(BuildEvent::StepDone {
+                                step_index: prep.global_idx,
+                                duration_ms: 0,
+                                cached: true,
+                            });
+                            cached_steps += 1;
+                            continue;
+                        }
+                    }
+                    first_miss_idx = i;
+                    break;
                 }
             }
 
-            let needs_export = stage_export_paths
+            let stage_last_key_for_exports = prepared
+                .last()
+                .map(|p| p.cache_key.clone())
+                .unwrap_or_else(|| base.base_digest.clone());
+            let mut needs_export = stage_export_paths
                 .get(&stage_idx)
                 .map(|v| !v.is_empty())
                 .unwrap_or(false);
@@ -616,8 +868,31 @@ impl BuildOrchestrator {
             let mut exported_stage_dir: Option<tempfile::TempDir> = None;
             let mut exported_stage_slots: HashMap<String, PathBuf> = HashMap::new();
 
+            // If 100% of disk steps hit cache AND cached exported files exist on disk, reuse them
+            // directly without booting a VM!
+            if !remaining_has_disk_mutation && needs_export && !req.no_cache {
+                if let Some(paths) = stage_export_paths.get(&stage_idx) {
+                    let cdir = cached_export_dir(&job.data_dir, &stage_last_key_for_exports);
+                    let mut all_present = true;
+                    let mut slots = HashMap::new();
+                    for (pidx, gp) in paths.iter().enumerate() {
+                        let slot = cdir.join(format!("p{pidx}"));
+                        if slot.is_dir() {
+                            slots.insert(gp.clone(), slot);
+                        } else {
+                            all_present = false;
+                            break;
+                        }
+                    }
+                    if all_present {
+                        exported_stage_slots = slots;
+                        needs_export = false;
+                    }
+                }
+            }
+
             if !remaining_has_disk_mutation && !needs_export {
-                // ZERO-VM FAST PATH: only MetaOps remain (or 100% cache hit)!
+                // ZERO-VM FAST PATH: only MetaOps/Imports remain (or 100% cache hit)!
                 for i in first_miss_idx..stage.steps.len() {
                     let step = &stage.steps[i];
                     let prep = &prepared[i];
@@ -629,6 +904,19 @@ impl BuildOrchestrator {
                     });
                     if let BuildStep::Meta(meta) = step {
                         meta.apply_to_runtime_config(&mut runtime_cfg);
+                    } else if let BuildStep::Import(imp) = step {
+                        apply_non_scratch_import(
+                            imp,
+                            &job,
+                            &stage_results,
+                            cache.blob_store(),
+                            &mut lease,
+                            &mut effective_kernel_path,
+                            &mut effective_aux_path,
+                            &mut effective_aux_digest,
+                            &mut effective_lineage,
+                            &mut warm_snapshot_candidate,
+                        )?;
                     }
                     history.push(OciHistoryEntry {
                         created: utc_rfc3339_now(),
@@ -652,7 +940,14 @@ impl BuildOrchestrator {
                 let mut bind_mounts: Vec<SessionBindMount> = Vec::new();
                 let mut seen_bind_ids: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
-                for step in &stage.steps[first_miss_idx..] {
+                let mut disk_mounts: Vec<SessionDiskMount> = Vec::new();
+                // Track `(disk_id, tmp_path, final_cached_path, size_bytes)` to publish on stage success
+                let mut pending_disk_commits: Vec<(String, PathBuf, PathBuf, u64)> = Vec::new();
+                let mut seen_disk_ids: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+
+                for (rel_i, step) in stage.steps[first_miss_idx..].iter().enumerate() {
+                    let step_prep = &prepared[first_miss_idx + rel_i];
                     if let BuildStep::Run(r) = step {
                         for m in &r.mounts {
                             match m {
@@ -660,6 +955,73 @@ impl BuildOrchestrator {
                                     if !cache_mount_ids.contains(id) {
                                         cache_mount_ids.push(id.clone());
                                     }
+                                }
+                                RunMount::Disk { id, source, mode } => {
+                                    if !seen_disk_ids.insert(id.clone()) {
+                                        continue;
+                                    }
+                                    let final_path =
+                                        cached_disk_path(&job.data_dir, &step_prep.cache_key, id);
+                                    let tmp_path = final_path.with_extension(format!(
+                                        "raw.tmp.{}",
+                                        &job.build_id[..job.build_id.len().min(8)]
+                                    ));
+                                    if let Some(p) = tmp_path.parent() {
+                                        std::fs::create_dir_all(p)?;
+                                    }
+                                    let (host_raw, size_bytes, readonly) = match source {
+                                        DiskMountSource::NewSparse { size_bytes } => {
+                                            let f = std::fs::OpenOptions::new()
+                                                .create(true)
+                                                .write(true)
+                                                .truncate(true)
+                                                .open(&tmp_path)?;
+                                            f.set_len(*size_bytes)?;
+                                            pending_disk_commits.push((
+                                                id.clone(),
+                                                tmp_path.clone(),
+                                                final_path,
+                                                *size_bytes,
+                                            ));
+                                            (tmp_path, *size_bytes, false)
+                                        }
+                                        DiskMountSource::FromStage {
+                                            stage_idx: src_s,
+                                            disk_id: src_id,
+                                        } => {
+                                            let dep = stage_results.get(src_s).ok_or_else(|| {
+                                                anyhow!("disk source stage {src_s} missing")
+                                            })?;
+                                            let (src_path, src_sz) =
+                                                dep.exported_disks.get(src_id).ok_or_else(|| {
+                                                    anyhow!(
+                                                        "stage {src_s} did not produce disk '{src_id}'"
+                                                    )
+                                                })?;
+                                            match mode {
+                                                DiskMountAccess::ReadOnly => {
+                                                    (src_path.clone(), *src_sz, true)
+                                                }
+                                                DiskMountAccess::Cow | DiskMountAccess::ReadWrite => {
+                                                    cow_clone_raw_disk(src_path, &tmp_path)?;
+                                                    pending_disk_commits.push((
+                                                        id.clone(),
+                                                        tmp_path.clone(),
+                                                        final_path,
+                                                        *src_sz,
+                                                    ));
+                                                    (tmp_path, *src_sz, false)
+                                                }
+                                            }
+                                        }
+                                    };
+                                    let _ = size_bytes;
+                                    disk_mounts.push(SessionDiskMount {
+                                        id: id.clone(),
+                                        serial: RunMount::disk_serial(id),
+                                        host_raw_path: host_raw,
+                                        readonly,
+                                    });
                                 }
                                 RunMount::Bind { from, readonly, .. } => {
                                     let slot_id = from.slot_id(*readonly);
@@ -726,6 +1088,7 @@ impl BuildOrchestrator {
                             warm_snapshot_id: warm_snapshot_candidate.clone(),
                             cache_mount_ids,
                             bind_mounts,
+                            disk_mounts,
                         },
                         cancel.clone(),
                     )
@@ -806,6 +1169,35 @@ impl BuildOrchestrator {
                                     cached: true,
                                 });
                                 cached_steps += 1;
+                                continue;
+                            }
+                            BuildStep::Import(imp) => {
+                                if let Err(e) = apply_non_scratch_import(
+                                    imp,
+                                    &job,
+                                    &stage_results,
+                                    cache.blob_store(),
+                                    &mut lease,
+                                    &mut effective_kernel_path,
+                                    &mut effective_aux_path,
+                                    &mut effective_aux_digest,
+                                    &mut effective_lineage,
+                                    &mut warm_snapshot_candidate,
+                                ) {
+                                    step_failure = Some((prep.global_idx, None, e));
+                                    break;
+                                }
+                                history.push(OciHistoryEntry {
+                                    created: utc_rfc3339_now(),
+                                    created_by: step.display_instruction(),
+                                    empty_layer: true,
+                                });
+                                observer.on_event(BuildEvent::StepDone {
+                                    step_index: prep.global_idx,
+                                    duration_ms: step_start.elapsed().as_millis() as u64,
+                                    cached: false,
+                                });
+                                executed_steps += 1;
                                 continue;
                             }
                             BuildStep::Copy(cp) => {
@@ -1020,6 +1412,9 @@ impl BuildOrchestrator {
                 }
 
                 if let Some((fail_step, exit_code, err)) = step_failure {
+                    for (_, tmp_p, _, _) in &pending_disk_commits {
+                        let _ = std::fs::remove_file(tmp_p);
+                    }
                     let kept_vm_id = session.finish(req.keep_failed_vm).await.unwrap_or(None);
                     observer.on_event(BuildEvent::Error {
                         message: format!("{err:#}"),
@@ -1031,11 +1426,47 @@ impl BuildOrchestrator {
                 }
 
                 let _ = session.finish(false).await?;
+
+                // Publish flushed host raw disks into durable BuildCache & StageResult.exported_disks!
+                for (did, tmp_p, final_p, sz) in pending_disk_commits {
+                    if tmp_p.is_file() {
+                        if let Some(par) = final_p.parent() {
+                            std::fs::create_dir_all(par)?;
+                        }
+                        std::fs::rename(&tmp_p, &final_p).with_context(|| {
+                            format!(
+                                "publish cached disk '{}' -> '{}'",
+                                tmp_p.display(),
+                                final_p.display()
+                            )
+                        })?;
+                        exported_disks.insert(did, (final_p, sz));
+                    }
+                }
+
+                // Persist exported stage slots into durable `<data_dir>/build-cache/exports/<key>/`
+                // so future rebuilds with 100% cache hits can serve `IMPORT lineage=` / `kernel=`
+                // with 0 VMs started!
+                if !exported_stage_slots.is_empty() && !req.no_cache {
+                    if let Some(paths) = stage_export_paths.get(&stage_idx) {
+                        let cdir = cached_export_dir(&job.data_dir, &stage_last_key_for_exports);
+                        let _ = std::fs::remove_dir_all(&cdir);
+                        if std::fs::create_dir_all(&cdir).is_ok() {
+                            for (pidx, gp) in paths.iter().enumerate() {
+                                if let Some(src_slot) = exported_stage_slots.get(gp) {
+                                    let dst_slot = cdir.join(format!("p{pidx}"));
+                                    let _ = copy_dir_recursive_simple(src_slot, &dst_slot);
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             let effective_boot_args = runtime_cfg
                 .labels
                 .get("io.nai.boot-args")
+                .or_else(|| runtime_cfg.labels.get("org.naios.boot_args"))
                 .cloned()
                 .or(base.boot_args.clone());
 
@@ -1054,8 +1485,8 @@ impl BuildOrchestrator {
                     boot_contract: base.boot_contract,
                     profile: base.profile,
                     os_version: base.os_version,
-                    lineage: base.lineage,
-                    kernel_path: base.kernel_path,
+                    lineage: effective_lineage,
+                    kernel_path: effective_kernel_path,
                     virtual_size: base.virtual_size,
                     layer_refs,
                     aux_path: effective_aux_path,
@@ -1071,6 +1502,7 @@ impl BuildOrchestrator {
                     warm_snapshot_id: warm_snapshot_candidate,
                     exported_stage_dir,
                     exported_stage_slots,
+                    exported_disks,
                 },
             );
 
@@ -1078,9 +1510,27 @@ impl BuildOrchestrator {
         }
 
         // 6. Assemble final target stage image for every requested tag
-        let target_res = stage_results
+        let mut target_res = stage_results
             .remove(&plan.target_stage)
             .ok_or_else(|| anyhow!("target stage {} was not produced", plan.target_stage))?;
+
+        // Orthogonal CLI/API `--kernel <NAME|PATH>` override (never invalidates upstream disk Stage BuildCache!)
+        if let Some(ref kspec) = req.kernel {
+            let (kpath, _kbuild) = resolve_and_validate_kernel_spec(
+                &job.data_dir,
+                kspec,
+                target_res.lineage.os_build.as_deref(),
+            )?;
+            let (kdigest, _ksz, kblob) = cache.blob_store().ingest_copy_or_existing(&kpath, None)?;
+            lease.pin_blob(&kdigest)?;
+            if target_res.lineage.kernel_digest.as_deref() != Some(kdigest.as_str()) {
+                // Kernel digest changed -> invalidate any inherited warm snapshot from prior kernel!
+                target_res.warm_snapshot_id = None;
+            }
+            target_res.kernel_path = Some(kblob);
+            target_res.lineage.kernel_digest = Some(kdigest);
+            target_res.lineage.kernel_type = Some("naios-xnu".to_string());
+        }
 
         let tags: Vec<String> = if req.tags.is_empty() {
             vec![format!("build-{}", &job.build_id[..job.build_id.len().min(12)])]
@@ -1179,4 +1629,412 @@ impl BuildOrchestrator {
             total_duration_ms,
         })
     }
+
+    /// Zero-VM Host-Side Assembly Stage (`FROM scratch` under `# syntax=nai/dockerfile:1`).
+    ///
+    /// Assembles OverlayBD layers directly on the host using full host CPU (`import_raw_to_layer` /
+    /// `import_raw_diff_to_layer`), inherits disk stacks (`IMPORT --from=<image>`), imports
+    /// `lineage.json`, `aux.img`, and detached `kernelcache.im4p` (with strict `os_build` validation).
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_scratch_stage(
+        &self,
+        stage: &crate::plan::BuildStage,
+        stage_label: &str,
+        global_step_cursor: usize,
+        total_steps: usize,
+        job: &BuildJob,
+        stage_results: &HashMap<usize, StageResult>,
+        blob_store: &crate::cache::BlobStore,
+        lease: &mut BuildLease,
+        compression: &str,
+        observer: &dyn BuildObserver,
+    ) -> Result<StageResult> {
+        let mut image_kind = ImageKind::Macos;
+        let mut rootfs_fs = RootfsFsKind::Apfs;
+        let mut boot_contract = BootContractKind::VmappleDirect;
+        let mut profile = MachineProfile::MacosHeadless;
+        let mut os_version: Option<String> = None;
+        let mut lineage = ImageLineage::default();
+        let mut kernel_path: Option<PathBuf> = None;
+        let mut virtual_size: u64 = 0;
+        let mut layer_refs: Vec<LayerRef> = Vec::new();
+        let mut aux_path: Option<PathBuf> = None;
+        let mut aux_digest: Option<String> = None;
+        let mut boot_args: Option<String> = None;
+        let mut ecid: Option<u64> = None;
+        let mut runtime_cfg = ImageRuntimeConfig::default();
+        let mut history: Vec<OciHistoryEntry> = Vec::new();
+        let mut base_digest = "scratch".to_string();
+        let mut inherited_builder_meta = false;
+
+        let scratch_tmp = tempfile::tempdir().context("create scratch assembly tempdir")?;
+
+        for (local_idx, step) in stage.steps.iter().enumerate() {
+            let step_idx = global_step_cursor + local_idx;
+            let step_start = Instant::now();
+            observer.on_event(BuildEvent::StepStart {
+                stage: stage_label.to_string(),
+                step_index: step_idx,
+                total_steps,
+                instruction: step.display_instruction(),
+            });
+
+            match step {
+                BuildStep::Meta(meta) => {
+                    meta.apply_to_runtime_config(&mut runtime_cfg);
+                    if let MetaOp::Label { pairs } = meta {
+                        for (k, v) in pairs {
+                            match k.as_str() {
+                                "org.naios.variant" => lineage.variant = Some(v.clone()),
+                                "org.naios.kernel.type" => lineage.kernel_type = Some(v.clone()),
+                                "org.naios.boot_args" | "io.nai.boot-args" => {
+                                    boot_args = Some(v.clone());
+                                }
+                                "org.naios.profile" => {
+                                    profile = match v.trim().to_ascii_lowercase().as_str() {
+                                        "macos-gui" | "gui" => MachineProfile::MacosGui,
+                                        "macos-headless" | "headless" => {
+                                            MachineProfile::MacosHeadless
+                                        }
+                                        _ => profile,
+                                    };
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    history.push(OciHistoryEntry {
+                        created: utc_rfc3339_now(),
+                        created_by: step.display_instruction(),
+                        empty_layer: true,
+                    });
+                }
+                BuildStep::Import(imp) => {
+                    if let Some(k) = imp.kind {
+                        image_kind = k;
+                    }
+
+                    // 1. Whole-image inheritance: `IMPORT --from=<image>` (zero disk rebuild!)
+                    if let ImportSource::Image(ref img_ref) = imp.from {
+                        if imp.disk.is_none()
+                            && imp.kernel.is_none()
+                            && imp.aux.is_none()
+                            && imp.lineage.is_none()
+                        {
+                            let resolved = self.resolver.resolve_base_image(img_ref).await?;
+                            base_digest = resolved.base_digest;
+                            image_kind = imp.kind.unwrap_or(resolved.image_kind);
+                            rootfs_fs = resolved.rootfs_fs;
+                            boot_contract = resolved.boot_contract;
+                            profile = resolved.profile;
+                            os_version = resolved.os_version;
+                            lineage = resolved.lineage;
+                            kernel_path = resolved.kernel_path;
+                            virtual_size = resolved.virtual_size;
+                            layer_refs = resolved.layer_refs;
+                            aux_path = resolved.aux_path;
+                            aux_digest = resolved.aux_digest;
+                            boot_args = resolved.boot_args;
+                            ecid = resolved.ecid;
+                            runtime_cfg = resolved.runtime_config;
+                            inherited_builder_meta = true;
+                        }
+                    }
+
+                    // 2. Host-side OverlayBD layer import from an upstream stage disk artifact!
+                    if let Some(ref disk_id) = imp.disk {
+                        let ImportSource::Stage(src_s) = imp.from else {
+                            bail!("IMPORT disk='{disk_id}' requires --from=<stage>");
+                        };
+                        let dep = stage_results
+                            .get(&src_s)
+                            .ok_or_else(|| anyhow!("IMPORT source stage {src_s} missing"))?;
+                        let (target_raw, target_sz) =
+                            dep.exported_disks.get(disk_id).ok_or_else(|| {
+                                anyhow!(
+                                    "IMPORT: stage {src_s} did not produce disk '{disk_id}'"
+                                )
+                            })?;
+                        if virtual_size == 0 {
+                            virtual_size = *target_sz;
+                        }
+                        if !inherited_builder_meta && image_kind != ImageKind::DataDisk {
+                            // Inherit builder's aux/ecid/os defaults unless overridden explicitly
+                            if aux_path.is_none() {
+                                aux_path = dep.aux_path.clone();
+                                aux_digest = dep.aux_digest.clone();
+                            }
+                            if ecid.is_none() {
+                                ecid = dep.ecid;
+                            }
+                            if os_version.is_none() {
+                                os_version = dep.os_version.clone();
+                            }
+                            if lineage.os_version.is_none() {
+                                lineage.os_version = dep.lineage.os_version.clone();
+                            }
+                            if lineage.os_build.is_none() {
+                                lineage.os_build = dep.lineage.os_build.clone();
+                            }
+                            inherited_builder_meta = true;
+                        }
+
+                        let tmp_obd =
+                            scratch_tmp.path().join(format!("import-{local_idx}-{disk_id}.obd"));
+                        if let Some((base_s, ref base_id)) = imp.diff_base {
+                            let base_dep = stage_results.get(&base_s).ok_or_else(|| {
+                                anyhow!("IMPORT diff-base stage {base_s} missing")
+                            })?;
+                            let (base_raw, _) =
+                                base_dep.exported_disks.get(base_id).ok_or_else(|| {
+                                    anyhow!(
+                                        "IMPORT diff-base: stage {base_s} did not produce disk '{base_id}'"
+                                    )
+                                })?;
+                            // NOTE: `import_raw_diff_to_layer(target_raw, base_raw, dest_obd, compression)`
+                            nai_storage::import_raw_diff_to_layer(
+                                target_raw,
+                                base_raw,
+                                &tmp_obd,
+                                compression,
+                            )
+                            .with_context(|| {
+                                format!("host import_raw_diff_to_layer for disk '{disk_id}'")
+                            })?;
+                        } else {
+                            nai_storage::import_raw_to_layer(target_raw, &tmp_obd, compression)
+                                .with_context(|| {
+                                    format!("host import_raw_to_layer for disk '{disk_id}'")
+                                })?;
+                        }
+                        let (digest, size_bytes, blob_path) =
+                            blob_store.ingest_file(&tmp_obd, None)?;
+                        lease.pin_blob(&digest)?;
+                        layer_refs.push(LayerRef::Local {
+                            path: blob_path,
+                            digest: Some(digest),
+                            size_bytes: Some(size_bytes),
+                        });
+                    }
+
+                    // 3. Lineage JSON import (`IMPORT --from=<stage> lineage=/out/lineage.json`)
+                    if let Some(ref lin_path) = imp.lineage {
+                        let host_lin = resolve_import_file_path(&imp.from, lin_path, job, stage_results)?;
+                        let bytes = std::fs::read(&host_lin).with_context(|| {
+                            format!("read IMPORT lineage JSON '{}'", host_lin.display())
+                        })?;
+                        let val: serde_json::Value = serde_json::from_slice(&bytes)?;
+                        if let Some(v) = val.get("os_version").and_then(|s| s.as_str()) {
+                            os_version = Some(v.to_string());
+                            lineage.os_version = Some(v.to_string());
+                        }
+                        if let Some(b) = val.get("os_build").and_then(|s| s.as_str()) {
+                            lineage.os_build = Some(b.to_string());
+                        }
+                        if let Some(u) = val.get("dyld_uuid").and_then(|s| s.as_str()) {
+                            lineage.dyld_uuid = Some(u.to_string());
+                        }
+                    }
+
+                    // 4. Optional NVRAM `aux.img` import
+                    if let Some(ref ap) = imp.aux {
+                        let host_aux = resolve_import_file_path(&imp.from, ap, job, stage_results)?;
+                        let (ad, _asz, ablob) = blob_store.ingest_copy_or_existing(&host_aux, None)?;
+                        lease.pin_blob(&ad)?;
+                        aux_path = Some(ablob);
+                        aux_digest = Some(ad);
+                    }
+
+                    // 5. Detached `kernelcache.im4p` import with strict `os_build` fail-fast validation!
+                    if let Some(ref kp) = imp.kernel {
+                        let host_k = resolve_import_file_path(&imp.from, kp, job, stage_results)?;
+                        let kbuild = read_companion_kernel_build(&host_k);
+                        validate_kernel_os_build(
+                            kp,
+                            kbuild.as_deref(),
+                            lineage.os_build.as_deref(),
+                        )?;
+                        let (kd, _ksz, kblob) = blob_store.ingest_copy_or_existing(&host_k, None)?;
+                        lease.pin_blob(&kd)?;
+                        kernel_path = Some(kblob);
+                        lineage.kernel_digest = Some(kd);
+                        if lineage.kernel_type.is_none() {
+                            lineage.kernel_type = Some("naios-xnu".to_string());
+                        }
+                    }
+
+                    history.push(OciHistoryEntry {
+                        created: utc_rfc3339_now(),
+                        created_by: step.display_instruction(),
+                        empty_layer: imp.disk.is_none(),
+                    });
+                }
+                BuildStep::Copy(_) | BuildStep::Run(_) => {
+                    bail!("unexpected non-IMPORT disk step inside FROM scratch stage");
+                }
+            }
+
+            observer.on_event(BuildEvent::StepDone {
+                step_index: step_idx,
+                duration_ms: step_start.elapsed().as_millis() as u64,
+                cached: false,
+            });
+        }
+
+        if image_kind == ImageKind::DataDisk {
+            aux_path = None;
+            aux_digest = None;
+            ecid = None;
+            boot_args = None;
+            kernel_path = None;
+        }
+
+        if layer_refs.is_empty() {
+            bail!("FROM scratch stage '{stage_label}' produced zero layers");
+        }
+
+        let last_cache_key = layer_refs
+            .last()
+            .and_then(|l| l.digest().map(str::to_string))
+            .unwrap_or_else(|| "scratch".to_string());
+
+        Ok(StageResult {
+            base_digest,
+            last_cache_key,
+            image_kind,
+            rootfs_fs,
+            boot_contract,
+            profile,
+            os_version,
+            lineage,
+            kernel_path,
+            virtual_size,
+            layer_refs,
+            aux_path,
+            aux_digest,
+            storage_block_size: None,
+            storage_prefetch: None,
+            startup_manifest_path: None,
+            startup_manifest_digest: None,
+            boot_args,
+            ecid,
+            runtime_config: runtime_cfg,
+            history,
+            warm_snapshot_id: None,
+            exported_stage_dir: None,
+            exported_stage_slots: HashMap::new(),
+            exported_disks: HashMap::new(),
+        })
+    }
+}
+
+fn resolve_import_file_path(
+    from: &ImportSource,
+    rel_or_guest_path: &str,
+    job: &BuildJob,
+    stage_results: &HashMap<usize, StageResult>,
+) -> Result<PathBuf> {
+    match from {
+        ImportSource::Stage(src_s) => {
+            let dep = stage_results
+                .get(src_s)
+                .ok_or_else(|| anyhow!("IMPORT source stage {src_s} missing"))?;
+            let slot = dep.exported_stage_slots.get(rel_or_guest_path).ok_or_else(|| {
+                anyhow!("IMPORT: stage {src_s} did not export '{rel_or_guest_path}'")
+            })?;
+            exported_file_in_slot(slot, rel_or_guest_path)
+        }
+        ImportSource::Context => {
+            let direct = PathBuf::from(rel_or_guest_path);
+            if direct.is_absolute() && direct.is_file() {
+                return Ok(direct);
+            }
+            let ctx = job.context_dir.as_deref().ok_or_else(|| {
+                anyhow!("IMPORT '{rel_or_guest_path}' from context requires a build context")
+            })?;
+            let p = ctx.join(rel_or_guest_path.trim_start_matches("./"));
+            if !p.is_file() {
+                bail!(
+                    "IMPORT context file '{}' not found",
+                    p.display()
+                );
+            }
+            Ok(p)
+        }
+        ImportSource::Image(img) => {
+            bail!("IMPORT file '{rel_or_guest_path}' directly from image '{img}' is not supported (export from a stage or context)")
+        }
+    }
+}
+
+fn read_companion_kernel_build(kernel_path: &Path) -> Option<String> {
+    let parent = kernel_path.parent()?;
+    for cand in [
+        parent.join("metadata.json"),
+        kernel_path.with_extension("json"),
+    ] {
+        if cand.is_file() {
+            if let Ok(bytes) = std::fs::read(&cand) {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(b) = val.get("os_build").and_then(|s| s.as_str()) {
+                        return Some(b.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_non_scratch_import(
+    imp: &ImportOp,
+    job: &BuildJob,
+    stage_results: &HashMap<usize, StageResult>,
+    blob_store: &crate::cache::BlobStore,
+    lease: &mut BuildLease,
+    kernel_path: &mut Option<PathBuf>,
+    aux_path: &mut Option<PathBuf>,
+    aux_digest: &mut Option<String>,
+    lineage: &mut ImageLineage,
+    warm_snapshot_candidate: &mut Option<String>,
+) -> Result<()> {
+    if let Some(ref kp) = imp.kernel {
+        let host_k = resolve_import_file_path(&imp.from, kp, job, stage_results)?;
+        let kbuild = read_companion_kernel_build(&host_k);
+        validate_kernel_os_build(kp, kbuild.as_deref(), lineage.os_build.as_deref())?;
+        let (kd, _ksz, kblob) = blob_store.ingest_copy_or_existing(&host_k, None)?;
+        lease.pin_blob(&kd)?;
+        if lineage.kernel_digest.as_deref() != Some(kd.as_str()) {
+            *warm_snapshot_candidate = None;
+        }
+        *kernel_path = Some(kblob);
+        lineage.kernel_digest = Some(kd);
+        if lineage.kernel_type.is_none() {
+            lineage.kernel_type = Some("naios-xnu".to_string());
+        }
+    }
+    if let Some(ref ap) = imp.aux {
+        let host_a = resolve_import_file_path(&imp.from, ap, job, stage_results)?;
+        let (ad, _asz, ablob) = blob_store.ingest_copy_or_existing(&host_a, None)?;
+        lease.pin_blob(&ad)?;
+        *aux_path = Some(ablob);
+        *aux_digest = Some(ad);
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive_simple(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for ent in std::fs::read_dir(src)?.flatten() {
+        let sp = ent.path();
+        let dp = dst.join(ent.file_name());
+        let md = std::fs::symlink_metadata(&sp)?;
+        if md.is_dir() {
+            copy_dir_recursive_simple(&sp, &dp)?;
+        } else if md.is_file() {
+            std::fs::copy(&sp, &dp)?;
+        }
+    }
+    Ok(())
 }

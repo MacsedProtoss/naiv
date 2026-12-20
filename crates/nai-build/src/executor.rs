@@ -97,6 +97,20 @@ pub struct SessionBindMount {
     pub backing: SessionBindBacking,
 }
 
+/// Host sparse or CoW-cloned raw disk attached via `virtio-blk` for `# syntax=nai/dockerfile:1`
+/// `RUN --mount=type=disk` steps.
+#[derive(Clone, Debug)]
+pub struct SessionDiskMount {
+    /// Logical disk ID from Dockerfile (`id=<name>`).
+    pub id: String,
+    /// VirtIO-BLK serial (`<= 20` bytes, e.g. `disk-preboot`).
+    pub serial: String,
+    /// Host path to the raw disk file (sparse `.raw` or APFS `clonefile` CoW clone).
+    pub host_raw_path: PathBuf,
+    /// Whether attached read-only (`mode=ro`) vs direct read-write (`mode=rw|cow`).
+    pub readonly: bool,
+}
+
 /// Parameters passed to [`BuildExecutor::start_session`] to materialize a build environment at a
 /// specific layer stack or Warm Builder Snapshot.
 #[derive(Clone, Debug)]
@@ -119,6 +133,8 @@ pub struct SessionStartReq {
     pub cache_mount_ids: Vec<String>,
     /// Deduplicated `RUN --mount=type=bind` backings required by uncached `RUN` steps in this stage.
     pub bind_mounts: Vec<SessionBindMount>,
+    /// Deduplicated `# syntax=nai/dockerfile:1` `RUN --mount=type=disk` raw block devices.
+    pub disk_mounts: Vec<SessionDiskMount>,
 }
 
 /// Effective execution context for a single build step (`COPY` or `RUN`).

@@ -9,8 +9,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use nai_build::{
-    collect_context_entries, parse_dockerfile, BaseSource, BuildStep, ContextEntryKind, CopySource,
-    DockerIgnore, ParseOptions,
+    collect_context_entries, parse_dockerfile, BaseSource, BindSource, BuildStep, ContextEntryKind,
+    CopySource, DockerIgnore, ImportSource, ParseOptions, RunMount,
 };
 use nai_protocol::api::{
     BuildContextUploadResp, BuildEvent, BuildRequest, BuilderPruneReport, BuilderPruneRequest,
@@ -102,6 +102,10 @@ pub struct BuildArgs {
     /// Disable automatically inheriting the base image's Startup Manifest into the built image.
     #[arg(long = "no-startup-manifest")]
     pub no_startup_manifest: bool,
+    /// Attach a custom kernelcache (registered kernel name like `naios` or path to `.im4p`) as a
+    /// detached `kernel` OCI layer without invalidating upstream disk Stage BuildCache.
+    #[arg(long)]
+    pub kernel: Option<String>,
     /// Automatically push all `-t` tags to their OCI registries after build succeeds.
     #[arg(long)]
     pub push: bool,
@@ -212,11 +216,19 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
     )?;
 
     let needs_context = plan.required_stages().into_iter().any(|idx| {
-        plan.stages[idx].steps.iter().any(|s| {
-            matches!(
-                s,
-                BuildStep::Copy(cp) if matches!(cp.source, CopySource::Context { .. })
-            )
+        plan.stages[idx].steps.iter().any(|s| match s {
+            BuildStep::Copy(cp) => matches!(cp.source, CopySource::Context { .. }),
+            BuildStep::Run(r) => r.mounts.iter().any(|m| {
+                matches!(
+                    m,
+                    RunMount::Bind {
+                        from: BindSource::Context,
+                        ..
+                    }
+                )
+            }),
+            BuildStep::Import(imp) => matches!(imp.from, ImportSource::Context),
+            BuildStep::Meta(_) => false,
         })
     });
 
@@ -304,6 +316,7 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         keep_failed_vm: args.keep_failed_vm,
         capture_aux: args.capture_aux,
         no_startup_manifest: args.no_startup_manifest,
+        kernel: args.kernel.clone(),
         secrets,
     };
 

@@ -3,11 +3,82 @@
 
 use crate::plan::{
     normalize_posix_path, BaseSource, BindSource, BuildPlan, BuildStage, BuildStep, CacheSharing,
-    CopyOp, CopySource, MetaOp, RunCommand, RunMount, RunNetworkMode, RunOp,
+    CopyOp, CopySource, DiskMountAccess, DiskMountSource, ImportOp, ImportSource, MetaOp,
+    RunCommand, RunMount, RunNetworkMode, RunOp,
 };
 use anyhow::{anyhow, bail, Result};
+use nai_protocol::ImageKind;
 use parse_dockerfile::{Command as AstCommand, Flag as AstFlag, Instruction, Source as AstSource};
 use std::collections::{BTreeMap, HashMap};
+
+const NAI_SYNTAX_HEADER: &str = "nai/dockerfile:1";
+const NAI_IMPORT_SENTINEL_KEY: &str = "__nai_import__";
+
+/// Detect `# syntax=nai/dockerfile:1` parser directive in leading comment lines.
+fn has_nai_syntax_v1(input: &str) -> bool {
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(comment) = trimmed.strip_prefix('#') else {
+            break;
+        };
+        let rest = comment.trim();
+        if let Some((k, v)) = rest.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("syntax")
+                && v.trim().eq_ignore_ascii_case(NAI_SYNTAX_HEADER)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Preprocess top-level `IMPORT ...` lines (only when `# syntax=nai/dockerfile:1` is enabled) into
+/// `LABEL __nai_import__="<json-encoded-raw>"` lines so `parse-dockerfile` parses the rest of the
+/// Dockerfile with exact line numbers preserved.
+fn preprocess_nai_imports(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 64);
+    let lines: Vec<&str> = input.split('\n').collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim_start();
+        let is_import = trimmed
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("IMPORT"))
+            && trimmed
+                .as_bytes()
+                .get(6)
+                .is_some_and(|b| b.is_ascii_whitespace());
+        if is_import {
+            let mut joined = trimmed[6..].trim().to_string();
+            let mut extra_lines = 0usize;
+            while joined.ends_with('\\') && i + 1 < lines.len() {
+                joined.pop();
+                joined.push(' ');
+                i += 1;
+                extra_lines += 1;
+                joined.push_str(lines[i].trim());
+            }
+            let encoded = serde_json::to_string(&joined).unwrap_or_else(|_| "\"\"".to_string());
+            out.push_str(&format!("LABEL {NAI_IMPORT_SENTINEL_KEY}={encoded}"));
+            // Emit blank comment lines so subsequent line numbers remain 1:1 with original file!
+            for _ in 0..extra_lines {
+                out.push_str("\n#");
+            }
+        } else {
+            out.push_str(raw);
+        }
+        if i + 1 < lines.len() {
+            out.push('\n');
+        }
+        i += 1;
+    }
+    out
+}
 
 /// Options controlling Dockerfile parsing.
 #[derive(Clone, Debug, Default)]
@@ -26,14 +97,22 @@ fn line_of_offset(input: &str, offset: usize) -> usize {
 
 /// Parse a Dockerfile string via `parse-dockerfile` into a validated Stage-DAG [`BuildPlan`].
 pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
-    let ast = parse_dockerfile::parse(input)
+    let nai_syntax_v1 = has_nai_syntax_v1(input);
+    let preprocessed;
+    let parse_src: &str = if nai_syntax_v1 {
+        preprocessed = preprocess_nai_imports(input);
+        &preprocessed
+    } else {
+        input
+    };
+    let ast = parse_dockerfile::parse(parse_src)
         .map_err(|e| anyhow!("Dockerfile syntax error: {e}"))?;
 
     // 1. Evaluate global ARGs declared before the first `FROM`.
     let mut global_args: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut global_values: HashMap<String, String> = HashMap::new();
     for arg_inst in ast.global_args() {
-        let line_no = line_of_offset(input, arg_inst.arg.span.start);
+        let line_no = line_of_offset(parse_src, arg_inst.arg.span.start);
         for tok in split_shell_words(arg_inst.arguments.value.as_ref(), line_no)? {
             let (name, default_val) = parse_arg_spec(&tok, line_no)?;
             let resolved = opts
@@ -54,7 +133,7 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
 
     for (stage_idx, ast_stage) in ast.stages().enumerate() {
         let from = ast_stage.from;
-        let from_line = line_of_offset(input, from.from.span.start);
+        let from_line = line_of_offset(parse_src, from.from.span.start);
 
         let mut base_platform: Option<String> = None;
         for flag in &from.options {
@@ -75,13 +154,21 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
         if expanded_ref.trim().is_empty() {
             bail!("Dockerfile line {from_line}: empty FROM image reference");
         }
-        let base = if let Some(&parent_idx) = stage_names.get(&expanded_ref.to_ascii_lowercase()) {
+        let base = if expanded_ref.trim().eq_ignore_ascii_case("scratch") {
+            if !nai_syntax_v1 {
+                bail!(
+                    "Dockerfile line {from_line}: `FROM scratch` host assembly requires `# syntax={NAI_SYNTAX_HEADER}`"
+                );
+            }
+            BaseSource::Scratch
+        } else if let Some(&parent_idx) = stage_names.get(&expanded_ref.to_ascii_lowercase()) {
             BaseSource::Stage(parent_idx)
         } else {
             BaseSource::ImageRef {
                 reference: expanded_ref,
             }
         };
+        let is_scratch = matches!(base, BaseSource::Scratch);
 
         let alias = from.as_.as_ref().map(|(_, n)| n.value.to_string());
         if let Some(ref name) = alias {
@@ -150,11 +237,33 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
                     steps.push(BuildStep::Meta(MetaOp::User { user }));
                 }
                 Instruction::Label(l_inst) => {
-                    let line_no = line_of_offset(input, l_inst.label.span.start);
-                    let scope = merged_vars(&stage_args, &stage_env);
-                    let pairs =
-                        parse_kv_pairs(l_inst.arguments.value.as_ref(), &scope, line_no, "LABEL")?;
-                    steps.push(BuildStep::Meta(MetaOp::Label { pairs }));
+                    let line_no = line_of_offset(parse_src, l_inst.label.span.start);
+                    let raw_args = l_inst.arguments.value.as_ref().trim();
+                    if nai_syntax_v1 && raw_args.starts_with(&format!("{NAI_IMPORT_SENTINEL_KEY}=")) {
+                        let json_part = raw_args
+                            .strip_prefix(&format!("{NAI_IMPORT_SENTINEL_KEY}="))
+                            .unwrap_or("");
+                        let raw_import: String = serde_json::from_str(json_part).map_err(|e| {
+                            anyhow!("Dockerfile line {line_no}: malformed IMPORT payload: {e}")
+                        })?;
+                        let mut scope = global_values.clone();
+                        for (k, v) in merged_vars(&stage_args, &stage_env) {
+                            scope.insert(k, v);
+                        }
+                        let op = parse_import_op(
+                            &raw_import,
+                            &scope,
+                            &stage_names,
+                            stage_idx,
+                            is_scratch,
+                            line_no,
+                        )?;
+                        steps.push(BuildStep::Import(op));
+                    } else {
+                        let scope = merged_vars(&stage_args, &stage_env);
+                        let pairs = parse_kv_pairs(raw_args, &scope, line_no, "LABEL")?;
+                        steps.push(BuildStep::Meta(MetaOp::Label { pairs }));
+                    }
                 }
                 Instruction::Expose(e_inst) => {
                     let scope = merged_vars(&stage_args, &stage_env);
@@ -187,7 +296,10 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
                     steps.push(BuildStep::Meta(MetaOp::Entrypoint { argv, shell_form }));
                 }
                 Instruction::Copy(cp_inst) => {
-                    let line_no = line_of_offset(input, cp_inst.copy.span.start);
+                    let line_no = line_of_offset(parse_src, cp_inst.copy.span.start);
+                    if is_scratch {
+                        bail!("Dockerfile line {line_no}: COPY is not allowed in `FROM scratch` (use IMPORT)");
+                    }
                     let scope = merged_vars(&stage_args, &stage_env);
                     let op = lower_copy_or_add(
                         false,
@@ -203,7 +315,10 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
                     steps.push(BuildStep::Copy(op));
                 }
                 Instruction::Add(add_inst) => {
-                    let line_no = line_of_offset(input, add_inst.add.span.start);
+                    let line_no = line_of_offset(parse_src, add_inst.add.span.start);
+                    if is_scratch {
+                        bail!("Dockerfile line {line_no}: ADD is not allowed in `FROM scratch` (use IMPORT)");
+                    }
                     let scope = merged_vars(&stage_args, &stage_env);
                     let op = lower_copy_or_add(
                         true,
@@ -219,7 +334,10 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
                     steps.push(BuildStep::Copy(op));
                 }
                 Instruction::Run(run_inst) => {
-                    let line_no = line_of_offset(input, run_inst.run.span.start);
+                    let line_no = line_of_offset(parse_src, run_inst.run.span.start);
+                    if is_scratch {
+                        bail!("Dockerfile line {line_no}: RUN is not allowed in zero-VM `FROM scratch` stage");
+                    }
                     let scope = merged_vars(&stage_args, &stage_env);
                     let op = lower_run(
                         run_inst,
@@ -227,6 +345,7 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
                         &scope,
                         &stage_names,
                         stage_idx,
+                        nai_syntax_v1,
                         line_no,
                     )?;
                     steps.push(BuildStep::Run(op));
@@ -486,6 +605,7 @@ fn lower_run(
     scope: &HashMap<String, String>,
     stage_names: &HashMap<String, usize>,
     prior_stage_count: usize,
+    nai_syntax_v1: bool,
     line_no: usize,
 ) -> Result<RunOp> {
     let mut mounts = Vec::new();
@@ -504,6 +624,7 @@ fn lower_run(
                 &val,
                 stage_names,
                 prior_stage_count,
+                nai_syntax_v1,
                 line_no,
             )?),
             "network" => {
@@ -577,6 +698,7 @@ fn parse_run_mount(
     spec: &str,
     stage_names: &HashMap<String, usize>,
     prior_stage_count: usize,
+    nai_syntax_v1: bool,
     line_no: usize,
 ) -> Result<RunMount> {
     let mut kv: HashMap<String, String> = HashMap::new();
@@ -593,6 +715,57 @@ fn parse_run_mount(
     }
     let kind = kv.get("type").map(String::as_str).unwrap_or("bind");
     match kind {
+        "disk" => {
+            if !nai_syntax_v1 {
+                bail!(
+                    "Dockerfile line {line_no}: --mount=type=disk requires `# syntax={NAI_SYNTAX_HEADER}`"
+                );
+            }
+            let id = kv.get("id").cloned().ok_or_else(|| {
+                anyhow!("Dockerfile line {line_no}: --mount=type=disk requires id=<name>")
+            })?;
+            if id.is_empty()
+                || !id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                bail!(
+                    "Dockerfile line {line_no}: invalid disk mount id '{id}' (use [a-zA-Z0-9_-])"
+                );
+            }
+            let source = if let Some(from_spec) = kv.get("from") {
+                let (st_ref, disk_id) = from_spec.split_once(':').ok_or_else(|| {
+                    anyhow!(
+                        "Dockerfile line {line_no}: --mount=type=disk from='{from_spec}' must have form <stage>:<disk_id>"
+                    )
+                })?;
+                let stage_idx = resolve_stage_ref(st_ref, stage_names, prior_stage_count, line_no)?;
+                DiskMountSource::FromStage {
+                    stage_idx,
+                    disk_id: disk_id.trim().to_string(),
+                }
+            } else if let Some(sz_raw) = kv.get("size") {
+                let size_bytes = parse_disk_size_bytes(sz_raw, line_no)?;
+                DiskMountSource::NewSparse { size_bytes }
+            } else {
+                bail!(
+                    "Dockerfile line {line_no}: --mount=type=disk requires either size=<N>G or from=<stage>:<id>"
+                );
+            };
+            let mode = match kv.get("mode").map(|s| s.to_ascii_lowercase()).as_deref() {
+                None => match source {
+                    DiskMountSource::NewSparse { .. } => DiskMountAccess::ReadWrite,
+                    DiskMountSource::FromStage { .. } => DiskMountAccess::Cow,
+                },
+                Some("rw" | "readwrite") => DiskMountAccess::ReadWrite,
+                Some("cow") => DiskMountAccess::Cow,
+                Some("ro" | "readonly") => DiskMountAccess::ReadOnly,
+                Some(other) => {
+                    bail!("Dockerfile line {line_no}: invalid --mount=type=disk mode='{other}' (expected rw, cow, or ro)")
+                }
+            };
+            Ok(RunMount::Disk { id, source, mode })
+        }
         "bind" => {
             let target = kv
                 .get("target")
@@ -707,6 +880,147 @@ fn parse_run_mount(
         }
         other => bail!("Dockerfile line {line_no}: unsupported RUN --mount=type={other}"),
     }
+}
+
+fn resolve_stage_ref(
+    spec: &str,
+    stage_names: &HashMap<String, usize>,
+    prior_stage_count: usize,
+    line_no: usize,
+) -> Result<usize> {
+    let key = spec.trim().to_ascii_lowercase();
+    if let Some(&idx) = stage_names.get(&key) {
+        return Ok(idx);
+    }
+    if let Ok(idx) = spec.trim().parse::<usize>() {
+        if idx < prior_stage_count {
+            return Ok(idx);
+        }
+    }
+    bail!("Dockerfile line {line_no}: unknown upstream stage '{spec}'")
+}
+
+fn parse_disk_size_bytes(raw: &str, line_no: usize) -> Result<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        bail!("Dockerfile line {line_no}: empty disk size");
+    }
+    let upper = s.to_ascii_uppercase();
+    let (num_str, mult): (&str, u64) = if let Some(n) = upper.strip_suffix("GIB").or_else(|| upper.strip_suffix('G')) {
+        (n, 1024 * 1024 * 1024)
+    } else if let Some(n) = upper.strip_suffix("MIB").or_else(|| upper.strip_suffix('M')) {
+        (n, 1024 * 1024)
+    } else if let Some(n) = upper.strip_suffix("KIB").or_else(|| upper.strip_suffix('K')) {
+        (n, 1024)
+    } else if let Some(n) = upper.strip_suffix('B') {
+        (n, 1)
+    } else {
+        (upper.as_str(), 1)
+    };
+    let n: u64 = num_str.trim().parse().map_err(|_| {
+        anyhow!("Dockerfile line {line_no}: invalid disk size '{raw}' (e.g. 64G, 512M)")
+    })?;
+    let bytes = n
+        .checked_mul(mult)
+        .ok_or_else(|| anyhow!("Dockerfile line {line_no}: disk size overflow '{raw}'"))?;
+    if bytes < 1024 * 1024 {
+        bail!("Dockerfile line {line_no}: disk size '{raw}' must be >= 1M");
+    }
+    Ok(bytes)
+}
+
+fn parse_import_op(
+    raw: &str,
+    scope: &HashMap<String, String>,
+    stage_names: &HashMap<String, usize>,
+    prior_stage_count: usize,
+    is_scratch: bool,
+    line_no: usize,
+) -> Result<ImportOp> {
+    let tokens = split_shell_words(raw, line_no)?;
+    if tokens.is_empty() {
+        bail!("Dockerfile line {line_no}: IMPORT requires arguments");
+    }
+    let mut from_raw: Option<String> = None;
+    let mut disk: Option<String> = None;
+    let mut diff_base: Option<(usize, String)> = None;
+    let mut lineage: Option<String> = None;
+    let mut aux: Option<String> = None;
+    let mut kernel: Option<String> = None;
+    let mut kind: Option<ImageKind> = None;
+
+    for tok in tokens {
+        let exp = expand_vars(&tok, scope);
+        if let Some(v) = exp.strip_prefix("--from=") {
+            from_raw = Some(unquote(v));
+        } else if let Some((k, v)) = exp.split_once('=') {
+            let val = unquote(v);
+            match k.trim().to_ascii_lowercase().as_str() {
+                "disk" => disk = Some(val),
+                "diff-base" | "diff_base" => {
+                    let (st_ref, d_id) = val.split_once(':').ok_or_else(|| {
+                        anyhow!(
+                            "Dockerfile line {line_no}: IMPORT diff-base='{val}' must have form <stage>:<disk_id>"
+                        )
+                    })?;
+                    let idx = resolve_stage_ref(st_ref, stage_names, prior_stage_count, line_no)?;
+                    diff_base = Some((idx, d_id.trim().to_string()));
+                }
+                "lineage" => lineage = Some(val),
+                "aux" => aux = Some(val),
+                "kernel" => kernel = Some(val),
+                "kind" => {
+                    kind = Some(match val.to_ascii_lowercase().as_str() {
+                        "macos" => ImageKind::Macos,
+                        "linux" => ImageKind::Linux,
+                        "data-disk" | "datadisk" => ImageKind::DataDisk,
+                        other => bail!(
+                            "Dockerfile line {line_no}: invalid IMPORT kind='{other}' (expected macos, linux, or data-disk)"
+                        ),
+                    });
+                }
+                other => bail!("Dockerfile line {line_no}: unsupported IMPORT option '{other}'"),
+            }
+        } else {
+            bail!("Dockerfile line {line_no}: unexpected IMPORT token '{exp}'");
+        }
+    }
+
+    let from = match from_raw {
+        None => ImportSource::Context,
+        Some(ref s) => {
+            let key = s.trim().to_ascii_lowercase();
+            if let Some(&idx) = stage_names.get(&key) {
+                ImportSource::Stage(idx)
+            } else if let Ok(idx) = s.trim().parse::<usize>() {
+                if idx >= prior_stage_count {
+                    bail!("Dockerfile line {line_no}: IMPORT --from={idx} references non-existent stage");
+                }
+                ImportSource::Stage(idx)
+            } else {
+                ImportSource::Image(s.trim().to_string())
+            }
+        }
+    };
+
+    if !is_scratch {
+        // In non-scratch stages, IMPORT is restricted to detached non-disk kernel/aux attachment.
+        if disk.is_some() || diff_base.is_some() || kind.is_some() || (kernel.is_none() && aux.is_none()) {
+            bail!(
+                "Dockerfile line {line_no}: IMPORT in non-scratch stages only supports `kernel=` or `aux=` attachment (use `FROM scratch` for full disk/image assembly)"
+            );
+        }
+    }
+
+    Ok(ImportOp {
+        from,
+        disk,
+        diff_base,
+        lineage,
+        aux,
+        kernel,
+        kind,
+    })
 }
 
 fn parse_arg_spec(tok: &str, line_no: usize) -> Result<(String, Option<String>)> {
@@ -1015,5 +1329,77 @@ RUN --mount=type=bind,from=macos:26.5-base,source=/System,target=/mnt/s,rw ls /m
             )
         });
         assert!(has_stock_bind, "expected zero-copy stock font bind mount");
+    }
+
+    #[test]
+    fn nai_syntax_v1_rejects_disk_and_scratch_without_syntax_header() {
+        let no_hdr_disk = "FROM macos:26.5-base\nRUN --mount=type=disk,id=d,size=4G true\n";
+        assert!(parse_dockerfile(no_hdr_disk, &ParseOptions::default())
+            .unwrap_err()
+            .to_string()
+            .contains("nai/dockerfile:1"));
+
+        let no_hdr_scratch = "FROM scratch\nLABEL a=b\n";
+        assert!(parse_dockerfile(no_hdr_scratch, &ParseOptions::default())
+            .unwrap_err()
+            .to_string()
+            .contains("nai/dockerfile:1"));
+    }
+
+    #[test]
+    fn checked_in_m3_nai_syntax_dockerfiles_parse_all_targets_and_dags() {
+        let images_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images/macos");
+
+        // 1. layered.Dockerfile: verify all 4 targets select exact minimal topological stage subsets!
+        let layered_raw = std::fs::read_to_string(images_dir.join("layered.Dockerfile")).unwrap();
+        for (target, expected_names) in [
+            ("headless", vec!["builder", "l0-preboot", "l1-core", "headless"]),
+            (
+                "apfs-builder",
+                vec!["builder", "l0-preboot", "l1-core", "l1-apfs-builder", "apfs-builder"],
+            ),
+            (
+                "gui-base",
+                vec!["builder", "l0-preboot", "l1-core", "l2-gui-base", "gui-base"],
+            ),
+            (
+                "desktop-minimal",
+                vec![
+                    "builder",
+                    "l0-preboot",
+                    "l1-core",
+                    "l2-desktop-minimal",
+                    "desktop-minimal",
+                ],
+            ),
+        ] {
+            let plan = parse_dockerfile(
+                &layered_raw,
+                &ParseOptions {
+                    target: Some(target.to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("failed to parse layered.Dockerfile target '{target}': {e}"));
+            let names: Vec<&str> = plan
+                .required_stages()
+                .into_iter()
+                .map(|i| plan.stages[i].name.as_deref().unwrap())
+                .collect();
+            assert_eq!(names, expected_names, "DAG mismatch for target '{target}'");
+            assert_eq!(plan.stages[plan.target_stage].base, BaseSource::Scratch);
+        }
+
+        // 2. kernel.Dockerfile
+        let kernel_raw = std::fs::read_to_string(images_dir.join("kernel.Dockerfile")).unwrap();
+        let kplan = parse_dockerfile(&kernel_raw, &ParseOptions::default()).unwrap();
+        assert_eq!(kplan.stages.len(), 2);
+        assert_eq!(kplan.stages[1].base, BaseSource::Scratch);
+
+        // 3. sim-disk.Dockerfile
+        let sim_raw = std::fs::read_to_string(images_dir.join("sim-disk.Dockerfile")).unwrap();
+        let splan = parse_dockerfile(&sim_raw, &ParseOptions::default()).unwrap();
+        assert_eq!(splan.stages.len(), 2);
+        assert_eq!(splan.stages[1].base, BaseSource::Scratch);
     }
 }

@@ -357,6 +357,11 @@ pub struct BuildRequest {
     /// (`--no-startup-manifest`). Defaults to `false` (inherits automatically).
     #[serde(default)]
     pub no_startup_manifest: bool,
+    /// Optional orthogonal custom kernel override (registered kernel name like `"naios"` or path to
+    /// a `.im4p` kernelcache). Attached as a detached non-disk `kernel` OCI layer without
+    /// invalidating upstream disk Stage BuildCache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<String>,
     /// Ephemeral build secrets (`id -> base64 bytes`) used ONLY in-memory for `RUN --mount=type=secret`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub secrets: std::collections::BTreeMap<String, String>,
@@ -384,6 +389,7 @@ impl Default for BuildRequest {
             keep_failed_vm: false,
             capture_aux: false,
             no_startup_manifest: false,
+            kernel: None,
             secrets: std::collections::BTreeMap::new(),
         }
     }

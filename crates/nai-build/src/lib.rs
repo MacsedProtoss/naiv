@@ -28,7 +28,7 @@ pub use dockerignore::{
 pub use executor::{
     BaseImageResolver, BuildExecutor, BuildObserver, BuildSession, ChannelObserver,
     CommitLayerOpts, CommittedLayer, NullObserver, ResolvedBaseImage, RunOutcome,
-    SessionBindBacking, SessionBindMount, SessionStartReq, StepExecCtx,
+    SessionBindBacking, SessionBindMount, SessionDiskMount, SessionStartReq, StepExecCtx,
 };
 #[cfg(feature = "engine")]
 pub use manifest::{assemble_image, safe_image_dir_name, AssembleImageInput, AssembledImage};
@@ -36,7 +36,8 @@ pub use manifest::{assemble_image, safe_image_dir_name, AssembleImageInput, Asse
 pub use orchestrator::{BuildJob, BuildOrchestrator, BuildOutcome};
 pub use plan::{
     BaseSource, BindSource, BuildPlan, BuildStage, BuildStep, CacheSharing, CopyOp, CopySource,
-    MetaOp, RunCommand, RunMount, RunNetworkMode, RunOp,
+    DiskMountAccess, DiskMountSource, ImportOp, ImportSource, MetaOp, RunCommand, RunMount,
+    RunNetworkMode, RunOp,
 };
 #[cfg(feature = "engine")]
 pub use vm_executor::{

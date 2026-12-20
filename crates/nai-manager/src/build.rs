@@ -19,7 +19,7 @@ use futures_util::StreamExt;
 use nai_build::{
     AgentEndpoint, BaseImageResolver, BuildCache, BuildJob, BuildOrchestrator, ChannelObserver,
     LiveBindMount, LiveBuildVm, ResolvedBaseImage, SessionBindBacking, SessionBindMount,
-    SessionStartReq, Stage1VmExecutor, VmRuntimeProvider,
+    SessionDiskMount, SessionStartReq, Stage1VmExecutor, VmRuntimeProvider,
 };
 use nai_oci::{pull_oci_image, PullArgs};
 use nai_protocol::{
@@ -575,6 +575,33 @@ impl ManagerVmProvider {
         }
         Ok((specs, live_map))
     }
+
+    fn build_raw_disk_mount_specs(
+        disk_mounts: &[SessionDiskMount],
+    ) -> (Vec<MountSpec>, HashMap<String, String>) {
+        let mut specs = Vec::with_capacity(disk_mounts.len());
+        let mut map = HashMap::with_capacity(disk_mounts.len());
+        for dm in disk_mounts {
+            specs.push(MountSpec::Disk(DiskMountSpec {
+                id: dm.serial.clone(),
+                volume_name: None,
+                source_path: dm.host_raw_path.clone(),
+                guest_path: None,
+                backend: Some(DiskBackendKind::RawApfs),
+                mode: if dm.readonly {
+                    DiskMountMode::ReadOnly
+                } else {
+                    DiskMountMode::Direct
+                },
+                snapshot: false,
+                fs_type: None,
+                overlaybd_lower_layers: Vec::new(),
+                copy_up: false,
+            }));
+            map.insert(dm.id.clone(), dm.serial.clone());
+        }
+        (specs, map)
+    }
 }
 
 #[async_trait]
@@ -597,14 +624,16 @@ impl VmRuntimeProvider for ManagerVmProvider {
         let scratch_dir = run_dir.join("build-scratch");
         std::fs::create_dir_all(&scratch_dir)?;
 
-        // Prepare any `RUN --mount=type=cache` APFS cache volumes and `RUN --mount=type=bind`
-        // (zero-copy RO OverlayBD `virtio-blk` / `virtio-fs`) mounts upfront.
+        // Prepare any `RUN --mount=type=cache` APFS cache volumes, `RUN --mount=type=bind`
+        // mounts, and `# syntax=nai/dockerfile:1` `RUN --mount=type=disk` raw block devices.
         let (mut mounts, cache_mounts_map, cache_records) =
             self.build_cache_disk_mounts(&req.cache_mount_ids)?;
         let (bind_specs, bind_mounts_map) = self
             .build_bind_mount_specs(&req.bind_mounts, &scratch_dir)
             .await?;
         mounts.extend(bind_specs);
+        let (disk_specs, disk_mounts_map) = Self::build_raw_disk_mount_specs(&req.disk_mounts);
+        mounts.extend(disk_specs);
 
         // 1. Prefer instant COW fork when a valid Warm Builder Snapshot exists in SnapshotStore!
         // If the stage needs cache/bind disk mounts that the snapshot's fixed PCIe slots don't support,
@@ -646,6 +675,7 @@ impl VmRuntimeProvider for ManagerVmProvider {
                         forked_from_snapshot: true,
                         cache_mounts: cache_mounts_map,
                         bind_mounts: bind_mounts_map,
+                        disk_mounts: disk_mounts_map,
                     });
                 }
             }
@@ -746,6 +776,7 @@ impl VmRuntimeProvider for ManagerVmProvider {
             forked_from_snapshot: false,
             cache_mounts: cache_mounts_map,
             bind_mounts: bind_mounts_map,
+            disk_mounts: disk_mounts_map,
         })
     }
 
