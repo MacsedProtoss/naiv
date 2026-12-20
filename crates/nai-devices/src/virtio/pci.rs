@@ -625,8 +625,10 @@ impl VirtioPciDevice {
         }
         g.queues = snap.queues.clone();
         let driver_ok = (snap.status & 4) != 0;
+        let restored_features = snap.driver_features;
         drop(g);
         if driver_ok {
+            self.backend.on_restore_features(restored_features);
             self.backend.on_restore_active();
         }
     }

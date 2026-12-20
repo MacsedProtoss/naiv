@@ -57,10 +57,20 @@ pub const VIRTIO_BLK_F_WRITE_ZEROES: u64 = 1 << 14;
 pub const VIRTIO_BLK_F_ZONED: u64 = 1 << 17;
 pub const VIRTIO_BLK_T_APPLE_BARRIER: u32 = 0x1_0000;
 
+pub const VIRTIO_NET_F_CSUM: u64 = 1 << 0;
+pub const VIRTIO_NET_F_GUEST_CSUM: u64 = 1 << 1;
+pub const VIRTIO_NET_F_MTU: u64 = 1 << 3;
 pub const VIRTIO_NET_F_MAC: u64 = 1 << 5;
+pub const VIRTIO_NET_F_GUEST_TSO4: u64 = 1 << 7;
+pub const VIRTIO_NET_F_HOST_TSO4: u64 = 1 << 11;
 pub const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
 /// Explicitly NEVER set in `VirtioNet`: macOS `AppleVirtIONet` breaks if CTRL_VQ is offered.
 pub const VIRTIO_NET_F_CTRL_VQ: u64 = 1 << 17;
+
+pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+pub const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 2;
+pub const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+pub const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
 
 // Virtqueue descriptor flags
 const VRING_DESC_F_NEXT: u16 = 1;
@@ -155,6 +165,8 @@ pub trait VirtioBackend: Send + Sync {
     fn on_driver_ok(&self, _driver_features: u64) {}
     /// Called when the guest writes `status = 0` to reset the VirtIO device.
     fn on_reset(&self) {}
+    /// Called after snapshot restore with the restored `driver_features` before `on_restore_active`.
+    fn on_restore_features(&self, _driver_features: u64) {}
     /// Called after snapshot restore when the restored device already had `DRIVER_OK` set.
     fn on_restore_active(&self) {}
 }

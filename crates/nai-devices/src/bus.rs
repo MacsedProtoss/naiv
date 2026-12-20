@@ -72,12 +72,56 @@ pub trait MemoryDiscardSink: Send + Sync {
     fn reuse_guest_pages(&self, _gpas_16k: &[u64]) {}
 }
 
-/// Pluggable Ethernet frame channel between `VirtioNet` and `nai-net`'s `smoltcp` NAT.
+/// Negotiated VirtIO-Net offload capabilities reported to `nai-net` on `DRIVER_OK` or snapshot restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetOffloadCaps {
+    /// Guest negotiated `VIRTIO_NET_F_CSUM` (TX frames may arrive with `VIRTIO_NET_HDR_F_NEEDS_CSUM`).
+    pub csum: bool,
+    /// Guest negotiated `VIRTIO_NET_F_GUEST_CSUM` (RX frames may be sent with `VIRTIO_NET_HDR_F_NEEDS_CSUM`).
+    pub guest_csum: bool,
+    /// Effective virtual link L3 MTU negotiated via `VIRTIO_NET_F_MTU` (default 1500).
+    pub mtu: u16,
+    /// Guest negotiated `VIRTIO_NET_F_GUEST_TSO4` (RX supports `VIRTIO_NET_HDR_GSO_TCPV4` super-frames).
+    pub guest_tso4: bool,
+    /// Guest negotiated `VIRTIO_NET_F_HOST_TSO4` (TX may deliver `VIRTIO_NET_HDR_GSO_TCPV4` super-frames).
+    pub host_tso4: bool,
+}
+
+impl Default for NetOffloadCaps {
+    fn default() -> Self {
+        Self {
+            csum: false,
+            guest_csum: false,
+            mtu: 1500,
+            guest_tso4: false,
+            host_tso4: false,
+        }
+    }
+}
+
+/// Pluggable Ethernet frame channel between `VirtioNet` and `nai-net`'s userspace network engine.
 pub trait NetFrameChannel: Send + Sync {
     /// Guest transmitted an Ethernet frame (without virtio_net_hdr).
     fn send_from_guest(&self, frame: &[u8]);
+    /// Guest transmitted an Ethernet frame together with its 12-byte `virtio_net_hdr_v1`.
+    fn send_from_guest_with_hdr(&self, _hdr: [u8; 12], frame: &[u8]) {
+        self.send_from_guest(frame);
+    }
     /// Poll for an inbound Ethernet frame destined for the guest (without virtio_net_hdr).
     fn recv_for_guest(&self) -> Option<Vec<u8>>;
+    /// Poll for an inbound Ethernet frame together with its 12-byte `virtio_net_hdr_v1`.
+    fn recv_for_guest_with_hdr(&self) -> Option<([u8; 12], Vec<u8>)> {
+        self.recv_for_guest().map(|frame| ([0u8; 12], frame))
+    }
+    /// Block until at least one inbound frame is ready for the guest, `timeout` elapses,
+    /// or `notify_shutdown()` is called.
+    fn wait_for_guest(&self, timeout: std::time::Duration) {
+        std::thread::sleep(timeout.min(std::time::Duration::from_micros(500)));
+    }
+    /// Wake any thread blocked in `wait_for_guest()` during VM shutdown.
+    fn notify_shutdown(&self) {}
+    /// Notify the network engine of the VirtIO-Net offload features negotiated by the guest.
+    fn on_negotiated_offloads(&self, _caps: NetOffloadCaps) {}
 }
 
 /// Memory-mapped I/O device interface.
