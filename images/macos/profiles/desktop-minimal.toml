@@ -6,7 +6,7 @@
 inherits = "builtin:gui"
 strip_rosetta = true
 features = []
-drop_features = ["spotlight"]
+drop_features = ["spotlight", "wallpaper"]
 
 [extra]
 include_paths = []
