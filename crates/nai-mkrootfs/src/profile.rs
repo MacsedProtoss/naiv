@@ -740,7 +740,8 @@ dock_apps = []
         assert!(gui_res.system_apps.is_empty(), "gui-base must not ship opinionated system apps");
         assert!(gui_res.dock_apps.is_empty(), "gui-base must keep an empty Dock");
         assert!(gui_res.gui_coreservices_excludes.iter().any(|e| e == "Finder.app"));
-        assert!(gui_res.gui_coreservices_excludes.iter().any(|e| e == "Dock.app"));
+        assert!(!gui_res.gui_coreservices_excludes.iter().any(|e| e == "Dock.app"));
+        assert!(gui_res.launchd_disable.contains("com.apple.wallpaper.agent"));
         assert!(gui_res.extra_exclude_globs.iter().any(|g| g.contains("AGXMetal")));
 
         let desktop_min = MkrootfsProfile::load(&profiles_dir.join("desktop-minimal.toml")).unwrap();

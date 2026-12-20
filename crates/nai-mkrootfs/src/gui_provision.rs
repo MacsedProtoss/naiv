@@ -576,17 +576,26 @@ pub fn provision_gui_data_with_opts(
     )?;
 
     let persistent_apps: Vec<Value> = opts.dock_apps.iter().map(|p| build_dock_tile(p)).collect();
+    let mut dock_pairs = vec![
+        ("version", Value::Integer(1.into())),
+        ("loc", Value::String("en_US:US".to_string())),
+        ("persistent-apps", Value::Array(persistent_apps)),
+        ("persistent-others", Value::Array(vec![])),
+        ("recent-apps", Value::Array(vec![])),
+        ("show-recents", Value::Boolean(false)),
+        ("mod-count", Value::Integer(99.into())),
+    ];
+    if opts.dock_apps.is_empty() {
+        // Pure `gui-base` mode: keep `Dock.app` strictly as the invisible `com.apple.dock.server`
+        // Spaces/WindowManager coordinator (required by macOS 26 WindowServer to drop the login
+        // shield), while hiding the visual Dock bar completely offscreen.
+        dock_pairs.push(("autohide", Value::Boolean(true)));
+        dock_pairs.push(("autohide-delay", Value::Real(1000.0)));
+        dock_pairs.push(("no-bouncing", Value::Boolean(true)));
+    }
     dump_binary_plist(
         &home.join("Library/Preferences/com.apple.dock.plist"),
-        &dict_from_pairs(vec![
-            ("version", Value::Integer(1.into())),
-            ("loc", Value::String("en_US:US".to_string())),
-            ("persistent-apps", Value::Array(persistent_apps)),
-            ("persistent-others", Value::Array(vec![])),
-            ("recent-apps", Value::Array(vec![])),
-            ("show-recents", Value::Boolean(false)),
-            ("mod-count", Value::Integer(99.into())),
-        ]),
+        &dict_from_pairs(dock_pairs),
         0o644,
     )?;
 

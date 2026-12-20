@@ -1,13 +1,14 @@
 # Pure Minimal Graphical Runtime (`gui-base`, Layer 2 delta over Layer 1 `core`).
 #
 # Provides WindowServer, ParavirtualizedGraphics (Metal), HID input, and AppKit/Aqua
-# window session WITHOUT Dock, Finder, Terminal, Spotlight, or Wallpaper — designed for
-# agent/launchd-driven graphical workloads and as the shared, unbiased base layer for
-# custom macOS GUI distributions (100% shared L0 + L1 + L2).
+# window session WITHOUT Finder, Terminal, Spotlight, WallpaperAgent, or visible Dock bar.
+# Note: `Dock.app` is retained strictly as an invisible auto-hidden background daemon
+# (`autohide=true, autohide-delay=1000`) because macOS 26 requires `com.apple.dock.server`
+# for WindowManager/Spaces to drop the WindowServer login shield and display AppKit windows.
 inherits = "builtin:gui"
 strip_rosetta = true
 features = []
-drop_features = ["terminal", "dock", "finder", "spotlight", "wallpaper"]
+drop_features = ["terminal", "finder", "spotlight", "wallpaper"]
 
 [extra]
 include_paths = []
