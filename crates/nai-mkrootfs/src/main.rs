@@ -5,10 +5,10 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use nai_mkrootfs::{
     apply_feature_to_root, build_layered, check_deps, list_launchd_overrides, prepare_stock_raw,
-    resolve_feature_dag, stage_addon, stage_core, stage_gui, stage_preboot, tune_launchd,
-    CacheCheckMode, DepsCheckArgs, FeaturePack, LaunchdScope, LaunchdTuneArgs, LayeredBuildArgs,
-    StageAddonArgs, StageCoreArgs, StageGuiArgs, StagePrebootArgs, StageSourceSpec,
-    StageTargetDisk, StockPrepareArgs,
+    resolve_feature_dag, stage_addon, stage_core, stage_gui, stage_preboot, trace_feature,
+    tune_launchd, CacheCheckMode, DepsCheckArgs, FeaturePack, LaunchdScope, LaunchdTuneArgs,
+    LayeredBuildArgs, StageAddonArgs, StageCoreArgs, StageGuiArgs, StagePrebootArgs,
+    StageSourceSpec, StageTargetDisk, StockPrepareArgs, TraceFeatureArgs,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -215,6 +215,33 @@ enum Cmd {
         cache_mode: String,
         #[arg(long, default_value_t = true)]
         assume_apple_shared_cache: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Semi-automated Feature Pack recorder (`fs_usage` + `launchctl` + static Mach-O closure -> `feature.toml`).
+    TraceFeature {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long = "requires")]
+        requires: Vec<String>,
+        #[arg(long)]
+        smoke: PathBuf,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        #[arg(long)]
+        dyld_cache: Option<PathBuf>,
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        #[arg(long)]
+        from_fs_usage_log: Option<PathBuf>,
+        #[arg(long = "seed-bin")]
+        seed_binaries: Vec<String>,
+        #[arg(long)]
+        overlay_major: Option<String>,
+        #[arg(long)]
+        out_toml: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -560,6 +587,47 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Cmd::TraceFeature {
+            name,
+            description,
+            requires,
+            smoke,
+            root,
+            dyld_cache,
+            baseline,
+            from_fs_usage_log,
+            seed_binaries,
+            overlay_major,
+            out_toml,
+            json,
+        } => {
+            let res = trace_feature(&TraceFeatureArgs {
+                name,
+                description,
+                requires,
+                smoke_script: smoke,
+                root_dir: root,
+                dyld_cache,
+                baseline_feature: baseline,
+                from_fs_usage_log,
+                seed_binaries,
+                overlay_major,
+            })?;
+            if let Some(ref p) = out_toml {
+                if let Some(par) = p.parent() {
+                    fs::create_dir_all(par)?;
+                }
+                fs::write(p, &res.candidate_toml)?;
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("{}", res.candidate_toml);
+                if let Some(ref ov) = res.overlay_toml {
+                    eprintln!("--- Suggested upgrade overlay diff ---\n{ov}");
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -626,6 +694,18 @@ mod tests {
                 "--root",
                 "/tmp/sysroot",
                 "--json",
+            ],
+            &[
+                "nai-mkrootfs",
+                "trace-feature",
+                "--name",
+                "apfs-tools",
+                "--smoke",
+                "images/macos/features/apfs-tools/smoke.sh",
+                "--baseline",
+                "images/macos/features/apfs-tools",
+                "--overlay-major",
+                "27",
             ],
         ];
         for argv in cases {

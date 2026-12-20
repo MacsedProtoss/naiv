@@ -20,6 +20,7 @@ pub mod macho;
 pub mod profile;
 pub mod stock;
 pub mod templates;
+pub mod trace;
 
 pub use deps::{
     check_deps, CacheCheckMode, DepsCheckArgs, DepsCheckReport, DyldCacheIndex, MachoDependency,
@@ -39,3 +40,7 @@ pub use profile::{
     resolve_feature_dag, FeaturePack, MkrootfsProfile, ProfileBase, ResolvedProfile,
 };
 pub use stock::{prepare_stock_raw, StockPrepareArgs, StockPrepareResult};
+pub use trace::{
+    diff_feature_packs, parse_fs_usage_paths, trace_feature, FeatureDiff, TraceFeatureArgs,
+    TraceFeatureResult,
+};
