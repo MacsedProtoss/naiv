@@ -92,7 +92,18 @@ impl BaseImageResolver for ManagerBaseImageResolver {
             }
         }
 
-        // 2. Fallback: lazy OCI manifest pull (zero rootfs blob download; rootfs stays External!).
+        // 2. If `reference` is a local `macos:*` base tag (no registry host/repo slash) that isn't
+        // registered locally yet, fail fast with a copy-pasteable `nai image init` hint instead of
+        // attempting an invalid remote pull.
+        if let Some(hint_cmd) = suggest_image_init_command(reference) {
+            if !reference.contains('/') {
+                anyhow::bail!(
+                    "base image '{reference}' not found locally. Initialize it first with:\n  {hint_cmd}"
+                );
+            }
+        }
+
+        // 3. Fallback: lazy OCI manifest pull (zero rootfs blob download; rootfs stays External!).
         let pulled = pull_oci_image(
             &self.state.data_dir,
             PullArgs {
@@ -104,10 +115,29 @@ impl BaseImageResolver for ManagerBaseImageResolver {
             },
         )
         .await
-        .with_context(|| format!("resolve FROM base image '{reference}'"))?;
+        .with_context(|| match suggest_image_init_command(reference) {
+            Some(cmd) => format!(
+                "resolve FROM base image '{reference}' (not found locally or in registry; initialize with: `{cmd}`)"
+            ),
+            None => format!("resolve FROM base image '{reference}'"),
+        })?;
 
         let _ = self.state.upsert_image(pulled.clone());
         Ok(image_record_to_resolved_base(pulled))
+    }
+}
+
+/// Format an exact copy-pasteable `nai image init ...` command for uninitialized `macos:*` base tags.
+pub(crate) fn suggest_image_init_command(reference: &str) -> Option<String> {
+    let tag_part = reference.strip_prefix("macos:")?;
+    if let Some(ver) = tag_part.strip_suffix("-headless") {
+        Some(format!("nai image init macos:{ver} --variant headless"))
+    } else if let Some(ver) = tag_part.strip_suffix("-gui") {
+        Some(format!("nai image init macos:{ver} --variant gui"))
+    } else if let Some(ver) = tag_part.strip_suffix("-base") {
+        Some(format!("nai image init macos:{ver}"))
+    } else {
+        Some(format!("nai image init macos:{tag_part}"))
     }
 }
 
@@ -1186,5 +1216,22 @@ mod tests {
         assert!(flat_buf[0..4096].iter().all(|&b| b == 0x11));
         assert!(flat_buf[4096..8192].iter().all(|&b| b == 0x22));
         assert!(flat_buf[8192..12288].iter().all(|&b| b == 0x33));
+    }
+
+    #[test]
+    fn suggest_image_init_command_maps_macos_base_tags() {
+        assert_eq!(
+            suggest_image_init_command("macos:26.5-base").as_deref(),
+            Some("nai image init macos:26.5")
+        );
+        assert_eq!(
+            suggest_image_init_command("macos:26.5-headless").as_deref(),
+            Some("nai image init macos:26.5 --variant headless")
+        );
+        assert_eq!(
+            suggest_image_init_command("macos:26.5-25F71-gui").as_deref(),
+            Some("nai image init macos:26.5-25F71 --variant gui")
+        );
+        assert_eq!(suggest_image_init_command("ubuntu:24.04"), None);
     }
 }
