@@ -538,18 +538,38 @@ impl VmMachine {
         const NAIOS_HVC_PING: u64 = 0;
         const NAIOS_HVC_FREE_RANGE: u64 = 1;
         const NAIOS_HVC_FREE_BATCH: u64 = 2;
+        const NAIOS_HVC_REGISTER_FREE_MASKS: u64 = 5;
         const NAIOS_HVC_VERSION: u64 = 0x4e42_0001;
         const MAX_BATCH: u64 = 512;
+
+        match op {
+            NAIOS_HVC_PING => {
+                if self.reclaim.allow_hvc() {
+                    self.reclaim.record_hvc_ping();
+                }
+                return NAIOS_HVC_VERSION;
+            }
+            NAIOS_HVC_REGISTER_FREE_MASKS => {
+                let bitmap_bytes = x2 >> 32;
+                let first_pnum = x2 & 0xffff_ffff;
+                if x1 != 0 && bitmap_bytes > 0 {
+                    self.memory.set_guest_free_bitmap(nai_snapshot::GuestFreeBitmap {
+                        bitmap_gpa: x1,
+                        bitmap_bytes,
+                        first_pnum,
+                    });
+                    return 0;
+                }
+                return u64::MAX;
+            }
+            _ => {}
+        }
 
         if !self.reclaim.allow_hvc() {
             return 0;
         }
 
         match op {
-            NAIOS_HVC_PING => {
-                self.reclaim.record_hvc_ping();
-                NAIOS_HVC_VERSION
-            }
             NAIOS_HVC_FREE_RANGE => {
                 let reclaimed = self.memory.discard_guest_range(&self.vm, x1, x2).unwrap_or(0);
                 self.reclaim.record_hvc_reclaim(reclaimed);

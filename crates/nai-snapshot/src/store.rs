@@ -28,6 +28,10 @@ pub struct VmStateBlob {
     /// without a forward time jump (avoiding timer/watchdog storms on snapshots restored minutes/days later).
     #[serde(default)]
     pub saved_host_cntpct: u64,
+    /// Optional guest XNU real-time free-page bitmap (`_vm_pages_free_masks`) registered via
+    /// `HVC #0x4e42` op 5 so forked VMs inherit zero-STW free-page pruning on future snapshots.
+    #[serde(default)]
+    pub guest_free_bitmap: Option<GuestFreeBitmap>,
 }
 
 impl VmStateBlob {
@@ -569,3 +573,4 @@ mod tests {
         assert_eq!(promoted2, promoted);
     }
 }
+use crate::mach_mem::GuestFreeBitmap;

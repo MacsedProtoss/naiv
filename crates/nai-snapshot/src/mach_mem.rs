@@ -4,6 +4,7 @@
 use crate::ranges::{RamRange, RamRangeTable, PAGE_SIZE};
 use anyhow::{bail, ensure, Context, Result};
 use nai_devices::GuestMemory;
+use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -134,6 +135,33 @@ pub struct MemoryLayerSpec {
     pub data_path: std::path::PathBuf,
     /// Sparse `VMACRNG1` range table overlaying `data_path` (`ram.ranges`).
     pub ranges_path: std::path::PathBuf,
+}
+
+/// Descriptor of Guest XNU's physically contiguous `_vm_pages_free_masks` bitmap
+/// registered via `HVC #0x4e42` op 5 (`NAIOS_HVC_REGISTER_FREE_MASKS`).
+///
+/// Bit `(pnum - first_pnum)` is `1` iff page `pnum` is currently idle on Guest XNU's
+/// `VM_MEMORY_CLASS_REGULAR` free queue (and `0` for all live/wired/boot/allocated pages).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuestFreeBitmap {
+    pub bitmap_gpa: u64,
+    pub bitmap_bytes: u64,
+    pub first_pnum: u64,
+}
+
+impl GuestFreeBitmap {
+    #[inline]
+    pub fn is_page_free(&self, pnum: u64, raw: &[u8]) -> bool {
+        if pnum < self.first_pnum {
+            return false;
+        }
+        let bit_idx = (pnum - self.first_pnum) as usize;
+        let byte_idx = bit_idx >> 3;
+        if byte_idx >= raw.len() {
+            return false;
+        }
+        ((raw[byte_idx] >> (bit_idx & 7)) & 1) != 0
+    }
 }
 
 /// Alignment/chunk size for file-backed COW snapshot mappings (`MAP_PRIVATE` / `mach_vm_remap`).
@@ -931,7 +959,16 @@ impl CanonicalMemory {
         base_path: &Path,
         ranges_path: &Path,
     ) -> Result<RamRangeTable> {
-        self.export_sparse_ranges(base_path, ranges_path, true)
+        self.export_sparse_ranges(base_path, ranges_path, true, None)
+    }
+
+    pub fn export_sparse_base_with_free_bitmap(
+        &self,
+        base_path: &Path,
+        ranges_path: &Path,
+        free_bitmap: Option<&GuestFreeBitmap>,
+    ) -> Result<RamRangeTable> {
+        self.export_sparse_ranges(base_path, ranges_path, true, free_bitmap)
     }
 
     /// Query every 16 KiB page via `mach_vm_page_range_query` and export ALL pages that are
@@ -945,7 +982,16 @@ impl CanonicalMemory {
         delta_path: &Path,
         ranges_path: &Path,
     ) -> Result<RamRangeTable> {
-        self.export_sparse_ranges(delta_path, ranges_path, false)
+        self.export_sparse_ranges(delta_path, ranges_path, false, None)
+    }
+
+    pub fn export_dirty_delta_with_free_bitmap(
+        &self,
+        delta_path: &Path,
+        ranges_path: &Path,
+        free_bitmap: Option<&GuestFreeBitmap>,
+    ) -> Result<RamRangeTable> {
+        self.export_sparse_ranges(delta_path, ranges_path, false, free_bitmap)
     }
 
     fn export_sparse_ranges(
@@ -953,12 +999,21 @@ impl CanonicalMemory {
         data_path: &Path,
         ranges_path: &Path,
         include_external: bool,
+        free_bitmap: Option<&GuestFreeBitmap>,
     ) -> Result<RamRangeTable> {
         #[cfg(target_os = "macos")]
         {
             let total_pages = (self.size / PAGE_SIZE) as usize;
             let mut dispositions = vec![0i32; total_pages];
             let task = unsafe { mach_ffi::mach_task_self() };
+            let free_bm_raw: Option<(GuestFreeBitmap, Vec<u8>)> = free_bitmap.and_then(|fb| {
+                if fb.bitmap_bytes == 0 || fb.bitmap_bytes > 2 * 1024 * 1024 {
+                    return None;
+                }
+                let mut buf = vec![0u8; fb.bitmap_bytes as usize];
+                self.read_bytes(fb.bitmap_gpa, &mut buf).ok()?;
+                Some((*fb, buf))
+            });
 
             // Query in chunks of 16384 pages (256 MiB) to keep MIG buffers bounded
             const CHUNK_PAGES: usize = 16384;
@@ -1012,12 +1067,23 @@ impl CanonicalMemory {
             let mut ranges = Vec::new();
             let mut file_offset = 0u64;
             let mut exported_pages = 0usize;
+            let mut guest_free_skipped = 0usize;
+            let page_should_export = |idx: usize, guest_free_skipped: &mut usize| -> bool {
+                if let Some((ref fb, ref raw)) = free_bm_raw {
+                    let pnum = (self.guest_base + (idx as u64) * PAGE_SIZE) >> 14;
+                    if fb.is_page_free(pnum, raw) {
+                        *guest_free_skipped += 1;
+                        return false;
+                    }
+                }
+                should_export(dispositions[idx])
+            };
             let mut i = 0usize;
             while i < total_pages {
-                if should_export(dispositions[i]) {
+                if page_should_export(i, &mut guest_free_skipped) {
                     let start = i;
                     i += 1;
-                    while i < total_pages && should_export(dispositions[i]) {
+                    while i < total_pages && page_should_export(i, &mut guest_free_skipped) {
                         i += 1;
                     }
                     let count = i - start;
@@ -1041,6 +1107,8 @@ impl CanonicalMemory {
                 mode = if include_external { "sparse_base" } else { "dirty_delta" },
                 total_pages,
                 exported_pages,
+                guest_free_skipped,
+                guest_free_bitmap_active = free_bm_raw.is_some(),
                 ranges = ranges.len(),
                 histogram = %hist_str.join(","),
                 "export_sparse_ranges page disposition summary"

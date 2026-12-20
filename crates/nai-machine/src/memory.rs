@@ -5,7 +5,9 @@ use nai_devices::{GuestMemory, IrqSink, MemoryDiscardSink};
 use nai_hvf::ffi::{hv_vcpu_t, HV_MEMORY_EXEC, HV_MEMORY_READ, HV_MEMORY_WRITE};
 use nai_hvf::{GuestPhysReader, HvfVcpu, HvfVm, PacKeys, VcpuState};
 use nai_protocol::{CONFIG_BLOCK_BASE, CONFIG_BLOCK_SIZE, FIRMWARE_BASE, FIRMWARE_SIZE};
-use nai_snapshot::{CanonicalMemory, DiscardFastOutcome, COW_CHUNK_BYTES, PAGE_SIZE};
+use nai_snapshot::{
+    CanonicalMemory, DiscardFastOutcome, GuestFreeBitmap, COW_CHUNK_BYTES, PAGE_SIZE,
+};
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -84,6 +86,7 @@ pub struct MachineMemory {
     pub ram: CanonicalMemory,
     pub firmware: CanonicalMemory,
     pub config_block: CanonicalMemory,
+    guest_free_bitmap: Mutex<Option<GuestFreeBitmap>>,
     stage2_remap_lock: Mutex<()>,
     /// Whether file-backed COW segments may be replaced with fresh anonymous `vm_object`s
     /// via `VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE`. Disabled when `ParavirtualizedGraphics`
@@ -101,9 +104,24 @@ impl MachineMemory {
             ram,
             firmware,
             config_block,
+            guest_free_bitmap: Mutex::new(None),
             stage2_remap_lock: Mutex::new(()),
             allow_cow_overwrite: AtomicBool::new(true),
         })
+    }
+
+    pub fn set_guest_free_bitmap(&self, fb: GuestFreeBitmap) {
+        tracing::info!(
+            bitmap_gpa = fb.bitmap_gpa,
+            bitmap_bytes = fb.bitmap_bytes,
+            first_pnum = fb.first_pnum,
+            "registered guest XNU _vm_pages_free_masks bitmap"
+        );
+        *self.guest_free_bitmap.lock() = Some(fb);
+    }
+
+    pub fn guest_free_bitmap(&self) -> Option<GuestFreeBitmap> {
+        *self.guest_free_bitmap.lock()
     }
 
     pub fn set_allow_cow_overwrite(&self, allow: bool) {

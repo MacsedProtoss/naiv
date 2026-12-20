@@ -8,7 +8,9 @@ pub mod ranges;
 pub mod store;
 
 pub use lease::{GcExclusiveLock, SnapshotLeaseSet, LEASE_FILENAME};
-pub use mach_mem::{CanonicalMemory, DiscardFastOutcome, MemoryLayerSpec, COW_CHUNK_BYTES};
+pub use mach_mem::{
+    CanonicalMemory, DiscardFastOutcome, GuestFreeBitmap, MemoryLayerSpec, COW_CHUNK_BYTES,
+};
 pub use ranges::{RamRange, RamRangeTable, PAGE_SIZE, RANGES_MAGIC};
 pub use store::{SnapshotPublishState, SnapshotStore, VmStateBlob};
 

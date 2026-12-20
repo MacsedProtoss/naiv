@@ -42,15 +42,24 @@ impl VmMachine {
 
         // 1. Export RAM (sparse base `ram.base`+`ram.ranges` if root snapshot, incremental `!EXTERNAL` delta if forked!)
         let is_delta = parent_id.is_some() && self.has_parent_snapshot;
+        let free_bm = self.memory.guest_free_bitmap();
         let ram_res = if is_delta {
             self.memory
                 .ram
-                .export_dirty_delta(&dir.join("ram.delta"), &dir.join("ram.ranges"))
+                .export_dirty_delta_with_free_bitmap(
+                    &dir.join("ram.delta"),
+                    &dir.join("ram.ranges"),
+                    free_bm.as_ref(),
+                )
                 .map(|_| ())
         } else {
             self.memory
                 .ram
-                .export_sparse_base(&dir.join("ram.base"), &dir.join("ram.ranges"))
+                .export_sparse_base_with_free_bitmap(
+                    &dir.join("ram.base"),
+                    &dir.join("ram.ranges"),
+                    free_bm.as_ref(),
+                )
                 .map(|_| ())
         };
         if let Some(ref gpu) = self.gpu {
@@ -168,6 +177,7 @@ impl VmMachine {
             devices,
             virtual_timer_offset: 0,
             saved_host_cntpct,
+            guest_free_bitmap: free_bm,
         };
         vmstate.write_to_file(&dir.join("vmstate.bin"))?;
 
@@ -217,6 +227,9 @@ impl VmMachine {
     /// (GICv3 state is restored inside `run_live` after all vCPUs are created;
     /// GPU state is restored during `VmMachine::build` when constructing `ParavirtualizedGraphics`).
     pub fn restore_devices_from_blob(&self, blob: &VmStateBlob) {
+        if let Some(fb) = blob.guest_free_bitmap {
+            self.memory.set_guest_free_bitmap(fb);
+        }
         if let Some(ref pl011) = blob.devices.pl011 {
             self.uart.restore_state(pl011);
         }
