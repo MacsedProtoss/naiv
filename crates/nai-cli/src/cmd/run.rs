@@ -413,6 +413,7 @@ fn build_vm_config(
         memory_reclaim: build_memory_reclaim_config(memory_reclaim_str, memory_min_str)?,
         kernel_override,
         kernel_digest: None,
+        labels: std::collections::BTreeMap::new(),
     })
 }
 

@@ -126,6 +126,7 @@ pub enum BootMode {
     /// Boot via Ambrosia 0.1.3 firmware on the `vmapple` layout.
     /// Compatible with stock SIP-on macOS, SIP-off stripped macOS, and custom kernelcaches.
     Ambrosia {
+        #[serde(default = "default_firmware_path")]
         firmware_path: PathBuf,
         #[serde(default)]
         boot_args: Option<String>,
@@ -418,6 +419,10 @@ pub struct VmConfig {
     /// so Warm Snapshots are automatically invalidated when the image's kernel changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_digest: Option<String>,
+    /// Optional key-value labels attached to the VM (e.g., `com.docker.compose.project`,
+    /// `com.docker.compose.service`, `com.docker.compose.config-hash`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
 }
 
 /// Snapshot disk layer artifact metadata.
@@ -885,6 +890,8 @@ pub struct VmRecord {
     pub parent_snapshot: Option<String>,
     #[serde(default)]
     pub ports: Vec<PortMapping>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
     pub created_at_unix_ms: u64,
 }
 

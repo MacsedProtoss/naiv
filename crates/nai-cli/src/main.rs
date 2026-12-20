@@ -231,8 +231,8 @@ fn run_cli() -> Result<()> {
     }
 
     // External plugin dispatch: `nai <plugin> ...` -> `nai-<plugin> ...`.
-    if let Cmd::External(args) = cli.cmd {
-        return dispatch_external_plugin(&args);
+    if let Cmd::External(ref args) = cli.cmd {
+        return dispatch_external_plugin(&cli, &data_dir, args);
     }
 
     // Native AppKit/Metal window MUST run on the OS main thread before Tokio starts.
@@ -369,13 +369,47 @@ fn wait_for_sock(sock: &Path, timeout: Duration) {
     }
 }
 
-fn dispatch_external_plugin(args: &[OsString]) -> Result<()> {
+fn dispatch_external_plugin(cli: &Cli, data_dir: &Path, args: &[OsString]) -> Result<()> {
     let Some(first) = args.first() else {
         bail!("missing subcommand (run `nai --help`)");
     };
     let sub = first.to_string_lossy();
     let plugin_name = format!("nai-{sub}");
-    match Command::new(&plugin_name).args(&args[1..]).status() {
+
+    // Prefer a sibling binary next to `nai` (e.g. `target/release/nai-compose` or Homebrew bin),
+    // falling back to searching `$PATH`.
+    let program: PathBuf = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&plugin_name)))
+        .filter(|cand| cand.is_file())
+        .unwrap_or_else(|| PathBuf::from(&plugin_name));
+
+    let mut cmd = Command::new(&program);
+    cmd.args(&args[1..]);
+    cmd.env("NAI_DATA_DIR", data_dir);
+    if let Some(ref sock) = cli.socket {
+        cmd.env("NAI_SOCKET", sock);
+    }
+    if let Some(ref ep) = cli.endpoint {
+        cmd.env("NAI_ENDPOINT", ep);
+    }
+    if let Some(ref tok) = cli.token {
+        cmd.env("NAI_API_TOKEN", tok);
+    }
+    if cli.quiet {
+        cmd.env("NAI_QUIET", "1");
+    }
+    let out_str = match cli.output {
+        crate::output::OutputMode::Auto => "auto",
+        crate::output::OutputMode::Table => "table",
+        crate::output::OutputMode::Json => "json",
+    };
+    cmd.env("NAI_OUTPUT", out_str);
+    if let Ok(exe) = std::env::current_exe() {
+        cmd.env("NAI_BIN", exe);
+    }
+
+    match cmd.status() {
         Ok(status) => {
             if status.success() {
                 Ok(())

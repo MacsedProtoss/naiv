@@ -80,6 +80,7 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         },
         kernel_override: None,
         kernel_digest: None,
+        labels: std::collections::BTreeMap::new(),
     };
 
     let t0 = std::time::Instant::now();

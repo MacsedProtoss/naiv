@@ -477,6 +477,7 @@ impl VmRuntimeProvider for ManagerVmProvider {
             memory_reclaim: Default::default(),
             kernel_override: req.kernel_path.clone(),
             kernel_digest: req.kernel_digest.clone(),
+            labels: BTreeMap::new(),
         };
 
         let _ = self

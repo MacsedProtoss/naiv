@@ -192,6 +192,9 @@ impl ManagerState {
         if rec.ports.is_empty() && !p.config.ports.is_empty() {
             rec.ports = p.config.ports.clone();
         }
+        if rec.labels.is_empty() && !p.config.labels.is_empty() {
+            rec.labels = p.config.labels.clone();
+        }
         rec
     }
 
@@ -538,6 +541,7 @@ impl ManagerState {
                     image_id: config.image_id.clone(),
                     parent_snapshot: config.snapshot_parent_id.clone(),
                     ports: config.ports.clone(),
+                    labels: config.labels.clone(),
                     created_at_unix_ms: now_unix_ms(),
                 };
                 let vm_id = rec.vm_id.clone();
@@ -788,6 +792,12 @@ impl ManagerState {
                         .unwrap_or_default(),
                     kernel_override: None,
                     kernel_digest: manifest.kernel_digest.clone(),
+                    labels: params
+                        .get("labels")
+                        .map(|v| serde_json::from_value(v.clone()))
+                        .transpose()
+                        .context("parse fork `labels`")?
+                        .unwrap_or_default(),
                 };
                 let rec = VmRecord {
                     vm_id: new_vm_id.clone(),
@@ -803,6 +813,7 @@ impl ManagerState {
                     image_id,
                     parent_snapshot: Some(snapshot_id.to_string()),
                     ports: requested_ports,
+                    labels: cfg.labels.clone(),
                     created_at_unix_ms: now_unix_ms(),
                 };
                 self.vms.lock().insert(
@@ -2489,6 +2500,7 @@ mod tests {
             memory_reclaim: Default::default(),
             kernel_override: None,
             kernel_digest: None,
+            labels: BTreeMap::new(),
         }
     }
 

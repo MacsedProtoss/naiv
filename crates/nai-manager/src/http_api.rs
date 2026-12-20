@@ -2790,6 +2790,7 @@ mod tests {
                 image_id: None,
                 parent_snapshot: None,
                 ports: Vec::new(),
+                labels: std::collections::BTreeMap::new(),
                 created_at_unix_ms: 1_700_000_000_000,
             };
             let cfg = nai_protocol::VmConfig {
@@ -2828,6 +2829,7 @@ mod tests {
                 memory_reclaim: Default::default(),
                 kernel_override: None,
                 kernel_digest: None,
+                labels: std::collections::BTreeMap::new(),
             };
             state
                 .vms

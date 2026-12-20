@@ -954,6 +954,7 @@ impl ManagerState {
             memory_reclaim: Default::default(),
             kernel_override: rec.kernel_path.clone(),
             kernel_digest: rec.lineage.kernel_digest.clone(),
+            labels: std::collections::BTreeMap::new(),
         };
 
         let _ = self
