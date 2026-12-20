@@ -1,5 +1,6 @@
 use crate::client::{percent_encode, NaiClient};
 use crate::cmd::exec::{exec_stream_via_api, parse_env_flags};
+use crate::cmd::network::NetworkCliArgs;
 use crate::error::ExitCodeError;
 use crate::output::{format_mib, format_ports, format_profile, OutputCtx};
 use crate::parse::{
@@ -135,6 +136,8 @@ pub struct RunArgs {
     /// Explicitly disable Split-Mapping DAX (`dyld_shared_cache` cross-VM sharing; enabled automatically by default).
     #[arg(long = "no-dax", help_heading = "Advanced Memory Options")]
     pub no_dax: bool,
+    #[command(flatten)]
+    pub network: NetworkCliArgs,
 
     /// Optional command and arguments to execute inside the VM via `nai-agent`.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -213,6 +216,8 @@ pub struct CreateArgs {
     /// Explicitly disable Split-Mapping DAX (`dyld_shared_cache` cross-VM sharing; enabled automatically by default).
     #[arg(long = "no-dax", help_heading = "Advanced Memory Options")]
     pub no_dax: bool,
+    #[command(flatten)]
+    pub network: NetworkCliArgs,
 }
 
 #[derive(Args, Debug)]
@@ -264,6 +269,8 @@ pub struct ForkArgs {
     /// Minimum guest memory floor (e.g. `2G`, `1536M`).
     #[arg(long, help_heading = "Advanced Memory Options")]
     pub memory_min: Option<String>,
+    #[command(flatten)]
+    pub network: NetworkCliArgs,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -364,7 +371,9 @@ fn build_vm_config(
     memory_reclaim_str: &str,
     memory_min_str: Option<&str>,
     no_dax: bool,
+    network_args: &NetworkCliArgs,
 ) -> Result<VmConfig> {
+    let (networks, network_policy, network_airgapped) = network_args.build()?;
     let profile = parse_profile(profile_str)?;
     let (display_width, display_height) = parse_display(display_str)?;
     let memory_mib = parse_memory_mib(memory_str)?;
@@ -404,6 +413,10 @@ fn build_vm_config(
         snapshot_parent_id: None,
         restore_from: None,
         network_mode: NetworkMode::DynamicProxy,
+        networks,
+        network_policy,
+        network_airgapped,
+        always_denied_cidrs: vec![],
         serial_log: Some(run_dir.join("serial.log")),
         control_sock: run_dir.join(format!("vm-{vm_id}.ctrl.sock")),
         dial_sock: default_dial_sock_path(&run_dir, &vm_id),
@@ -457,6 +470,7 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
         &args.memory_reclaim,
         args.memory_min.as_deref(),
         args.no_dax,
+        &args.network,
     )?;
     let rec: VmRecord = client
         .post_typed("/v1/vms", &json!({ "config": cfg }))
@@ -518,6 +532,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                 .map(parse_memory_mib)
                 .transpose()?;
             let vm_id = args.name.unwrap_or_else(|| generate_id("fork"));
+            let (networks, network_policy, network_airgapped) = args.network.build()?;
             let url = format!("/v1/snapshots/{}/fork", percent_encode(&snapshot_id));
             client
                 .post_typed(
@@ -531,6 +546,9 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                         "camera": args.camera,
                         "camera_label": args.camera_label,
                         "memory_reclaim": build_memory_reclaim_config(&args.memory_reclaim, args.memory_min.as_deref())?,
+                        "networks": networks,
+                        "network_policy": network_policy,
+                        "network_airgapped": network_airgapped,
                     }),
                 )
                 .await?
@@ -746,6 +764,7 @@ async fn create_and_start_from_image(
         &args.memory_reclaim,
         args.memory_min.as_deref(),
         args.no_dax,
+        &args.network,
     )?;
     let req_body = json!({
         "config": cfg,
@@ -793,6 +812,7 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
     let snaps: Vec<SnapshotSummary> = client.get_typed("/v1/snapshots").await.unwrap_or_default();
     let is_snapshot = snaps.iter().any(|s| s.snapshot_id == args.snapshot);
 
+    let (networks, network_policy, network_airgapped) = args.network.build()?;
     let mut started = Vec::with_capacity(args.count);
     for idx in 0..args.count {
         let vm_id = match (&args.name, args.count) {
@@ -809,6 +829,9 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
             "camera": args.camera,
             "camera_label": args.camera_label,
             "memory_reclaim": build_memory_reclaim_config(&args.memory_reclaim, args.memory_min.as_deref())?,
+            "networks": networks,
+            "network_policy": network_policy,
+            "network_airgapped": network_airgapped,
         });
         let url = if is_snapshot {
             format!("/v1/snapshots/{}/fork", percent_encode(&args.snapshot))

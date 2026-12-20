@@ -196,15 +196,21 @@ fn image_record_to_resolved_base(rec: nai_protocol::ImageRecord) -> ResolvedBase
 pub(crate) struct ManagerVmProvider {
     state: Arc<ManagerState>,
     network_mode: NetworkMode,
+    base_airgapped: bool,
     /// Track attached OverlayBD cache volume IDs per build VM so `commit_cache_volumes` saves deltas.
     attached_caches: parking_lot::Mutex<HashMap<String, Vec<(String, PathBuf)>>>,
 }
 
 impl ManagerVmProvider {
-    pub(crate) fn new(state: Arc<ManagerState>, network_mode: NetworkMode) -> Self {
+    pub(crate) fn new(
+        state: Arc<ManagerState>,
+        network_mode: NetworkMode,
+        base_airgapped: bool,
+    ) -> Self {
         Self {
             state,
             network_mode,
+            base_airgapped,
             attached_caches: parking_lot::Mutex::new(HashMap::new()),
         }
     }
@@ -497,6 +503,10 @@ impl VmRuntimeProvider for ManagerVmProvider {
             camera: None,
             camera_label: None,
             network_mode: self.network_mode.clone(),
+            networks: Vec::new(),
+            network_policy: Default::default(),
+            network_airgapped: self.base_airgapped,
+            always_denied_cidrs: Vec::new(),
             ports: Vec::new(),
             mounts,
             reserved_fs_slots,
@@ -549,6 +559,25 @@ impl VmRuntimeProvider for ManagerVmProvider {
         let _ = self
             .state
             .dispatch_rpc("sync_mounts", json!({ "vm_id": vm_id }))
+            .await?;
+        Ok(())
+    }
+
+    async fn set_build_vm_airgapped(&self, vm_id: &str, airgapped: bool) -> Result<()> {
+        if self.base_airgapped {
+            // Whole build was already started with `--network none`; keep airgapped throughout.
+            return Ok(());
+        }
+        let _ = self
+            .state
+            .proxy_vmm_rpc(
+                vm_id,
+                "network_update_policy",
+                json!({
+                    "airgapped": airgapped,
+                    "terminate_existing": airgapped,
+                }),
+            )
             .await?;
         Ok(())
     }
@@ -938,6 +967,10 @@ pub(crate) async fn build_start(
     let build_id_bg = build_id.clone();
     let cancel_bg = cancel.clone();
     let network_mode = NetworkMode::DynamicProxy;
+    let base_airgapped = req
+        .network_mode
+        .as_deref()
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("none"));
 
     tokio::spawn(async move {
         let resolver = Arc::new(ManagerBaseImageResolver::new(
@@ -947,6 +980,7 @@ pub(crate) async fn build_start(
         let provider = Arc::new(ManagerVmProvider::new(
             Arc::clone(&state_bg),
             network_mode,
+            base_airgapped,
         ));
         let executor = Arc::new(Stage1VmExecutor::new(provider));
         let orchestrator = BuildOrchestrator::new(resolver, executor);
@@ -1117,7 +1151,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let provider = ManagerVmProvider::new(Arc::clone(&state), NetworkMode::DynamicProxy);
+        let provider = ManagerVmProvider::new(Arc::clone(&state), NetworkMode::DynamicProxy, false);
 
         // Seed a fast minimal base layer directly into cache-volumes/brew/0000-base.zstd.obd
         // (avoids 5s hdiutil formatting in unit tests while testing the exact directory & reload flow).

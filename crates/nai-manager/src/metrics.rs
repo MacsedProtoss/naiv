@@ -655,6 +655,7 @@ pub(crate) fn normalize_manager_route(path: &str) -> &'static str {
                     Some("metrics") => "/v1/vms/{id}/metrics",
                     Some("stats") => "/v1/vms/{id}/stats",
                     Some("ports") => "/v1/vms/{id}/ports",
+                    Some("network") => "/v1/vms/{id}/network",
                     Some("mounts") => "/v1/vms/{id}/mounts",
                     Some("logs") => "/v1/vms/{id}/logs",
                     Some("display") => "/v1/vms/{id}/display",

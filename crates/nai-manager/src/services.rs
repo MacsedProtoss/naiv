@@ -953,6 +953,10 @@ impl ManagerState {
             snapshot_parent_id: None,
             restore_from: None,
             network_mode: NetworkMode::DynamicProxy,
+            networks: vec![],
+            network_policy: Default::default(),
+            network_airgapped: false,
+            always_denied_cidrs: vec![],
             serial_log: Some(run_dir.join("serial.log")),
             control_sock: run_dir.join(format!("vm-{warm_vm_id}.ctrl.sock")),
             dial_sock: nai_net::default_dial_sock_path(&run_dir, &warm_vm_id),
@@ -1231,7 +1235,7 @@ impl ManagerState {
                 host_ip: p.host_ip.clone(),
                 host_port: p.host_port,
                 guest_port: p.guest_port,
-                proxy_url: format!("http://{}-{}.127.0.0.1.nip.io:{}", rec.vm_id, p.guest_port, proxy_port),
+                proxy_url: format!("http://{}-{}.localhost:{}", p.guest_port, rec.vm_id, proxy_port),
             })
             .collect())
     }

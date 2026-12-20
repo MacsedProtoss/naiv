@@ -560,13 +560,13 @@ async fn async_main(args: Args) -> Result<()> {
         config.aux_disk = Some(aux_dst);
     }
 
-    // 3. Start per-VM smoltcp userspace NAT + internal `vm-<id>.dial.sock`
+    // 3. Start per-VM event-driven `smoltcp 0.14` userspace network engine + `vm-<id>.dial.sock`
     let dial_sock = if config.dial_sock.as_os_str().is_empty() {
         run_dir.join(format!("vm-{}.dial.sock", config.vm_id))
     } else {
         config.dial_sock.clone()
     };
-    let nat = VmUserspaceNat::new(&dial_sock);
+    let nat = VmUserspaceNat::with_snapshot(&dial_sock, config.initial_network_snapshot())?;
     let _nat_task = nat.spawn()?;
     let port_forwards = nai_net::spawn_port_forwards(dial_sock.clone(), &config.ports).await?;
     for pf in &port_forwards {
@@ -663,15 +663,17 @@ async fn async_main(args: Args) -> Result<()> {
         BootMode::DirectKernel { .. } => RAM_BASE_GPA,
     };
 
-    // 6. Background RX pump delivering host->guest Ethernet frames from smoltcp into virtio-net
+    // 6. Background event-driven RX pump delivering host->guest Ethernet frames into virtio-net
     let rx_machine = Arc::clone(&machine);
+    let rx_nat = Arc::clone(&nat);
     let _rx_pump = std::thread::Builder::new()
         .name("nai-net-rx-pump".to_string())
         .spawn(move || {
+            use nai_devices::NetFrameChannel;
             while !rx_machine.shutdown_flag.load(Ordering::Relaxed) {
                 let delivered = rx_machine.pump_net_rx();
                 if delivered == 0 {
-                    std::thread::sleep(Duration::from_micros(500));
+                    rx_nat.wait_for_guest(Duration::from_millis(50));
                 }
             }
         })?;
@@ -764,6 +766,7 @@ async fn async_main(args: Args) -> Result<()> {
     ));
     let ctrl_recorder = Arc::clone(&recorder_supervisor);
     let ctrl_startup_recorder = startup_recorder.clone();
+    let ctrl_nat = Arc::clone(&nat);
     tokio::spawn(async move {
         control_rpc::serve_control_sock(
             ctrl_listener,
@@ -772,6 +775,7 @@ async fn async_main(args: Args) -> Result<()> {
             ctrl_run_dir,
             ctrl_recorder,
             ctrl_startup_recorder,
+            ctrl_nat,
         )
         .await;
     });
@@ -875,6 +879,10 @@ async fn async_main(args: Args) -> Result<()> {
                 tracing::warn!(error = %e, "hardware recorder shutdown join error");
             }
         }
+    }
+    {
+        use nai_devices::NetFrameChannel;
+        nat.notify_shutdown();
     }
     let _ = std::fs::remove_file(&control_sock);
     let _ = std::fs::remove_file(&dial_sock);

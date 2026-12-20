@@ -6,9 +6,10 @@ use nai_devices::{
 };
 use nai_gpu::recorder::VideoCodec;
 use nai_machine::{HostPressureLevel, VmMachine};
+use nai_net::VmUserspaceNat;
 use nai_protocol::{
     AgentMemStats, DiskMountMode, MemoryReclaimMode, RpcRequest, RpcResponse, SnapshotCommitMode,
-    NAI_AGENT_GUEST_PORT,
+    VmNetworkPolicy, VmNetworkRoutingSnapshot, NAI_AGENT_GUEST_PORT,
 };
 use nai_snapshot::SnapshotStore;
 use std::path::PathBuf;
@@ -76,6 +77,7 @@ pub(crate) async fn serve_control_sock(
     run_dir: PathBuf,
     recorder: Arc<RecorderSupervisor>,
     startup_recorder: Option<Arc<nai_storage::StartupTraceRecorder>>,
+    nat: Arc<VmUserspaceNat>,
 ) {
     while !machine.shutdown_flag.load(Ordering::Relaxed) {
         let Ok((stream, _)) = listener.accept().await else {
@@ -86,6 +88,7 @@ pub(crate) async fn serve_control_sock(
         let run_dir = run_dir.clone();
         let recorder = Arc::clone(&recorder);
         let startup_recorder = startup_recorder.clone();
+        let nat = Arc::clone(&nat);
         tokio::spawn(async move {
             let (rd, mut wr) = stream.into_split();
             let mut lines = BufReader::new(rd).lines();
@@ -201,6 +204,7 @@ pub(crate) async fn serve_control_sock(
                     &run_dir,
                     &recorder,
                     startup_recorder.as_ref(),
+                    &nat,
                 )
                 .await;
                 let _ = wr
@@ -269,6 +273,7 @@ async fn handle_control_rpc(
     run_dir: &std::path::Path,
     recorder: &Arc<RecorderSupervisor>,
     startup_recorder: Option<&Arc<nai_storage::StartupTraceRecorder>>,
+    nat: &Arc<VmUserspaceNat>,
 ) -> RpcResponse {
     match req.method.as_str() {
         "status" => {
@@ -1364,6 +1369,58 @@ async fn handle_control_rpc(
                     format!("export startup manifest failed: {e:#}"),
                 ),
             }
+        }
+        "network_sync" => {
+            match serde_json::from_value::<VmNetworkRoutingSnapshot>(req.params) {
+                Ok(snapshot) => match nat.sync_routing(snapshot) {
+                    Ok(()) => RpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
+                    Err(e) => {
+                        RpcResponse::err(req.id, -32602, format!("invalid network_sync snapshot: {e:#}"))
+                    }
+                },
+                Err(e) => RpcResponse::err(req.id, -32602, format!("parse network_sync params: {e}")),
+            }
+        }
+        "network_update_policy" => {
+            let policy: VmNetworkPolicy = match req.params.get("policy") {
+                Some(v) => match serde_json::from_value(v.clone()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return RpcResponse::err(
+                            req.id,
+                            -32602,
+                            format!("parse network_update_policy `policy`: {e}"),
+                        );
+                    }
+                },
+                None => nat.current_policy().raw_policy.clone(),
+            };
+            let airgapped = req.params.get("airgapped").and_then(|v| v.as_bool());
+            let terminate_existing = req
+                .params
+                .get("terminate_existing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match nat.update_policy(policy, airgapped, terminate_existing) {
+                Ok(snap) => RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({
+                        "ok": true,
+                        "generation": snap.generation,
+                        "airgapped": snap.airgapped,
+                        "policy": snap.policy,
+                    }),
+                ),
+                Err(e) => RpcResponse::err(
+                    req.id,
+                    -32602,
+                    format!("invalid network policy: {e:#}"),
+                ),
+            }
+        }
+        "network_stats" => {
+            let stats = nat.stats();
+            RpcResponse::ok(req.id, serde_json::to_value(stats).unwrap_or_default())
         }
         "shutdown" => {
             machine.control.request_shutdown();

@@ -376,6 +376,19 @@ pub struct VmConfig {
     pub restore_from: Option<PathBuf>,
     #[serde(default)]
     pub network_mode: NetworkMode,
+    /// Per-VM network attachments (`default`, `none`, or custom network names).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<NetworkAttachmentSpec>,
+    /// Per-VM AgentENV-compatible network egress & ingress security policy.
+    #[serde(default, skip_serializing_if = "VmNetworkPolicy::is_default")]
+    pub network_policy: VmNetworkPolicy,
+    /// When `true` (`--network none`), blocks all guest-originated outbound business traffic
+    /// while preserving host-initiated `dial.sock` control-plane connectivity to `nai-agent`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_airgapped: bool,
+    /// Node-level non-overridable denied CIDRs injected by `nai-manager` at VM spawn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always_denied_cidrs: Vec<String>,
     #[serde(default)]
     pub serial_log: Option<PathBuf>,
     pub control_sock: PathBuf,
@@ -434,6 +447,27 @@ pub struct VmConfig {
     /// `com.docker.compose.service`, `com.docker.compose.config-hash`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+}
+
+impl VmConfig {
+    /// Build the initial runtime network routing & policy snapshot applied by `nai-vmm` at boot.
+    pub fn initial_network_snapshot(&self) -> VmNetworkRoutingSnapshot {
+        let airgapped = self.network_airgapped
+            || self
+                .networks
+                .iter()
+                .any(|n| n.network.eq_ignore_ascii_case(NONE_NETWORK_NAME));
+        VmNetworkRoutingSnapshot {
+            generation: 1,
+            airgapped,
+            all_internal: false,
+            always_denied_cidrs: self.always_denied_cidrs.clone(),
+            memberships: Vec::new(),
+            peers: Vec::new(),
+            dns_records: BTreeMap::new(),
+            policy: self.network_policy.clone(),
+        }
+    }
 }
 
 /// Split-Mapping DAX policy for `dyld_shared_cache` cross-VM zero-copy sharing.
@@ -959,6 +993,12 @@ pub struct VmRecord {
     pub dial_sock: PathBuf,
     pub control_sock: PathBuf,
     pub network_mode: NetworkMode,
+    #[serde(default, skip_serializing_if = "VmNetworkPolicy::is_default")]
+    pub network_policy: VmNetworkPolicy,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_airgapped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_access_token: Option<String>,
     #[serde(default)]
     pub image_id: Option<String>,
     #[serde(default)]

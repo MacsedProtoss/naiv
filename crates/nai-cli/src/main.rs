@@ -21,6 +21,7 @@ use crate::cmd::{
         TunnelArgs,
     },
     mount::MountCmd,
+    network::NetworkCmd,
     node::NodeCmd,
     run::{CreateArgs, ForkArgs, RunArgs},
     snapshot::SnapshotCmd,
@@ -149,6 +150,12 @@ enum Cmd {
     Volume {
         #[command(subcommand)]
         sub: VolumeCmd,
+    },
+    /// Manage VM network policies and virtual networks (`policy get|set`).
+    #[command(visible_alias = "net")]
+    Network {
+        #[command(subcommand)]
+        sub: NetworkCmd,
     },
     /// Inspect and re-sync `virtio-fs` and `virtio-blk` mounts inside a VM.
     Mount {
@@ -356,6 +363,7 @@ async fn async_dispatch(client: &NaiClient, cmd: Cmd, out: OutputCtx) -> Result<
         Cmd::Image { sub } => cmd::image::handle(client, sub, out).await,
         Cmd::Snapshot { sub } => cmd::snapshot::handle(client, sub, out).await,
         Cmd::Volume { sub } => cmd::volume::handle(client, sub, out).await,
+        Cmd::Network { sub } => cmd::network::handle(client, sub, out).await,
         Cmd::Mount { sub } => cmd::mount::handle(client, sub, out).await,
         Cmd::Gui { sub } => cmd::gui::handle(client, sub, out).await,
         Cmd::Node { sub } => cmd::node::handle(client, sub, out).await,

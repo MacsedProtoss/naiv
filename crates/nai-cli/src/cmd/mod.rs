@@ -9,6 +9,7 @@ pub mod image;
 pub mod init;
 pub mod lifecycle;
 pub mod mount;
+pub mod network;
 pub mod node;
 pub mod run;
 pub mod snapshot;

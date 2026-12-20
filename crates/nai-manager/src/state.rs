@@ -7,10 +7,12 @@ use crate::mounts::{
 use crate::tasks::TaskManager;
 use crate::{load_json_map, now_unix_ms, now_unix_ns, req_str, save_json_map, send_uds_rpc};
 use anyhow::{bail, Context, Result};
-use nai_net::{default_dial_sock_path, VmDialRegistry};
+use nai_net::{default_dial_sock_path, AccessTokenManager, CompiledNetworkPolicy, VmDialRegistry};
 use nai_protocol::{
-    BootMode, DiskBackendKind, ImageRecord, MountSlotKind, MountSpec, NetworkMode, PortMapping,
-    ResumeContext, RpcRequest, RpcResponse, SnapshotManifest, VmConfig, VmRecord, VmState,
+    BootMode, DiskBackendKind, ImageRecord, MountSlotKind, MountSpec, NetworkAttachmentSpec,
+    NetworkMode, NodeNetworkConfig, PortMapping, ResumeContext, RpcRequest, RpcResponse,
+    SnapshotManifest, VmConfig, VmNetworkInfo, VmNetworkPolicy, VmNetworkPolicyUpdate,
+    VmNetworkStats, VmRecord, VmState, NONE_NETWORK_NAME,
 };
 use nai_snapshot::SnapshotStore;
 use nai_storage::import_raw_to_layer;
@@ -77,6 +79,8 @@ pub(crate) struct ManagerState {
     pub(crate) vm_starting_count: Arc<AtomicUsize>,
     pub(crate) snapshots: SnapshotStore,
     pub(crate) dial_registry: Arc<VmDialRegistry>,
+    pub(crate) node_network: NodeNetworkConfig,
+    pub(crate) access_tokens: Arc<AccessTokenManager>,
     pub(crate) images: Mutex<HashMap<String, ImageRecord>>,
     pub(crate) vms: Mutex<HashMap<String, PersistedVm>>,
     pub(crate) volumes: Mutex<HashMap<String, VolumeRecord>>,
@@ -89,6 +93,7 @@ pub(crate) struct ManagerState {
 }
 
 impl ManagerState {
+    #[allow(dead_code)]
     pub(crate) fn new(
         data_dir: PathBuf,
         vmm_bin: PathBuf,
@@ -96,10 +101,31 @@ impl ManagerState {
         storaged_sock: Option<PathBuf>,
         api_token: Option<String>,
     ) -> Result<Arc<Self>> {
+        Self::new_with_network(
+            data_dir,
+            vmm_bin,
+            proxy_bind,
+            storaged_sock,
+            api_token,
+            NodeNetworkConfig::default(),
+            None,
+        )
+    }
+
+    pub(crate) fn new_with_network(
+        data_dir: PathBuf,
+        vmm_bin: PathBuf,
+        proxy_bind: SocketAddr,
+        storaged_sock: Option<PathBuf>,
+        api_token: Option<String>,
+        node_network: NodeNetworkConfig,
+        access_token_seed: Option<&str>,
+    ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir.join("images"))?;
         std::fs::create_dir_all(data_dir.join("run"))?;
         std::fs::create_dir_all(data_dir.join("volumes"))?;
         let snapshots = SnapshotStore::new(data_dir.join("snapshots"))?;
+        let access_tokens = AccessTokenManager::load_or_create(&data_dir, access_token_seed)?;
         let images = load_json_map(&data_dir.join("images.json"))?;
         let vms = load_json_map(&data_dir.join("vms.json"))?;
         let volumes = load_json_map(&data_dir.join("volumes.json"))?;
@@ -115,6 +141,8 @@ impl ManagerState {
             vm_starting_count: Arc::new(AtomicUsize::new(0)),
             snapshots,
             dial_registry: VmDialRegistry::new(),
+            node_network,
+            access_tokens,
             images: Mutex::new(images),
             vms: Mutex::new(vms),
             volumes: Mutex::new(volumes),
@@ -125,6 +153,156 @@ impl ManagerState {
             metrics,
             shutdown: Arc::new(tokio::sync::Notify::new()),
         }))
+    }
+
+    pub(crate) fn traffic_token_for(&self, vm_id: &str, policy: &VmNetworkPolicy) -> Option<String> {
+        if policy.allow_public_traffic {
+            None
+        } else {
+            Some(self.access_tokens.generate_traffic_token(vm_id))
+        }
+    }
+
+    /// Enforce `allowPublicTraffic` for Mode A proxy & CONNECT ingress.
+    pub(crate) fn verify_ingress_access(
+        &self,
+        vm_id: &str,
+        candidate_token: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        let allow_public = self
+            .dial_registry
+            .lookup_entry(vm_id)
+            .map(|e| e.allow_public_traffic)
+            .or_else(|| {
+                self.vms
+                    .lock()
+                    .get(vm_id)
+                    .map(|p| p.config.network_policy.allow_public_traffic)
+            })
+            .unwrap_or(true);
+        if allow_public {
+            return Ok(());
+        }
+        match candidate_token {
+            Some(tok) if self.access_tokens.verify_traffic_token(vm_id, tok) => Ok(()),
+            _ => Err(format!(
+                "valid {} header required for private VM '{vm_id}'",
+                nai_protocol::TRAFFIC_ACCESS_TOKEN_HEADER
+            )),
+        }
+    }
+
+    fn merge_node_always_denied(&self, target: &mut Vec<String>) {
+        for cidr in &self.node_network.always_denied_cidrs {
+            if !target.iter().any(|existing| existing == cidr) {
+                target.push(cidr.clone());
+            }
+        }
+    }
+
+    pub(crate) async fn get_vm_network(&self, vm_id: &str) -> Result<VmNetworkInfo> {
+        self.reap_exited_children();
+        let persisted = self
+            .vms
+            .lock()
+            .get(vm_id)
+            .cloned()
+            .with_context(|| format!("unknown vm '{vm_id}'"))?;
+        let stats = if persisted.record.state == VmState::Running
+            && persisted.record.control_sock.exists()
+        {
+            self.proxy_vmm_rpc(vm_id, "network_stats", json!({}))
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_value::<VmNetworkStats>(v).ok())
+        } else {
+            None
+        };
+        let traffic_access_token =
+            self.traffic_token_for(vm_id, &persisted.config.network_policy);
+        let airgapped = persisted.config.network_airgapped
+            || persisted
+                .config
+                .networks
+                .iter()
+                .any(|n| n.network.eq_ignore_ascii_case(NONE_NETWORK_NAME));
+        Ok(VmNetworkInfo {
+            vm_id: vm_id.to_string(),
+            airgapped,
+            networks: persisted.config.networks,
+            policy: persisted.config.network_policy,
+            traffic_access_token,
+            stats,
+        })
+    }
+
+    pub(crate) async fn update_vm_network(
+        &self,
+        vm_id: &str,
+        update: VmNetworkPolicyUpdate,
+    ) -> Result<VmNetworkInfo> {
+        self.reap_exited_children();
+        let (state, current_policy, current_airgapped, control_sock) = {
+            let vms = self.vms.lock();
+            let p = vms
+                .get(vm_id)
+                .with_context(|| format!("unknown vm '{vm_id}'"))?;
+            (
+                p.record.state,
+                p.config.network_policy.clone(),
+                p.config.network_airgapped,
+                p.record.control_sock.clone(),
+            )
+        };
+        let next_policy = update.apply_to(&current_policy);
+        let next_airgapped = update.airgapped.unwrap_or(current_airgapped);
+        CompiledNetworkPolicy::validate_policy(&next_policy)
+            .context("invalid network policy")?;
+
+        if matches!(state, VmState::Running | VmState::Paused) && control_sock.exists() {
+            let _ = self
+                .proxy_vmm_rpc(
+                    vm_id,
+                    "network_update_policy",
+                    json!({
+                        "policy": next_policy,
+                        "airgapped": next_airgapped,
+                        "terminate_existing": update.terminate_existing,
+                    }),
+                )
+                .await
+                .context("apply live network policy to running nai-vmm")?;
+        }
+
+        let token = self.traffic_token_for(vm_id, &next_policy);
+        let (networks, traffic_access_token) = {
+            let mut vms = self.vms.lock();
+            let p = vms
+                .get_mut(vm_id)
+                .with_context(|| format!("unknown vm '{vm_id}'"))?;
+            p.config.network_policy = next_policy.clone();
+            p.config.network_airgapped = next_airgapped;
+            p.record.network_policy = next_policy.clone();
+            p.record.network_airgapped = next_airgapped;
+            p.record.traffic_access_token = token.clone();
+            (p.config.networks.clone(), token)
+        };
+        self.dial_registry
+            .set_allow_public_traffic(vm_id, next_policy.allow_public_traffic);
+        self.persist_vms()?;
+
+        let info = VmNetworkInfo {
+            vm_id: vm_id.to_string(),
+            airgapped: next_airgapped,
+            networks,
+            policy: next_policy,
+            traffic_access_token,
+            stats: None,
+        };
+        if let Ok(val) = serde_json::to_value(&info) {
+            self.events.emit("vm.network_updated", "vm", vm_id, val);
+        }
+        Ok(info)
     }
 
     pub(crate) fn persist_images(&self) -> Result<()> {
@@ -509,6 +687,19 @@ impl ManagerState {
                 if self.vms.lock().contains_key(&config.vm_id) {
                     bail!("VM '{}' already exists", config.vm_id);
                 }
+                CompiledNetworkPolicy::validate_policy(&config.network_policy)
+                    .context("invalid vm network_policy")?;
+                if config
+                    .networks
+                    .iter()
+                    .any(|n| n.network.eq_ignore_ascii_case(NONE_NETWORK_NAME))
+                {
+                    if config.networks.len() > 1 {
+                        bail!("network 'none' cannot be combined with other networks");
+                    }
+                    config.network_airgapped = true;
+                }
+                self.merge_node_always_denied(&mut config.always_denied_cidrs);
                 self.resolve_and_attach_volumes(
                     &mut config.mounts,
                     config.image_id.as_deref(),
@@ -527,6 +718,8 @@ impl ManagerState {
                 config.dial_sock = dial_sock.clone();
                 config.control_sock = control_sock.clone();
 
+                let traffic_access_token =
+                    self.traffic_token_for(&config.vm_id, &config.network_policy);
                 let rec = VmRecord {
                     vm_id: config.vm_id.clone(),
                     name: config.name.clone(),
@@ -538,6 +731,9 @@ impl ManagerState {
                     dial_sock,
                     control_sock,
                     network_mode: config.network_mode.clone(),
+                    network_policy: config.network_policy.clone(),
+                    network_airgapped: config.network_airgapped,
+                    traffic_access_token,
                     image_id: config.image_id.clone(),
                     parent_snapshot: config.snapshot_parent_id.clone(),
                     ports: config.ports.clone(),
@@ -731,6 +927,44 @@ impl ManagerState {
                     .filter(|s| s.kind == MountSlotKind::VirtioFs && s.reserved)
                     .count() as u8;
 
+                let requested_networks: Vec<NetworkAttachmentSpec> = params
+                    .get("networks")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()
+                    .context("parse fork `networks`")?
+                    .unwrap_or_default();
+                let mut requested_network_policy: VmNetworkPolicy = params
+                    .get("network_policy")
+                    .or_else(|| params.get("network"))
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()
+                    .context("parse fork `network_policy`")?
+                    .unwrap_or_default();
+                if let Some(allow_inet) = params
+                    .get("allow_internet_access")
+                    .or_else(|| params.get("allowInternetAccess"))
+                    .and_then(|v| v.as_bool())
+                {
+                    requested_network_policy.allow_internet_access = allow_inet;
+                }
+                CompiledNetworkPolicy::validate_policy(&requested_network_policy)
+                    .context("invalid fork network_policy")?;
+                let mut requested_airgapped = params
+                    .get("network_airgapped")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if requested_networks
+                    .iter()
+                    .any(|n| n.network.eq_ignore_ascii_case(NONE_NETWORK_NAME))
+                {
+                    if requested_networks.len() > 1 {
+                        bail!("network 'none' cannot be combined with other networks");
+                    }
+                    requested_airgapped = true;
+                }
+                let mut fork_always_denied = Vec::new();
+                self.merge_node_always_denied(&mut fork_always_denied);
+
                 let run_dir = self.data_dir.join("run").join(&new_vm_id);
                 std::fs::create_dir_all(&run_dir)?;
                 let dial_sock = default_dial_sock_path(&run_dir, &new_vm_id);
@@ -756,6 +990,10 @@ impl ManagerState {
                     snapshot_parent_id: Some(snapshot_id.to_string()),
                     restore_from: Some(self.snapshots.snapshot_dir(snapshot_id)),
                     network_mode: NetworkMode::DynamicProxy,
+                    networks: requested_networks,
+                    network_policy: requested_network_policy.clone(),
+                    network_airgapped: requested_airgapped,
+                    always_denied_cidrs: fork_always_denied,
                     serial_log: Some(run_dir.join("serial.log")),
                     control_sock: control_sock.clone(),
                     dial_sock: dial_sock.clone(),
@@ -801,6 +1039,8 @@ impl ManagerState {
                         .context("parse fork `labels`")?
                         .unwrap_or_default(),
                 };
+                let fork_traffic_token =
+                    self.traffic_token_for(&new_vm_id, &cfg.network_policy);
                 let rec = VmRecord {
                     vm_id: new_vm_id.clone(),
                     name: new_vm_id.clone(),
@@ -812,6 +1052,9 @@ impl ManagerState {
                     dial_sock,
                     control_sock,
                     network_mode: NetworkMode::DynamicProxy,
+                    network_policy: cfg.network_policy.clone(),
+                    network_airgapped: cfg.network_airgapped,
+                    traffic_access_token: fork_traffic_token,
                     image_id,
                     parent_snapshot: Some(snapshot_id.to_string()),
                     ports: requested_ports,
@@ -1345,8 +1588,11 @@ impl ManagerState {
         let pid = child.id();
 
         self.children.lock().insert(vm_id.to_string(), child);
-        self.dial_registry
-            .register(vm_id.to_string(), persisted.record.dial_sock.clone());
+        self.dial_registry.register_with_access(
+            vm_id.to_string(),
+            persisted.record.dial_sock.clone(),
+            persisted.config.network_policy.allow_public_traffic,
+        );
 
         let mut vms = self.vms.lock();
         let entry = vms.get_mut(vm_id).unwrap();
@@ -1636,6 +1882,10 @@ impl ManagerState {
             "camera": config.camera,
             "camera_label": config.camera_label,
             "memory_reclaim": config.memory_reclaim,
+            "networks": config.networks,
+            "network_policy": config.network_policy,
+            "network_airgapped": config.network_airgapped,
+            "labels": config.labels,
         });
 
         match self.dispatch_rpc("fork_vm", fork_params).await {
@@ -2502,6 +2752,10 @@ mod tests {
             snapshot_parent_id: None,
             restore_from: None,
             network_mode: NetworkMode::DynamicProxy,
+            networks: vec![],
+            network_policy: Default::default(),
+            network_airgapped: false,
+            always_denied_cidrs: vec![],
             serial_log: Some(run_dir.join("serial.log")),
             control_sock: run_dir.join(format!("vm-{id}.ctrl.sock")),
             dial_sock: default_dial_sock_path(&run_dir, id),

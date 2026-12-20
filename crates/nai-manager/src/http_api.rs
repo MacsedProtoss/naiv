@@ -313,6 +313,10 @@ fn build_router(state: Arc<ManagerState>) -> Router {
         .route("/v1/vms/{id}/metrics", get(vm_metrics))
         .route("/v1/vms/{id}/stats", get(vm_stats_sse))
         .route("/v1/vms/{id}/ports", get(vm_ports))
+        .route(
+            "/v1/vms/{id}/network",
+            get(vm_network_get).put(vm_network_update),
+        )
         .route("/v1/vms/{id}/mounts", get(vm_mounts))
         .route("/v1/vms/{id}/mounts/sync", post(vm_mounts_sync))
         .route("/v1/vms/{id}/logs", get(vm_logs))
@@ -1137,6 +1141,31 @@ async fn vm_ports(
 ) -> ApiResult<Response> {
     let ports = state.vm_ports(&id)?;
     Ok(json_status(StatusCode::OK, &ports))
+}
+
+async fn vm_network_get(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Response> {
+    let info = state.get_vm_network(&id).await?;
+    Ok(json_status(StatusCode::OK, &info))
+}
+
+async fn vm_network_update(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let val = parse_optional_json(&body)?;
+    let update: nai_protocol::VmNetworkPolicyUpdate = serde_json::from_value(val).map_err(|e| {
+        ApiErr::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            format!("invalid network policy update payload: {e}"),
+        )
+    })?;
+    let info = state.update_vm_network(&id, update).await?;
+    Ok(json_status(StatusCode::OK, &info))
 }
 
 async fn vm_mounts(
@@ -2202,6 +2231,15 @@ fn resolve_guest_dial_sock(state: &ManagerState, vm_id: &str) -> Result<PathBuf,
         .map_err(ApiErr::from_anyhow)
 }
 
+fn extract_traffic_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    headers
+        .get(nai_protocol::TRAFFIC_ACCESS_TOKEN_HEADER)
+        .or_else(|| headers.get(nai_protocol::NAI_TRAFFIC_TOKEN_HEADER))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 async fn handle_guest_connect(state: Arc<ManagerState>, mut req: Request) -> Response {
     let target = req
         .uri()
@@ -2225,6 +2263,11 @@ async fn handle_guest_connect(state: Arc<ManagerState>, mut req: Request) -> Res
         )
         .into_response();
     };
+
+    let token = extract_traffic_token(req.headers());
+    if let Err(msg) = state.verify_ingress_access(vm_id, token) {
+        return ApiErr::new(StatusCode::FORBIDDEN, "forbidden", msg).into_response();
+    }
 
     let dial_sock = match resolve_guest_dial_sock(&state, vm_id) {
         Ok(s) => s,
@@ -2292,6 +2335,11 @@ async fn proxy_to_guest_http(
     rest: &str,
     req: Request,
 ) -> Response {
+    let token = extract_traffic_token(req.headers());
+    if let Err(msg) = state.verify_ingress_access(vm_id, token) {
+        return ApiErr::new(StatusCode::FORBIDDEN, "forbidden", msg).into_response();
+    }
+
     let dial_sock = match resolve_guest_dial_sock(&state, vm_id) {
         Ok(s) => s,
         Err(e) => return e.into_response(),
@@ -2366,6 +2414,8 @@ async fn proxy_to_guest_http(
                 || lname.eq_ignore_ascii_case("proxy-authorization")
                 || lname.eq_ignore_ascii_case("te")
                 || lname.eq_ignore_ascii_case("trailers")
+                || lname.eq_ignore_ascii_case(nai_protocol::TRAFFIC_ACCESS_TOKEN_HEADER)
+                || lname.eq_ignore_ascii_case(nai_protocol::NAI_TRAFFIC_TOKEN_HEADER)
             {
                 continue;
             }
@@ -2787,6 +2837,9 @@ mod tests {
                 dial_sock: tmp.path().join("dial.sock"),
                 control_sock: tmp.path().join("ctrl.sock"),
                 network_mode: nai_protocol::NetworkMode::DynamicProxy,
+                network_policy: Default::default(),
+                network_airgapped: false,
+                traffic_access_token: None,
                 image_id: None,
                 parent_snapshot: None,
                 ports: Vec::new(),
@@ -2813,6 +2866,10 @@ mod tests {
                 snapshot_parent_id: None,
                 restore_from: None,
                 network_mode: nai_protocol::NetworkMode::DynamicProxy,
+                networks: Vec::new(),
+                network_policy: Default::default(),
+                network_airgapped: false,
+                always_denied_cidrs: Vec::new(),
                 serial_log: None,
                 control_sock: tmp.path().join("ctrl.sock"),
                 dial_sock: tmp.path().join("dial.sock"),
@@ -2908,6 +2965,211 @@ mod tests {
         ] {
             assert!(resp_m.contains(want), "missing {want} in:\n{resp_m}");
         }
+
+        state.shutdown.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+    }
+
+    #[tokio::test]
+    async fn vm_network_policy_api_and_private_ingress_proxy_enforced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = ManagerState::new_with_network(
+            tmp.path().to_path_buf(),
+            PathBuf::from("/usr/bin/true"),
+            "127.0.0.1:8000".parse().unwrap(),
+            None,
+            None,
+            nai_protocol::NodeNetworkConfig::default(),
+            Some("test-http-api-seed"),
+        )
+        .unwrap();
+
+        // Start a mock guest HTTP server + per-VM dial socket
+        let guest_svc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let guest_port = guest_svc.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = guest_svc.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    assert!(
+                        !req.to_ascii_lowercase().contains("e2b-traffic-access-token"),
+                        "traffic token leaked to guest: {req}"
+                    );
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nprivate")
+                        .await;
+                });
+            }
+        });
+
+        let dial_sock = tmp.path().join("vm-net-1.dial.sock");
+        let nat = nai_net::VmUserspaceNat::new(&dial_sock);
+        nat.register_loopback_override(
+            guest_port,
+            std::net::SocketAddr::from(([127, 0, 0, 1], guest_port)),
+        );
+        let _nat_task = nat.spawn().unwrap();
+
+        let vm_id = "vm-net-1".to_string();
+        {
+            let rec = nai_protocol::VmRecord {
+                vm_id: vm_id.clone(),
+                name: vm_id.clone(),
+                profile: nai_protocol::MachineProfile::MacosHeadless,
+                state: nai_protocol::VmState::Running,
+                pid: None,
+                cpus: 2,
+                memory_mib: 1024,
+                dial_sock: dial_sock.clone(),
+                control_sock: tmp.path().join("vm-net-1.missing.ctrl.sock"),
+                network_mode: nai_protocol::NetworkMode::DynamicProxy,
+                network_policy: Default::default(),
+                network_airgapped: false,
+                traffic_access_token: None,
+                image_id: None,
+                parent_snapshot: None,
+                ports: vec![nai_protocol::PortMapping::parse_docker_spec("18080:8080").unwrap()],
+                labels: Default::default(),
+                created_at_unix_ms: 1_700_000_000_000,
+            };
+            let cfg = nai_protocol::VmConfig {
+                vm_id: vm_id.clone(),
+                name: vm_id.clone(),
+                profile: nai_protocol::MachineProfile::MacosHeadless,
+                boot_mode: nai_protocol::BootMode::Ambrosia {
+                    firmware_path: PathBuf::from("/dev/null"),
+                    boot_args: None,
+                    ecid: None,
+                },
+                cpus: 2,
+                memory_mib: 1024,
+                disk_backend: nai_protocol::DiskBackendKind::RawApfs,
+                root_disk: PathBuf::from("/dev/null"),
+                aux_disk: None,
+                overlaybd_lower_layers: vec![],
+                overlaybd_upper_dir: None,
+                image_id: None,
+                snapshot_parent_id: None,
+                restore_from: None,
+                network_mode: nai_protocol::NetworkMode::DynamicProxy,
+                networks: vec![],
+                network_policy: Default::default(),
+                network_airgapped: false,
+                always_denied_cidrs: vec![],
+                serial_log: None,
+                control_sock: tmp.path().join("vm-net-1.missing.ctrl.sock"),
+                dial_sock: dial_sock.clone(),
+                vsock_sock: None,
+                inherited_lease_fds: vec![],
+                display_width: None,
+                display_height: None,
+                display_hidpi: false,
+                mounts: vec![],
+                reserved_fs_slots: 0,
+                ports: rec.ports.clone(),
+                camera: None,
+                camera_label: None,
+                memory_reclaim: Default::default(),
+                kernel_override: None,
+                kernel_digest: None,
+                dax_mode: nai_protocol::DaxMode::Auto,
+                dax_file: None,
+                labels: Default::default(),
+            };
+            state.vms.lock().insert(
+                vm_id.clone(),
+                crate::state::PersistedVm {
+                    record: rec,
+                    config: cfg,
+                },
+            );
+            state
+                .dial_registry
+                .register_with_access(vm_id.clone(), dial_sock, true);
+        }
+
+        // Verify fixed Mode A proxy URL ordering (`<guest_port>-<vm_id>.localhost:<proxy_port>`).
+        let ports = state.vm_ports(&vm_id).unwrap();
+        assert_eq!(ports[0].proxy_url, "http://8080-vm-net-1.localhost:8000");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(serve_tcp_listener(listener, Arc::clone(&state)));
+
+        // 1. PUT /v1/vms/vm-net-1/network with AgentENV camelCase fields (private ingress + domain allowlist)
+        let put_body = r#"{"allowInternetAccess":false,"allowOut":["*.github.com"],"denyOut":["0.0.0.0/0"],"allowPublicTraffic":false}"#;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            format!(
+                "PUT /v1/vms/vm-net-1/network HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                put_body.len(),
+                put_body
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "put resp={resp}");
+        let info: nai_protocol::VmNetworkInfo =
+            serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(!info.policy.allow_internet_access);
+        assert!(!info.policy.allow_public_traffic);
+        assert_eq!(info.policy.allow_out, vec!["*.github.com"]);
+        let token = info
+            .traffic_access_token
+            .expect("private VM must return traffic_access_token");
+
+        // 2. GET /v1/vms/vm-net-1/proxy/{guest_port} WITHOUT token -> 403 Forbidden
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            format!(
+                "GET /v1/vms/vm-net-1/proxy/{guest_port} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r_unauth = String::new();
+        s.read_to_string(&mut r_unauth).await.unwrap();
+        assert!(r_unauth.starts_with("HTTP/1.1 403"), "unauth={r_unauth}");
+
+        // 3. GET /v1/vms/vm-net-1/proxy/{guest_port} WITH valid token -> 200 OK (and header stripped)
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            format!(
+                "GET /v1/vms/vm-net-1/proxy/{guest_port} HTTP/1.1\r\nHost: localhost\r\ne2b-traffic-access-token: {token}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r_ok = String::new();
+        s.read_to_string(&mut r_ok).await.unwrap();
+        assert!(r_ok.starts_with("HTTP/1.1 200"), "ok={r_ok}");
+        assert!(r_ok.ends_with("private"));
+
+        // 4. CONNECT vm-net-1:{guest_port} WITHOUT token -> 403 Forbidden
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            format!("CONNECT vm-net-1:{guest_port} HTTP/1.1\r\nHost: vm-net-1:{guest_port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 256];
+        let n = s.read(&mut buf).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 403"),
+            "connect deny={}",
+            String::from_utf8_lossy(&buf[..n])
+        );
 
         state.shutdown.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;

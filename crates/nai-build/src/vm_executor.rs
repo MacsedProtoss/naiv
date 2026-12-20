@@ -881,6 +881,12 @@ pub trait VmRuntimeProvider: Send + Sync {
         Ok(())
     }
 
+    /// Toggle per-step airgapped networking (`RUN --network=none`) on a running build VM without
+    /// restarting the VM or disrupting host-initiated `nai-agent` control connectivity.
+    async fn set_build_vm_airgapped(&self, _vm_id: &str, _airgapped: bool) -> Result<()> {
+        Ok(())
+    }
+
     /// Register a newly saved Warm Builder Snapshot in `ManagerState` (marked `internal = true`).
     async fn register_builder_snapshot(
         &self,
@@ -1512,10 +1518,35 @@ impl BuildSession for Stage1VmSession {
             isolation: None,
         };
 
+        let step_airgapped = op.network == crate::plan::RunNetworkMode::None;
+        if step_airgapped {
+            if let Err(e) = self
+                .provider
+                .set_build_vm_airgapped(&self.vm.vm_id, true)
+                .await
+            {
+                let _ = self
+                    .cleanup_run_mounts(
+                        secret_tmpfs_mount.as_deref(),
+                        &secret_symlinks,
+                        &mounted_cache_links,
+                    )
+                    .await;
+                return Err(e.context("enable per-RUN --network=none isolation on build VM"));
+            }
+        }
+
         let run_res = self
             .agent
             .exec_stream(&params, ctx.step_index, observer, cancel)
             .await;
+
+        if step_airgapped {
+            let _ = self
+                .provider
+                .set_build_vm_airgapped(&self.vm.vm_id, false)
+                .await;
+        }
 
         // Unconditionally unmount RAM secret tmpfs & strip temporary cache symlinks after RUN!
         let _ = self

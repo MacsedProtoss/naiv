@@ -55,6 +55,27 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:8000")]
     proxy_bind: SocketAddr,
 
+    /// Subdomain suffixes recognized by Mode A `DynamicProxyServer` (comma-separated).
+    #[arg(
+        long = "proxy-domains",
+        env = "NAI_PROXY_DOMAINS",
+        value_delimiter = ',',
+        default_values_t = vec!["localhost".to_string(), "127.0.0.1.nip.io".to_string()]
+    )]
+    proxy_domains: Vec<String>,
+
+    /// Additional node-level non-overridable denied egress CIDRs (comma-separated, e.g. `10.0.0.0/8,192.168.0.0/16`).
+    #[arg(
+        long = "net-always-deny",
+        env = "NAI_NET_ALWAYS_DENY_CIDRS",
+        value_delimiter = ','
+    )]
+    net_always_deny: Vec<String>,
+
+    /// Optional shared HMAC seed for deriving private Mode A `trafficAccessToken` values across cluster nodes.
+    #[arg(long = "access-token-seed", env = "NAI_ACCESS_TOKEN_SEED")]
+    access_token_seed: Option<String>,
+
     /// Path to the signed `nai-vmm` binary (defaults to sibling of `nai-manager`).
     #[arg(long)]
     vmm_bin: Option<PathBuf>,
@@ -205,16 +226,30 @@ async fn main() -> Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let state = ManagerState::new(
+    let node_network = nai_protocol::NodeNetworkConfig {
+        always_denied_cidrs: args
+            .net_always_deny
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        proxy_domains: args.proxy_domains.clone(),
+        ..Default::default()
+    };
+    let state = ManagerState::new_with_network(
         data_dir.clone(),
         vmm_bin,
         args.proxy_bind,
         configured_storaged,
         api_token,
+        node_network,
+        args.access_token_seed.as_deref(),
     )?;
 
-    // Start Mode A dynamic reverse proxy (agentenv-compatible)
-    let proxy = DynamicProxyServer::new(args.proxy_bind, state.dial_registry.clone());
+    // Start Mode A dynamic reverse proxy (agentenv-compatible + private ingress token enforcement)
+    let proxy = DynamicProxyServer::new(args.proxy_bind, state.dial_registry.clone())
+        .with_domains(&state.node_network.proxy_domains)
+        .with_access_tokens(Arc::clone(&state.access_tokens));
     let (proxy_addr, _proxy_handle) = proxy.start().await?;
     tracing::info!(%proxy_addr, "nai-manager dynamic proxy ready (Mode A, rootless)");
 
