@@ -5,12 +5,14 @@ use crate::client::{percent_encode, HttpBodyReader, NaiClient};
 use crate::cmd::exec::resolve_running_vm;
 use crate::output::OutputCtx;
 use anyhow::{bail, Context, Result};
+use bytes::Bytes;
 use clap::Args;
 use nai_protocol::AgentPathStat;
 use serde_json::json;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use tokio::io::AsyncReadExt;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use tokio::sync::mpsc;
+use tokio_util::io::StreamReader;
 
 #[derive(Args, Debug)]
 pub struct CpArgs {
@@ -139,28 +141,6 @@ async fn stat_guest(
     let stat: AgentPathStat =
         serde_json::from_value(stat_val).context("parse guest stat_path response")?;
     Ok(stat)
-}
-
-fn escape_bre_pattern(literal: &str) -> String {
-    let mut out = String::with_capacity(literal.len() + 8);
-    for ch in literal.chars() {
-        if matches!(ch, '\\' | '.' | '^' | '$' | '*' | '[' | ']' | '|') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn escape_sed_replacement(literal: &str) -> String {
-    let mut out = String::with_capacity(literal.len() + 8);
-    for ch in literal.chars() {
-        if matches!(ch, '\\' | '&' | '|') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 fn split_guest_parent_and_name(path: &str) -> Result<(String, String)> {
@@ -349,38 +329,29 @@ async fn upload_to_vm(
             }
         };
 
-    // Spawn host tar -cf - and stream directly into `PUT /v1/vms/{id}/cp`
-    let mut tar_cmd = tokio::process::Command::new("/usr/bin/tar");
-    tar_cmd.arg("-C").arg(&tar_cwd);
-    if follow_link {
-        tar_cmd.arg("-h");
-    }
-    if let Some(ref new_name) = rename_to {
-        let rule = format!(
-            "|^{}|{}|",
-            escape_bre_pattern(&tar_entry),
-            escape_sed_replacement(new_name)
-        );
-        tar_cmd.arg("-s").arg(rule);
-    }
-    tar_cmd
-        .arg("-cf")
-        .arg("-")
-        .arg("--")
-        .arg(&tar_entry)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut tar_child = tar_cmd.spawn().context("spawn local /usr/bin/tar")?;
-    let tar_out = tar_child.stdout.take().expect("piped tar stdout");
-    let mut tar_err = tar_child.stderr.take().expect("piped tar stderr");
-
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = tar_err.read_to_end(&mut buf).await;
-        String::from_utf8_lossy(&buf).trim().to_string()
+    // Pack tar archive in pure Rust (`tar` crate — identical on macOS and Linux, zero BSD/GNU flag
+    // divergence) on a blocking worker and stream directly into `PUT /v1/vms/{id}/cp`.
+    let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(8);
+    let pack_cwd = tar_cwd.clone();
+    let pack_entry = tar_entry.clone();
+    let pack_rename = rename_to.clone();
+    let pack_task = tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut writer = ChannelWriter::new(tx);
+        pack_tar_entry_to_writer(
+            &pack_cwd,
+            &pack_entry,
+            pack_rename.as_deref(),
+            follow_link,
+            &mut writer,
+        )?;
+        writer.finish_flush()?;
+        Ok(())
     });
+
+    let stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }));
+    let tar_reader = StreamReader::new(stream);
 
     let mut put_url = format!(
         "/v1/vms/{}/cp?path={}&archive={}",
@@ -394,14 +365,11 @@ async fn upload_to_vm(
     }
 
     let upload_res = client
-        .upload_stream(&put_url, "application/x-tar", tar_out)
+        .upload_stream(&put_url, "application/x-tar", tar_reader)
         .await;
 
-    let tar_status = tar_child.wait().await?;
-    let tar_stderr = err_task.await.unwrap_or_default();
-    if !tar_status.success() {
-        bail!("local tar pack failed: {tar_stderr}");
-    }
+    let pack_res = pack_task.await.context("join local tar packer task")?;
+    pack_res.context("local tar pack failed")?;
     upload_res?;
     Ok(())
 }
@@ -588,58 +556,279 @@ async fn download_from_vm(
     }
 }
 
-async fn extract_tar_stream(
-    body_reader: HttpBodyReader,
+const TAR_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+struct ChannelWriter {
+    tx: mpsc::Sender<std::io::Result<Bytes>>,
+    buf: Vec<u8>,
+}
+
+impl ChannelWriter {
+    fn new(tx: mpsc::Sender<std::io::Result<Bytes>>) -> Self {
+        Self {
+            tx,
+            buf: Vec::with_capacity(TAR_STREAM_CHUNK_BYTES),
+        }
+    }
+
+    fn flush_buf(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let chunk = Bytes::from(std::mem::replace(
+            &mut self.buf,
+            Vec::with_capacity(TAR_STREAM_CHUNK_BYTES),
+        ));
+        self.tx
+            .blocking_send(Ok(chunk))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "upload stream closed"))
+    }
+
+    fn finish_flush(&mut self) -> std::io::Result<()> {
+        self.flush_buf()
+    }
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if self.buf.len() >= TAR_STREAM_CHUNK_BYTES {
+            self.flush_buf()?;
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_buf()
+    }
+}
+
+struct ChannelReader {
+    rx: mpsc::Receiver<Bytes>,
+    cur: Bytes,
+}
+
+impl ChannelReader {
+    fn new(rx: mpsc::Receiver<Bytes>) -> Self {
+        Self {
+            rx,
+            cur: Bytes::new(),
+        }
+    }
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        while self.cur.is_empty() {
+            match self.rx.blocking_recv() {
+                Some(chunk) => self.cur = chunk,
+                None => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.cur.len());
+        out[..n].copy_from_slice(&self.cur[..n]);
+        self.cur = self.cur.slice(n..);
+        Ok(n)
+    }
+}
+
+fn pack_tar_entry_to_writer<W: Write>(
+    tar_cwd: &Path,
+    tar_entry: &str,
+    rename_to: Option<&str>,
+    follow_link: bool,
+    writer: W,
+) -> Result<()> {
+    let mut builder = tar::Builder::new(writer);
+    builder.follow_symlinks(follow_link);
+
+    if tar_entry == "." {
+        builder
+            .append_dir_all(".", tar_cwd)
+            .with_context(|| format!("pack directory contents '{}'", tar_cwd.display()))?;
+    } else {
+        let src_path = tar_cwd.join(tar_entry);
+        let archive_name = rename_to.unwrap_or(tar_entry);
+        let md = if follow_link {
+            std::fs::metadata(&src_path)
+        } else {
+            std::fs::symlink_metadata(&src_path)
+        }
+        .with_context(|| format!("stat tar source '{}'", src_path.display()))?;
+
+        if md.is_dir() {
+            builder
+                .append_dir_all(archive_name, &src_path)
+                .with_context(|| {
+                    format!(
+                        "pack directory '{}' as '{archive_name}'",
+                        src_path.display()
+                    )
+                })?;
+        } else {
+            builder
+                .append_path_with_name(&src_path, archive_name)
+                .with_context(|| {
+                    format!("pack entry '{}' as '{archive_name}'", src_path.display())
+                })?;
+        }
+    }
+
+    builder.finish().context("finalize tar stream")?;
+    Ok(())
+}
+
+/// Normalize a tar member path into a safe relative path under `dest_dir`, rejecting absolute paths
+/// and `..` traversal segments, and optionally stripping the leading path component (`strip_one`).
+fn sanitize_tar_rel_path(raw: &Path, strip_one: bool) -> Result<Option<PathBuf>> {
+    let mut parts = Vec::new();
+    for comp in raw.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => parts.push(seg.to_os_string()),
+            Component::ParentDir => {
+                bail!(
+                    "refusing to extract tar entry with parent traversal ('..'): {}",
+                    raw.display()
+                );
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "refusing to extract tar entry with absolute path: {}",
+                    raw.display()
+                );
+            }
+        }
+    }
+    if strip_one {
+        if parts.len() <= 1 {
+            return Ok(None);
+        }
+        parts.remove(0);
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let mut rel = PathBuf::new();
+    for seg in parts {
+        rel.push(seg);
+    }
+    Ok(Some(rel))
+}
+
+fn extract_tar_reader<R: Read>(
+    reader: R,
     dest_dir: &Path,
     archive: bool,
     strip_one: bool,
 ) -> Result<()> {
-    let mut cmd = tokio::process::Command::new("/usr/bin/tar");
-    cmd.arg("-C").arg(dest_dir);
-    if archive {
-        cmd.arg("-xp");
-    } else {
-        cmd.arg("-x").arg("--no-same-owner");
-    }
-    if strip_one {
-        cmd.arg("--strip-components=1");
-    }
-    cmd.arg("-f")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    use std::os::unix::fs::PermissionsExt as _;
 
-    let mut child = cmd.spawn().context("spawn local /usr/bin/tar extract")?;
-    let mut tar_in = child.stdin.take().expect("piped tar stdin");
-    let mut tar_err = child.stderr.take().expect("piped tar stderr");
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = tar_err.read_to_end(&mut buf).await;
-        String::from_utf8_lossy(&buf).trim().to_string()
-    });
+    std::fs::create_dir_all(dest_dir)
+        .with_context(|| format!("create extract dir '{}'", dest_dir.display()))?;
 
-    let copy_res = body_reader.copy_to(&mut tar_in).await;
-    drop(tar_in);
-    let status = child.wait().await?;
-    let stderr_text = err_task.await.unwrap_or_default();
-    match copy_res {
-        Ok(_) => {}
-        Err(ref e) if status.success() && is_broken_pipe(e) => {}
-        Err(e) => return Err(e),
+    let mut arch = tar::Archive::new(reader);
+    arch.set_preserve_permissions(archive);
+    arch.set_preserve_ownerships(archive);
+    arch.set_preserve_mtime(true);
+    arch.set_unpack_xattrs(archive);
+    arch.set_overwrite(true);
+
+    // Defer strict directory permissions (e.g. read-only 0o555 dirs) until after all child files
+    // inside them have been unpacked.
+    let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+
+    for entry_res in arch.entries().context("read tar entries")? {
+        let mut entry = entry_res.context("read tar entry header")?;
+        let entry_path = entry.path().context("read tar entry path")?.into_owned();
+        let Some(rel_path) = sanitize_tar_rel_path(&entry_path, strip_one)? else {
+            continue;
+        };
+        let out_path = dest_dir.join(&rel_path);
+        let entry_type = entry.header().entry_type();
+
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&out_path)
+                .with_context(|| format!("create directory '{}'", out_path.display()))?;
+            if let Ok(mode) = entry.header().mode() {
+                deferred_dir_modes.push((out_path, mode & 0o7777));
+            }
+            continue;
+        }
+
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create parent dir '{}'", parent.display()))?;
+        }
+
+        if entry_type.is_hard_link() {
+            if let Some(link_raw) = entry.link_name().context("read tar hardlink target")? {
+                if let Some(link_rel) = sanitize_tar_rel_path(&link_raw, strip_one)? {
+                    let link_target = dest_dir.join(link_rel);
+                    let _ = std::fs::remove_file(&out_path);
+                    std::fs::hard_link(&link_target, &out_path).with_context(|| {
+                        format!(
+                            "hardlink '{}' -> '{}'",
+                            out_path.display(),
+                            link_target.display()
+                        )
+                    })?;
+                    continue;
+                }
+            }
+        }
+
+        entry
+            .unpack(&out_path)
+            .with_context(|| format!("unpack tar entry '{}'", out_path.display()))?;
     }
-    if !status.success() {
-        bail!("local tar extract failed: {stderr_text}");
+
+    for (dir, mode) in deferred_dir_modes.into_iter().rev() {
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
     }
     Ok(())
 }
 
-fn is_broken_pipe(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::BrokenPipe)
-    })
+async fn extract_tar_stream(
+    mut body_reader: HttpBodyReader,
+    dest_dir: &Path,
+    archive: bool,
+    strip_one: bool,
+) -> Result<()> {
+    let (tx, rx) = mpsc::channel::<Bytes>(8);
+    let dst = dest_dir.to_path_buf();
+    let extract_task = tokio::task::spawn_blocking(move || -> Result<()> {
+        let reader = ChannelReader::new(rx);
+        extract_tar_reader(reader, &dst, archive, strip_one)
+    });
+
+    let mut read_err: Option<anyhow::Error> = None;
+    loop {
+        match body_reader.next_chunk().await {
+            Ok(Some(chunk)) => {
+                if tx.send(chunk).await.is_err() {
+                    // Extractor finished early (e.g. consumed tar EOF blocks) or failed.
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                read_err = Some(e);
+                break;
+            }
+        }
+    }
+    drop(tx);
+
+    let extract_res = extract_task.await.context("join local tar extract task")?;
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    extract_res.context("local tar extract failed")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -669,5 +858,86 @@ mod tests {
         );
         assert!(parse_cp_endpoint("vm-1:").is_err());
         assert!(parse_cp_endpoint(":/tmp/a").is_err());
+    }
+
+    #[test]
+    fn pure_rust_tar_pack_and_extract_handles_rename_dirs_symlinks_and_strip_one() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let src = tempfile::tempdir().unwrap();
+        let proj = src.path().join("orig_dir");
+        let sub = proj.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let bin_file = sub.join("run.sh");
+        std::fs::write(&bin_file, b"#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&bin_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("sub/run.sh", proj.join("link.sh")).unwrap();
+
+        // 1. Directory pack with rename (`orig_dir` -> `renamed_dir`) + preserve symlink
+        let mut tar_bytes = Vec::new();
+        pack_tar_entry_to_writer(src.path(), "orig_dir", Some("renamed_dir"), false, &mut tar_bytes)
+            .unwrap();
+
+        let out1 = tempfile::tempdir().unwrap();
+        extract_tar_reader(std::io::Cursor::new(&tar_bytes), out1.path(), true, false).unwrap();
+        let extracted_script = out1.path().join("renamed_dir/sub/run.sh");
+        assert_eq!(std::fs::read(&extracted_script).unwrap(), b"#!/bin/sh\necho hi\n");
+        let mode = std::fs::metadata(&extracted_script).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        let link_meta = std::fs::symlink_metadata(out1.path().join("renamed_dir/link.sh")).unwrap();
+        assert!(link_meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_link(out1.path().join("renamed_dir/link.sh")).unwrap(),
+            PathBuf::from("sub/run.sh")
+        );
+
+        // 2. Extract same archive with `strip_one = true`
+        let out2 = tempfile::tempdir().unwrap();
+        extract_tar_reader(std::io::Cursor::new(&tar_bytes), out2.path(), false, true).unwrap();
+        assert_eq!(
+            std::fs::read(out2.path().join("sub/run.sh")).unwrap(),
+            b"#!/bin/sh\necho hi\n"
+        );
+
+        // 3. Copy contents only (`tar_entry == "."`) with `follow_link = true`
+        let mut dot_bytes = Vec::new();
+        pack_tar_entry_to_writer(&proj, ".", None, true, &mut dot_bytes).unwrap();
+        let out3 = tempfile::tempdir().unwrap();
+        extract_tar_reader(std::io::Cursor::new(&dot_bytes), out3.path(), false, false).unwrap();
+        assert_eq!(
+            std::fs::read(out3.path().join("sub/run.sh")).unwrap(),
+            b"#!/bin/sh\necho hi\n"
+        );
+        // Followed symlink becomes a regular file
+        assert!(std::fs::symlink_metadata(out3.path().join("link.sh"))
+            .unwrap()
+            .file_type()
+            .is_file());
+
+        // 4. Single file with rename
+        let mut file_bytes = Vec::new();
+        pack_tar_entry_to_writer(&sub, "run.sh", Some("renamed.sh"), false, &mut file_bytes)
+            .unwrap();
+        let out4 = tempfile::tempdir().unwrap();
+        extract_tar_reader(std::io::Cursor::new(&file_bytes), out4.path(), false, false).unwrap();
+        assert_eq!(
+            std::fs::read(out4.path().join("renamed.sh")).unwrap(),
+            b"#!/bin/sh\necho hi\n"
+        );
+    }
+
+    #[test]
+    fn sanitize_tar_rel_path_blocks_traversal_and_absolute_paths() {
+        assert!(sanitize_tar_rel_path(Path::new("../escape.txt"), false).is_err());
+        assert!(sanitize_tar_rel_path(Path::new("a/../../escape.txt"), true).is_err());
+        assert!(sanitize_tar_rel_path(Path::new("/etc/passwd"), false).is_err());
+        assert_eq!(
+            sanitize_tar_rel_path(Path::new("./top/nested/file.txt"), true).unwrap(),
+            Some(PathBuf::from("nested/file.txt"))
+        );
+        assert_eq!(
+            sanitize_tar_rel_path(Path::new("top"), true).unwrap(),
+            None
+        );
     }
 }

@@ -15,11 +15,14 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::task::{Context as TaskContext, Poll};
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, UnixStream};
@@ -177,6 +180,8 @@ impl AsyncWrite for ClientStream {
 pub struct NaiClient {
     data_dir: PathBuf,
     api_sock: PathBuf,
+    #[allow(dead_code)]
+    explicit_socket: bool,
     endpoint: Option<RemoteEndpoint>,
 }
 
@@ -228,6 +233,7 @@ impl HttpBodyReader {
     }
 
     /// Stream the entire body directly into `dst` without full-body buffering.
+    #[allow(dead_code)]
     pub async fn copy_to<W: AsyncWrite + Unpin>(mut self, dst: &mut W) -> Result<u64> {
         let mut total = 0u64;
         while let Some(chunk) = self.next_chunk().await? {
@@ -327,13 +333,15 @@ impl SseReader {
 
 impl NaiClient {
     pub fn new(data_dir: PathBuf) -> Self {
-        let api_sock = std::env::var_os("NAI_SOCKET")
-            .filter(|v| !v.is_empty())
+        let env_sock = std::env::var_os("NAI_SOCKET").filter(|v| !v.is_empty());
+        let explicit_socket = env_sock.is_some();
+        let api_sock = env_sock
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("nai.sock"));
         Self {
             data_dir,
             api_sock,
+            explicit_socket,
             endpoint: None,
         }
     }
@@ -342,6 +350,7 @@ impl NaiClient {
         Self {
             data_dir,
             api_sock,
+            explicit_socket: true,
             endpoint: None,
         }
     }
@@ -356,6 +365,7 @@ impl NaiClient {
         Ok(Self {
             data_dir,
             api_sock,
+            explicit_socket: false,
             endpoint: Some(parsed),
         })
     }
@@ -397,7 +407,7 @@ impl NaiClient {
             .map(|tok| format!("Bearer {tok}"))
     }
 
-    /// Connect to `nai.sock` (auto-starting local `nai-manager` unless `NAI_NO_AUTOSTART=1`),
+    /// Connect to `nai.sock` (auto-starting local `nai-manager` on macOS unless `NAI_NO_AUTOSTART=1`),
     /// or open a TCP connection to the configured remote cluster `nai-gateway`.
     async fn connect(&self) -> Result<ClientStream> {
         if let Some(ep) = &self.endpoint {
@@ -409,9 +419,19 @@ impl NaiClient {
             return Ok(ClientStream::Tcp(stream));
         }
 
-        let autostart_disabled = std::env::var("NAI_NO_AUTOSTART").as_deref() == Ok("1");
-        if !autostart_disabled && UnixStream::connect(&self.api_sock).await.is_err() {
-            self.ensure_manager_running().await?;
+        #[cfg(not(target_os = "macos"))]
+        if !self.explicit_socket && !self.api_sock.exists() {
+            bail!(
+                "no remote cluster endpoint configured (local `nai-manager` host is macOS-only); pass `--endpoint http://<gateway>:8080` or set `NAI_ENDPOINT`"
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let autostart_disabled = std::env::var("NAI_NO_AUTOSTART").as_deref() == Ok("1");
+            if !autostart_disabled && UnixStream::connect(&self.api_sock).await.is_err() {
+                self.ensure_manager_running().await?;
+            }
         }
         let stream = UnixStream::connect(&self.api_sock).await.with_context(|| {
             format!(
@@ -847,7 +867,8 @@ impl NaiClient {
         }
     }
 
-    /// Start `nai-manager` detached if `api_sock` is not yet listening.
+    /// Start `nai-manager` detached if `api_sock` is not yet listening (macOS host only).
+    #[cfg(target_os = "macos")]
     pub async fn ensure_manager_running(&self) -> Result<()> {
         if UnixStream::connect(&self.api_sock).await.is_ok() {
             return Ok(());
@@ -892,6 +913,14 @@ impl NaiClient {
             self.api_sock.display(),
             log_path.display()
         );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[allow(dead_code)]
+    pub async fn ensure_manager_running(&self) -> Result<()> {
+        bail!(
+            "local `nai-manager` host is only supported on Apple Silicon macOS; pass `--endpoint http://<gateway>:8080` or set `NAI_ENDPOINT`"
+        )
     }
 }
 
@@ -1017,6 +1046,7 @@ pub fn percent_encode(input: &str) -> String {
 
 /// Resolve a per-VM control socket only for native macOS local Metal rendering (`nai view`
 /// and foreground `nai gui record`). All control RPCs route through `~/.nai/nai.sock`.
+#[cfg(target_os = "macos")]
 pub fn resolve_ctrl_sock(data_dir: &Path, vm_id: &str, explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
         return p.to_path_buf();
@@ -1045,6 +1075,7 @@ pub fn resolve_ctrl_sock(data_dir: &Path, vm_id: &str, explicit: Option<&Path>) 
 
 /// Locate an internal runtime binary (`nai-manager`, `nai-vmm`):
 /// sibling of `nai` -> `../libexec/nai/<name>` -> `$PATH`.
+#[allow(dead_code)]
 pub fn find_internal_bin(name: &str) -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {

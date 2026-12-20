@@ -256,6 +256,11 @@ fn run_cli() -> Result<()> {
 
     // Native AppKit/Metal window MUST run on the OS main thread before Tokio starts.
     if let Cmd::View(args) = cli.cmd {
+        if cli.endpoint.is_some() {
+            bail!(
+                "`nai view` requires local macOS Metal IOSurface access and is not supported over remote `--endpoint` (use `nai gui screenshot` or `nai gui record -d`)"
+            );
+        }
         return cmd::gui::run_view(
             &data_dir,
             &args.vm_id,
@@ -270,6 +275,11 @@ fn run_cli() -> Result<()> {
     } = cli.cmd
     {
         if args.action.is_none() && !args.detach {
+            if cli.endpoint.is_some() {
+                bail!(
+                    "foreground `nai gui record` requires local macOS IOSurface access; pass `-d`/`--detach` to record on a remote cluster node"
+                );
+            }
             return cmd::gui::run_record_foreground(&data_dir, args, out);
         }
     }
@@ -296,6 +306,11 @@ fn run_cli() -> Result<()> {
     match cli.cmd {
         Cmd::Run(args) => {
             let open_view = args.view;
+            if open_view && (client.is_remote() || !cfg!(target_os = "macos")) {
+                bail!(
+                    "`nai run --view` requires a local Apple Silicon macOS host (not supported on Linux or over remote `--endpoint`)"
+                );
+            }
             let auto_rm = args.rm;
             let rec = rt.block_on(cmd::run::handle_run(&client, args, out))?;
             if open_view {
@@ -318,6 +333,11 @@ fn run_cli() -> Result<()> {
         }
         Cmd::Fork(args) => {
             let open_view = args.view;
+            if open_view && (client.is_remote() || !cfg!(target_os = "macos")) {
+                bail!(
+                    "`nai fork --view` requires a local Apple Silicon macOS host (not supported on Linux or over remote `--endpoint`)"
+                );
+            }
             let recs = rt.block_on(cmd::run::handle_fork(&client, args, out))?;
             if open_view {
                 if let Some(rec) = recs.first() {

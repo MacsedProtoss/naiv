@@ -1,15 +1,21 @@
 //! `nai-build`: Dockerfile Stage-DAG frontend, `.dockerignore` filter, mtime-free content-addressed
 //! build cache with `flock` + `BuildLease`, hybrid OCI manifest assembler, and Stage 1 `VmExecutor`.
 
+#[cfg(feature = "engine")]
 pub mod cache;
 pub mod dockerfile;
 pub mod dockerignore;
+#[cfg(feature = "engine")]
 pub mod executor;
+#[cfg(feature = "engine")]
 pub mod manifest;
+#[cfg(feature = "engine")]
 pub mod orchestrator;
 pub mod plan;
+#[cfg(feature = "engine")]
 pub mod vm_executor;
 
+#[cfg(feature = "engine")]
 pub use cache::{
     compute_copy_content_hash, compute_step_cache_key, scan_active_leases, BlobStore, BuildCache,
     BuildLease, CacheEntry, CacheKeyInput,
@@ -18,17 +24,21 @@ pub use dockerfile::{parse_dockerfile, ParseOptions};
 pub use dockerignore::{
     collect_context_entries, stage_entries_to_dir, ContextEntry, ContextEntryKind, DockerIgnore,
 };
+#[cfg(feature = "engine")]
 pub use executor::{
     BaseImageResolver, BuildExecutor, BuildObserver, BuildSession, ChannelObserver,
     CommitLayerOpts, CommittedLayer, NullObserver, ResolvedBaseImage, RunOutcome, SessionStartReq,
     StepExecCtx,
 };
+#[cfg(feature = "engine")]
 pub use manifest::{assemble_image, safe_image_dir_name, AssembleImageInput, AssembledImage};
+#[cfg(feature = "engine")]
 pub use orchestrator::{BuildJob, BuildOrchestrator, BuildOutcome};
 pub use plan::{
     BaseSource, BuildPlan, BuildStage, BuildStep, CacheSharing, CopyOp, CopySource, MetaOp,
     RunCommand, RunMount, RunNetworkMode, RunOp,
 };
+#[cfg(feature = "engine")]
 pub use vm_executor::{
     AgentEndpoint, AgentV2Client, LiveBuildVm, Stage1VmExecutor, VmRuntimeProvider,
     VmmControlClient,

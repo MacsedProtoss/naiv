@@ -99,7 +99,7 @@ pub async fn handle(client: &NaiClient, sub: SnapshotCmd, out: OutputCtx) -> Res
             ctrl_sock: _,
         } => {
             let snapshot_id = name.unwrap_or_else(|| generate_id("snap"));
-            let url = format!("/v1/vms/{}/snapshot", percent_encode(&vm_id));
+            let url = format!("/v1/vms/{}/snapshots", percent_encode(&vm_id));
             let mut body = json!({ "snapshot_id": snapshot_id, "mode": mode });
             if reclaim_before_save {
                 body["reclaim_before_save"] = json!(true);

@@ -14,7 +14,16 @@ pub use network::*;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+fn is_empty_path(p: &Path) -> bool {
+    p.as_os_str().is_empty()
+}
+
+/// Canonical per-VM userspace NAT / guest TCP dial socket path under `run_dir`.
+pub fn default_dial_sock_path(run_dir: &Path, vm_id: &str) -> PathBuf {
+    run_dir.join(format!("vm-{vm_id}.dial.sock"))
+}
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
@@ -128,7 +137,10 @@ pub enum BootMode {
     /// Boot via Ambrosia 0.1.3 firmware on the `vmapple` layout.
     /// Compatible with stock SIP-on macOS, SIP-off stripped macOS, and custom kernelcaches.
     Ambrosia {
-        #[serde(default = "default_firmware_path")]
+        #[serde(
+            default = "default_firmware_path",
+            skip_serializing_if = "is_empty_path"
+        )]
         firmware_path: PathBuf,
         #[serde(default)]
         boot_args: Option<String>,
@@ -356,6 +368,7 @@ pub struct VmConfig {
     pub memory_mib: u64,
     #[serde(default)]
     pub disk_backend: DiskBackendKind,
+    #[serde(default, skip_serializing_if = "is_empty_path")]
     pub root_disk: PathBuf,
     #[serde(default)]
     pub aux_disk: Option<PathBuf>,
@@ -391,7 +404,9 @@ pub struct VmConfig {
     pub always_denied_cidrs: Vec<String>,
     #[serde(default)]
     pub serial_log: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "is_empty_path")]
     pub control_sock: PathBuf,
+    #[serde(default, skip_serializing_if = "is_empty_path")]
     pub dial_sock: PathBuf,
     #[serde(default)]
     pub vsock_sock: Option<PathBuf>,

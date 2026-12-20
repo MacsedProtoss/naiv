@@ -84,6 +84,7 @@ smoltcp = { version = "0.14", default-features = false, features = ["std", "medi
 socket2 = "0.6"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 tabled = "0.16"
+tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 tls-parser = "0.12"

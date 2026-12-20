@@ -1,10 +1,18 @@
-use crate::client::{find_internal_bin, NaiClient};
+#[cfg(target_os = "macos")]
+use crate::client::find_internal_bin;
+use crate::client::NaiClient;
 use crate::output::OutputCtx;
-use anyhow::{bail, Context, Result};
+#[cfg(target_os = "macos")]
+use anyhow::Context;
+use anyhow::{bail, Result};
 use clap::Subcommand;
+#[cfg(target_os = "macos")]
 use serde_json::json;
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::process::Command;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
 #[derive(Subcommand, Debug)]
@@ -21,6 +29,7 @@ pub enum DaemonCmd {
     Uninstall,
 }
 
+#[cfg(target_os = "macos")]
 fn launch_agent_plist_path() -> PathBuf {
     let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
     PathBuf::from(home)
@@ -29,6 +38,15 @@ fn launch_agent_plist_path() -> PathBuf {
 }
 
 pub async fn handle(client: &NaiClient, sub: DaemonCmd, out: OutputCtx) -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (client, sub, out);
+        bail!(
+            "`nai daemon` manages a local Apple Silicon macOS `nai-manager` host; on Linux use `--endpoint http://<gateway>:8080` (or set `NAI_ENDPOINT`) to connect to a remote cluster"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
     let plist = launch_agent_plist_path();
     match sub {
         DaemonCmd::Start => {
@@ -198,5 +216,6 @@ pub async fn handle(client: &NaiClient, sub: DaemonCmd, out: OutputCtx) -> Resul
             }
             Ok(())
         }
+    }
     }
 }

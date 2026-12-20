@@ -619,6 +619,13 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
 
             // Rich import path: optionally inject `nai-agent`, compress locally via `nai-storage`,
             // and register full ImageRecord (aux + ecid + boot_args + profile) via `/v1/images/register`.
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (aux, ecid, boot_args, profile, inject_agent);
+                bail!("local rich `nai image import-raw` (--aux/--ecid/--inject-agent) is only supported on Apple Silicon macOS hosts");
+            }
+            #[cfg(target_os = "macos")]
+            {
             let staging = client
                 .data_dir()
                 .join("staging")
@@ -711,6 +718,7 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
             } else {
                 out.print_id(&image_id);
                 Ok(())
+            }
             }
         }
         ImageCmd::ImportIpsw {

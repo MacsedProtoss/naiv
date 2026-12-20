@@ -1,4 +1,6 @@
-use crate::client::{percent_encode, resolve_ctrl_sock, NaiClient};
+#[cfg(target_os = "macos")]
+use crate::client::resolve_ctrl_sock;
+use crate::client::{percent_encode, NaiClient};
 use crate::output::OutputCtx;
 use crate::parse::absolutize_path;
 use anyhow::{bail, Result};
@@ -215,6 +217,7 @@ pub enum InputCmd {
 }
 
 /// Must be called on the OS main thread (macOS AppKit/Metal requirement).
+#[cfg(target_os = "macos")]
 pub fn run_view(
     data_dir: &Path,
     vm_id: &str,
@@ -226,7 +229,18 @@ pub fn run_view(
     nai_gpu::window::run_viewer_on_ctrl_sock(&sock_path, Some(title.unwrap_or(&default_title)))
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn run_view(
+    _data_dir: &Path,
+    _vm_id: &str,
+    _ctrl_sock: Option<&Path>,
+    _title: Option<&str>,
+) -> Result<()> {
+    bail!("`nai view` uses native macOS AppKit/Metal IOSurface rendering and is only supported on local Apple Silicon macOS hosts")
+}
+
 /// Foreground VideoToolbox recorder — runs before Tokio starts for clean SIGINT/SIGTERM handling.
+#[cfg(target_os = "macos")]
 pub fn run_record_foreground(data_dir: &Path, args: &RecordArgs, out: OutputCtx) -> Result<()> {
     let vm_id = args
         .vm_id
@@ -299,6 +313,11 @@ pub fn run_record_foreground(data_dir: &Path, args: &RecordArgs, out: OutputCtx)
         out.print_value(&payload)?;
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn run_record_foreground(_data_dir: &Path, _args: &RecordArgs, _out: OutputCtx) -> Result<()> {
+    bail!("foreground `nai gui record` requires local macOS VideoToolbox; pass `-d`/`--detach` to record on a remote macOS cluster node")
 }
 
 pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<()> {

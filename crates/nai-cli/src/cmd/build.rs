@@ -9,8 +9,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use nai_build::{
-    collect_context_entries, parse_dockerfile, stage_entries_to_dir, BaseSource, BuildStep,
-    CopySource, DockerIgnore, ParseOptions,
+    collect_context_entries, parse_dockerfile, BaseSource, BuildStep, ContextEntryKind, CopySource,
+    DockerIgnore, ParseOptions,
 };
 use nai_protocol::api::{
     BuildContextUploadResp, BuildEvent, BuildRequest, BuilderPruneReport, BuilderPruneRequest,
@@ -19,7 +19,6 @@ use nai_protocol::api::{
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub enum BuildProgress {
@@ -482,15 +481,14 @@ fn render_build_event(ev: &BuildEvent) {
     }
 }
 
-/// Pack a `.dockerignore`-filtered tar archive of `context_dir` for remote `POST /v1/build/contexts`.
-/// Honors BuildKit's per-Dockerfile `<dockerfile>.dockerignore` convention when present.
+/// Pack a `.dockerignore`-filtered tar archive of `context_dir` for remote `POST /v1/build/contexts`
+/// using pure-Rust `tar::Builder` (cross-platform macOS & Linux, zero external `/usr/bin/tar` or
+/// staging tempdir overhead). Honors BuildKit's per-Dockerfile `<dockerfile>.dockerignore` convention.
 fn pack_filtered_context_tar(context_dir: &Path, dockerfile_path: Option<&Path>) -> Result<Vec<u8>> {
     let ignore = DockerIgnore::for_dockerfile(context_dir, dockerfile_path)?;
     let entries = collect_context_entries(context_dir, &ignore, &[".".to_string()])?;
-    let staging = tempfile::tempdir()?;
-    stage_entries_to_dir(&entries, staging.path())?;
 
-    // Preserve active ignore rules inside staged root as `.dockerignore` for remote server consistency.
+    // Preserve active ignore rules inside the archive root as `.dockerignore` for remote server consistency.
     let active_ignore = dockerfile_path
         .and_then(|df| {
             let mut p = df.as_os_str().to_os_string();
@@ -502,38 +500,54 @@ fn pack_filtered_context_tar(context_dir: &Path, dockerfile_path: Option<&Path>)
             let def = context_dir.join(".dockerignore");
             def.is_file().then_some(def)
         });
-    if let Some(ig) = active_ignore {
-        let _ = std::fs::copy(&ig, staging.path().join(".dockerignore"));
-    }
 
-    let names: Vec<String> = std::fs::read_dir(staging.path())?
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    if names.is_empty() {
+    if entries.is_empty() && active_ignore.is_none() {
         return Ok(Vec::new());
     }
 
-    let out = std::process::Command::new("/usr/bin/tar")
-        .env("COPYFILE_DISABLE", "1")
-        .arg("-C")
-        .arg(staging.path())
-        .arg("-cf")
-        .arg("-")
-        .arg("--")
-        .args(&names)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .context("spawn /usr/bin/tar to pack filtered build context")?;
-    if !out.status.success() {
-        bail!(
-            "tar pack build context failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.follow_symlinks(false);
+
+    for entry in &entries {
+        if entry.staged_rel_path.is_empty() || entry.staged_rel_path == "." {
+            continue;
+        }
+        if active_ignore.is_some() && entry.staged_rel_path == ".dockerignore" {
+            continue;
+        }
+        match entry.kind {
+            ContextEntryKind::Dir => {
+                builder
+                    .append_dir(&entry.staged_rel_path, &entry.host_path)
+                    .with_context(|| {
+                        format!(
+                            "pack context directory '{}'",
+                            entry.staged_rel_path
+                        )
+                    })?;
+            }
+            ContextEntryKind::File | ContextEntryKind::Symlink => {
+                builder
+                    .append_path_with_name(&entry.host_path, &entry.staged_rel_path)
+                    .with_context(|| {
+                        format!(
+                            "pack context entry '{}'",
+                            entry.staged_rel_path
+                        )
+                    })?;
+            }
+        }
     }
-    Ok(out.stdout)
+
+    if let Some(ig) = active_ignore {
+        builder
+            .append_path_with_name(&ig, ".dockerignore")
+            .with_context(|| format!("pack active ignore file '{}'", ig.display()))?;
+    }
+
+    builder
+        .into_inner()
+        .context("finalize filtered build context tar")
 }
 
 pub async fn handle_builder(client: &NaiClient, sub: BuilderCmd, out: OutputCtx) -> Result<()> {

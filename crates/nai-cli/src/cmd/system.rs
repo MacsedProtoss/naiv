@@ -1,10 +1,22 @@
-use crate::client::{find_internal_bin, percent_encode, NaiClient};
+#[cfg(target_os = "macos")]
+use crate::client::find_internal_bin;
+use crate::client::{percent_encode, NaiClient};
 use crate::output::{render_gc_report, render_system_df, OutputCtx};
 use anyhow::Result;
 use clap::Subcommand;
 use nai_protocol::GcReport;
 use serde_json::json;
+#[cfg(target_os = "macos")]
 use std::process::Command;
+
+fn host_page_size() -> usize {
+    let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if ps > 0 {
+        ps as usize
+    } else {
+        4096
+    }
+}
 
 #[derive(Subcommand, Debug)]
 pub enum SystemCmd {
@@ -35,11 +47,12 @@ pub async fn handle(client: &NaiClient, sub: SystemCmd, out: OutputCtx) -> Resul
     match sub {
         SystemCmd::Info => {
             let manager = client.ping_direct().await.ok();
+            let page_size = host_page_size();
             let payload = json!({
                 "cli_version": env!("CARGO_PKG_VERSION"),
                 "arch": std::env::consts::ARCH,
                 "os": std::env::consts::OS,
-                "page_size": 16384,
+                "page_size": page_size,
                 "mode": if client.is_remote() { "cluster" } else { "local" },
                 "endpoint": client.endpoint_url(),
                 "data_dir": client.data_dir(),
@@ -141,6 +154,56 @@ pub async fn handle(client: &NaiClient, sub: SystemCmd, out: OutputCtx) -> Resul
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
+    let page_size = host_page_size();
+    let cluster = if client.is_remote() {
+        client.ping_direct().await.ok()
+    } else {
+        None
+    };
+
+    if out.is_json() {
+        let report = json!({
+            "mode": "remote-only",
+            "arch": std::env::consts::ARCH,
+            "os": std::env::consts::OS,
+            "page_size": page_size,
+            "endpoint": client.endpoint_url(),
+            "cluster_reachable": cluster.is_some(),
+            "cluster": cluster,
+        });
+        return out.print_value(&report);
+    }
+
+    println!("=== nai doctor (remote client mode) ===");
+    println!("Architecture     : {}", std::env::consts::ARCH);
+    println!("OS               : {}", std::env::consts::OS);
+    println!("Page size        : {page_size} bytes");
+    println!("Local host       : unsupported on {} (Apple Silicon macOS required for local VMs)", std::env::consts::OS);
+    match client.endpoint_url() {
+        Some(ep) => {
+            println!("Cluster endpoint : {ep}");
+            if let Some(c) = cluster {
+                println!(
+                    "Cluster status   : CONNECTED (nodes={}/{} ready, vms={}, snapshots={})",
+                    c.get("nodes_ready").and_then(|v| v.as_u64()).unwrap_or(0),
+                    c.get("nodes_total").and_then(|v| v.as_u64()).unwrap_or(0),
+                    c.get("vms_total").and_then(|v| v.as_u64()).unwrap_or(0),
+                    c.get("snapshots_total").and_then(|v| v.as_u64()).unwrap_or(0),
+                );
+            } else {
+                println!("Cluster status   : UNREACHABLE");
+            }
+        }
+        None => {
+            println!("Cluster endpoint : NOT CONFIGURED (pass `--endpoint http://<gateway>:8080` or set `NAI_ENDPOINT`)");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
     let sw_vers = Command::new("sw_vers")
         .output()
@@ -307,6 +370,7 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn free_disk_bytes(path: &std::path::Path) -> Option<u64> {
     let target = if path.exists() {
         path

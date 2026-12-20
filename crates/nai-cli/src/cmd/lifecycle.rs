@@ -588,11 +588,14 @@ pub async fn handle_tunnel(client: &NaiClient, args: TunnelArgs) -> Result<()> {
     let _ = crate::cmd::exec::resolve_running_vm(client, &args.vm).await?;
     let listener = TcpListener::bind(args.listen).await?;
     let addr = listener.local_addr()?;
+    let via = client
+        .endpoint_url()
+        .map(str::to_string)
+        .unwrap_or_else(|| client.api_sock().display().to_string());
     eprintln!(
-        "Tunnel listening on {addr} -> {}:{} (via {})",
+        "Tunnel listening on {addr} -> {}:{} (via {via})",
         args.vm,
         args.guest_port,
-        client.api_sock().display()
     );
 
     let ws_path = format!(

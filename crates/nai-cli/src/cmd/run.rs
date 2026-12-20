@@ -9,10 +9,10 @@ use crate::parse::{
 };
 use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
-use nai_net::default_dial_sock_path;
 use nai_protocol::api::{ImageDetail, ImagePullRequest, SnapshotSummary, TaskAccepted};
 use nai_protocol::{
-    validate_mount_specs, AgentExecStreamParams, BootMode, NetworkMode, VmConfig, VmRecord,
+    default_dial_sock_path, is_remote_uri, validate_mount_specs, AgentExecStreamParams, BootMode,
+    MountSpec, NetworkMode, VmConfig, VmRecord,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -345,9 +345,100 @@ fn build_memory_reclaim_config(
     })
 }
 
+/// Reject local host bind/disk mounts in remote cluster mode so users get an actionable error
+/// instead of silently referencing paths on a remote macOS cluster node.
+pub fn validate_remote_mounts(is_remote: bool, mounts: &[MountSpec]) -> Result<()> {
+    if !is_remote {
+        return Ok(());
+    }
+    for m in mounts {
+        match m {
+            MountSpec::Bind(b) => {
+                bail!(
+                    "local bind mount '{}' -> '{}' is not supported in remote cluster mode (`--endpoint`); \
+                     use `nai cp` to transfer files, or `--image-mount <guest_path>=<oci|s3|http-uri>` for lazy remote data volumes",
+                    b.host_path.display(),
+                    b.guest_path.display(),
+                );
+            }
+            MountSpec::Disk(d) => {
+                if d.volume_name.is_some() {
+                    continue;
+                }
+                let src = d.source_path.to_string_lossy();
+                if is_remote_uri(&src) {
+                    continue;
+                }
+                let looks_like_local_path = src.starts_with('/')
+                    || src.starts_with("./")
+                    || src.starts_with("../")
+                    || src.starts_with('~')
+                    || d.source_path.is_file();
+                if looks_like_local_path || d.backend != Some(nai_protocol::DiskBackendKind::OverlayBd) {
+                    bail!(
+                        "local disk mount '{}' is not supported in remote cluster mode (`--endpoint`); \
+                         use `--image-mount <guest_path>=<oci|s3|http-uri>` or `--mount type=image,src=<uri>,dst=<guest_path>` instead",
+                        d.source_path.display(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fetch snapshot IDs from either a local `nai-manager` (JSON array of `SnapshotSummary`) or a
+/// cluster `nai-gateway` (`{"snapshots": [{"id": ...}, ...]}`).
+async fn list_snapshot_ids(client: &NaiClient) -> Result<Vec<String>> {
+    let raw_snaps = client.get_json("/v1/snapshots").await?;
+    parse_snapshot_ids_json(&raw_snaps)
+}
+
+/// Decode a single forked `VmRecord` from `POST /v1/snapshots/{id}/fork` or `POST /v1/vms/{id}/fork`,
+/// accepting both `nai-manager`'s canonical `{"snapshot_id": ..., "vms": [VmRecord]}` envelope and a
+/// bare `VmRecord` object.
+fn decode_fork_vm_record(val: serde_json::Value) -> Result<VmRecord> {
+    if let Some(first) = val
+        .get("vms")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+    {
+        return Ok(serde_json::from_value(first.clone())?);
+    }
+    Ok(serde_json::from_value(val)?)
+}
+
+fn parse_snapshot_ids_json(raw_snaps: &serde_json::Value) -> Result<Vec<String>> {
+    if let Some(arr) = raw_snaps.get("snapshots").and_then(|v| v.as_array()) {
+        return Ok(arr
+            .iter()
+            .filter_map(|v| {
+                v.get("id")
+                    .or_else(|| v.get("snapshot_id"))
+                    .and_then(|s| s.as_str())
+                    .map(ToString::to_string)
+            })
+            .collect());
+    }
+    if let Some(arr) = raw_snaps.as_array() {
+        return Ok(arr
+            .iter()
+            .filter_map(|v| {
+                v.get("snapshot_id")
+                    .or_else(|| v.get("id"))
+                    .and_then(|s| s.as_str())
+                    .map(ToString::to_string)
+            })
+            .collect());
+    }
+    let snaps: Vec<SnapshotSummary> = serde_json::from_value(raw_snaps.clone())?;
+    Ok(snaps.into_iter().map(|s| s.snapshot_id).collect())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_vm_config(
     data_dir: &std::path::Path,
+    is_remote: bool,
     vm_id: String,
     image: String,
     profile_str: &str,
@@ -387,16 +478,33 @@ fn build_vm_config(
         }
     } else {
         BootMode::Ambrosia {
-            firmware_path: firmware.unwrap_or_else(nai_protocol::default_firmware_path),
+            // Leave empty unless explicitly overridden via `--firmware` so the owning Mac node
+            // resolves its own `default_firmware_path()` (prevents Linux/remote path leakage and
+            // preserves Warm Snapshot eligibility).
+            firmware_path: firmware.unwrap_or_default(),
             boot_args,
             ecid: None,
         }
     };
     let parsed_mounts = parse_cli_mounts_all(volumes, mounts, image_mounts, image_mounts_ro)?;
+    validate_remote_mounts(is_remote, &parsed_mounts)?;
     let parsed_ports = parse_cli_ports(ports)?;
     validate_mount_specs(profile, false, &parsed_mounts, mount_slots)
         .map_err(|e| anyhow::anyhow!(e))?;
-    let run_dir = data_dir.join("run").join(&vm_id);
+    let (root_disk, overlaybd_upper_dir, serial_log, control_sock, dial_sock) = if is_remote {
+        // Never leak client-local paths into remote cluster VmConfigs; the scheduled Mac node's
+        // `nai-manager` assigns canonical paths under its own `data_dir/run/<vm_id>/`.
+        (PathBuf::new(), None, None, PathBuf::new(), PathBuf::new())
+    } else {
+        let run_dir = data_dir.join("run").join(&vm_id);
+        (
+            run_dir.join("root.raw"),
+            Some(run_dir.join("root-upper")),
+            Some(run_dir.join("serial.log")),
+            run_dir.join(format!("vm-{vm_id}.ctrl.sock")),
+            default_dial_sock_path(&run_dir, &vm_id),
+        )
+    };
     Ok(VmConfig {
         vm_id: vm_id.clone(),
         name: vm_id.clone(),
@@ -405,10 +513,10 @@ fn build_vm_config(
         cpus,
         memory_mib,
         disk_backend,
-        root_disk: run_dir.join("root.raw"),
+        root_disk,
         aux_disk: None,
         overlaybd_lower_layers: vec![],
-        overlaybd_upper_dir: Some(run_dir.join("root-upper")),
+        overlaybd_upper_dir,
         image_id: Some(image),
         snapshot_parent_id: None,
         restore_from: None,
@@ -417,9 +525,9 @@ fn build_vm_config(
         network_policy,
         network_airgapped,
         always_denied_cidrs: vec![],
-        serial_log: Some(run_dir.join("serial.log")),
-        control_sock: run_dir.join(format!("vm-{vm_id}.ctrl.sock")),
-        dial_sock: default_dial_sock_path(&run_dir, &vm_id),
+        serial_log,
+        control_sock,
+        dial_sock,
         vsock_sock: None,
         inherited_lease_fds: vec![],
         display_width: Some(display_width),
@@ -447,6 +555,7 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
     let vm_id = args.name.unwrap_or_else(|| generate_id("nai"));
     let cfg = build_vm_config(
         client.data_dir(),
+        client.is_remote(),
         vm_id,
         args.image,
         &args.profile,
@@ -486,15 +595,7 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
 /// Start a VM via `nai run`, returning the started `VmRecord` (so `main.rs` can optionally
 /// launch the native Metal desktop viewer on the OS main thread when `--view` was set).
 pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Result<VmRecord> {
-    let raw_snaps = client.get_json("/v1/snapshots").await?;
-    let snap_ids: Vec<String> = if let Some(arr) = raw_snaps.get("snapshots").and_then(|v| v.as_array()) {
-        arr.iter()
-            .filter_map(|v| v.get("id").and_then(|s| s.as_str()).map(ToString::to_string))
-            .collect()
-    } else {
-        let snaps: Vec<SnapshotSummary> = serde_json::from_value(raw_snaps)?;
-        snaps.into_iter().map(|s| s.snapshot_id).collect()
-    };
+    let snap_ids = list_snapshot_ids(client).await?;
 
     let img_details: Vec<ImageDetail> = match client.get_typed::<Vec<ImageDetail>>("/v1/images").await {
         Ok(imgs) => imgs,
@@ -525,6 +626,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                 &args.image_mounts,
                 &args.image_mounts_ro,
             )?;
+            validate_remote_mounts(client.is_remote(), &parsed_mounts)?;
             let parsed_ports = parse_cli_ports(&args.ports)?;
             let memory_mib = args
                 .memory
@@ -534,8 +636,8 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
             let vm_id = args.name.unwrap_or_else(|| generate_id("fork"));
             let (networks, network_policy, network_airgapped) = args.network.build()?;
             let url = format!("/v1/snapshots/{}/fork", percent_encode(&snapshot_id));
-            client
-                .post_typed(
+            let fork_val = client
+                .post_json(
                     &url,
                     &json!({
                         "vm_id": vm_id,
@@ -551,7 +653,8 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                         "network_airgapped": network_airgapped,
                     }),
                 )
-                .await?
+                .await?;
+            decode_fork_vm_record(fork_val)?
         }
         ResolvedTarget::LocalImage(image_name) => {
             let default_profile = img_details
@@ -741,6 +844,7 @@ async fn create_and_start_from_image(
         .unwrap_or("headless");
     let cfg = build_vm_config(
         client.data_dir(),
+        client.is_remote(),
         vm_id.clone(),
         image_name,
         effective_profile,
@@ -801,6 +905,7 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
         &args.image_mounts,
         &args.image_mounts_ro,
     )?;
+    validate_remote_mounts(client.is_remote(), &parsed_mounts)?;
     let parsed_ports = parse_cli_ports(&args.ports)?;
     let memory_mib = args
         .memory
@@ -809,8 +914,8 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
         .transpose()?;
 
     // Support forking either from a published snapshot ID or directly from a running VM ID.
-    let snaps: Vec<SnapshotSummary> = client.get_typed("/v1/snapshots").await.unwrap_or_default();
-    let is_snapshot = snaps.iter().any(|s| s.snapshot_id == args.snapshot);
+    let snap_ids = list_snapshot_ids(client).await.unwrap_or_default();
+    let is_snapshot = snap_ids.iter().any(|s| s == &args.snapshot);
 
     let (networks, network_policy, network_airgapped) = args.network.build()?;
     let mut started = Vec::with_capacity(args.count);
@@ -838,7 +943,8 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
         } else {
             format!("/v1/vms/{}/fork", percent_encode(&args.snapshot))
         };
-        let rec: VmRecord = client.post_typed(&url, &body).await?;
+        let fork_val = client.post_json(&url, &body).await?;
+        let rec = decode_fork_vm_record(fork_val)?;
         started.push(rec);
     }
 
@@ -953,5 +1059,105 @@ mod tests {
             &imgs
         )
         .is_err());
+    }
+
+    #[test]
+    fn remote_mode_omits_client_paths_and_rejects_local_bind_mounts() {
+        let cfg = build_vm_config(
+            std::path::Path::new("/home/linux-user/.nai"),
+            true,
+            "vm-remote-1".to_string(),
+            "macos:26.5-headless".to_string(),
+            "headless",
+            "1280x800",
+            false,
+            4,
+            "4G",
+            "overlaybd",
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            &["/Volumes/repo=oci+http://10.0.0.1:15000/nai/repo:v1".to_string()],
+            &[],
+            0,
+            &[],
+            None,
+            None,
+            "auto",
+            None,
+            false,
+            &NetworkCliArgs::default(),
+        )
+        .unwrap();
+        assert!(cfg.root_disk.as_os_str().is_empty());
+        assert!(cfg.control_sock.as_os_str().is_empty());
+        assert!(cfg.dial_sock.as_os_str().is_empty());
+        assert!(cfg.serial_log.is_none());
+        assert!(cfg.overlaybd_upper_dir.is_none());
+        let wire = serde_json::to_value(&cfg).unwrap();
+        assert!(wire.get("root_disk").is_none());
+        assert!(wire["boot_mode"].get("firmware_path").is_none());
+
+        // Local bind mount `-v /home/user/src:/workspace` must fail fast in remote mode
+        let bind_mounts = parse_cli_mounts_all(
+            &["/home/linux-user/src:/workspace".to_string()],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let err = validate_remote_mounts(true, &bind_mounts).unwrap_err();
+        assert!(err.to_string().contains("nai cp") && err.to_string().contains("--image-mount"));
+
+        // Local raw disk file must fail fast in remote mode
+        let disk_mounts =
+            parse_cli_mounts_all(&["/tmp/data.raw:/Volumes/data".to_string()], &[], &[], &[])
+                .unwrap();
+        assert!(validate_remote_mounts(true, &disk_mounts).is_err());
+
+        // Remote OCI/S3 image mounts & anonymous/named volumes are allowed in remote mode
+        let ok_mounts = parse_cli_mounts_all(
+            &["/Volumes/scratch".to_string(), "myvol:/Volumes/v".to_string()],
+            &["type=image,src=s3://bucket/data.zstd.obd,dst=/Volumes/s3".to_string()],
+            &["/Volumes/repo=hub.internal/org/repo:v1".to_string()],
+            &[],
+        )
+        .unwrap();
+        validate_remote_mounts(true, &ok_mounts).unwrap();
+    }
+
+    #[test]
+    fn parse_snapshot_ids_handles_gateway_envelope_and_local_array() {
+        let gw_resp = json!({
+            "snapshots": [
+                { "id": "snap-gw-1", "node_id": "mac-1" },
+                { "snapshot_id": "snap-gw-2", "node_id": "mac-2" }
+            ]
+        });
+        assert_eq!(
+            parse_snapshot_ids_json(&gw_resp).unwrap(),
+            vec!["snap-gw-1".to_string(), "snap-gw-2".to_string()]
+        );
+
+        let local_resp = json!([
+            {
+                "snapshot_id": "snap-local-1",
+                "name": "snap-local-1",
+                "parent_id": null,
+                "profile": "macos-headless",
+                "cpus": 4,
+                "memory_mib": 4096,
+                "created_at_unix_ms": 1,
+                "published": true,
+                "active_leases": 0
+            }
+        ]);
+        assert_eq!(
+            parse_snapshot_ids_json(&local_resp).unwrap(),
+            vec!["snap-local-1".to_string()]
+        );
     }
 }

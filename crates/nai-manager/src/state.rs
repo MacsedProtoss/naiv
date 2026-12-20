@@ -383,6 +383,30 @@ impl ManagerState {
         }
     }
 
+    /// Anchor node-owned per-VM runtime paths under this node's `run_dir` and resolve an omitted
+    /// Ambrosia firmware path to this node's own `default_firmware_path()`, preventing remote
+    /// (e.g. Linux) client paths from leaking into `nai-vmm` on a macOS cluster node.
+    pub(crate) fn normalize_vm_runtime_paths(&self, config: &mut VmConfig, run_dir: &std::path::Path) {
+        config.dial_sock = default_dial_sock_path(run_dir, &config.vm_id);
+        config.control_sock = run_dir.join(format!("vm-{}.ctrl.sock", config.vm_id));
+        config.serial_log = Some(run_dir.join("serial.log"));
+        config.overlaybd_upper_dir = Some(run_dir.join("root-upper"));
+        if config.root_disk.as_os_str().is_empty()
+            || (config.image_id.is_some() && !config.root_disk.is_file())
+        {
+            config.root_disk = run_dir.join("root.raw");
+        }
+        if let BootMode::Ambrosia {
+            ref mut firmware_path,
+            ..
+        } = config.boot_mode
+        {
+            if firmware_path.as_os_str().is_empty() {
+                *firmware_path = nai_protocol::default_firmware_path();
+            }
+        }
+    }
+
     pub(crate) fn normalized_vm_record(p: &PersistedVm) -> VmRecord {
         let mut rec = p.record.clone();
         if rec.image_id.is_none() {
@@ -729,10 +753,9 @@ impl ManagerState {
                 .map_err(|e| anyhow::anyhow!(e))?;
                 let run_dir = self.data_dir.join("run").join(&config.vm_id);
                 std::fs::create_dir_all(&run_dir)?;
-                let dial_sock = default_dial_sock_path(&run_dir, &config.vm_id);
-                let control_sock = run_dir.join(format!("vm-{}.ctrl.sock", config.vm_id));
-                config.dial_sock = dial_sock.clone();
-                config.control_sock = control_sock.clone();
+                self.normalize_vm_runtime_paths(&mut config, &run_dir);
+                let dial_sock = config.dial_sock.clone();
+                let control_sock = config.control_sock.clone();
 
                 let traffic_access_token =
                     self.traffic_token_for(&config.vm_id, &config.network_policy);
@@ -2573,7 +2596,9 @@ pub(crate) fn evaluate_warm_snapshot_eligibility(
             boot_args,
             ..
         } => {
-            if *firmware_path != nai_protocol::default_firmware_path() {
+            if !firmware_path.as_os_str().is_empty()
+                && *firmware_path != nai_protocol::default_firmware_path()
+            {
                 return Err("custom firmware_path override requested".to_string());
             }
             if let Some(ref ba) = boot_args {
@@ -3589,5 +3614,133 @@ mod tests {
             after_swap.warm_snapshot_id.is_none(),
             "upsert_image must invalidate warm_snapshot_id when kernel_digest changes"
         );
+    }
+
+    #[tokio::test]
+    async fn create_vm_normalizes_remote_linux_paths_and_empty_firmware_preserves_warm_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = test_state(&tmp);
+
+        // Simulate a remote Linux client POST /v1/vms JSON payload with omitted firmware_path and
+        // foreign `/home/linux-user/...` paths.
+        let remote_cfg_json = json!({
+            "vm_id": "vm-from-linux",
+            "name": "vm-from-linux",
+            "profile": "macos-headless",
+            "boot_mode": { "kind": "ambrosia" },
+            "cpus": 4,
+            "memory_mib": 4096,
+            "disk_backend": "overlay-bd",
+            "root_disk": "/home/linux-user/.nai/run/vm-from-linux/root.raw",
+            "overlaybd_upper_dir": "/home/linux-user/.nai/run/vm-from-linux/root-upper",
+            "image_id": "macos:26.5-headless",
+            "serial_log": "/home/linux-user/.nai/run/vm-from-linux/serial.log",
+            "control_sock": "/home/linux-user/.nai/run/vm-from-linux/vm-vm-from-linux.ctrl.sock",
+            "dial_sock": "/home/linux-user/.nai/run/vm-from-linux/vm-vm-from-linux.dial.sock"
+        });
+        st.dispatch_rpc("create_vm", json!({ "config": remote_cfg_json }))
+            .await
+            .unwrap();
+
+        let stored = st.vms.lock().get("vm-from-linux").cloned().unwrap();
+        let expected_run = tmp.path().join("run").join("vm-from-linux");
+        assert_eq!(stored.config.root_disk, expected_run.join("root.raw"));
+        assert_eq!(
+            stored.config.overlaybd_upper_dir,
+            Some(expected_run.join("root-upper"))
+        );
+        assert_eq!(stored.config.serial_log, Some(expected_run.join("serial.log")));
+        assert_eq!(
+            stored.config.control_sock,
+            expected_run.join("vm-vm-from-linux.ctrl.sock")
+        );
+        assert_eq!(
+            stored.config.dial_sock,
+            default_dial_sock_path(&expected_run, "vm-from-linux")
+        );
+        match stored.config.boot_mode {
+            BootMode::Ambrosia { firmware_path, .. } => {
+                assert_eq!(firmware_path, nai_protocol::default_firmware_path());
+            }
+            other => panic!("expected Ambrosia, got {other:?}"),
+        }
+
+        // Also verify empty firmware_path passes `evaluate_warm_snapshot_eligibility`.
+        let mut cfg_empty_fw = dummy_vm_config(tmp.path(), "vm-empty-fw", "img:v1");
+        cfg_empty_fw.boot_mode = BootMode::Ambrosia {
+            firmware_path: PathBuf::new(),
+            boot_args: None,
+            ecid: None,
+        };
+        let img = ImageRecord {
+            name: "img:v1".to_string(),
+            backend: DiskBackendKind::OverlayBd,
+            root_path: tmp.path().join("base.obd"),
+            layers: vec![tmp.path().join("base.obd")],
+            layer_refs: vec![],
+            aux_path: None,
+            aux_digest: None,
+            storage_block_size: None,
+            storage_prefetch: None,
+            startup_manifest_path: None,
+            startup_manifest_digest: None,
+            ecid: None,
+            kernel_path: None,
+            lineage: Default::default(),
+            boot_args: None,
+            oci_reference: None,
+            oci_digest: None,
+            profile: MachineProfile::MacosHeadless,
+            kind: nai_protocol::ImageKind::Macos,
+            rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
+            boot_contract: nai_protocol::BootContractKind::VmappleDirect,
+            runtime_config: Default::default(),
+            warm_snapshot_id: Some("warm-1".to_string()),
+            build_provenance: None,
+            virtual_size: 4096,
+            created_at_unix_ms: 1,
+        };
+        let manifest = SnapshotManifest {
+            schema_version: 1,
+            snapshot_id: "warm-1".to_string(),
+            name: "warm-1".to_string(),
+            parent_id: None,
+            layer_depth: 0,
+            commit_state: SnapshotCommitMode::Sealed,
+            published: true,
+            durable: false,
+            boot_session_uuid: "boot-1".to_string(),
+            created_at_unix_ms: 1,
+            profile: MachineProfile::MacosHeadless,
+            cpus: 4,
+            memory_bytes: 4096 * 1024 * 1024,
+            page_size: 16384,
+            ram_file: "ram.base".to_string(),
+            ranges_file: None,
+            aux_file: None,
+            vmstate_file: "vmstate.bin".to_string(),
+            disk_artifact: DiskSnapshotArtifact {
+                backend: DiskBackendKind::OverlayBd,
+                relative_path: "disk.obd".to_string(),
+                virtual_size: 4096,
+                logical_block_size: 4096,
+                sha256: None,
+                base_lower_layers: vec![],
+            },
+            sha256_digests: BTreeMap::new(),
+            data_disks: vec![],
+            mount_slots: vec![],
+            host_abi: Some("test-abi".to_string()),
+            kernel_digest: None,
+            dax: None,
+        };
+        evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            "test-abi",
+            &cfg_empty_fw,
+            WarmForkOptions::default(),
+        )
+        .unwrap();
     }
 }
