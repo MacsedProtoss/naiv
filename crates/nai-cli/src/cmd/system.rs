@@ -27,6 +27,8 @@ pub enum SystemCmd {
         #[arg(long)]
         resource_type: Option<String>,
     },
+    /// Check host readiness (Apple Silicon, HVF/VZ entitlements, ambrosia.bin, nai-storaged, disk space).
+    Doctor,
 }
 
 pub async fn handle(client: &NaiClient, sub: SystemCmd, out: OutputCtx) -> Result<()> {
@@ -135,6 +137,7 @@ pub async fn handle(client: &NaiClient, sub: SystemCmd, out: OutputCtx) -> Resul
             }
             Ok(())
         }
+        SystemCmd::Doctor => run_doctor(client, out).await,
     }
 }
 
@@ -172,6 +175,29 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
         false
     };
 
+    let helper_path = find_internal_bin("nai-ipsw-helper");
+    let helper_exists = helper_path.is_file();
+    let helper_has_vz = if helper_exists {
+        Command::new("codesign")
+            .args(["-d", "--entitlements", ":-"])
+            .arg(&helper_path)
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout).contains("com.apple.security.virtualization")
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let ambrosia_path = nai_protocol::default_firmware_path();
+    let ambrosia_exists = ambrosia_path.is_file();
+
+    let storaged_sock = client.data_dir().join("storaged.sock");
+    let storaged_running = storaged_sock.exists();
+
+    let free_bytes = free_disk_bytes(client.data_dir());
+
     let manager = client.ping_direct().await.ok();
 
     if out.is_json() {
@@ -186,6 +212,11 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
             "sip_status": sip,
             "vmm_binary": if vmm_exists { Some(&vmm_path) } else { None },
             "vmm_hypervisor_entitlement": vmm_has_hv,
+            "ipsw_helper_binary": if helper_exists { Some(&helper_path) } else { None },
+            "ipsw_helper_vz_entitlement": helper_has_vz,
+            "ambrosia_firmware": if ambrosia_exists { Some(&ambrosia_path) } else { None },
+            "storaged_running": storaged_running,
+            "free_disk_bytes": free_bytes,
             "manager_running": manager.is_some(),
             "manager": manager,
         });
@@ -227,6 +258,41 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
     } else {
         println!("nai-vmm binary   : not found beside nai CLI or in ../libexec/nai/");
     }
+    if helper_exists {
+        println!(
+            "nai-ipsw-helper  : {} (virtualization entitlement: {})",
+            helper_path.display(),
+            if helper_has_vz {
+                "OK"
+            } else {
+                "MISSING — run scripts/build-ipsw-helper.sh"
+            }
+        );
+    } else {
+        println!("nai-ipsw-helper  : not found (run scripts/build-ipsw-helper.sh for `nai image init`)");
+    }
+    println!(
+        "Ambrosia FW      : {} ({})",
+        ambrosia_path.display(),
+        if ambrosia_exists { "OK" } else { "MISSING" }
+    );
+    println!(
+        "nai-storaged     : {}",
+        if storaged_running {
+            format!("RUNNING ({})", storaged_sock.display())
+        } else {
+            "not running (optional shared cache daemon)".to_string()
+        }
+    );
+    if let Some(fb) = free_bytes {
+        let gib = fb as f64 / (1024.0 * 1024.0 * 1024.0);
+        let warn = if gib < 30.0 {
+            " (LOW — < 30 GiB free; consider pruning ~/.nai/cache)"
+        } else {
+            ""
+        };
+        println!("Free disk space  : {gib:.1} GiB{warn}");
+    }
     match manager {
         Some(res) => println!(
             "nai-manager      : RUNNING (v{}, pid={}, proxy={})",
@@ -239,4 +305,20 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
         ),
     }
     Ok(())
+}
+
+fn free_disk_bytes(path: &std::path::Path) -> Option<u64> {
+    let target = if path.exists() {
+        path
+    } else {
+        path.parent().unwrap_or(std::path::Path::new("/"))
+    };
+    let c_path = std::ffi::CString::new(target.as_os_str().as_encoded_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc == 0 {
+        Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+    } else {
+        None
+    }
 }

@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod exec;
 pub mod gui;
 pub mod image;
+pub mod init;
 pub mod lifecycle;
 pub mod mount;
 pub mod node;

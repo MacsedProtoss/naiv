@@ -1,4 +1,5 @@
 use crate::client::{percent_encode, NaiClient};
+use crate::cmd::init::{handle_init, handle_ipsw, InitArgs, InitVariant, IpswCmd};
 use crate::output::{render_images, OutputCtx};
 use crate::parse::absolutize_path;
 use anyhow::{bail, Context, Result};
@@ -7,11 +8,10 @@ use nai_oci::{self as oci, PullArgs, PushArgs};
 use nai_protocol::api::{ImageDetail, ImagePullRequest, TaskAccepted};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::process::Command;
 
 #[derive(Args, Debug)]
 pub struct PullCmdArgs {
-    /// OCI image reference (e.g. `registry.example.com/nai/naios:26.5-gui`).
+    /// OCI image reference (e.g. `ghcr.io/nai-vm/macos:26.5-base`).
     pub reference: String,
     /// Local image name under `<data-dir>/images/` (defaults to `<repo>-<tag>`).
     #[arg(long)]
@@ -113,6 +113,13 @@ pub struct TagArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ImageCmd {
+    /// Initialize a macOS base image (`stock`, `headless`, or `gui`) from Apple IPSW or a local base.
+    Init(InitArgs),
+    /// Manage cached Apple macOS IPSW downloads (`ls`, `prune`).
+    Ipsw {
+        #[command(subcommand)]
+        sub: IpswCmd,
+    },
     /// List locally registered images.
     #[command(visible_alias = "list")]
     Ls,
@@ -157,14 +164,32 @@ pub enum ImageCmd {
         #[arg(long, default_value_t = 0)]
         max_bytes: u64,
     },
-    /// Import an existing raw disk image into an OverlayBD base layer.
+    /// Import an existing raw disk image (Tart / UTM / VZ `.raw`) into an OverlayBD base layer.
     ImportRaw {
+        /// Local image tag to register (or path when `-t/--tag` is used).
         image_id: String,
+        /// Path to the raw APFS disk image.
         raw_path: PathBuf,
         #[arg(long, default_value = "zstd")]
         compression: String,
+        /// Optional macOS auxiliary NVRAM disk image (`aux.img`).
+        #[arg(long = "aux")]
+        aux: Option<PathBuf>,
+        /// Optional Apple Silicon ECID matching the aux disk (e.g. `0x0123456789abcdef`).
+        #[arg(long)]
+        ecid: Option<String>,
+        /// Optional kernel boot-args stored on the image record.
+        #[arg(long)]
+        boot_args: Option<String>,
+        /// Machine profile (`macos-headless` or `macos-gui`).
+        #[arg(long)]
+        profile: Option<String>,
+        /// Inject `nai-agent` + SetupAssistant bypass onto the APFS Data volume before importing.
+        #[arg(long)]
+        inject_agent: bool,
     },
-    /// Install a macOS IPSW via `scripts/import-ipsw-vz.swift` and import into OverlayBD.
+    /// Deprecated hidden compatibility alias for `nai image init --from <IPSW>`.
+    #[command(hide = true)]
     ImportIpsw {
         image_id: String,
         ipsw_path: PathBuf,
@@ -468,6 +493,8 @@ pub async fn handle_tag(client: &NaiClient, args: TagArgs, out: OutputCtx) -> Re
 
 pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result<()> {
     match sub {
+        ImageCmd::Init(args) => handle_init(client, args, out).await,
+        ImageCmd::Ipsw { sub } => handle_ipsw(client, sub, out).await,
         ImageCmd::Ls => handle_images(client, out).await,
         ImageCmd::Pull(args) => handle_pull(client, args, out).await,
         ImageCmd::Push(args) => handle_push(client, args, out).await,
@@ -554,90 +581,159 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
             image_id,
             raw_path,
             compression,
+            aux,
+            ecid,
+            boot_args,
+            profile,
+            inject_agent,
         } => {
             let abs_raw = absolutize_path(&raw_path)?;
-            let accepted: TaskAccepted = client
-                .post_typed(
-                    "/v1/images/import-raw",
-                    &json!({
-                        "image_id": image_id,
-                        "raw_path": abs_raw,
-                        "compression": compression,
-                    }),
-                )
-                .await?;
-            let task = client
-                .wait_for_task(&accepted.task_id, !out.is_json())
-                .await?;
-            if out.quiet || !out.is_json() {
-                out.print_id(&image_id);
-            } else if let Some(ref res) = task.result {
-                out.print_value(res)?;
-            } else {
-                out.print_json(&task)?;
+            if aux.is_none()
+                && ecid.is_none()
+                && boot_args.is_none()
+                && profile.is_none()
+                && !inject_agent
+            {
+                let accepted: TaskAccepted = client
+                    .post_typed(
+                        "/v1/images/import-raw",
+                        &json!({
+                            "image_id": image_id,
+                            "raw_path": abs_raw,
+                            "compression": compression,
+                        }),
+                    )
+                    .await?;
+                let task = client
+                    .wait_for_task(&accepted.task_id, !out.is_json())
+                    .await?;
+                if out.quiet || !out.is_json() {
+                    out.print_id(&image_id);
+                } else if let Some(ref res) = task.result {
+                    out.print_value(res)?;
+                } else {
+                    out.print_json(&task)?;
+                }
+                return Ok(());
             }
-            Ok(())
+
+            // Rich import path: optionally inject `nai-agent`, compress locally via `nai-storage`,
+            // and register full ImageRecord (aux + ecid + boot_args + profile) via `/v1/images/register`.
+            let staging = client
+                .data_dir()
+                .join("staging")
+                .join(format!("import-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+            std::fs::create_dir_all(&staging)?;
+            let mut imported_lineage = nai_protocol::ImageLineage::default();
+            let work_raw = if inject_agent {
+                let cloned = staging.join("root.raw");
+                nai_mkrootfs::fs::cow_clone_file(&abs_raw, &cloned)?;
+                let agent_bin = crate::client::find_internal_bin("nai-agent");
+                if !agent_bin.is_file() {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    bail!("--inject-agent requires nai-agent binary at '{}'", agent_bin.display());
+                }
+                let prep = nai_mkrootfs::prepare_stock_raw(&nai_mkrootfs::StockPrepareArgs {
+                    root_disk: cloned.clone(),
+                    is_block_dev: false,
+                    agent_bin: Some(agent_bin),
+                    inject_agent: true,
+                    user: "nai".to_string(),
+                    password: "nai".to_string(),
+                })?;
+                imported_lineage.os_version = prep.os_version;
+                imported_lineage.os_build = prep.os_build;
+                imported_lineage.dyld_uuid = prep.dyld_uuid;
+                imported_lineage.variant = Some("stock".to_string());
+                cloned
+            } else {
+                abs_raw
+            };
+            let dst_dir = client.data_dir().join("images").join(&image_id);
+            std::fs::create_dir_all(&dst_dir)?;
+            let layer_path = dst_dir.join("base.obd");
+            let virtual_size =
+                nai_storage::import_raw_to_layer(&work_raw, &layer_path, &compression)?;
+            let aux_path = if let Some(ref a) = aux {
+                let abs_a = absolutize_path(a)?;
+                let dst_a = dst_dir.join("aux.img");
+                nai_mkrootfs::fs::cow_clone_file(&abs_a, &dst_a)?;
+                Some(dst_a)
+            } else {
+                None
+            };
+            let parsed_ecid = ecid.as_deref().map(oci::parse_ecid).transpose()?;
+            let eff_profile = match profile.as_deref() {
+                Some("headless" | "macos-headless") => nai_protocol::MachineProfile::MacosHeadless,
+                _ => nai_protocol::MachineProfile::MacosGui,
+            };
+            let rec = nai_protocol::ImageRecord {
+                name: image_id.clone(),
+                backend: nai_protocol::DiskBackendKind::OverlayBd,
+                root_path: layer_path.clone(),
+                layers: vec![layer_path.clone()],
+                layer_refs: vec![nai_protocol::LayerRef::Local {
+                    path: layer_path,
+                    digest: None,
+                    size_bytes: None,
+                }],
+                aux_path,
+                aux_digest: None,
+                storage_block_size: None,
+                storage_prefetch: None,
+                startup_manifest_path: None,
+                startup_manifest_digest: None,
+                ecid: parsed_ecid,
+                kernel_path: None,
+                lineage: imported_lineage,
+                boot_args,
+                oci_reference: None,
+                oci_digest: None,
+                profile: eff_profile,
+                kind: nai_protocol::ImageKind::Macos,
+                rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
+                boot_contract: nai_protocol::BootContractKind::VmappleDirect,
+                runtime_config: Default::default(),
+                warm_snapshot_id: None,
+                build_provenance: None,
+                virtual_size,
+                created_at_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+            };
+            let _ = std::fs::remove_dir_all(&staging);
+            let res = client
+                .post_json("/v1/images/register", &json!({ "record": &rec }))
+                .await?;
+            if out.is_json() {
+                out.print_value(&res)
+            } else {
+                out.print_id(&image_id);
+                Ok(())
+            }
         }
         ImageCmd::ImportIpsw {
             image_id,
             ipsw_path,
             disk_gb,
         } => {
-            let staging = client.data_dir().join("staging").join(&image_id);
-            std::fs::create_dir_all(&staging)?;
-            let script = find_import_script()?;
-            eprintln!(
-                "Running Virtualization.framework IPSW installer ({}) -> {} ...",
-                script.display(),
-                staging.display()
-            );
-            let status = Command::new("swift")
-                .arg(&script)
-                .arg("--ipsw")
-                .arg(&ipsw_path)
-                .arg("--out")
-                .arg(&staging)
-                .arg("--disk-gb")
-                .arg(disk_gb.to_string())
-                .status()
-                .context("invoke swift import-ipsw-vz.swift")?;
-            if !status.success() {
-                bail!("import-ipsw-vz.swift exited with {status}");
-            }
-            let raw_path = staging.join("Disk.img");
-            let accepted: TaskAccepted = client
-                .post_typed(
-                    "/v1/images/import-raw",
-                    &json!({
-                        "image_id": image_id,
-                        "raw_path": raw_path,
-                        "compression": "zstd",
-                    }),
-                )
-                .await?;
-            let task = client
-                .wait_for_task(&accepted.task_id, !out.is_json())
-                .await?;
-            if out.quiet || !out.is_json() {
-                out.print_id(&image_id);
-            } else if let Some(ref res) = task.result {
-                out.print_value(res)?;
-            } else {
-                out.print_json(&task)?;
-            }
-            Ok(())
+            eprintln!("note: `nai image import-ipsw` is deprecated; delegating to `nai image init`");
+            let init_args = InitArgs {
+                target: image_id.clone(),
+                variant: InitVariant::Stock,
+                kernel: None,
+                from: Some(ipsw_path.display().to_string()),
+                builder_image: std::env::var("NAI_BUILDER_IMAGE").ok(),
+                tags: vec![image_id],
+                disk_size: format!("{disk_gb}G"),
+                user: "nai".to_string(),
+                password: "nai".to_string(),
+                no_snapshot: false,
+                keep_rosetta: false,
+                no_agent: false,
+            };
+            handle_init(client, init_args, out).await
         }
     }
-}
-
-fn find_import_script() -> Result<PathBuf> {
-    for cand in [
-        PathBuf::from("scripts/import-ipsw-vz.swift"),
-        PathBuf::from("../scripts/import-ipsw-vz.swift"),
-    ] {
-        if cand.exists() {
-            return Ok(cand);
-        }
-    }
-    bail!("could not locate scripts/import-ipsw-vz.swift")
 }

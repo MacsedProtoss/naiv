@@ -132,7 +132,7 @@ enum Cmd {
     Images,
     /// Remove one or more local images.
     Rmi(RmiArgs),
-    /// Manage base OS images (ls, pull, push, tag, rm, inspect, import-raw, import-ipsw).
+    /// Manage base OS images (init, ls, pull, push, tag, rm, inspect, warm, ipsw, import-raw).
     Image {
         #[command(subcommand)]
         sub: ImageCmd,
@@ -191,6 +191,13 @@ enum Cmd {
     /// Generate shell completion scripts (`bash`, `zsh`, `fish`).
     Completion(CompletionArgs),
 
+    /// Hidden internal APFS rootfs worker invoked under `sudo` or inside a rootless Builder VM.
+    #[command(name = "__internal-mkrootfs", hide = true)]
+    InternalMkrootfs {
+        #[command(subcommand)]
+        sub: cmd::init::InternalMkrootfsCmd,
+    },
+
     /// Dispatch unknown subcommands to external `nai-<subcommand>` executables on `$PATH`.
     #[command(external_subcommand)]
     External(Vec<OsString>),
@@ -223,6 +230,11 @@ fn run_cli() -> Result<()> {
         mode: cli.output,
         quiet: cli.quiet,
     };
+
+    // Internal APFS worker runs directly (no daemon auto-start or Tokio runtime).
+    if let Cmd::InternalMkrootfs { sub } = cli.cmd {
+        return cmd::init::handle_internal_mkrootfs(sub);
+    }
 
     // Completion needs no Tokio runtime.
     if let Cmd::Completion(args) = cli.cmd {
@@ -355,6 +367,7 @@ async fn async_dispatch(client: &NaiClient, cmd: Cmd, out: OutputCtx) -> Result<
         | Cmd::Fork(_)
         | Cmd::View(_)
         | Cmd::Completion(_)
+        | Cmd::InternalMkrootfs { .. }
         | Cmd::External(_) => unreachable!("handled prior to async_dispatch"),
     }
 }
@@ -849,6 +862,74 @@ mod tests {
                 && p.os_build.as_deref() == Some("25F71")
                 && p.dyld_uuid.as_deref() == Some("E4F81234-5678-90AB-CDEF-1234567890AB")
                 && p.variant.as_deref() == Some("minimal")
+        ));
+
+        // Step 3 P0-Init / P2 CLI flags (`image init`, `image ipsw`, `system doctor`, `image import-raw`)
+        let c = Cli::try_parse_from([
+            "nai",
+            "image",
+            "init",
+            "macos:26.5",
+            "--variant",
+            "gui",
+            "--kernel",
+            "naios",
+            "--builder-image",
+            "macos:26.5-base",
+            "--no-snapshot",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Image {
+                sub: ImageCmd::Init(ref a)
+            } if a.target == "macos:26.5"
+                && a.variant == cmd::init::InitVariant::Gui
+                && a.kernel.as_deref() == Some("naios")
+                && a.builder_image.as_deref() == Some("macos:26.5-base")
+                && a.no_snapshot
+        ));
+
+        let c = Cli::try_parse_from(["nai", "image", "ipsw", "ls", "--remote"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Image {
+                sub: ImageCmd::Ipsw {
+                    sub: cmd::init::IpswCmd::Ls { remote: true }
+                }
+            }
+        ));
+
+        let c = Cli::try_parse_from(["nai", "system", "doctor"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::System {
+                sub: SystemCmd::Doctor
+            }
+        ));
+
+        let c = Cli::try_parse_from([
+            "nai",
+            "image",
+            "import-raw",
+            "migrated:v1",
+            "/tmp/disk.raw",
+            "--aux",
+            "/tmp/aux.img",
+            "--ecid",
+            "0x0123456789abcdef",
+            "--inject-agent",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Image {
+                sub: ImageCmd::ImportRaw {
+                    ref image_id,
+                    inject_agent: true,
+                    ..
+                }
+            } if image_id == "migrated:v1"
         ));
     }
 }
