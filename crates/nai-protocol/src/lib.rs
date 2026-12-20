@@ -452,11 +452,9 @@ pub struct VmConfig {
 impl VmConfig {
     /// Build the initial runtime network routing & policy snapshot applied by `nai-vmm` at boot.
     pub fn initial_network_snapshot(&self) -> VmNetworkRoutingSnapshot {
-        let airgapped = self.network_airgapped
-            || self
-                .networks
-                .iter()
-                .any(|n| n.network.eq_ignore_ascii_case(NONE_NETWORK_NAME));
+        let mut networks = self.networks.clone();
+        let mut airgapped = self.network_airgapped;
+        let _ = normalize_and_validate_networks(&mut networks, &mut airgapped);
         VmNetworkRoutingSnapshot {
             generation: 1,
             airgapped,

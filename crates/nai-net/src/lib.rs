@@ -458,4 +458,33 @@ mod tests {
         assert_eq!(u16::from_le_bytes([hdr[6], hdr[7]]), 34);
         assert_eq!(u16::from_le_bytes([hdr[8], hdr[9]]), 16);
     }
+
+    #[tokio::test]
+    async fn policy_switch_barrier_applies_generation_synchronously_and_blocks_next_syn() {
+        let dir = tempfile::tempdir().unwrap();
+        let dial_sock = dir.path().join("vm-barrier.dial.sock");
+        let nat = VmUserspaceNat::new(&dial_sock);
+        let _task = nat.spawn().unwrap();
+        assert_eq!(nat.stats().applied_generation, 1);
+
+        // Switch to airgapped with `terminate_existing: true` and await reactor barrier ack!
+        let t0 = std::time::Instant::now();
+        let snap = nat
+            .update_policy_applied(VmNetworkPolicy::default(), Some(true), true)
+            .await
+            .unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert_eq!(snap.generation, 2);
+        assert_eq!(nat.stats().applied_generation, 2);
+
+        // Flip back to non-airgapped and verify monotonic generation == 3.
+        let snap2 = nat
+            .update_policy_applied(VmNetworkPolicy::default(), Some(false), false)
+            .await
+            .unwrap();
+        assert_eq!(snap2.generation, 3);
+        assert_eq!(nat.stats().applied_generation, 3);
+
+        nat.notify_shutdown();
+    }
 }

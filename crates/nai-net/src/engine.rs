@@ -1,7 +1,8 @@
 //! Pluggable `TcpNatEngine` abstraction + `SmoltcpEngine` (`smoltcp 0.14.0` with `FramePool`
-//! buffer reuse and `segmentation-offload` -> VirtIO 1.4 `GUEST_TSO4` header emission).
+//! full-cycle buffer reuse, live `Interface` caps rebuild on VirtIO-Net offload negotiation,
+//! `segmentation-offload` -> VirtIO 1.4 `GUEST_TSO4` header emission, and live offload telemetry).
 
-use crate::l3_nat::prepare_virtio_tso4_hdr;
+use crate::l3_nat::{prepare_virtio_csum_hdr, prepare_virtio_tso4_hdr};
 use crate::tcp_bridge::{new_tcp_bridge, BridgeIo, HostToGuestMsg, TcpBridgeState};
 use bytes::Bytes;
 use nai_devices::NetOffloadCaps;
@@ -13,16 +14,21 @@ use smoltcp::phy::{
 };
 use smoltcp::socket::tcp as smol_tcp;
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address};
+use smoltcp::wire::{
+    EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address,
+};
 use std::collections::{HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
 const FRAME_POOL_MAX_BUFFERS: usize = 256;
-/// Conservative TSO4 super-frame cap compatible with macOS `AppleVirtIONetwork` (no `MRG_RXBUF`).
+const ETHERNET_HEADER_LEN: usize = 14;
+/// Maximum TSO4 super-frame buffer size advertised to `smoltcp 0.14` when `GUEST_TSO4` is negotiated.
+/// Capped to stay within macOS `AppleVirtIONetwork` single-chain RX descriptor capacity when `MRG_RXBUF=0`.
 const GUEST_TSO4_MAX_SEG_BYTES: usize = 16384;
 
 /// Bounded reusable Ethernet frame buffer pool avoiding per-packet heap allocations on hot paths.
@@ -58,6 +64,16 @@ impl FramePool {
     }
 }
 
+/// Live offload & data-path telemetry exported by `TcpNatEngine`.
+#[derive(Clone, Default)]
+pub struct EngineTelemetry {
+    pub engine_mtu: Arc<AtomicU64>,
+    pub tso4_super_frames: Arc<AtomicU64>,
+    pub tso4_tx_bytes: Arc<AtomicU64>,
+    pub engine_tx_frames: Arc<AtomicU64>,
+    pub engine_tx_bytes: Arc<AtomicU64>,
+}
+
 /// Callback delivering `(virtio_net_hdr_v1, ethernet_frame)` from the TCP engine toward the guest.
 pub type GuestOffloadSink = Arc<dyn Fn([u8; 12], Vec<u8>) + Send + Sync>;
 
@@ -78,31 +94,42 @@ pub trait TcpNatEngine {
     fn poll_and_pump(&mut self, tmp_buf: &mut [u8]);
     fn poll_delay(&mut self) -> Duration;
     fn active_counts(&self) -> (u64, u64);
+    fn telemetry(&self) -> EngineTelemetry;
 }
 
 struct SmolNic {
     rx_for_smol: VecDeque<Vec<u8>>,
     sink: GuestOffloadSink,
     pool: FramePool,
-    mtu: usize,
+    telemetry: EngineTelemetry,
+    /// IP MTU (e.g. 1500 or 16384); `DeviceCapabilities::max_transmission_unit` adds Ethernet 14B.
+    ip_mtu: usize,
     guest_tso4: bool,
     guest_csum: bool,
 }
 
-struct NicRxToken(Vec<u8>);
+struct NicRxToken {
+    frame: Vec<u8>,
+    pool: FramePool,
+}
+
 impl RxToken for NicRxToken {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(&self.0)
+        let r = f(&self.frame);
+        self.pool.release(self.frame);
+        r
     }
 }
 
 struct NicTxToken {
     sink: GuestOffloadSink,
     pool: FramePool,
+    telemetry: EngineTelemetry,
     gso_size: Option<u16>,
+    offload_csum: bool,
 }
 
 impl TxToken for NicTxToken {
@@ -117,9 +144,24 @@ impl TxToken for NicTxToken {
         let mut buf = self.pool.acquire(len);
         let r = f(&mut buf);
         let hdr = match self.gso_size {
-            Some(gso_sz) if gso_sz > 0 => prepare_virtio_tso4_hdr(&mut buf, gso_sz),
+            Some(gso_sz) if gso_sz > 0 => {
+                self.telemetry
+                    .tso4_super_frames
+                    .fetch_add(1, Ordering::Relaxed);
+                self.telemetry
+                    .tso4_tx_bytes
+                    .fetch_add(buf.len() as u64, Ordering::Relaxed);
+                prepare_virtio_tso4_hdr(&mut buf, gso_sz)
+            }
+            _ if self.offload_csum => prepare_virtio_csum_hdr(&mut buf),
             _ => [0u8; 12],
         };
+        self.telemetry
+            .engine_tx_frames
+            .fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .engine_tx_bytes
+            .fetch_add(buf.len() as u64, Ordering::Relaxed);
         (self.sink)(hdr, buf);
         r
     }
@@ -131,34 +173,47 @@ impl Device for SmolNic {
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let frame = self.rx_for_smol.pop_front()?;
+        let offload_csum = self.guest_tso4 && self.guest_csum;
         Some((
-            NicRxToken(frame),
+            NicRxToken {
+                frame,
+                pool: self.pool.clone(),
+            },
             NicTxToken {
                 sink: Arc::clone(&self.sink),
                 pool: self.pool.clone(),
+                telemetry: self.telemetry.clone(),
                 gso_size: None,
+                offload_csum,
             },
         ))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
+        let offload_csum = self.guest_tso4 && self.guest_csum;
         Some(NicTxToken {
             sink: Arc::clone(&self.sink),
             pool: self.pool.clone(),
+            telemetry: self.telemetry.clone(),
             gso_size: None,
+            offload_csum,
         })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
-        caps.max_transmission_unit = self.mtu;
+        // `smoltcp` defines `max_transmission_unit` for `Medium::Ethernet` as IP MTU + 14B Ethernet hdr.
+        caps.max_transmission_unit = self.ip_mtu + ETHERNET_HEADER_LEN;
         if self.guest_tso4 && self.guest_csum {
             let mut seg = SegmentationCapabilities::default();
-            seg.tcpv4 = NonZeroUsize::new(GUEST_TSO4_MAX_SEG_BYTES);
+            // Ensure TSO4 buffer ceiling is at least > `max_transmission_unit` so `smoltcp` can
+            // actually emit multi-MSS super-frames (and bounded for AppleVirtIONetwork RX chains).
+            let tso_cap = GUEST_TSO4_MAX_SEG_BYTES.max(caps.max_transmission_unit);
+            seg.tcpv4 = NonZeroUsize::new(tso_cap);
             caps.segmentation = seg;
-            // For TSO4 super-frames, `NicTxToken::consume` populates the VirtIO partial checksum
-            // header & pseudo-header seed; keep RX checksum ignored (verified in pre-filter).
+            // Required by `smoltcp 0.14` assertion when `segmentation.tcpv4` is enabled;
+            // `NicTxToken::consume` populates VirtIO partial checksum metadata on every TX frame.
             caps.checksum = ChecksumCapabilities::ignored();
         }
         caps
@@ -167,6 +222,7 @@ impl Device for SmolNic {
 
 /// Default `TcpNatEngine` implementation backed by `smoltcp 0.14.0`.
 pub struct SmoltcpEngine {
+    gw_mac: EthernetAddress,
     nic: SmolNic,
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -174,6 +230,7 @@ pub struct SmoltcpEngine {
     active_outbound: HashSet<(Ipv4Addr, u16, u16)>,
     tcp_buf_bytes: usize,
     next_ephemeral_port: u16,
+    applied_caps: Option<NetOffloadCaps>,
 }
 
 impl SmoltcpEngine {
@@ -184,16 +241,38 @@ impl SmoltcpEngine {
         initial_mtu: usize,
         tcp_buf_bytes: usize,
     ) -> Self {
+        let telemetry = EngineTelemetry::default();
+        let ip_mtu = initial_mtu.max(1500);
         let mut nic = SmolNic {
             rx_for_smol: VecDeque::with_capacity(256),
             sink,
             pool,
-            mtu: initial_mtu.max(1500),
+            telemetry,
+            ip_mtu,
             guest_tso4: false,
             guest_csum: false,
         };
+        let iface = Self::build_interface(gw_mac, &mut nic);
+        nic.telemetry
+            .engine_mtu
+            .store(nic.capabilities().ip_mtu() as u64, Ordering::Relaxed);
+
+        Self {
+            gw_mac,
+            nic,
+            iface,
+            sockets: SocketSet::new(vec![]),
+            bridges: Vec::new(),
+            active_outbound: HashSet::new(),
+            tcp_buf_bytes,
+            next_ephemeral_port: 40000,
+            applied_caps: None,
+        }
+    }
+
+    fn build_interface(gw_mac: EthernetAddress, nic: &mut SmolNic) -> Interface {
         let cfg = Config::new(HardwareAddress::Ethernet(gw_mac));
-        let mut iface = Interface::new(cfg, &mut nic, Instant::now());
+        let mut iface = Interface::new(cfg, nic, Instant::now());
         iface.update_ip_addrs(|addrs| {
             let _ = addrs.push(IpCidr::new(IpAddress::v4(10, 0, 2, 2), 24));
             let _ = addrs.push(IpCidr::new(IpAddress::v4(10, 0, 2, 3), 24));
@@ -204,16 +283,7 @@ impl SmoltcpEngine {
         // Strictly serves policy-authorized external TCP flows; ARP/ICMP/UDP/DNS are 100%
         // intercepted in the pre-filter and never reach `smoltcp`.
         iface.set_any_ip(true);
-
-        Self {
-            nic,
-            iface,
-            sockets: SocketSet::new(vec![]),
-            bridges: Vec::new(),
-            active_outbound: HashSet::new(),
-            tcp_buf_bytes,
-            next_ephemeral_port: 40000,
-        }
+        iface
     }
 
     fn make_socket(&self) -> smol_tcp::Socket<'static> {
@@ -249,9 +319,34 @@ impl SmoltcpEngine {
 
 impl TcpNatEngine for SmoltcpEngine {
     fn set_offload_caps(&mut self, caps: NetOffloadCaps) {
-        self.nic.mtu = caps.mtu.max(1500) as usize;
+        if self.applied_caps == Some(caps) {
+            return;
+        }
+        let target_ip_mtu = (caps.mtu.max(1500)) as usize;
+        let changed = self.nic.ip_mtu != target_ip_mtu
+            || self.nic.guest_csum != caps.guest_csum
+            || self.nic.guest_tso4 != caps.guest_tso4;
+        self.applied_caps = Some(caps);
+        if !changed {
+            return;
+        }
+        self.nic.ip_mtu = target_ip_mtu;
         self.nic.guest_csum = caps.guest_csum;
         self.nic.guest_tso4 = caps.guest_tso4;
+        // `smoltcp::iface::Interface::new` snapshots `DeviceCapabilities` into `inner.caps`, so we
+        // MUST rebuild `self.iface` whenever negotiated VirtIO-Net MTU/CSUM/TSO4 caps change!
+        self.iface = Self::build_interface(self.gw_mac, &mut self.nic);
+        let actual_ip_mtu = self.nic.capabilities().ip_mtu();
+        self.nic
+            .telemetry
+            .engine_mtu
+            .store(actual_ip_mtu as u64, Ordering::Relaxed);
+        tracing::info!(
+            engine_ip_mtu = actual_ip_mtu,
+            guest_csum = caps.guest_csum,
+            guest_tso4 = caps.guest_tso4,
+            "rebuilt smoltcp Interface with negotiated VirtIO-Net offload capabilities"
+        );
     }
 
     fn push_guest_frame(&mut self, frame: Vec<u8>) {
@@ -297,12 +392,25 @@ impl TcpNatEngine for SmoltcpEngine {
     }
 
     fn abort_all_outbound(&mut self) {
-        for b in &mut self.bridges {
-            if b.outbound_flow.is_some() {
+        let old = std::mem::take(&mut self.bridges);
+        let mut keep = Vec::with_capacity(old.len());
+        for b in old {
+            if let Some(flow) = b.outbound_flow {
                 self.sockets.get_mut::<smol_tcp::Socket>(b.handle).abort();
-                b.to_host_tx = None;
+                self.active_outbound.remove(&flow);
+                // Keep in `keep` briefly so the next `poll_and_pump` transmits the RST frame to
+                // the guest before reaping the socket cleanly.
+                keep.push(TcpBridgeState {
+                    to_host_tx: None,
+                    host_eof_received: true,
+                    pending_to_guest: None,
+                    ..b
+                });
+            } else {
+                keep.push(b);
             }
         }
+        self.bridges = keep;
     }
 
     fn poll_and_pump(&mut self, tmp_buf: &mut [u8]) {
@@ -319,7 +427,6 @@ impl TcpNatEngine for SmoltcpEngine {
                 let sock = self.sockets.get_mut::<smol_tcp::Socket>(b.handle);
                 let mut abort_now = false;
 
-                // Drain Guest -> Host respecting channel backpressure (shrinks guest TCP rwnd cleanly).
                 if let Some(ref tx) = b.to_host_tx {
                     let mut host_rx_closed = false;
                     while sock.can_recv() {
@@ -341,9 +448,6 @@ impl TcpNatEngine for SmoltcpEngine {
                             }
                         }
                     }
-                    // Only drop `to_host_tx` (propagate guest FIN) AFTER the remote peer has
-                    // actually closed its TX half AND every buffered byte has been drained —
-                    // NEVER while still in `Listen`, `SynSent`, or `SynReceived`!
                     let remote_fin = matches!(
                         sock.state(),
                         smol_tcp::State::CloseWait
@@ -357,7 +461,6 @@ impl TcpNatEngine for SmoltcpEngine {
                     }
                 }
 
-                // Drain Host -> Guest respecting `smoltcp` send window & TCP half-close (`52f3d2c`).
                 if !b.host_eof_received {
                     while sock.can_send() {
                         let avail = sock.send_capacity().saturating_sub(sock.send_queue());
@@ -401,9 +504,6 @@ impl TcpNatEngine for SmoltcpEngine {
                     }
                 }
 
-                // Keep the bridge alive while the socket is open OR still has unread buffered
-                // bytes waiting to drain to a backpressured host channel (e.g. `State::TimeWait`
-                // after guest finishes a large `nai cp` download + FIN while host is still draining).
                 let has_unread_rx = b.to_host_tx.is_some() && sock.can_recv();
                 let keep_bridge = !abort_now
                     && (has_unread_rx
@@ -436,5 +536,170 @@ impl TcpNatEngine for SmoltcpEngine {
         let out = self.active_outbound.len() as u64;
         let inb = (self.bridges.len() as u64).saturating_sub(out);
         (inb, out)
+    }
+
+    fn telemetry(&self) -> EngineTelemetry {
+        self.nic.telemetry.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::l3_nat::complete_virtio_tx_checksum;
+    use nai_devices::{VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4};
+    use tokio::io::AsyncWriteExt;
+
+    struct LoopbackGuestNic {
+        rx: VecDeque<Vec<u8>>,
+        tx: VecDeque<Vec<u8>>,
+        ip_mtu: usize,
+    }
+    struct LRx(Vec<u8>);
+    impl RxToken for LRx {
+        fn consume<R, F>(self, f: F) -> R
+        where
+            F: FnOnce(&[u8]) -> R,
+        {
+            f(&self.0)
+        }
+    }
+    struct LTx<'a>(&'a mut VecDeque<Vec<u8>>);
+    impl<'a> TxToken for LTx<'a> {
+        fn consume<R, F>(self, len: usize, f: F) -> R
+        where
+            F: FnOnce(&mut [u8]) -> R,
+        {
+            let mut b = vec![0u8; len];
+            let r = f(&mut b);
+            self.0.push_back(b);
+            r
+        }
+    }
+    impl Device for LoopbackGuestNic {
+        type RxToken<'a> = LRx where Self: 'a;
+        type TxToken<'a> = LTx<'a> where Self: 'a;
+        fn receive(&mut self, _: Instant) -> Option<(LRx, LTx<'_>)> {
+            let f = self.rx.pop_front()?;
+            Some((LRx(f), LTx(&mut self.tx)))
+        }
+        fn transmit(&mut self, _: Instant) -> Option<LTx<'_>> {
+            Some(LTx(&mut self.tx))
+        }
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut c = DeviceCapabilities::default();
+            c.medium = Medium::Ethernet;
+            c.max_transmission_unit = self.ip_mtu + ETHERNET_HEADER_LEN;
+            c
+        }
+    }
+
+    #[tokio::test]
+    async fn set_offload_caps_rebuilds_smoltcp_interface_and_emits_real_tso4_super_frames() {
+        let gw_mac = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x02, 0x02]);
+        let guest_mac = EthernetAddress(nai_protocol::GUEST_FIXED_MAC);
+        type FrameQueue = Arc<Mutex<VecDeque<([u8; 12], Vec<u8>)>>>;
+        let to_guest: FrameQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let tg = Arc::clone(&to_guest);
+        let sink: GuestOffloadSink = Arc::new(move |hdr, frame| {
+            tg.lock().push_back((hdr, frame));
+        });
+
+        // Start with default 1500 MTU, then negotiate MTU=1500 + CSUM + GUEST_TSO4 (classic TSO4:
+        // guest advertises MSS=1460 while smoltcp coalesces into up to 16 KiB TSO4 super-frames!).
+        let mut engine = SmoltcpEngine::new(gw_mac, sink, FramePool::new(), 1500, 256 * 1024);
+        assert_eq!(engine.telemetry().engine_mtu.load(Ordering::Relaxed), 1500);
+
+        engine.set_offload_caps(NetOffloadCaps {
+            csum: true,
+            guest_csum: true,
+            mtu: 1500,
+            guest_tso4: true,
+            host_tso4: true,
+        });
+
+        // Build a guest smoltcp stack listening on 10.0.2.15:8080 (MTU 1500 -> advertises MSS 1460).
+        let mut gnic = LoopbackGuestNic {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+            ip_mtu: 1500,
+        };
+        let mut giface = Interface::new(
+            Config::new(HardwareAddress::Ethernet(guest_mac)),
+            &mut gnic,
+            Instant::now(),
+        );
+        giface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(10, 0, 2, 15), 24));
+        });
+        let _ = giface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(10, 0, 2, 2));
+        let mut gsockets = SocketSet::new(vec![]);
+        let mut gsock = smol_tcp::Socket::new(
+            smol_tcp::SocketBuffer::new(vec![0u8; 256 * 1024]),
+            smol_tcp::SocketBuffer::new(vec![0u8; 256 * 1024]),
+        );
+        gsock.listen(8080).unwrap();
+        let gh = gsockets.add(gsock);
+
+        // Initiate host->guest connection and push 64 KiB through BridgeIo.
+        let notify = Arc::new(Notify::new());
+        let mut io = engine.connect_inbound(8080, notify).unwrap();
+        let writer = tokio::spawn(async move {
+            let payload = vec![0x5au8; 64 * 1024];
+            io.write_all(&payload).await.unwrap();
+            io.shutdown().await.unwrap();
+        });
+
+        let mut tmp = vec![0u8; 65536];
+        let mut saw_tso_hdr = false;
+        let mut saw_non_tso_csum_hdr = false;
+
+        for _ in 0..80 {
+            tokio::task::yield_now().await;
+            engine.poll_and_pump(&mut tmp);
+            while let Some((hdr, mut frame)) = to_guest.lock().pop_front() {
+                if hdr[1] == VIRTIO_NET_HDR_GSO_TCPV4 {
+                    assert_eq!(hdr[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+                    assert!(frame.len() > 1514, "TSO4 super-frame should exceed 1514B, got {}", frame.len());
+                    saw_tso_hdr = true;
+                    // For loopback guest smoltcp (which expects normal frames), verify header is
+                    // valid then stop once we proved TSO4 emission!
+                    continue;
+                }
+                if (hdr[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0 {
+                    saw_non_tso_csum_hdr = true;
+                    complete_virtio_tx_checksum(hdr, &mut frame);
+                }
+                gnic.rx.push_back(frame);
+            }
+            let _ = giface.poll(Instant::now(), &mut gnic, &mut gsockets);
+            while let Some(f) = gnic.tx.pop_front() {
+                engine.push_guest_frame(f);
+            }
+            let _ = gsockets.get_mut::<smol_tcp::Socket>(gh);
+            if saw_tso_hdr {
+                break;
+            }
+        }
+        writer.abort();
+
+        assert!(saw_non_tso_csum_hdr, "SYN/control frames must carry VirtIO CSUM hdr");
+        assert!(
+            saw_tso_hdr,
+            "smoltcp 0.14 MUST emit real TSO4 super-frames after set_offload_caps rebuilds Interface"
+        );
+        assert!(engine.telemetry().tso4_super_frames.load(Ordering::Relaxed) > 0);
+
+        // Also verify upgrading to 16384 MTU actually updates smoltcp's internal `ip_mtu()`.
+        engine.set_offload_caps(NetOffloadCaps {
+            csum: true,
+            guest_csum: true,
+            mtu: 16384,
+            guest_tso4: true,
+            host_tso4: true,
+        });
+        assert_eq!(engine.telemetry().engine_mtu.load(Ordering::Relaxed), 16384);
     }
 }

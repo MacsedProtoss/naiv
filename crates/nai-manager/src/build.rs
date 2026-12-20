@@ -429,6 +429,7 @@ impl VmRuntimeProvider for ManagerVmProvider {
                             "vm_id": vm_id,
                             "name": format!("builder-{}", req.stage_name),
                             "mounts": mounts,
+                            "network_airgapped": self.base_airgapped,
                         }),
                     )
                     .await;

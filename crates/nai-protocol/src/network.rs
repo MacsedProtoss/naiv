@@ -259,6 +259,59 @@ pub struct VmNetworkRoutingSnapshot {
     pub policy: VmNetworkPolicy,
 }
 
+/// Normalize and validate Milestone 1 `--network` attachments into a single authoritative
+/// `(networks, airgapped)` representation:
+/// - Rejects unsupported custom network names (only `"default"` and `"none"` are available before
+///   Milestone 2).
+/// - Rejects combining `"none"` with `"default"`.
+/// - Normalizes `"none"` strictly into `*airgapped = true` and strips `"none"` from `networks` so
+///   there is never a split dual-source-of-truth between `network_airgapped` and `networks`.
+pub fn normalize_and_validate_networks(
+    networks: &mut Vec<NetworkAttachmentSpec>,
+    airgapped: &mut bool,
+) -> Result<(), String> {
+    let mut saw_none = false;
+    let mut saw_default = false;
+    let mut cleaned = Vec::with_capacity(networks.len());
+
+    for spec in networks.drain(..) {
+        let name = spec.network.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case(NONE_NETWORK_NAME) {
+            saw_none = true;
+            continue;
+        }
+        if name.eq_ignore_ascii_case(DEFAULT_NETWORK_NAME) {
+            if !saw_default {
+                saw_default = true;
+                cleaned.push(NetworkAttachmentSpec {
+                    network: DEFAULT_NETWORK_NAME.to_string(),
+                    aliases: spec.aliases,
+                    ipv4: spec.ipv4,
+                });
+            }
+            continue;
+        }
+        return Err(format!(
+            "custom network '{name}' is not supported yet (only '{DEFAULT_NETWORK_NAME}' and '{NONE_NETWORK_NAME}' are supported in Milestone 1)"
+        ));
+    }
+
+    if saw_none && saw_default {
+        return Err(format!(
+            "network '{NONE_NETWORK_NAME}' cannot be combined with '{DEFAULT_NETWORK_NAME}'"
+        ));
+    }
+    if saw_none {
+        *airgapped = true;
+        cleaned.clear();
+    }
+    *networks = cleaned;
+    Ok(())
+}
+
 /// Live per-VM network telemetry returned by `nai-vmm` `control_sock` RPC `network_stats`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmNetworkStats {
@@ -276,8 +329,29 @@ pub struct VmNetworkStats {
     pub udp_dropped_fragment: u64,
     pub udp_icmp_ptb_sent: u64,
     pub negotiated_mtu: u16,
+    /// Effective IP MTU actually configured inside the TCP engine (`smoltcp` `Interface::inner.caps`).
+    #[serde(default)]
+    pub engine_mtu: u16,
     pub csum_offload: bool,
     pub guest_tso4: bool,
+    /// Total TCP super-frames emitted by `smoltcp` with `segmentation_offload_size = Some(...)`.
+    #[serde(default)]
+    pub tso4_super_frames: u64,
+    /// Total bytes carried in emitted TSO4 super-frames.
+    #[serde(default)]
+    pub tso4_tx_bytes: u64,
+    /// Total guest TX frames completed via VirtIO partial checksum (`VIRTIO_NET_HDR_F_NEEDS_CSUM`).
+    #[serde(default)]
+    pub tx_csum_completed: u64,
+    /// Total outbound (host->guest) TCP frames emitted by the TCP engine.
+    #[serde(default)]
+    pub engine_tx_frames: u64,
+    /// Total outbound (host->guest) bytes emitted by the TCP engine.
+    #[serde(default)]
+    pub engine_tx_bytes: u64,
+    /// Monotonic policy generation currently applied in the live data plane.
+    #[serde(default)]
+    pub applied_generation: u64,
 }
 
 /// Response body for `GET /v1/vms/{id}/network` and `PUT /v1/vms/{id}/network`.
@@ -285,6 +359,8 @@ pub struct VmNetworkStats {
 pub struct VmNetworkInfo {
     pub vm_id: String,
     pub airgapped: bool,
+    #[serde(default)]
+    pub applied_generation: u64,
     #[serde(default)]
     pub networks: Vec<NetworkAttachmentSpec>,
     pub policy: VmNetworkPolicy,
@@ -385,5 +461,39 @@ mod tests {
         assert_eq!(pol.allow_out, vec!["*.example.com", "8.8.8.8/32"]);
         assert_eq!(pol.deny_out, vec!["0.0.0.0/0"]);
         assert!(!pol.allow_public_traffic);
+    }
+
+    #[test]
+    fn normalizes_none_network_and_rejects_unsupported_custom_networks() {
+        let mut nets = vec![NetworkAttachmentSpec {
+            network: "none".to_string(),
+            aliases: vec![],
+            ipv4: None,
+        }];
+        let mut airgapped = false;
+        normalize_and_validate_networks(&mut nets, &mut airgapped).unwrap();
+        assert!(airgapped);
+        assert!(nets.is_empty());
+
+        let mut combo = vec![
+            NetworkAttachmentSpec {
+                network: "none".to_string(),
+                aliases: vec![],
+                ipv4: None,
+            },
+            NetworkAttachmentSpec {
+                network: "default".to_string(),
+                aliases: vec![],
+                ipv4: None,
+            },
+        ];
+        assert!(normalize_and_validate_networks(&mut combo, &mut false).is_err());
+
+        let mut custom = vec![NetworkAttachmentSpec {
+            network: "app-net".to_string(),
+            aliases: vec![],
+            ipv4: None,
+        }];
+        assert!(normalize_and_validate_networks(&mut custom, &mut false).is_err());
     }
 }

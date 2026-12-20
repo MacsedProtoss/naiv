@@ -1,13 +1,10 @@
 //! Per-VM high-throughput event-driven userspace network orchestrator (`10.0.2.15/24`, gw `10.0.2.2`,
-//! DNS `10.0.2.3`) dispatching frames cleanly across:
-//! - `dhcp.rs` (`smoltcp::wire::DhcpRepr`)
-//! - `fragment.rs` (hardened bounded IPv4 fragment reassembler)
-//! - `conntrack.rs` (`lru::LruCache` 5-tuple `UdpConntrack` + ICMP PTB)
-//! - `icmp.rs` (`socket2` + `tokio::sync::Semaphore` unprivileged ICMP Echo)
-//! - `dns.rs` (unified `hickory-proto` + `hickory-resolver` UDP+TCP embedded DNS)
-//! - `egress_proxy.rs` (`hyper 1` per-request HTTP port-80 + `tls-parser` SNI/ECH port-443)
-//! - `engine.rs` (`TcpNatEngine` trait -> `SmoltcpEngine` with `FramePool` & TSO4 header support)
-//! - `tcp_bridge.rs` (unified non-blocking `BridgeIo` with TCP half-close & backpressure).
+//! DNS `10.0.2.3`) with:
+//! - Single atomic generation-versioned `ActiveNetworkState` (`snapshot` + `policy` + `CancellationToken`)
+//! - Synchronous data-plane policy-switch barrier (`update_policy_applied` -> reactor acks after
+//!   aborting existing outbound sockets, cancelling in-flight tasks, and invalidating stale connects)
+//! - Pluggable `TcpNatEngine` (`SmoltcpEngine` with live `Interface` caps rebuild on VirtIO-Net
+//!   offload negotiation, full-cycle `FramePool` reuse, and TSO4/MTU telemetry).
 
 use crate::conntrack::{GuestFrameSink, UdpConntrack};
 use crate::dhcp::maybe_build_dhcp_reply;
@@ -17,7 +14,7 @@ use crate::egress_proxy::{
     serve_http_domain_proxy, InspectSniResult, MAX_PREFACE_BYTES, PREFACE_TIMEOUT,
     UPSTREAM_CONNECT_TIMEOUT,
 };
-use crate::engine::{FramePool, GuestOffloadSink, SmoltcpEngine, TcpNatEngine};
+use crate::engine::{EngineTelemetry, FramePool, GuestOffloadSink, SmoltcpEngine, TcpNatEngine};
 use crate::fragment::Ipv4FragmentReassembler;
 use crate::icmp::spawn_external_icmp_echo;
 use crate::l3_nat::{
@@ -39,12 +36,13 @@ use smoltcp::wire::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio_util::sync::CancellationToken;
 
 const GW_MAC: EthernetAddress = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x02, 0x02]);
 const DEFAULT_TCP_BUF_BYTES: usize = 512 * 1024;
@@ -69,6 +67,7 @@ struct SharedQueues {
 struct NatCounters {
     tx_frames: AtomicU64,
     rx_frames: AtomicU64,
+    tx_csum_completed: AtomicU64,
     tcp_active_inbound: AtomicU64,
     tcp_active_outbound: AtomicU64,
     udp_active_flows: AtomicU64,
@@ -80,6 +79,7 @@ struct NatCounters {
     udp_dropped_queue_full: AtomicU64,
     udp_dropped_fragment: AtomicU64,
     udp_icmp_ptb_sent: AtomicU64,
+    applied_generation: AtomicU64,
 }
 
 struct InboundDialReq {
@@ -89,10 +89,25 @@ struct InboundDialReq {
 
 struct DirectConnectResult {
     flow: (Ipv4Addr, u16, u16),
+    policy_gen: u64,
     syn_frame: Vec<u8>,
     guest_mac: EthernetAddress,
     guest_syn_seq: u32,
     stream: Option<TcpStream>,
+}
+
+/// Atomic single-lock network runtime state preventing snapshot/policy skew.
+struct ActiveNetworkState {
+    snapshot: VmNetworkRoutingSnapshot,
+    policy: Arc<CompiledNetworkPolicy>,
+    /// Cancelled & rotated whenever a policy update requests `terminate_existing: true`.
+    outbound_cancel: CancellationToken,
+}
+
+struct PolicySwitchBarrier {
+    generation: u64,
+    terminate_existing: bool,
+    ack: oneshot::Sender<u64>,
 }
 
 type DialActivityHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
@@ -107,10 +122,10 @@ pub struct VmUserspaceNat {
     dial_sock_path: PathBuf,
     loopback_override: Arc<Mutex<HashMap<u16, SocketAddr>>>,
     on_dial_activity: DialActivityHook,
-    snapshot: Arc<RwLock<VmNetworkRoutingSnapshot>>,
-    policy: Arc<RwLock<Arc<CompiledNetworkPolicy>>>,
-    terminate_outbound_flag: Arc<AtomicBool>,
+    active_state: Arc<RwLock<ActiveNetworkState>>,
+    barrier_tx: Mutex<Option<mpsc::UnboundedSender<PolicySwitchBarrier>>>,
     offload_caps: Arc<RwLock<NetOffloadCaps>>,
+    engine_telemetry: Arc<RwLock<EngineTelemetry>>,
     guest_mtu_atomic: Arc<AtomicU64>,
     counters: Arc<NatCounters>,
 }
@@ -123,9 +138,17 @@ impl VmUserspaceNat {
 
     pub fn with_snapshot(
         dial_sock_path: impl AsRef<Path>,
-        initial_snapshot: VmNetworkRoutingSnapshot,
+        mut initial_snapshot: VmNetworkRoutingSnapshot,
     ) -> Result<Arc<Self>> {
+        if initial_snapshot.generation == 0 {
+            initial_snapshot.generation = 1;
+        }
         let compiled = Arc::new(CompiledNetworkPolicy::compile(&initial_snapshot)?);
+        let init_gen = initial_snapshot.generation;
+        let counters = Arc::new(NatCounters::default());
+        counters.applied_generation.store(init_gen, Ordering::Release);
+        let telemetry = EngineTelemetry::default();
+        telemetry.engine_mtu.store(1500, Ordering::Relaxed);
         Ok(Arc::new(Self {
             queues: Arc::new(Mutex::new(SharedQueues::default())),
             frame_pool: FramePool::new(),
@@ -134,12 +157,16 @@ impl VmUserspaceNat {
             dial_sock_path: dial_sock_path.as_ref().to_path_buf(),
             loopback_override: Arc::new(Mutex::new(HashMap::new())),
             on_dial_activity: Arc::new(Mutex::new(None)),
-            snapshot: Arc::new(RwLock::new(initial_snapshot)),
-            policy: Arc::new(RwLock::new(compiled)),
-            terminate_outbound_flag: Arc::new(AtomicBool::new(false)),
+            active_state: Arc::new(RwLock::new(ActiveNetworkState {
+                snapshot: initial_snapshot,
+                policy: compiled,
+                outbound_cancel: CancellationToken::new(),
+            })),
+            barrier_tx: Mutex::new(None),
             offload_caps: Arc::new(RwLock::new(NetOffloadCaps::default())),
+            engine_telemetry: Arc::new(RwLock::new(telemetry)),
             guest_mtu_atomic: Arc::new(AtomicU64::new(1500)),
-            counters: Arc::new(NatCounters::default()),
+            counters,
         }))
     }
 
@@ -159,48 +186,136 @@ impl VmUserspaceNat {
     /// Atomically replace the VM's routing snapshot & policy (used by `control_sock` `network_sync`).
     pub fn sync_routing(&self, next: VmNetworkRoutingSnapshot) -> Result<()> {
         let compiled = Arc::new(CompiledNetworkPolicy::compile(&next)?);
-        {
-            let mut snap = self.snapshot.write();
-            if next.generation > 0 && next.generation < snap.generation {
+        let new_gen = {
+            let mut st = self.active_state.write();
+            if next.generation > 0 && next.generation < st.snapshot.generation {
                 return Ok(());
             }
-            *snap = next;
-        }
-        *self.policy.write() = compiled;
+            let gen = if next.generation > 0 {
+                next.generation
+            } else {
+                st.snapshot.generation.saturating_add(1)
+            };
+            let mut snap = next;
+            snap.generation = gen;
+            st.snapshot = snap;
+            st.policy = compiled;
+            gen
+        };
+        self.counters
+            .applied_generation
+            .store(new_gen, Ordering::Release);
         self.tx_notify.notify_one();
         Ok(())
     }
 
-    /// Atomically hot-update the VM's egress policy and optional airgapped flag
-    /// (used by `PUT /v1/vms/{id}/network` and `nai build` per-RUN `--network=none`).
+    /// Synchronously publish an updated policy & optional airgapped flag without waiting for the
+    /// reactor loop barrier (useful for non-async callers and unit tests).
     pub fn update_policy(
         &self,
         new_policy: VmNetworkPolicy,
         airgapped: Option<bool>,
         terminate_existing: bool,
     ) -> Result<VmNetworkRoutingSnapshot> {
-        let mut next = self.snapshot.read().clone();
-        next.generation = next.generation.saturating_add(1);
-        next.policy = new_policy;
-        if let Some(ag) = airgapped {
-            next.airgapped = ag;
+        let (snap, barrier_rx) =
+            self.publish_policy_update(new_policy, airgapped, terminate_existing)?;
+        drop(barrier_rx);
+        Ok(snap)
+    }
+
+    /// Atomically publish an updated policy, cancel in-flight outbound async tasks when
+    /// `terminate_existing` is true, and **await confirmation from the reactor loop** that active
+    /// outbound `smoltcp` flows & pending connects have been torn down BEFORE returning!
+    pub async fn update_policy_applied(
+        &self,
+        new_policy: VmNetworkPolicy,
+        airgapped: Option<bool>,
+        terminate_existing: bool,
+    ) -> Result<VmNetworkRoutingSnapshot> {
+        let (snap, barrier_rx) =
+            self.publish_policy_update(new_policy, airgapped, terminate_existing)?;
+        if let Some(rx) = barrier_rx {
+            let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
         }
-        let compiled = Arc::new(CompiledNetworkPolicy::compile(&next)?);
-        *self.snapshot.write() = next.clone();
-        *self.policy.write() = compiled;
-        if terminate_existing {
-            self.terminate_outbound_flag.store(true, Ordering::Release);
+        Ok(snap)
+    }
+
+    fn publish_policy_update(
+        &self,
+        new_policy: VmNetworkPolicy,
+        airgapped: Option<bool>,
+        terminate_existing: bool,
+    ) -> Result<(VmNetworkRoutingSnapshot, Option<oneshot::Receiver<u64>>)> {
+        let (snap, old_cancel) = {
+            let mut st = self.active_state.write();
+            let mut next = st.snapshot.clone();
+            next.generation = next.generation.saturating_add(1);
+            next.policy = new_policy;
+            if let Some(ag) = airgapped {
+                next.airgapped = ag;
+            }
+            let compiled = Arc::new(CompiledNetworkPolicy::compile(&next)?);
+            let old_cancel = if terminate_existing {
+                Some(std::mem::replace(
+                    &mut st.outbound_cancel,
+                    CancellationToken::new(),
+                ))
+            } else {
+                None
+            };
+            st.snapshot = next.clone();
+            st.policy = compiled;
+            (next, old_cancel)
+        };
+
+        // Cancel all in-flight outbound connects & domain-proxy tasks immediately!
+        if let Some(tok) = old_cancel {
+            tok.cancel();
         }
+
+        let barrier_rx = {
+            let guard = self.barrier_tx.lock();
+            if let Some(ref tx) = *guard {
+                let (ack_tx, ack_rx) = oneshot::channel();
+                if tx
+                    .send(PolicySwitchBarrier {
+                        generation: snap.generation,
+                        terminate_existing,
+                        ack: ack_tx,
+                    })
+                    .is_ok()
+                {
+                    Some(ack_rx)
+                } else {
+                    None
+                }
+            } else {
+                self.counters
+                    .applied_generation
+                    .store(snap.generation, Ordering::Release);
+                None
+            }
+        };
         self.tx_notify.notify_one();
-        Ok(next)
+        Ok((snap, barrier_rx))
     }
 
     pub fn current_policy(&self) -> Arc<CompiledNetworkPolicy> {
-        Arc::clone(&self.policy.read())
+        Arc::clone(&self.active_state.read().policy)
+    }
+
+    fn current_active_tuple(&self) -> (u64, Arc<CompiledNetworkPolicy>, CancellationToken) {
+        let st = self.active_state.read();
+        (
+            st.snapshot.generation,
+            Arc::clone(&st.policy),
+            st.outbound_cancel.clone(),
+        )
     }
 
     pub fn stats(&self) -> VmNetworkStats {
         let caps = *self.offload_caps.read();
+        let eng = self.engine_telemetry.read().clone();
         VmNetworkStats {
             tx_frames: self.counters.tx_frames.load(Ordering::Relaxed),
             rx_frames: self.counters.rx_frames.load(Ordering::Relaxed),
@@ -216,8 +331,15 @@ impl VmUserspaceNat {
             udp_dropped_fragment: self.counters.udp_dropped_fragment.load(Ordering::Relaxed),
             udp_icmp_ptb_sent: self.counters.udp_icmp_ptb_sent.load(Ordering::Relaxed),
             negotiated_mtu: caps.mtu,
+            engine_mtu: eng.engine_mtu.load(Ordering::Relaxed) as u16,
             csum_offload: caps.csum || caps.guest_csum,
             guest_tso4: caps.guest_tso4,
+            tso4_super_frames: eng.tso4_super_frames.load(Ordering::Relaxed),
+            tso4_tx_bytes: eng.tso4_tx_bytes.load(Ordering::Relaxed),
+            tx_csum_completed: self.counters.tx_csum_completed.load(Ordering::Relaxed),
+            engine_tx_frames: eng.engine_tx_frames.load(Ordering::Relaxed),
+            engine_tx_bytes: eng.engine_tx_bytes.load(Ordering::Relaxed),
+            applied_generation: self.counters.applied_generation.load(Ordering::Acquire),
         }
     }
 
@@ -258,6 +380,8 @@ impl VmUserspaceNat {
         })?;
         let nat = Arc::clone(self);
         let (dial_tx, mut dial_rx) = mpsc::channel::<InboundDialReq>(128);
+        let (barrier_tx, mut barrier_rx) = mpsc::unbounded_channel::<PolicySwitchBarrier>();
+        *nat.barrier_tx.lock() = Some(barrier_tx);
 
         // Task 1: accept `DIAL tcp <port>\n` / `DIAL_QUIET tcp <port>\n` on `vm-<id>.dial.sock`
         let overrides = Arc::clone(&nat.loopback_override);
@@ -300,6 +424,7 @@ impl VmUserspaceNat {
                 initial_mtu,
                 tcp_buf_bytes,
             ));
+            *nat.engine_telemetry.write() = tcp_engine.telemetry();
 
             let mut pending_direct_flows: HashSet<(Ipv4Addr, u16, u16)> = HashSet::new();
             let (direct_tx, mut direct_rx) = mpsc::channel::<DirectConnectResult>(256);
@@ -314,6 +439,8 @@ impl VmUserspaceNat {
             let mut frag_reasm = Ipv4FragmentReassembler::new();
 
             let mut tmp_buf = vec![0u8; HOST_READ_CHUNK_BYTES];
+            // Reusable drain buffer to avoid allocating a fresh `Vec` on every reactor tick.
+            let mut drained: Vec<([u8; 12], Vec<u8>)> = Vec::with_capacity(256);
             let mut last_reap = std::time::Instant::now();
 
             loop {
@@ -346,19 +473,34 @@ impl VmUserspaceNat {
                     last_reap = std::time::Instant::now();
                 }
 
-                if nat.terminate_outbound_flag.swap(false, Ordering::AcqRel) {
-                    tcp_engine.abort_all_outbound();
+                // Process synchronous policy-switch barriers FIRST so `terminate_existing` takes
+                // effect atomically before any new frames or completed connects are admitted.
+                let mut barrier_acks: Vec<(u64, oneshot::Sender<u64>)> = Vec::new();
+                while let Ok(b) = barrier_rx.try_recv() {
+                    if b.terminate_existing {
+                        tcp_engine.abort_all_outbound();
+                        pending_direct_flows.clear();
+                    }
+                    nat.counters
+                        .applied_generation
+                        .store(b.generation, Ordering::Release);
+                    barrier_acks.push((b.generation, b.ack));
                 }
 
-                let cur_policy = nat.current_policy();
+                let (active_gen, cur_policy, outbound_cancel) = nat.current_active_tuple();
 
-                // 1. Drain guest TX frames & classify via `smoltcp::wire` before entering TCP engine.
-                let drained: Vec<([u8; 12], Vec<u8>)> = {
+                // 1. Drain guest TX frames into reusable `drained` buffer & classify via `smoltcp::wire`.
+                drained.clear();
+                {
                     let mut q = nat.queues.lock();
-                    q.from_guest.drain(..).collect()
-                };
-                for (hdr, mut frame) in drained {
-                    complete_virtio_tx_checksum(hdr, &mut frame);
+                    drained.extend(q.from_guest.drain(..));
+                }
+                for (hdr, mut frame) in drained.drain(..) {
+                    if complete_virtio_tx_checksum(hdr, &mut frame) {
+                        nat.counters
+                            .tx_csum_completed
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
 
                     // 1a. DHCPv4 (`smoltcp::wire::DhcpRepr`)
                     if let Some(reply) = maybe_build_dhcp_reply(&frame, GW_MAC) {
@@ -479,19 +621,22 @@ impl VmUserspaceNat {
                                     pending_direct_flows.insert(flow);
                                     let tx_done = direct_tx.clone();
                                     let notify = Arc::clone(&nat.tx_notify);
+                                    let cancel = outbound_cancel.clone();
+                                    let policy_gen = active_gen;
                                     tokio::spawn(async move {
                                         let target =
                                             SocketAddr::V4(SocketAddrV4::new(target_ip, dst_port));
-                                        let stream = tokio::time::timeout(
-                                            Duration::from_secs(10),
-                                            TcpStream::connect(target),
-                                        )
-                                        .await
-                                        .ok()
-                                        .and_then(|r| r.ok());
+                                        let stream = tokio::select! {
+                                            _ = cancel.cancelled() => None,
+                                            res = tokio::time::timeout(
+                                                Duration::from_secs(10),
+                                                TcpStream::connect(target),
+                                            ) => res.ok().and_then(|r| r.ok()),
+                                        };
                                         let _ = tx_done
                                             .send(DirectConnectResult {
                                                 flow,
+                                                policy_gen,
                                                 syn_frame: frame,
                                                 guest_mac,
                                                 guest_syn_seq: syn_seq,
@@ -512,6 +657,7 @@ impl VmUserspaceNat {
                                             port,
                                             Arc::clone(&cur_policy),
                                             Arc::clone(&nat.counters.egress_denied_tcp),
+                                            outbound_cancel.clone(),
                                         );
                                     }
                                 }
@@ -526,22 +672,52 @@ impl VmUserspaceNat {
                     nat.frame_pool.release(frame);
                 }
 
-                // 2. Collect completed direct outbound host connects and attach unified `BridgeIo`.
+                // 2. Collect completed direct outbound host connects and re-verify against the
+                //    CURRENT active policy generation before admitting into `smoltcp`!
+                let (latest_gen, latest_policy, latest_cancel) = nat.current_active_tuple();
                 while let Ok(res) = direct_rx.try_recv() {
                     pending_direct_flows.remove(&res.flow);
                     let (dst_ip, dst_port, src_port) = res.flow;
-                    match res.stream {
-                        Some(stream) => {
+                    let still_allowed = res.policy_gen == latest_gen
+                        || matches!(
+                            latest_policy.decide_tcp(dst_ip, dst_port),
+                            EgressDecision::AllowDirect | EgressDecision::AllowHostLoopback
+                        );
+                    match (still_allowed, res.stream) {
+                        (true, Some(stream)) => {
                             let _ = stream.set_nodelay(true);
                             if let Some(io) = tcp_engine.accept_outbound_syn(
                                 res.flow,
                                 res.syn_frame,
                                 Arc::clone(&nat.tx_notify),
                             ) {
-                                tokio::spawn(relay_bridge_to_stream(io, stream));
+                                let cancel = latest_cancel.clone();
+                                tokio::spawn(async move {
+                                    tokio::select! {
+                                        _ = cancel.cancelled() => {}
+                                        _ = relay_bridge_to_stream(io, stream) => {}
+                                    }
+                                });
                             }
                         }
-                        None => {
+                        (false, maybe_stream) => {
+                            drop(maybe_stream);
+                            nat.counters
+                                .egress_denied_tcp
+                                .fetch_add(1, Ordering::Relaxed);
+                            let rst = build_tcp_rst_frame(
+                                GW_MAC,
+                                res.guest_mac,
+                                dst_ip,
+                                GUEST_IP,
+                                dst_port,
+                                src_port,
+                                res.guest_syn_seq,
+                            );
+                            (sink)(rst);
+                            nat.frame_pool.release(res.syn_frame);
+                        }
+                        (true, None) => {
                             let rst = build_tcp_rst_frame(
                                 GW_MAC,
                                 res.guest_mac,
@@ -557,7 +733,7 @@ impl VmUserspaceNat {
                     }
                 }
 
-                // 3. Accept new inbound `dial.sock` connections via unified `BridgeIo`.
+                // 3. Accept new inbound `dial.sock` connections (control plane: ALWAYS exempt!).
                 while let Ok(req) = dial_rx.try_recv() {
                     if let Some(io) =
                         tcp_engine.connect_inbound(req.guest_port, Arc::clone(&nat.tx_notify))
@@ -566,8 +742,13 @@ impl VmUserspaceNat {
                     }
                 }
 
-                // 4. Non-blocking TCP engine poll & full-window pump (zero `.await`!).
+                // 4. Non-blocking TCP engine poll & full-window pump (also transmits RSTs from aborts!).
                 tcp_engine.poll_and_pump(&mut tmp_buf);
+
+                // Acknowledge all policy-switch barriers ONLY AFTER `poll_and_pump` flushed RSTs!
+                for (gen, ack) in barrier_acks {
+                    let _ = ack.send(gen);
+                }
 
                 let (in_cnt, out_cnt) = tcp_engine.active_counts();
                 nat.counters
@@ -636,6 +817,7 @@ impl NetFrameChannel for VmUserspaceNat {
 
     fn notify_shutdown(&self) {
         self.queues.lock().shutdown = true;
+        self.active_state.read().outbound_cancel.cancel();
         self.tx_notify.notify_waiters();
         let (lock, cv) = &*self.rx_ready;
         let _g = lock.lock();
@@ -658,23 +840,27 @@ impl NetFrameChannel for VmUserspaceNat {
     }
 }
 
-/// Spawn domain-allowlist egress handler over unified `BridgeIo`:
-/// - Port 80: real `hyper 1` per-request HTTP/1.1 reverse proxy (handles Keep-Alive per-request auth!)
-/// - Port 443: `tls-parser` ClientHello SNI + ECH rejection + transparent stream relay via `relay_bridge_to_stream`.
+/// Spawn domain-allowlist egress handler over unified `BridgeIo` with immediate cancellation on
+/// `terminate_existing` policy transitions:
+/// - Port 80: real `hyper 1` per-request HTTP/1.1 reverse proxy
+/// - Port 443: `tls-parser` ClientHello SNI + ECH rejection + transparent relay.
 fn spawn_domain_proxy_task(
     mut io: BridgeIo,
     port: u16,
     policy: Arc<CompiledNetworkPolicy>,
     denied_counter: Arc<AtomicU64>,
+    cancel: CancellationToken,
 ) {
     if port == 80 {
         tokio::spawn(async move {
-            serve_http_domain_proxy(io, policy, denied_counter, 80, default_domain_tcp_dial).await;
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = serve_http_domain_proxy(io, policy, denied_counter, 80, default_domain_tcp_dial) => {}
+            }
         });
         return;
     }
 
-    // Port 443 HTTPS: transparent TLS SNI inspection (fail-closed on missing SNI or RFC 9849 ECH).
     tokio::spawn(async move {
         let mut preface = Vec::with_capacity(4096);
         let mut chunk = [0u8; 4096];
@@ -684,7 +870,11 @@ fn spawn_domain_proxy_task(
             if remaining.is_zero() {
                 break None;
             }
-            match tokio::time::timeout(remaining, io.read(&mut chunk)).await {
+            let read_res = tokio::select! {
+                _ = cancel.cancelled() => return,
+                r = tokio::time::timeout(remaining, io.read(&mut chunk)) => r,
+            };
+            match read_res {
                 Ok(Ok(n)) if n > 0 => {
                     if preface.len() + n > MAX_PREFACE_BYTES {
                         break None;
@@ -706,17 +896,22 @@ fn spawn_domain_proxy_task(
             return;
         };
 
-        let Some(target_addr) = resolve_allowed_domain_target(&policy, &hostname, port).await
-        else {
+        let target_opt = tokio::select! {
+            _ = cancel.cancelled() => return,
+            r = resolve_allowed_domain_target(&policy, &hostname, port) => r,
+        };
+        let Some(target_addr) = target_opt else {
             tracing::debug!(%hostname, port, "TLS SNI egress denied by policy");
             denied_counter.fetch_add(1, Ordering::Relaxed);
             io.abort().await;
             return;
         };
 
-        let Ok(Ok(mut upstream)) =
-            tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(target_addr)).await
-        else {
+        let connect_res = tokio::select! {
+            _ = cancel.cancelled() => return,
+            r = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(target_addr)) => r,
+        };
+        let Ok(Ok(mut upstream)) = connect_res else {
             io.abort().await;
             return;
         };
@@ -725,7 +920,10 @@ fn spawn_domain_proxy_task(
             io.abort().await;
             return;
         }
-        relay_bridge_to_stream(io, upstream).await;
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            _ = relay_bridge_to_stream(io, upstream) => {}
+        }
     });
 }
 
@@ -962,7 +1160,13 @@ async fn handle_dial_client(
         match TcpStream::connect(addr).await {
             Ok(mut upstream) => {
                 s.write_all(b"OK\n").await?;
-                let _ = tokio::io::copy_bidirectional(&mut s, &mut upstream).await;
+                let _ = tokio::io::copy_bidirectional_with_sizes(
+                    &mut s,
+                    &mut upstream,
+                    256 * 1024,
+                    256 * 1024,
+                )
+                .await;
                 return Ok(());
             }
             Err(e) => {
@@ -1020,10 +1224,6 @@ async fn dial_guest_tcp_with_cmd(
     Ok(stream)
 }
 
-/// Classify ARP frames via `smoltcp::wire::ArpPacket`:
-/// - `None` if not ARP;
-/// - `Some(true)` only for ARP targeting `10.0.2.2` (gateway) or `10.0.2.3` (DNS);
-/// - `Some(false)` for guest self-DAD (`10.0.2.15`) or arbitrary external IPs.
 fn classify_arp_frame(frame: &[u8]) -> Option<bool> {
     let eth = EthernetFrame::new_checked(frame).ok()?;
     if eth.ethertype() != EthernetProtocol::Arp {

@@ -43,18 +43,16 @@ pub fn rfc1624_update_ipv4(old_csum: u16, old_ip: Ipv4Addr, new_ip: Ipv4Addr) ->
 
 /// Complete a partial VirtIO-Net TX checksum in-place when `VIRTIO_NET_HDR_F_NEEDS_CSUM` is set.
 ///
-/// Per VirtIO 1.4 §5.1.6.2, `csum_start` (`hdr[6..8]`) is the byte offset into the Ethernet frame
-/// where checksum calculation begins, and `csum_offset` (`hdr[8..10]`) is the offset from
-/// `csum_start` where the 16-bit checksum field resides (already seeded with the pseudo-header sum).
-pub fn complete_virtio_tx_checksum(hdr: [u8; 12], frame: &mut [u8]) {
+/// Returns `true` when a partial checksum was completed.
+pub fn complete_virtio_tx_checksum(hdr: [u8; 12], frame: &mut [u8]) -> bool {
     if (hdr[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM) == 0 {
-        return;
+        return false;
     }
     let csum_start = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
     let csum_offset = u16::from_le_bytes([hdr[8], hdr[9]]) as usize;
     let csum_pos = csum_start.saturating_add(csum_offset);
     if csum_start >= frame.len() || csum_pos + 2 > frame.len() {
-        return;
+        return false;
     }
     let csum = !checksum::data(&frame[csum_start..]);
     let is_udp = EthernetFrame::new_checked(&*frame)
@@ -64,6 +62,60 @@ pub fn complete_virtio_tx_checksum(hdr: [u8; 12], frame: &mut [u8]) {
         .is_some_and(|ip| ip.next_header() == IpProtocol::Udp);
     let final_csum = if is_udp && csum == 0 { 0xffff } else { csum };
     frame[csum_pos..csum_pos + 2].copy_from_slice(&final_csum.to_be_bytes());
+    true
+}
+
+/// Populate IPv4 + VirtIO 1.4 partial checksum offload metadata (`VIRTIO_NET_HDR_F_NEEDS_CSUM`)
+/// for a non-TSO packet emitted by `smoltcp` while `ChecksumCapabilities::ignored()` is active
+/// (required by `smoltcp 0.14` whenever `segmentation-offload` is enabled).
+pub fn prepare_virtio_csum_hdr(frame: &mut [u8]) -> [u8; 12] {
+    let mut hdr = [0u8; 12];
+    let Ok(mut eth) = EthernetFrame::new_checked(frame) else {
+        return hdr;
+    };
+    if eth.ethertype() != EthernetProtocol::Ipv4 {
+        return hdr;
+    }
+    let Ok(mut ip) = Ipv4Packet::new_checked(eth.payload_mut()) else {
+        return hdr;
+    };
+    let ihl = ip.header_len() as usize;
+    let src = ip.src_addr();
+    let dst = ip.dst_addr();
+    let proto = ip.next_header();
+    let total_len = ip.total_len() as usize;
+    let l4_len = total_len.saturating_sub(ihl);
+    ip.fill_checksum();
+
+    match proto {
+        IpProtocol::Tcp => {
+            if let Ok(mut tcp) = TcpPacket::new_checked(ip.payload_mut()) {
+                let pseudo = checksum::pseudo_header_v4(&src, &dst, IpProtocol::Tcp, l4_len as u32);
+                tcp.set_checksum(pseudo);
+                let csum_start = (14 + ihl) as u16;
+                hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+                hdr[6..8].copy_from_slice(&csum_start.to_le_bytes());
+                hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
+            }
+        }
+        IpProtocol::Udp => {
+            if let Ok(mut udp) = UdpPacket::new_checked(ip.payload_mut()) {
+                let pseudo = checksum::pseudo_header_v4(&src, &dst, IpProtocol::Udp, l4_len as u32);
+                udp.set_checksum(pseudo);
+                let csum_start = (14 + ihl) as u16;
+                hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+                hdr[6..8].copy_from_slice(&csum_start.to_le_bytes());
+                hdr[8..10].copy_from_slice(&6u16.to_le_bytes());
+            }
+        }
+        IpProtocol::Icmp => {
+            if let Ok(mut icmp) = Icmpv4Packet::new_checked(ip.payload_mut()) {
+                icmp.fill_checksum();
+            }
+        }
+        _ => {}
+    }
+    hdr
 }
 
 /// Populate a VirtIO 1.4 `virtio_net_hdr_v1` for an outbound IPv4 TCP TSO4 super-frame emitted by

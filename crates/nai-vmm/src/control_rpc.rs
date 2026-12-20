@@ -1401,7 +1401,10 @@ async fn handle_control_rpc(
                 .get("terminate_existing")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            match nat.update_policy(policy, airgapped, terminate_existing) {
+            match nat
+                .update_policy_applied(policy, airgapped, terminate_existing)
+                .await
+            {
                 Ok(snap) => RpcResponse::ok(
                     req.id,
                     serde_json::json!({

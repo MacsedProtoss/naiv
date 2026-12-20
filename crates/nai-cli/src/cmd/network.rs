@@ -1,10 +1,10 @@
 use crate::client::{percent_encode, NaiClient};
 use crate::output::OutputCtx;
-use anyhow::{bail, Result};
+use anyhow::Result;
 use clap::{Args, Subcommand};
 use nai_protocol::{
-    ExtraHostEntry, NetworkAttachmentSpec, VmNetworkInfo, VmNetworkPolicy, VmNetworkPolicyUpdate,
-    NONE_NETWORK_NAME,
+    normalize_and_validate_networks, ExtraHostEntry, NetworkAttachmentSpec, VmNetworkInfo,
+    VmNetworkPolicy, VmNetworkPolicyUpdate,
 };
 
 /// Shared network & AgentENV security policy flags flattened into `nai run`, `nai create`, and `nai fork`.
@@ -41,25 +41,21 @@ pub struct NetworkCliArgs {
 
 impl NetworkCliArgs {
     pub fn build(&self) -> Result<(Vec<NetworkAttachmentSpec>, VmNetworkPolicy, bool)> {
-        let mut attachments = Vec::with_capacity(self.networks.len());
+        let mut attachments: Vec<NetworkAttachmentSpec> = self
+            .networks
+            .iter()
+            .filter_map(|raw| {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| NetworkAttachmentSpec {
+                    network: trimmed.to_string(),
+                    aliases: Vec::new(),
+                    ipv4: None,
+                })
+            })
+            .collect();
         let mut airgapped = false;
-        for raw in &self.networks {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.eq_ignore_ascii_case(NONE_NETWORK_NAME) {
-                airgapped = true;
-            }
-            attachments.push(NetworkAttachmentSpec {
-                network: trimmed.to_string(),
-                aliases: Vec::new(),
-                ipv4: None,
-            });
-        }
-        if airgapped && attachments.len() > 1 {
-            bail!("--network none cannot be combined with other --network attachments");
-        }
+        normalize_and_validate_networks(&mut attachments, &mut airgapped)
+            .map_err(|e| anyhow::anyhow!(e))?;
 
         let mut extra_hosts = Vec::with_capacity(self.add_hosts.len());
         for spec in &self.add_hosts {
@@ -218,7 +214,8 @@ fn render_vm_network_info(info: &VmNetworkInfo) {
     }
     if let Some(ref s) = info.stats {
         println!(
-            "Live Stats:           tx={} rx={} tcp(in={},out={}) udp={} dns={} denied(tcp={},udp={},icmp={},dns={}) mtu={} csum={} tso4={}",
+            "Live Stats:           gen={} tx={} rx={} tcp(in={},out={}) udp={} dns={} denied(tcp={},udp={},icmp={},dns={}) mtu(virtio={},engine={}) csum={} (tx_done={}) tso4={} (super_frames={})",
+            s.applied_generation,
             s.tx_frames,
             s.rx_frames,
             s.tcp_active_inbound,
@@ -230,8 +227,11 @@ fn render_vm_network_info(info: &VmNetworkInfo) {
             s.egress_denied_icmp,
             s.egress_denied_dns,
             s.negotiated_mtu,
+            s.engine_mtu,
             s.csum_offload,
-            s.guest_tso4
+            s.tx_csum_completed,
+            s.guest_tso4,
+            s.tso4_super_frames
         );
     }
 }

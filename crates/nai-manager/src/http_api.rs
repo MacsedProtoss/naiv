@@ -3122,6 +3122,50 @@ mod tests {
         );
         let _nat_task = nat.spawn().unwrap();
 
+        // Bind a mock `control_sock` listener that exercises real live `network_update_policy` RPCs!
+        let ctrl_sock = tmp.path().join("vm-net-1.ctrl.sock");
+        let ctrl_listener = tokio::net::UnixListener::bind(&ctrl_sock).unwrap();
+        let nat_ctrl = Arc::clone(&nat);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            loop {
+                let Ok((stream, _)) = ctrl_listener.accept().await else {
+                    break;
+                };
+                let nat_c = Arc::clone(&nat_ctrl);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: nai_protocol::RpcRequest = serde_json::from_str(&line).unwrap();
+                        let resp = if req.method == "network_update_policy" {
+                            let pol: nai_protocol::VmNetworkPolicy =
+                                serde_json::from_value(req.params["policy"].clone()).unwrap();
+                            let ag = req.params.get("airgapped").and_then(|v| v.as_bool());
+                            let term = req
+                                .params
+                                .get("terminate_existing")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let snap = nat_c.update_policy_applied(pol, ag, term).await.unwrap();
+                            nai_protocol::RpcResponse::ok(
+                                req.id,
+                                json!({ "ok": true, "generation": snap.generation }),
+                            )
+                        } else {
+                            nai_protocol::RpcResponse::ok(
+                                req.id,
+                                serde_json::to_value(nat_c.stats()).unwrap(),
+                            )
+                        };
+                        let _ = w
+                            .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes())
+                            .await;
+                    }
+                });
+            }
+        });
+
         let vm_id = "vm-net-1".to_string();
         {
             let rec = nai_protocol::VmRecord {
@@ -3133,7 +3177,7 @@ mod tests {
                 cpus: 2,
                 memory_mib: 1024,
                 dial_sock: dial_sock.clone(),
-                control_sock: tmp.path().join("vm-net-1.missing.ctrl.sock"),
+                control_sock: ctrl_sock.clone(),
                 network_mode: nai_protocol::NetworkMode::DynamicProxy,
                 network_policy: Default::default(),
                 network_airgapped: false,
@@ -3169,7 +3213,7 @@ mod tests {
                 network_airgapped: false,
                 always_denied_cidrs: vec![],
                 serial_log: None,
-                control_sock: tmp.path().join("vm-net-1.missing.ctrl.sock"),
+                control_sock: ctrl_sock,
                 dial_sock: dial_sock.clone(),
                 vsock_sock: None,
                 inherited_lease_fds: vec![],
@@ -3229,6 +3273,10 @@ mod tests {
         assert!(!info.policy.allow_internet_access);
         assert!(!info.policy.allow_public_traffic);
         assert_eq!(info.policy.allow_out, vec!["*.github.com"]);
+        assert!(
+            info.applied_generation >= 2,
+            "live policy RPC must advance applied_generation"
+        );
         let token = info
             .traffic_access_token
             .expect("private VM must return traffic_access_token");
