@@ -168,7 +168,10 @@ pub struct RunArgs {
     /// Docker-style volume mount: `<vol_name|host_path>:<guest>[:ro|rw|cow|direct]` or `<guest>` (anonymous volume).
     #[arg(short = 'v', long = "volume")]
     pub volumes: Vec<String>,
-    /// Structured mount: `type=image|volume|bind|disk,src=...,dst=...,readonly|rw|cow`.
+    /// Structured mount: `type=image|volume|bind|disk,src=...,dst=...,readonly|rw|cow[,uid=U,gid=G,noowners]`.
+    /// On APFS block mounts, `noowners` maps files to the calling non-root user; `uid`/`gid` pins
+    /// ownership (implicitly enabling `noowners`). Use `--mount type=image,...` instead of
+    /// `--image-mount` when owner control is needed.
     #[arg(long = "mount")]
     pub mounts: Vec<String>,
     /// Mount an OCI/S3/HTTP OverlayBD image as an ephemeral COW data volume (`MOUNT_PATH=IMAGE`).
@@ -250,7 +253,10 @@ pub struct CreateArgs {
     /// Docker-style volume mount: `<vol_name|host_path>:<guest>[:ro|rw|cow|direct]` or `<guest>` (anonymous volume).
     #[arg(short = 'v', long = "volume")]
     pub volumes: Vec<String>,
-    /// Structured mount: `type=image|volume|bind|disk,src=...,dst=...,readonly|rw|cow`.
+    /// Structured mount: `type=image|volume|bind|disk,src=...,dst=...,readonly|rw|cow[,uid=U,gid=G,noowners]`.
+    /// On APFS block mounts, `noowners` maps files to the calling non-root user; `uid`/`gid` pins
+    /// ownership (implicitly enabling `noowners`). Use `--mount type=image,...` instead of
+    /// `--image-mount` when owner control is needed.
     #[arg(long = "mount")]
     pub mounts: Vec<String>,
     /// Mount an OCI/S3/HTTP OverlayBD image as an ephemeral COW data volume (`MOUNT_PATH=IMAGE`).
@@ -328,7 +334,7 @@ pub struct ForkArgs {
     /// Override or attach volume mounts into pre-allocated fork slots.
     #[arg(short = 'v', long = "volume")]
     pub volumes: Vec<String>,
-    /// Override or attach structured mounts on fork (`type=image|volume|bind|disk,...`).
+    /// Override or attach structured mounts on fork (`type=image|volume|bind|disk,...[,uid=U,gid=G,noowners]`).
     #[arg(long = "mount")]
     pub mounts: Vec<String>,
     /// Attach an OCI/S3/HTTP OverlayBD image as an ephemeral COW volume on fork (`MOUNT_PATH=IMAGE`).

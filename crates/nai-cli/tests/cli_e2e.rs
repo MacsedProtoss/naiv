@@ -582,7 +582,9 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
             "-v",
             "local-obd:/Volumes/local-repo",
             "--mount",
-            "type=image,src=s3://bucket/repos/base.zstd.obd,dst=/Volumes/s3-img,rw=true",
+            "type=image,src=s3://bucket/repos/base.zstd.obd,dst=/Volumes/s3-img,rw=true,uid=501,gid=20",
+            "--mount",
+            "type=image,src=oci://hub.internal:5000/org/repo:ro-noowners,dst=/Volumes/ro-noowners,noowners",
             "--image-mount",
             "/Volumes/pinned=oci://hub.internal:5000/org/repo:2026-12-18",
             "--image-mount-ro",
@@ -598,26 +600,37 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     assert!(insp_rem.status.success());
     let vm_rem: Value = serde_json::from_slice(&insp_rem.stdout).unwrap();
     let rem_mounts = vm_rem["config"]["mounts"].as_array().unwrap();
-    assert_eq!(rem_mounts.len(), 5, "mounts: {rem_mounts:?}");
+    assert_eq!(rem_mounts.len(), 6, "mounts: {rem_mounts:?}");
     assert_eq!(rem_mounts[0]["type"], "disk");
     assert_eq!(rem_mounts[0]["mode"], "cow");
     assert_eq!(rem_mounts[0]["overlaybd_lower_layers"].as_array().unwrap().len(), 2);
     assert!(rem_mounts[0]["fs_type"].is_null());
-    // `--mount type=image,...,rw=true` -> Cow
+    // `--mount type=image,...,rw=true,uid=501,gid=20` -> Cow + uid/gid
     assert_eq!(rem_mounts[2]["source_path"], "s3://bucket/repos/base.zstd.obd");
     assert_eq!(rem_mounts[2]["mode"], "cow");
-    // `--image-mount /Volumes/pinned=oci://...` -> Cow
+    assert_eq!(rem_mounts[2]["uid"], 501);
+    assert_eq!(rem_mounts[2]["gid"], 20);
+    // `--mount type=image,...,noowners` -> ReadOnly + no_owners=true
     assert_eq!(
         rem_mounts[3]["source_path"],
-        "oci://hub.internal:5000/org/repo:2026-12-18"
+        "oci://hub.internal:5000/org/repo:ro-noowners"
     );
-    assert_eq!(rem_mounts[3]["mode"], "cow");
-    // `--image-mount-ro /Volumes/models=hub.internal/nai/models:v1` -> normalized to oci://..., ReadOnly
+    assert_eq!(rem_mounts[3]["mode"], "read-only");
+    assert_eq!(rem_mounts[3]["no_owners"], true);
+    // `--image-mount /Volumes/pinned=oci://...` -> Cow, default owner fields omitted
     assert_eq!(
         rem_mounts[4]["source_path"],
+        "oci://hub.internal:5000/org/repo:2026-12-18"
+    );
+    assert_eq!(rem_mounts[4]["mode"], "cow");
+    assert!(rem_mounts[4].get("uid").is_none());
+    assert!(rem_mounts[4].get("no_owners").is_none());
+    // `--image-mount-ro /Volumes/models=hub.internal/nai/models:v1` -> normalized to oci://..., ReadOnly
+    assert_eq!(
+        rem_mounts[5]["source_path"],
         "oci://hub.internal/nai/models:v1"
     );
-    assert_eq!(rem_mounts[4]["mode"], "read-only");
+    assert_eq!(rem_mounts[5]["mode"], "read-only");
 
     // Cleanup VM and remote volume
     assert!(run_nai(&data_dir, &["rm", "-f", "vm-remote-vol"]).status.success());

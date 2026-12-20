@@ -2,7 +2,7 @@
 //! (works in both minimal headless macOS without `diskarbitrationd` and full GUI macOS).
 
 use super::{
-    copy_up_if_volume_empty, current_mount_table, dir_has_user_entries, find_mount_source,
+    copy_up_if_volume_empty, current_mount_table, dir_has_user_entries, find_mount_entry,
     is_path_mounted, run_umount,
 };
 use anyhow::{bail, Context, Result};
@@ -115,13 +115,89 @@ fn extract_quoted_rhs(line: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-fn mount_apfs_direct(dev: &str, target: &Path, read_only: bool) -> Result<()> {
-    let mut cmd = Command::new("/sbin/mount_apfs");
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DiskOwnerOptions {
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub no_owners: bool,
+}
+
+/// Build `/sbin/mount_apfs` CLI arguments.
+///
+/// On XNU/APFS (`vnode_attr_handle_uid_and_gid`), APFS reports on-disk `va_uid`/`va_gid` as
+/// supported, so `mount_apfs -u/-g` (`mp->mnt_fsowner`/`mp->mnt_fsgroup`) only takes effect when
+/// `MNT_IGNORE_OWNERSHIP` (`-o noowners`) is also set. Whenever `uid`, `gid`, or `no_owners` is
+/// requested, we include `noowners` in `-o`; when none are requested, arguments stay identical to
+/// the default mount.
+fn build_mount_apfs_args(
+    dev: &str,
+    target: &Path,
+    read_only: bool,
+    owner: DiskOwnerOptions,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut opts = Vec::new();
     if read_only {
-        cmd.args(["-o", "rdonly"]);
+        opts.push("rdonly");
     }
-    cmd.arg(dev).arg(target);
-    let out = cmd
+    if owner.no_owners || owner.uid.is_some() || owner.gid.is_some() {
+        opts.push("noowners");
+    }
+    if !opts.is_empty() {
+        args.push("-o".to_string());
+        args.push(opts.join(","));
+    }
+    if let Some(u) = owner.uid {
+        args.push("-u".to_string());
+        args.push(u.to_string());
+    }
+    if let Some(g) = owner.gid {
+        args.push("-g".to_string());
+        args.push(g.to_string());
+    }
+    args.push(dev.to_string());
+    args.push(target.to_string_lossy().into_owned());
+    args
+}
+
+/// Build `/usr/sbin/diskutil` CLI arguments for non-APFS volumes.
+///
+/// `diskutil mount` supports `-mountOptions noowners` (forwarded to `-o`), but has no `-u`/`-g`
+/// flags, so explicit `uid`/`gid` overrides are rejected clearly instead of silently ignored.
+fn build_diskutil_mount_args(
+    dev: &str,
+    target: &Path,
+    read_only: bool,
+    owner: DiskOwnerOptions,
+) -> Result<Vec<String>> {
+    if owner.uid.is_some() || owner.gid.is_some() {
+        bail!(
+            "non-APFS diskutil mount for {dev} does not support uid/gid overrides (use noowners or an APFS volume)"
+        );
+    }
+    let mut args = vec!["mount".to_string()];
+    if read_only {
+        args.push("readOnly".to_string());
+    }
+    if owner.no_owners {
+        args.push("-mountOptions".to_string());
+        args.push("noowners".to_string());
+    }
+    args.push("-mountPoint".to_string());
+    args.push(target.to_string_lossy().into_owned());
+    args.push(dev.to_string());
+    Ok(args)
+}
+
+fn mount_apfs_direct(
+    dev: &str,
+    target: &Path,
+    read_only: bool,
+    owner: DiskOwnerOptions,
+) -> Result<()> {
+    let args = build_mount_apfs_args(dev, target, read_only, owner);
+    let out = Command::new("/sbin/mount_apfs")
+        .args(&args)
         .output()
         .with_context(|| format!("invoke /sbin/mount_apfs {dev} {}", target.display()))?;
     if !out.status.success() {
@@ -135,12 +211,29 @@ fn mount_apfs_direct(dev: &str, target: &Path, read_only: bool) -> Result<()> {
     Ok(())
 }
 
+fn mount_opts_satisfy_owner(opts: &str, read_only: bool, owner: DiskOwnerOptions) -> bool {
+    let has_opt = |needle: &str| opts.split(',').any(|o| o.trim() == needle);
+    if read_only != has_opt("read-only") {
+        return false;
+    }
+    // `/sbin/mount` does not expose `mnt_fsowner`/`mnt_fsgroup`, so if explicit uid/gid
+    // overrides were requested, remount to guarantee `-u`/`-g` are applied.
+    if owner.uid.is_some() || owner.gid.is_some() {
+        return false;
+    }
+    if owner.no_owners && !has_opt("noowners") {
+        return false;
+    }
+    true
+}
+
 pub(super) fn mount_virtioblk(
     serial: &str,
     guest_path: Option<&Path>,
     read_only: bool,
     fs_type: Option<&str>,
     copy_up: bool,
+    owner: DiskOwnerOptions,
 ) -> Result<String> {
     let matched = find_bsd_disk_for_serial(serial)?;
     let bsd = matched.whole_bsd;
@@ -157,11 +250,12 @@ pub(super) fn mount_virtioblk(
         .or_else(|| find_mountable_slice(&bsd));
 
     let table = current_mount_table();
-    if let Some(existing_src) = find_mount_source(&table, target) {
-        if existing_src.starts_with(&whole_dev)
+    if let Some((existing_src, existing_opts)) = find_mount_entry(&table, target) {
+        if (existing_src.starts_with(&whole_dev)
             || apfs_vol_dev
                 .as_deref()
-                .is_some_and(|v| existing_src == v)
+                .is_some_and(|v| existing_src == v))
+            && mount_opts_satisfy_owner(&existing_opts, read_only, owner)
         {
             return Ok(format!("already mounted ({existing_src})"));
         }
@@ -222,16 +316,21 @@ pub(super) fn mount_virtioblk(
             ));
             let _ = std::fs::remove_dir_all(&staging);
             if std::fs::create_dir_all(&staging).is_ok() {
-                if mount_apfs_direct(apfs_dev, &staging, false).is_ok() {
+                if mount_apfs_direct(apfs_dev, &staging, false, DiskOwnerOptions::default()).is_ok()
+                {
                     copied_up = copy_up_if_volume_empty(target, &staging).unwrap_or(false);
                     let _ = run_umount(&staging);
                 }
                 let _ = std::fs::remove_dir_all(&staging);
             }
         }
-        // Best-effort unmount if DiskArbitration auto-mounted it elsewhere.
+        // Best-effort unmount if DiskArbitration auto-mounted it elsewhere (or at `target` with
+        // different options). On macOS, unmounting under `/Volumes/*` can remove the mountpoint
+        // directory itself, so recreate `target` right before `mount_apfs`.
         let _ = Command::new("/sbin/umount").arg(apfs_dev).output();
-        mount_apfs_direct(apfs_dev, target, read_only)?;
+        std::fs::create_dir_all(target)
+            .with_context(|| format!("create mountpoint {}", target.display()))?;
+        mount_apfs_direct(apfs_dev, target, read_only, owner)?;
         return Ok(if copied_up {
             format!("mounted {apfs_dev} via mount_apfs (copy-up ok)")
         } else {
@@ -271,13 +370,11 @@ pub(super) fn mount_virtioblk(
         }
     }
 
-    let mut cmd = Command::new("/usr/sbin/diskutil");
-    cmd.arg("mount");
-    if read_only {
-        cmd.arg("readOnly");
-    }
-    cmd.arg("-mountPoint").arg(target).arg(&mount_dev);
-    let out = cmd
+    std::fs::create_dir_all(target)
+        .with_context(|| format!("create mountpoint {}", target.display()))?;
+    let diskutil_args = build_diskutil_mount_args(&mount_dev, target, read_only, owner)?;
+    let out = Command::new("/usr/sbin/diskutil")
+        .args(&diskutil_args)
         .output()
         .with_context(|| format!("diskutil mount {mount_dev} -> {}", target.display()))?;
     if !out.status.success() {
@@ -399,5 +496,197 @@ mod tests {
                 slice_bsd: Some("disk0s1".into()),
             })
         );
+    }
+
+    #[test]
+    fn build_mount_apfs_args_covers_default_ro_noowners_and_uid_gid() {
+        let target = Path::new("/Volumes/repo");
+
+        // Default RW: unchanged
+        assert_eq!(
+            build_mount_apfs_args("/dev/disk2s1", target, false, DiskOwnerOptions::default()),
+            vec!["/dev/disk2s1", "/Volumes/repo"]
+        );
+
+        // Default RO: unchanged
+        assert_eq!(
+            build_mount_apfs_args("/dev/disk2s1", target, true, DiskOwnerOptions::default()),
+            vec!["-o", "rdonly", "/dev/disk2s1", "/Volumes/repo"]
+        );
+
+        // noowners only (RW & RO)
+        let noowners = DiskOwnerOptions {
+            uid: None,
+            gid: None,
+            no_owners: true,
+        };
+        assert_eq!(
+            build_mount_apfs_args("/dev/disk2s1", target, false, noowners),
+            vec!["-o", "noowners", "/dev/disk2s1", "/Volumes/repo"]
+        );
+        assert_eq!(
+            build_mount_apfs_args("/dev/disk2s1", target, true, noowners),
+            vec!["-o", "rdonly,noowners", "/dev/disk2s1", "/Volumes/repo"]
+        );
+
+        // uid + gid automatically enables -o noowners on APFS
+        let uid_gid = DiskOwnerOptions {
+            uid: Some(501),
+            gid: Some(20),
+            no_owners: false,
+        };
+        assert_eq!(
+            build_mount_apfs_args("/dev/disk2s1", target, false, uid_gid),
+            vec![
+                "-o",
+                "noowners",
+                "-u",
+                "501",
+                "-g",
+                "20",
+                "/dev/disk2s1",
+                "/Volumes/repo"
+            ]
+        );
+        assert_eq!(
+            build_mount_apfs_args("/dev/disk2s1", target, true, uid_gid),
+            vec![
+                "-o",
+                "rdonly,noowners",
+                "-u",
+                "501",
+                "-g",
+                "20",
+                "/dev/disk2s1",
+                "/Volumes/repo"
+            ]
+        );
+
+        // uid + noowners combined: no duplicate `noowners`
+        let both = DiskOwnerOptions {
+            uid: Some(501),
+            gid: None,
+            no_owners: true,
+        };
+        assert_eq!(
+            build_mount_apfs_args("/dev/disk2s1", target, false, both),
+            vec!["-o", "noowners", "-u", "501", "/dev/disk2s1", "/Volumes/repo"]
+        );
+    }
+
+    #[test]
+    fn build_diskutil_mount_args_supports_noowners_and_rejects_uid_gid() {
+        let target = Path::new("/Volumes/data");
+
+        assert_eq!(
+            build_diskutil_mount_args("/dev/disk4s2", target, false, DiskOwnerOptions::default())
+                .unwrap(),
+            vec!["mount", "-mountPoint", "/Volumes/data", "/dev/disk4s2"]
+        );
+        assert_eq!(
+            build_diskutil_mount_args("/dev/disk4s2", target, true, DiskOwnerOptions::default())
+                .unwrap(),
+            vec![
+                "mount",
+                "readOnly",
+                "-mountPoint",
+                "/Volumes/data",
+                "/dev/disk4s2"
+            ]
+        );
+        assert_eq!(
+            build_diskutil_mount_args(
+                "/dev/disk4s2",
+                target,
+                true,
+                DiskOwnerOptions {
+                    uid: None,
+                    gid: None,
+                    no_owners: true,
+                }
+            )
+            .unwrap(),
+            vec![
+                "mount",
+                "readOnly",
+                "-mountOptions",
+                "noowners",
+                "-mountPoint",
+                "/Volumes/data",
+                "/dev/disk4s2"
+            ]
+        );
+
+        let err = build_diskutil_mount_args(
+            "/dev/disk4s2",
+            target,
+            false,
+            DiskOwnerOptions {
+                uid: Some(501),
+                gid: None,
+                no_owners: false,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("uid/gid"));
+    }
+
+    #[test]
+    fn mount_opts_satisfy_owner_forces_remount_when_diskarbitration_omits_noowners_or_uid() {
+        let da_rw = "apfs, local, nodev, nosuid, journaled";
+        let da_noowners = "apfs, local, nodev, nosuid, journaled, noowners";
+        let da_ro_noowners = "apfs, local, nodev, nosuid, read-only, journaled, noowners";
+
+        // Default RW matches DiskArbitration RW
+        assert!(mount_opts_satisfy_owner(
+            da_rw,
+            false,
+            DiskOwnerOptions::default()
+        ));
+        // RO mismatch forces remount
+        assert!(!mount_opts_satisfy_owner(
+            da_rw,
+            true,
+            DiskOwnerOptions::default()
+        ));
+        // noowners requested but missing on DiskArbitration mount -> must remount!
+        assert!(!mount_opts_satisfy_owner(
+            da_rw,
+            false,
+            DiskOwnerOptions {
+                uid: None,
+                gid: None,
+                no_owners: true,
+            }
+        ));
+        // noowners already present -> idempotent
+        assert!(mount_opts_satisfy_owner(
+            da_noowners,
+            false,
+            DiskOwnerOptions {
+                uid: None,
+                gid: None,
+                no_owners: true,
+            }
+        ));
+        assert!(mount_opts_satisfy_owner(
+            da_ro_noowners,
+            true,
+            DiskOwnerOptions {
+                uid: None,
+                gid: None,
+                no_owners: true,
+            }
+        ));
+        // Explicit uid/gid always forces remount because `/sbin/mount` does not expose them
+        assert!(!mount_opts_satisfy_owner(
+            da_noowners,
+            false,
+            DiskOwnerOptions {
+                uid: Some(501),
+                gid: Some(20),
+                no_owners: false,
+            }
+        ));
     }
 }

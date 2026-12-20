@@ -359,7 +359,8 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
     let nodes: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(nodes[0]["node_id"], "mac-studio-01");
 
-    // 2. `nai run` with `--image-mount-ro`: succeeds and strips client-local paths from VmConfig
+    // 2. `nai run` with `--image-mount-ro` and `--mount type=image,...,uid/gid/noowners`:
+    // succeeds, strips client-local paths from VmConfig, and forwards owner options to gateway.
     let out = run_nai_remote(
         &endpoint,
         &token,
@@ -371,6 +372,8 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
             "vm-remote-1",
             "--image-mount-ro",
             "/Volumes/data=oci+http://10.0.0.1:15000/nai/data:v1",
+            "--mount",
+            "type=image,src=oci+http://10.0.0.1:15000/nai/repo:v1,dst=/Volumes/repo,rw=true,uid=501,gid=20,noowners",
             "macos:26.5-headless",
         ],
     );
@@ -390,6 +393,15 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
     assert!(create_body["config"]["boot_mode"].get("firmware_path").is_none());
     assert_eq!(create_body["pull_policy"], "missing");
     assert_eq!(create_body["lazy"], true);
+    let remote_mounts = create_body["config"]["mounts"].as_array().unwrap();
+    assert_eq!(remote_mounts.len(), 2, "mounts: {remote_mounts:?}");
+    assert_eq!(remote_mounts[0]["mode"], "cow");
+    assert_eq!(remote_mounts[0]["uid"], 501);
+    assert_eq!(remote_mounts[0]["gid"], 20);
+    assert_eq!(remote_mounts[0]["no_owners"], true);
+    assert_eq!(remote_mounts[1]["mode"], "read-only");
+    assert!(remote_mounts[1].get("uid").is_none());
+    assert!(remote_mounts[1].get("no_owners").is_none());
 
     // 2b. Remote `nai run --pull always <oci-ref>` delegates pull policy to `POST /v1/vms`
     // (never calls non-existent `/v1/images/pull` on the cluster gateway).

@@ -1130,6 +1130,9 @@ async fn run_init_inner(
                         fs_type: None,
                         overlaybd_lower_layers: vec![],
                         copy_up: false,
+                        uid: None,
+                        gid: None,
+                        no_owners: false,
                     })];
                     let mut vm_args = vec![
                         "stock".to_string(),
@@ -1349,6 +1352,9 @@ async fn run_shell_in_builder_vm(
         fs_type: None,
         overlaybd_lower_layers: vec![],
         copy_up: false,
+        uid: None,
+        gid: None,
+        no_owners: false,
     }));
 
     // Size the Builder VM to 8 vCPUs (clamped to host_cpus - 2) and 8 GiB RAM so parallel

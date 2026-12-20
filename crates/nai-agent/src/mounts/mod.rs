@@ -84,7 +84,13 @@ pub fn reconcile_mounts(
                     }
                 }
             }
-            AgentMountKind::VirtioBlk { serial, fs_type } => {
+            AgentMountKind::VirtioBlk {
+                serial,
+                fs_type,
+                uid,
+                gid,
+                no_owners,
+            } => {
                 let target_label = directive
                     .guest_path
                     .as_ref()
@@ -96,6 +102,11 @@ pub fn reconcile_mounts(
                     directive.read_only,
                     fs_type.as_deref(),
                     directive.copy_up,
+                    disk::DiskOwnerOptions {
+                        uid: *uid,
+                        gid: *gid,
+                        no_owners: *no_owners,
+                    },
                 ) {
                     Ok(detail) => items.push(MountResultItem {
                         target: target_label,
@@ -131,14 +142,21 @@ pub(super) fn current_mount_table() -> String {
 }
 
 /// Parse `/sbin/mount` output lines of the form `<source> on <mountpoint> (<opts>)`.
-pub(super) fn find_mount_source(mount_table: &str, guest_path: &Path) -> Option<String> {
+pub(super) fn find_mount_entry(mount_table: &str, guest_path: &Path) -> Option<(String, String)> {
     let needle = format!(" on {} (", guest_path.display());
     for line in mount_table.lines() {
         if let Some(idx) = line.find(&needle) {
-            return Some(line[..idx].trim().to_string());
+            let src = line[..idx].trim().to_string();
+            let rest = &line[idx + needle.len()..];
+            let opts = rest.strip_suffix(')').unwrap_or(rest).trim().to_string();
+            return Some((src, opts));
         }
     }
     None
+}
+
+pub(super) fn find_mount_source(mount_table: &str, guest_path: &Path) -> Option<String> {
+    find_mount_entry(mount_table, guest_path).map(|(src, _)| src)
 }
 
 pub(super) fn is_path_mounted(guest_path: &Path) -> bool {

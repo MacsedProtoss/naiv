@@ -137,6 +137,15 @@ pub struct DiskMountSpec {
     /// if the volume is empty on first mount (matching Docker volume semantics).
     #[serde(default)]
     pub copy_up: bool,
+    /// Optional numeric UID override for guest mount ownership (on APFS, implicitly enables `noowners`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    /// Optional numeric GID override for guest mount ownership (on APFS, implicitly enables `noowners`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+    /// Ignore on-disk ownership (`MNT_IGNORE_OWNERSHIP` / `-o noowners`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_owners: bool,
 }
 
 impl DiskMountSpec {
@@ -197,6 +206,8 @@ pub struct SnapshotMountSlot {
     pub uid: Option<u32>,
     #[serde(default)]
     pub gid: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_owners: bool,
     #[serde(default)]
     pub cache: Option<FsCacheMode>,
     #[serde(default)]
@@ -218,6 +229,12 @@ pub enum AgentMountKind {
         serial: String,
         #[serde(default)]
         fs_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gid: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_owners: bool,
     },
 }
 

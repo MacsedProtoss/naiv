@@ -205,6 +205,16 @@ fn parse_strict_bool(key: &str, val: &str) -> Result<bool, String> {
     }
 }
 
+fn parse_posix_id(kind: &str, val: &str) -> Result<u32, String> {
+    let parsed = val
+        .parse::<u32>()
+        .map_err(|_| format!("invalid {kind} {:?}", val))?;
+    if parsed == u32::MAX {
+        return Err(format!("invalid {kind} {:?} (reserved sentinel u32::MAX)", val));
+    }
+    Ok(parsed)
+}
+
 /// Validate a VirtIO-FS tag (`1..=36` UTF-8 bytes, safe ASCII subset, no NUL/whitespace).
 pub fn validate_virtiofs_tag(tag: &str) -> Result<(), String> {
     if tag.is_empty() || tag.len() > MAX_VIRTIO_FS_TAG_LEN {
@@ -337,6 +347,9 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
             fs_type: None,
             overlaybd_lower_layers: Vec::new(),
             copy_up: true,
+            uid: None,
+            gid: None,
+            no_owners: false,
         }));
     }
     let src_str = parts[0].trim();
@@ -371,6 +384,7 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
     let mut explicit_id: Option<String> = None;
     let mut uid: Option<u32> = None;
     let mut gid: Option<u32> = None;
+    let mut no_owners = false;
     let mut cache: Option<FsCacheMode> = None;
     let mut xattr = FsXattrMode::On;
     let mut backend: Option<DiskBackendKind> = None;
@@ -400,6 +414,10 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
                     snapshot = true;
                     disk_only_opt_seen = true;
                 }
+                "noowners" => {
+                    no_owners = true;
+                    disk_only_opt_seen = true;
+                }
                 "no-quarantine" => {
                     xattr = FsXattrMode::NoQuarantine;
                 }
@@ -414,16 +432,10 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
                             disk_only_opt_seen = true;
                         }
                         "uid" => {
-                            uid = Some(
-                                v.parse::<u32>()
-                                    .map_err(|_| format!("invalid uid {:?}", v))?,
-                            );
+                            uid = Some(parse_posix_id("uid", v)?);
                         }
                         "gid" => {
-                            gid = Some(
-                                v.parse::<u32>()
-                                    .map_err(|_| format!("invalid gid {:?}", v))?,
-                            );
+                            gid = Some(parse_posix_id("gid", v)?);
                         }
                         "cache" => cache = Some(parse_cache_mode(v)?),
                         "xattr" => xattr = parse_xattr_mode(v)?,
@@ -476,6 +488,9 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
             fs_type,
             overlaybd_lower_layers: Vec::new(),
             copy_up: mode != DiskMountMode::ReadOnly,
+            uid,
+            gid,
+            no_owners,
         }));
     }
 
@@ -534,6 +549,9 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
             fs_type,
             overlaybd_lower_layers: Vec::new(),
             copy_up: false,
+            uid,
+            gid,
+            no_owners,
         }))
     } else {
         let tag = explicit_tag.unwrap_or_else(|| {
@@ -576,6 +594,7 @@ struct RawMountFields {
     id: Option<String>,
     uid: Option<u32>,
     gid: Option<u32>,
+    no_owners: Option<bool>,
     cache: Option<FsCacheMode>,
     xattr: Option<FsXattrMode>,
     backend: Option<DiskBackendKind>,
@@ -586,8 +605,6 @@ impl RawMountFields {
     fn reject_bind_only(&self, kind: &str, spec: &str) -> Result<(), String> {
         for (present, name) in [
             (self.tag.is_some(), "tag"),
-            (self.uid.is_some(), "uid"),
-            (self.gid.is_some(), "gid"),
             (self.cache.is_some(), "cache"),
             (self.xattr.is_some(), "xattr"),
         ] {
@@ -608,6 +625,7 @@ impl RawMountFields {
             (self.id.is_some(), "id"),
             (self.backend.is_some(), "backend"),
             (self.fs_type.is_some(), "fs"),
+            (self.no_owners.is_some(), "noowners"),
         ] {
             if present {
                 return Err(format!(
@@ -653,6 +671,7 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
             "cow" => raw.explicit_mode = Some(DiskMountMode::Cow),
             "direct" => raw.explicit_mode = Some(DiskMountMode::Direct),
             "snapshot" => raw.snapshot = Some(true),
+            "noowners" => raw.no_owners = Some(true),
             "no-quarantine" => raw.xattr = Some(FsXattrMode::NoQuarantine),
             _ => {
                 let Some((k_raw, v_raw)) = token.split_once('=') else {
@@ -704,10 +723,13 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
                         raw.id = Some(v.to_string());
                     }
                     "uid" => {
-                        raw.uid = Some(v.parse::<u32>().map_err(|_| format!("invalid uid {:?}", v))?);
+                        raw.uid = Some(parse_posix_id("uid", v)?);
                     }
                     "gid" => {
-                        raw.gid = Some(v.parse::<u32>().map_err(|_| format!("invalid gid {:?}", v))?);
+                        raw.gid = Some(parse_posix_id("gid", v)?);
+                    }
+                    "noowners" => {
+                        raw.no_owners = Some(parse_strict_bool(&k, v)?);
                     }
                     "cache" => raw.cache = Some(parse_cache_mode(&v.to_ascii_lowercase())?),
                     "xattr" => raw.xattr = Some(parse_xattr_mode(&v.to_ascii_lowercase())?),
@@ -794,6 +816,9 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
                 fs_type: None,
                 overlaybd_lower_layers: Vec::new(),
                 copy_up: false,
+                uid: raw.uid,
+                gid: raw.gid,
+                no_owners: raw.no_owners.unwrap_or(false),
             }))
         }
         "volume" | "vol" => {
@@ -841,6 +866,9 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
                 fs_type: raw.fs_type,
                 overlaybd_lower_layers: Vec::new(),
                 copy_up: mode != DiskMountMode::ReadOnly,
+                uid: raw.uid,
+                gid: raw.gid,
+                no_owners: raw.no_owners.unwrap_or(false),
             }))
         }
         "bind" | "virtio-fs" | "virtiofs" => {
@@ -919,6 +947,9 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
                 fs_type: raw.fs_type,
                 overlaybd_lower_layers: Vec::new(),
                 copy_up: false,
+                uid: raw.uid,
+                gid: raw.gid,
+                no_owners: raw.no_owners.unwrap_or(false),
             }))
         }
         other => Err(format!(
@@ -977,6 +1008,9 @@ pub fn parse_image_mount_flag(spec: &str, read_only: bool) -> Result<MountSpec, 
         fs_type: None,
         overlaybd_lower_layers: Vec::new(),
         copy_up: false,
+        uid: None,
+        gid: None,
+        no_owners: false,
     }))
 }
 
@@ -999,6 +1033,9 @@ pub fn mounts_to_agent_directives(mounts: &[MountSpec]) -> Vec<AgentMountDirecti
                 kind: AgentMountKind::VirtioBlk {
                     serial: d.id.clone(),
                     fs_type: d.fs_type.clone(),
+                    uid: d.uid,
+                    gid: d.gid,
+                    no_owners: d.no_owners,
                 },
                 guest_path: d.guest_path.clone(),
                 read_only: d.mode == DiskMountMode::ReadOnly,
@@ -1400,12 +1437,173 @@ mod tests {
         assert!(parse_mount_flag("type=image,src=oci://h/r:1,dst=/data,mode=direct").is_err());
         assert!(parse_mount_flag("type=image,src=oci://h/r:1,dst=/data,ro,mode=cow").is_err());
         assert!(parse_mount_flag("type=image,src=,dst=/data").is_err());
-        assert!(parse_mount_flag("type=image,src=oci://h/r:1,dst=/data,uid=501").is_err());
+        assert!(parse_mount_flag("type=image,src=oci://h/r:1,dst=/data,tag=foo").is_err());
         assert!(parse_mount_flag("type=bind,src=/tmp,dst=/data,fs=apfs").is_err());
+        assert!(parse_mount_flag("type=bind,src=/tmp,dst=/data,noowners").is_err());
         assert!(parse_mount_flag("type=volume,src=v1,dst=/data,cache=none").is_err());
         assert!(parse_mount_flag(r#"type=image,"src=unterminated,dst=/data"#).is_err());
         assert!(parse_volume_flag("hub.example.com/org/repo:head:/Volumes/repo")
             .unwrap_err()
             .contains("type=image"));
+    }
+
+    #[test]
+    fn disk_mount_owner_options_and_directive_forwarding() {
+        // type=image with uid/gid + rw=true -> Cow
+        let img_uid = parse_mount_flag(
+            "type=image,src=oci://hub/org/repo:v1,dst=/Volumes/repo,rw=true,uid=501,gid=20",
+        )
+        .unwrap();
+        match &img_uid {
+            MountSpec::Disk(d) => {
+                assert_eq!(d.mode, DiskMountMode::Cow);
+                assert_eq!(d.uid, Some(501));
+                assert_eq!(d.gid, Some(20));
+                assert!(!d.no_owners);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // type=image with bare `noowners` + default ReadOnly
+        let img_noowners =
+            parse_mount_flag("type=image,src=oci://hub/org/repo:v1,dst=/Volumes/ro,noowners")
+                .unwrap();
+        match &img_noowners {
+            MountSpec::Disk(d) => {
+                assert_eq!(d.mode, DiskMountMode::ReadOnly);
+                assert_eq!(d.uid, None);
+                assert_eq!(d.gid, None);
+                assert!(d.no_owners);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // type=disk with combined noowners=true + uid + gid (allowed, not mutually exclusive)
+        let disk_both = parse_mount_flag(
+            "type=disk,src=/tmp/a.raw,dst=/Volumes/a,noowners=true,uid=501,gid=20",
+        )
+        .unwrap();
+        match &disk_both {
+            MountSpec::Disk(d) => {
+                assert_eq!(d.uid, Some(501));
+                assert_eq!(d.gid, Some(20));
+                assert!(d.no_owners);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // type=volume with noowners=false and uid
+        let vol = parse_mount_flag(
+            "type=volume,src=myvol,dst=/Volumes/v,noowners=false,uid=502",
+        )
+        .unwrap();
+        match &vol {
+            MountSpec::Disk(d) => {
+                assert_eq!(d.uid, Some(502));
+                assert_eq!(d.gid, None);
+                assert!(!d.no_owners);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // -v with disk/volume forwards uid/gid/noowners
+        match parse_volume_flag("myvol:/Volumes/v:uid=501,gid=20,noowners").unwrap() {
+            MountSpec::Disk(d) => {
+                assert_eq!(d.uid, Some(501));
+                assert_eq!(d.gid, Some(20));
+                assert!(d.no_owners);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // --image-mount / --image-mount-ro stay default (uid=None, gid=None, no_owners=false)
+        match parse_image_mount_flag("/Volumes/repo=oci://hub/org/repo:v1", false).unwrap() {
+            MountSpec::Disk(d) => {
+                assert_eq!(d.mode, DiskMountMode::Cow);
+                assert_eq!(d.uid, None);
+                assert_eq!(d.gid, None);
+                assert!(!d.no_owners);
+            }
+            other => panic!("expected Disk, got {other:?}"),
+        }
+
+        // mounts_to_agent_directives forwards uid/gid/no_owners to VirtioBlk
+        let directives = mounts_to_agent_directives(&[img_uid, img_noowners, disk_both]);
+        assert_eq!(directives.len(), 3);
+        match &directives[0].kind {
+            AgentMountKind::VirtioBlk {
+                uid,
+                gid,
+                no_owners,
+                ..
+            } => {
+                assert_eq!(*uid, Some(501));
+                assert_eq!(*gid, Some(20));
+                assert!(!*no_owners);
+            }
+            other => panic!("expected VirtioBlk, got {other:?}"),
+        }
+        match &directives[1].kind {
+            AgentMountKind::VirtioBlk {
+                uid,
+                gid,
+                no_owners,
+                ..
+            } => {
+                assert_eq!(*uid, None);
+                assert_eq!(*gid, None);
+                assert!(*no_owners);
+                assert!(directives[1].read_only);
+            }
+            other => panic!("expected VirtioBlk, got {other:?}"),
+        }
+        match &directives[2].kind {
+            AgentMountKind::VirtioBlk {
+                uid,
+                gid,
+                no_owners,
+                ..
+            } => {
+                assert_eq!(*uid, Some(501));
+                assert_eq!(*gid, Some(20));
+                assert!(*no_owners);
+            }
+            other => panic!("expected VirtioBlk, got {other:?}"),
+        }
+
+        // Negative validation checks
+        assert!(parse_mount_flag("type=image,src=oci://h/r:1,dst=/d,uid=-1").is_err());
+        assert!(parse_mount_flag("type=image,src=oci://h/r:1,dst=/d,uid=4294967295").is_err());
+        assert!(parse_mount_flag("type=image,src=oci://h/r:1,dst=/d,gid=abc").is_err());
+        assert!(parse_mount_flag("type=image,src=oci://h/r:1,dst=/d,noowners=maybe").is_err());
+        assert!(parse_mount_flag("type=image,src=oci://h/r:1,dst=/d,unknown=1").is_err());
+        assert!(parse_mount_flag("type=bind,src=/tmp,dst=/d,noowners=true").is_err());
+
+        // Serde backwards compatibility for legacy DiskMountSpec & AgentMountKind::VirtioBlk
+        let legacy_disk: DiskMountSpec = serde_json::from_str(
+            r#"{"id":"d1","source_path":"/tmp/d.raw","guest_path":"/Volumes/d"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_disk.uid, None);
+        assert_eq!(legacy_disk.gid, None);
+        assert!(!legacy_disk.no_owners);
+
+        let legacy_dir: AgentMountDirective = serde_json::from_str(
+            r#"{"kind":"virtio-blk","serial":"d1","guest_path":"/Volumes/d"}"#,
+        )
+        .unwrap();
+        match legacy_dir.kind {
+            AgentMountKind::VirtioBlk {
+                uid,
+                gid,
+                no_owners,
+                ..
+            } => {
+                assert_eq!(uid, None);
+                assert_eq!(gid, None);
+                assert!(!no_owners);
+            }
+            other => panic!("expected VirtioBlk, got {other:?}"),
+        }
     }
 }

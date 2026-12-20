@@ -444,8 +444,9 @@ impl VmMachine {
                         snapshot_disk: spec.snapshot,
                         backend: Some(backend.kind()),
                         fs_type: spec.fs_type.clone(),
-                        uid: None,
-                        gid: None,
+                        uid: spec.uid,
+                        gid: spec.gid,
+                        no_owners: spec.no_owners,
                         cache: None,
                         xattr: FsXattrMode::On,
                     });
@@ -503,6 +504,7 @@ impl VmMachine {
                         fs_type: None,
                         uid,
                         gid,
+                        no_owners: false,
                         cache: Some(cache),
                         xattr,
                     });

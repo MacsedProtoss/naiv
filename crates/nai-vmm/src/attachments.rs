@@ -84,6 +84,9 @@ pub(crate) fn build_machine_attachments(
                             fs_type: slot.fs_type.clone(),
                             overlaybd_lower_layers: Vec::new(),
                             copy_up: false,
+                            uid: slot.uid,
+                            gid: slot.gid,
+                            no_owners: slot.no_owners,
                         }
                     } else {
                         bail!(

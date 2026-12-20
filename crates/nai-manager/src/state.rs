@@ -3331,6 +3331,7 @@ mod tests {
                 fs_type: None,
                 uid: None,
                 gid: None,
+                no_owners: false,
                 cache: None,
                 xattr: nai_protocol::FsXattrMode::NoQuarantine,
             }],

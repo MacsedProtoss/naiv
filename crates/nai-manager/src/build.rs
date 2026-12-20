@@ -322,6 +322,9 @@ impl ManagerVmProvider {
                 snapshot: false,
                 overlaybd_lower_layers: vol_layers,
                 copy_up: false,
+                uid: None,
+                gid: None,
+                no_owners: false,
             }));
             cache_mounts_map.insert(cache_id.clone(), guest_mnt);
             cache_records.push((cache_id.clone(), vol_dir));
@@ -572,6 +575,9 @@ impl ManagerVmProvider {
                         fs_type: None,
                         overlaybd_lower_layers: lower_layers,
                         copy_up: false,
+                        uid: None,
+                        gid: None,
+                        no_owners: false,
                     }));
                     live_map.insert(
                         bm.id.clone(),
@@ -606,6 +612,9 @@ impl ManagerVmProvider {
                 fs_type: None,
                 overlaybd_lower_layers: Vec::new(),
                 copy_up: false,
+                uid: None,
+                gid: None,
+                no_owners: false,
             }));
             map.insert(dm.id.clone(), dm.serial.clone());
         }

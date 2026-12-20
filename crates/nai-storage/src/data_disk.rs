@@ -182,6 +182,9 @@ mod tests {
             fs_type: None,
             overlaybd_lower_layers: Vec::new(),
             copy_up: false,
+            uid: None,
+            gid: None,
+            no_owners: false,
         };
         let run1 = dir.path().join("run1");
         std::fs::create_dir_all(&run1).unwrap();
@@ -207,6 +210,9 @@ mod tests {
             fs_type: None,
             overlaybd_lower_layers: Vec::new(),
             copy_up: false,
+            uid: None,
+            gid: None,
+            no_owners: false,
         };
         let run2 = dir.path().join("run2");
         std::fs::create_dir_all(&run2).unwrap();
@@ -304,6 +310,9 @@ mod tests {
             fs_type: None,
             overlaybd_lower_layers: vec![PathBuf::from(&remote_url)],
             copy_up: false,
+            uid: None,
+            gid: None,
+            no_owners: false,
         };
 
         let cache_dir = dir.path().join("cache");

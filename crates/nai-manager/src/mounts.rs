@@ -1,8 +1,8 @@
 use anyhow::{bail, Context, Result};
 use nai_net::dial_guest_tcp;
 use nai_protocol::{
-    AgentMountDirective, AgentMountKind, BindMountSpec, DiskMountMode, DiskMountSpec,
-    MountSlotKind, MountSpec, SnapshotMountSlot,
+    AgentMountDirective, BindMountSpec, DiskMountMode, DiskMountSpec, MountSlotKind, MountSpec,
+    SnapshotMountSlot,
 };
 use nai_storage::create_empty_obd_disk;
 use serde_json::Value;
@@ -13,30 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 const NAI_AGENT_GUEST_PORT: u16 = 9900;
 
 pub(crate) fn build_agent_directives(mounts: &[MountSpec]) -> Vec<AgentMountDirective> {
-    mounts
-        .iter()
-        .map(|m| match m {
-            MountSpec::Bind(b) => AgentMountDirective {
-                kind: AgentMountKind::VirtioFs {
-                    tag: b.tag.clone(),
-                    uid: b.uid,
-                    gid: b.gid,
-                },
-                guest_path: Some(b.guest_path.clone()),
-                read_only: b.read_only,
-                copy_up: b.copy_up,
-            },
-            MountSpec::Disk(d) => AgentMountDirective {
-                kind: AgentMountKind::VirtioBlk {
-                    serial: d.id.clone(),
-                    fs_type: d.fs_type.clone(),
-                },
-                guest_path: d.guest_path.clone(),
-                read_only: d.mode == DiskMountMode::ReadOnly,
-                copy_up: d.copy_up,
-            },
-        })
-        .collect()
+    nai_protocol::mounts_to_agent_directives(mounts)
 }
 
 /// Reconcile requested fork mounts against the parent snapshot's frozen PCIe `mount_slots`.
@@ -195,6 +172,9 @@ pub(crate) fn reconcile_fork_mounts(
                         fs_type: slot.fs_type.clone(),
                         overlaybd_lower_layers: Vec::new(),
                         copy_up: false,
+                        uid: slot.uid,
+                        gid: slot.gid,
+                        no_owners: slot.no_owners,
                     }));
                 }
             }
@@ -297,6 +277,7 @@ mod tests {
             fs_type: None,
             uid: None,
             gid: None,
+            no_owners: false,
             cache: None,
             xattr: FsXattrMode::NoQuarantine,
         }
