@@ -48,12 +48,19 @@ pub async fn handle(client: &NaiClient, sub: SystemCmd, out: OutputCtx) -> Resul
         SystemCmd::Info => {
             let manager = client.ping_direct().await.ok();
             let page_size = host_page_size();
+            let mode = if client.is_remote() {
+                "cluster"
+            } else if cfg!(target_os = "macos") {
+                "local"
+            } else {
+                "remote-only"
+            };
             let payload = json!({
                 "cli_version": env!("CARGO_PKG_VERSION"),
                 "arch": std::env::consts::ARCH,
                 "os": std::env::consts::OS,
                 "page_size": page_size,
-                "mode": if client.is_remote() { "cluster" } else { "local" },
+                "mode": mode,
                 "endpoint": client.endpoint_url(),
                 "data_dir": client.data_dir(),
                 "api_sock": client.api_sock(),
@@ -83,6 +90,8 @@ pub async fn handle(client: &NaiClient, sub: SystemCmd, out: OutputCtx) -> Resul
                 } else {
                     println!("Cluster      : UNREACHABLE");
                 }
+            } else if !cfg!(target_os = "macos") {
+                println!("Mode         : remote-only (no active cluster context; run `nai context set <name> <url> --use` or set `NAI_ENDPOINT`)");
             } else {
                 println!("Data Dir     : {}", client.data_dir().display());
                 println!("API Socket   : {}", client.api_sock().display());

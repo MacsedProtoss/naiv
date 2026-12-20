@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 #[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
@@ -321,7 +321,10 @@ fn build_tls_client_config(ca_cert: Option<&Path>, insecure_tls: bool) -> Result
     Ok(Arc::new(cfg))
 }
 
-async fn connect_remote_endpoint(ep: &RemoteEndpoint) -> Result<ClientStream> {
+async fn connect_remote_endpoint(
+    ep: &RemoteEndpoint,
+    tls_cache: &OnceLock<Arc<ClientConfig>>,
+) -> Result<ClientStream> {
     let addr = ep.connect_addr();
     let stream = TcpStream::connect(&addr)
         .await
@@ -331,7 +334,14 @@ async fn connect_remote_endpoint(ep: &RemoteEndpoint) -> Result<ClientStream> {
         return Ok(ClientStream::Tcp(stream));
     }
 
-    let tls_cfg = build_tls_client_config(ep.ca_cert.as_deref(), ep.insecure_tls)?;
+    let tls_cfg = match tls_cache.get() {
+        Some(cached) => Arc::clone(cached),
+        None => {
+            let built = build_tls_client_config(ep.ca_cert.as_deref(), ep.insecure_tls)?;
+            let _ = tls_cache.set(Arc::clone(&built));
+            built
+        }
+    };
     let server_name: ServerName<'static> = if let Ok(ip) = ep.host.parse::<IpAddr>() {
         ServerName::IpAddress(ip.into())
     } else {
@@ -346,7 +356,7 @@ async fn connect_remote_endpoint(ep: &RemoteEndpoint) -> Result<ClientStream> {
 }
 
 /// Unified control-plane client speaking OpenAPI v1 (HTTP/1.1, SSE, RFC 6455 WebSocket,
-/// and streaming chunked tar) over `~/.nai/nai.sock` or a remote `nai-gateway` HTTP endpoint.
+/// and streaming chunked tar) over `~/.nai/nai.sock` or a remote `nai-gateway` HTTP(S) endpoint.
 #[derive(Clone, Debug)]
 pub struct NaiClient {
     data_dir: PathBuf,
@@ -354,6 +364,7 @@ pub struct NaiClient {
     #[allow(dead_code)]
     explicit_socket: bool,
     endpoint: Option<RemoteEndpoint>,
+    tls_config_cache: Arc<OnceLock<Arc<ClientConfig>>>,
 }
 
 #[derive(Debug)]
@@ -514,6 +525,7 @@ impl NaiClient {
             api_sock,
             explicit_socket,
             endpoint: None,
+            tls_config_cache: Arc::new(OnceLock::new()),
         }
     }
 
@@ -523,6 +535,7 @@ impl NaiClient {
             api_sock,
             explicit_socket: true,
             endpoint: None,
+            tls_config_cache: Arc::new(OnceLock::new()),
         }
     }
 
@@ -543,6 +556,7 @@ impl NaiClient {
             api_sock,
             explicit_socket: false,
             endpoint: Some(endpoint),
+            tls_config_cache: Arc::new(OnceLock::new()),
         }
     }
 
@@ -601,7 +615,7 @@ impl NaiClient {
     /// or open a TCP/TLS connection to the configured remote cluster `nai-gateway`.
     async fn connect(&self) -> Result<ClientStream> {
         if let Some(ep) = &self.endpoint {
-            return connect_remote_endpoint(ep).await;
+            return connect_remote_endpoint(ep, &self.tls_config_cache).await;
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -630,7 +644,7 @@ impl NaiClient {
     /// Probe `GET /v1/system/info` directly without auto-starting `nai-manager`.
     pub async fn ping_direct(&self) -> Result<Value> {
         let stream = if let Some(ep) = &self.endpoint {
-            connect_remote_endpoint(ep).await?
+            connect_remote_endpoint(ep, &self.tls_config_cache).await?
         } else {
             let s = UnixStream::connect(&self.api_sock).await.with_context(|| {
                 format!(

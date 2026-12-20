@@ -369,9 +369,20 @@ async fn upload_to_vm(
         .await;
 
     let pack_res = pack_task.await.context("join local tar packer task")?;
-    pack_res.context("local tar pack failed")?;
-    upload_res?;
-    Ok(())
+    let is_pack_broken_pipe = pack_res.as_ref().err().is_some_and(|e| {
+        e.chain().any(|c| {
+            c.downcast_ref::<std::io::Error>()
+                .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::BrokenPipe)
+        })
+    });
+    match (upload_res, pack_res) {
+        // When the server closed early with an HTTP error (401/404/500), surface that server
+        // error rather than the downstream BrokenPipe from the local tar packer.
+        (Err(upload_err), Err(_)) if is_pack_broken_pipe => Err(upload_err),
+        (_, Err(pack_err)) => Err(pack_err.context("local tar pack failed")),
+        (Err(upload_err), Ok(())) => Err(upload_err),
+        (Ok(_), Ok(())) => Ok(()),
+    }
 }
 
 async fn download_from_vm(
@@ -719,6 +730,33 @@ fn sanitize_tar_rel_path(raw: &Path, strip_one: bool) -> Result<Option<PathBuf>>
     Ok(Some(rel))
 }
 
+/// Verify that no existing ancestor component between `dest_dir` and `rel_path`'s leaf is a
+/// symbolic link, preventing tar archives from planting a symlink directory (`sub -> /etc`) and
+/// subsequently writing files through it outside `dest_dir`.
+fn ensure_no_symlink_ancestors(dest_dir: &Path, rel_path: &Path) -> Result<()> {
+    let mut cur = dest_dir.to_path_buf();
+    let mut comps = rel_path.components().peekable();
+    while let Some(comp) = comps.next() {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        if comps.peek().is_none() {
+            break;
+        }
+        cur.push(seg);
+        if let Ok(md) = std::fs::symlink_metadata(&cur) {
+            if md.file_type().is_symlink() {
+                bail!(
+                    "refusing to extract tar entry '{}' through symlinked parent '{}'",
+                    rel_path.display(),
+                    cur.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn extract_tar_reader<R: Read>(
     reader: R,
     dest_dir: &Path,
@@ -747,10 +785,20 @@ fn extract_tar_reader<R: Read>(
         let Some(rel_path) = sanitize_tar_rel_path(&entry_path, strip_one)? else {
             continue;
         };
+        ensure_no_symlink_ancestors(dest_dir, &rel_path)?;
         let out_path = dest_dir.join(&rel_path);
         let entry_type = entry.header().entry_type();
 
         if entry_type.is_dir() {
+            if let Ok(md) = std::fs::symlink_metadata(&out_path) {
+                if md.file_type().is_symlink() {
+                    bail!(
+                        "refusing to extract directory '{}' over existing symlink '{}'",
+                        rel_path.display(),
+                        out_path.display()
+                    );
+                }
+            }
             std::fs::create_dir_all(&out_path)
                 .with_context(|| format!("create directory '{}'", out_path.display()))?;
             if let Ok(mode) = entry.header().mode() {
@@ -767,6 +815,7 @@ fn extract_tar_reader<R: Read>(
         if entry_type.is_hard_link() {
             if let Some(link_raw) = entry.link_name().context("read tar hardlink target")? {
                 if let Some(link_rel) = sanitize_tar_rel_path(&link_raw, strip_one)? {
+                    ensure_no_symlink_ancestors(dest_dir, &link_rel)?;
                     let link_target = dest_dir.join(link_rel);
                     let _ = std::fs::remove_file(&out_path);
                     std::fs::hard_link(&link_target, &out_path).with_context(|| {
@@ -938,6 +987,47 @@ mod tests {
         assert_eq!(
             sanitize_tar_rel_path(Path::new("top"), true).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn extract_tar_reader_blocks_symlink_ancestor_escape() {
+        let outside = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+
+        // Craft a tar containing a symlink directory pointing outside `dest`, followed by a file
+        // nested under that symlink directory.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Symlink);
+            link_hdr.set_size(0);
+            link_hdr.set_mode(0o777);
+            builder
+                .append_link(&mut link_hdr, "escape", outside.path())
+                .unwrap();
+
+            let payload = b"should-never-escape";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_entry_type(tar::EntryType::Regular);
+            file_hdr.set_size(payload.len() as u64);
+            file_hdr.set_mode(0o644);
+            builder
+                .append_data(&mut file_hdr, "escape/pwn.txt", &payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        let err = extract_tar_reader(std::io::Cursor::new(&tar_bytes), dest.path(), false, false)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("symlinked parent"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !outside.path().join("pwn.txt").exists(),
+            "tar extraction escaped through symlinked parent!"
         );
     }
 }

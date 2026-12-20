@@ -619,7 +619,7 @@ async fn remote_context_persistence_placement_headers_and_plugin_forwarding() {
         std::env::var("PATH").unwrap_or_default()
     );
     let out = Command::new(nai_bin())
-        .env("PATH", path_env)
+        .env("PATH", &path_env)
         .env_remove("NAI_ENDPOINT")
         .env_remove("NAI_TOKEN")
         .env_remove("NAI_API_TOKEN")
@@ -635,6 +635,97 @@ async fn remote_context_persistence_placement_headers_and_plugin_forwarding() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         format!("{endpoint}|{token}|lab-one")
+    );
+
+    // 6. `--context local` scrubs stale parent-shell `NAI_ENDPOINT`/`NAI_API_TOKEN`/`NAI_INSECURE_TLS`
+    // before spawning external plugins.
+    let out = Command::new(nai_bin())
+        .env("PATH", &path_env)
+        .env("NAI_API_TOKEN", "stale-parent-token")
+        .env("NAI_INSECURE_TLS", "1")
+        .env_remove("NAI_ENDPOINT")
+        .arg("--data-dir")
+        .arg(tmp.path())
+        .args(["--context", "local", "dummy"])
+        .output()
+        .expect("spawn external plugin under --context local");
+    assert!(out.status.success(), "local plugin stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "||");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cp_upload_preserves_server_error_over_packer_broken_pipe() {
+    let token = "cp-err-token".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://{addr}");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let method = req.method().as_str().to_string();
+                    let path = req.uri().path().to_string();
+                    let resp = match (method.as_str(), path.as_str()) {
+                        ("GET", "/v1/vms/vm-err") => {
+                            json_resp(StatusCode::OK, json!({ "record": mock_vm_record("vm-err") }))
+                        }
+                        ("GET", "/v1/vms/vm-err/cp/stat") => json_resp(
+                            StatusCode::OK,
+                            json!({
+                                "ok": true,
+                                "stat": {
+                                    "exists": true,
+                                    "is_dir": true,
+                                    "is_file": false,
+                                    "is_symlink": false,
+                                    "size": 0,
+                                    "mode": 0o755,
+                                    "basename": "tmp",
+                                    "parent_exists": true,
+                                    "parent_is_dir": true,
+                                    "raw_file_cp": true
+                                }
+                            }),
+                        ),
+                        ("PUT", "/v1/vms/vm-err/cp") => {
+                            // Reject immediately without draining the large tar stream!
+                            json_resp(
+                                StatusCode::FORBIDDEN,
+                                json!({ "error": "forbidden-from-gateway" }),
+                            )
+                        }
+                        _ => json_resp(StatusCode::NOT_FOUND, json!({ "error": "not found" })),
+                    };
+                    Ok::<_, std::convert::Infallible>(resp)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    // Create a > 1.5 MiB directory so `ChannelWriter` blocks on backpressure when server closes early.
+    let tmp = tempfile::tempdir().unwrap();
+    let big_dir = tmp.path().join("big_dir");
+    std::fs::create_dir_all(&big_dir).unwrap();
+    std::fs::write(big_dir.join("payload.bin"), vec![0x42u8; 2 * 1024 * 1024]).unwrap();
+
+    let out = run_nai_remote(
+        &endpoint,
+        &token,
+        &["cp", big_dir.to_str().unwrap(), "vm-err:/tmp"],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("forbidden-from-gateway"),
+        "expected server HTTP error to surface instead of packer BrokenPipe, got: {stderr}"
     );
 }
 

@@ -486,6 +486,20 @@ fn dispatch_external_plugin(
 
     let mut cmd = Command::new(&program);
     cmd.args(&args[1..]);
+    // Scrub inherited connection env vars first so `--context local` or switching cluster
+    // contexts never leaks stale parent-shell endpoint, token, or TLS overrides into plugins.
+    for key in [
+        "NAI_ENDPOINT",
+        "NAI_TOKEN",
+        "NAI_API_TOKEN",
+        "NAI_API_KEY",
+        "NAI_CA_CERT",
+        "NAI_INSECURE_TLS",
+        "NAI_CONTEXT",
+        "NAI_SOCKET",
+    ] {
+        cmd.env_remove(key);
+    }
     cmd.env("NAI_DATA_DIR", data_dir);
     match resolved {
         ResolvedConnection::Remote {

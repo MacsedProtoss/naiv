@@ -53,15 +53,21 @@ pub struct ContextSetArgs {
     #[arg(long, conflicts_with_all = ["token", "token_stdin"])]
     pub clear_token: bool,
     /// Optional custom PEM CA certificate bundle path for `https://` endpoints.
-    #[arg(long = "ca-cert")]
+    #[arg(long = "ca-cert", conflicts_with = "clear_ca_cert")]
     pub ca_cert: Option<PathBuf>,
+    /// Remove any previously saved custom CA certificate bundle path from this context.
+    #[arg(long = "clear-ca-cert", conflicts_with = "ca_cert")]
+    pub clear_ca_cert: bool,
     /// Skip TLS certificate verification for self-signed `https://` gateways (unsafe).
-    #[arg(long = "insecure-tls")]
+    #[arg(long = "insecure-tls", conflicts_with = "no_insecure_tls")]
     pub insecure_tls: bool,
-    /// Optional default preferred cluster region (`X-Nai-Prefer-Region`).
+    /// Re-enable strict TLS certificate verification on an existing context.
+    #[arg(long = "no-insecure-tls", conflicts_with = "insecure_tls")]
+    pub no_insecure_tls: bool,
+    /// Optional default preferred cluster region (`X-Nai-Prefer-Region`; pass `""` to clear).
     #[arg(long)]
     pub region: Option<String>,
-    /// Optional default preferred cluster datacenter (`X-Nai-Prefer-DC`).
+    /// Optional default preferred cluster datacenter (`X-Nai-Prefer-DC`; pass `""` to clear).
     #[arg(long)]
     pub dc: Option<String>,
     /// Activate this context immediately (enabled automatically if no active context exists).
@@ -282,15 +288,33 @@ pub fn handle(
                 prev.as_ref().and_then(|p| p.token.clone())
             };
 
-            let ca_cert = match args.ca_cert {
-                Some(p) => Some(absolutize_path(&p)?),
-                None => prev.as_ref().and_then(|p| p.ca_cert.clone()),
+            let ca_cert = if args.clear_ca_cert {
+                None
+            } else if let Some(ref p) = args.ca_cert {
+                Some(absolutize_path(p)?)
+            } else {
+                prev.as_ref().and_then(|p| p.ca_cert.clone())
             };
-            let insecure_tls = args.insecure_tls || prev.as_ref().is_some_and(|p| p.insecure_tls);
-            let region = args
-                .region
-                .or_else(|| prev.as_ref().and_then(|p| p.region.clone()));
-            let dc = args.dc.or_else(|| prev.as_ref().and_then(|p| p.dc.clone()));
+            // Passing `--no-insecure-tls` or explicitly configuring a `--ca-cert` (without also
+            // passing `--insecure-tls`) re-enables strict TLS verification so insecure mode is
+            // never silently sticky.
+            let insecure_tls = if args.insecure_tls {
+                true
+            } else if args.no_insecure_tls || args.ca_cert.is_some() {
+                false
+            } else {
+                prev.as_ref().is_some_and(|p| p.insecure_tls)
+            };
+            let region = match args.region {
+                Some(r) if r.trim().is_empty() => None,
+                Some(r) => Some(r.trim().to_string()),
+                None => prev.as_ref().and_then(|p| p.region.clone()),
+            };
+            let dc = match args.dc {
+                Some(d) if d.trim().is_empty() => None,
+                Some(d) => Some(d.trim().to_string()),
+                None => prev.as_ref().and_then(|p| p.dc.clone()),
+            };
 
             let entry = ClusterContext {
                 endpoint: parsed.raw.clone(),
@@ -601,7 +625,90 @@ mod tests {
                 token_stdin: false,
                 clear_token: false,
                 ca_cert: None,
+                clear_ca_cert: false,
+                insecure_tls: true,
+                no_insecure_tls: false,
+                region: Some("sg".into()),
+                dc: Some("dc1".into()),
+                activate: false,
+                no_use: false,
+            }),
+            out,
+        )
+        .unwrap();
+        assert!(load_nai_config(tmp.path()).clusters["prod"].insecure_tls);
+
+        // Configuring `--ca-cert` without `--insecure-tls` automatically resets `insecure_tls = false`.
+        let fake_ca = tmp.path().join("corp-ca.pem");
+        std::fs::write(&fake_ca, "dummy").unwrap();
+        handle(
+            tmp.path(),
+            &initial_conn,
+            ContextCmd::Set(ContextSetArgs {
+                name: "prod".into(),
+                endpoint: "https://gw.internal:8443/cluster".into(),
+                token: None,
+                token_stdin: false,
+                clear_token: false,
+                ca_cert: Some(fake_ca.clone()),
+                clear_ca_cert: false,
                 insecure_tls: false,
+                no_insecure_tls: false,
+                region: None,
+                dc: None,
+                activate: false,
+                no_use: false,
+            }),
+            out,
+        )
+        .unwrap();
+        let after_ca = load_nai_config(tmp.path());
+        assert!(!after_ca.clusters["prod"].insecure_tls);
+        assert!(after_ca.clusters["prod"].ca_cert.is_some());
+        assert_eq!(after_ca.clusters["prod"].token.as_deref(), Some("tok-prod"));
+
+        // `--clear-ca-cert` and `--region ""` / `--dc ""` clear previously saved fields cleanly.
+        handle(
+            tmp.path(),
+            &initial_conn,
+            ContextCmd::Set(ContextSetArgs {
+                name: "prod".into(),
+                endpoint: "https://gw.internal:8443/cluster".into(),
+                token: None,
+                token_stdin: false,
+                clear_token: false,
+                ca_cert: None,
+                clear_ca_cert: true,
+                insecure_tls: false,
+                no_insecure_tls: true,
+                region: Some(String::new()),
+                dc: Some(String::new()),
+                activate: false,
+                no_use: false,
+            }),
+            out,
+        )
+        .unwrap();
+        let cleared = load_nai_config(tmp.path());
+        assert!(cleared.clusters["prod"].ca_cert.is_none());
+        assert!(cleared.clusters["prod"].region.is_none());
+        assert!(cleared.clusters["prod"].dc.is_none());
+        assert!(!cleared.clusters["prod"].insecure_tls);
+
+        // Restore region/dc for the resolution precedence assertions below.
+        handle(
+            tmp.path(),
+            &initial_conn,
+            ContextCmd::Set(ContextSetArgs {
+                name: "prod".into(),
+                endpoint: "https://gw.internal:8443/cluster".into(),
+                token: None,
+                token_stdin: false,
+                clear_token: false,
+                ca_cert: None,
+                clear_ca_cert: false,
+                insecure_tls: false,
+                no_insecure_tls: false,
                 region: Some("sg".into()),
                 dc: Some("dc1".into()),
                 activate: false,

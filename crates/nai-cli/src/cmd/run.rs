@@ -540,6 +540,26 @@ fn build_vm_config(
     network_args: &NetworkCliArgs,
 ) -> Result<VmConfig> {
     let (networks, network_policy, network_airgapped) = network_args.build()?;
+    if is_remote {
+        if let Some(ref fw) = firmware {
+            bail!(
+                "local `--firmware '{}'` is not supported in remote cluster mode (`--endpoint` / active cluster context); omit `--firmware` to use the scheduled Mac node's default firmware",
+                fw.display()
+            );
+        }
+        if let Some(ref k) = kernel {
+            bail!(
+                "local `--kernel '{}'` is not supported in remote cluster mode (`--endpoint` / active cluster context)",
+                k.display()
+            );
+        }
+        if let Some(ref ko) = kernel_override {
+            bail!(
+                "local `--kernel-override '{}'` is not supported in remote cluster mode (`--endpoint` / active cluster context); package the custom kernel into an OCI image layer instead",
+                ko.display()
+            );
+        }
+    }
     let profile = parse_profile(profile_str)?;
     let (display_width, display_height) = parse_display(display_str)?;
     let memory_mib = parse_memory_mib(memory_str)?;
@@ -1214,6 +1234,47 @@ mod tests {
         )
         .unwrap();
         validate_remote_mounts(true, &ok_mounts).unwrap();
+
+        // Remote mode must reject local host `--firmware`, `--kernel`, and `--kernel-override`.
+        for (fw, kern, kover) in [
+            (Some(PathBuf::from("/tmp/fw.bin")), None, None),
+            (None, Some(PathBuf::from("/tmp/vmlinux")), None),
+            (None, None, Some(PathBuf::from("/tmp/kc.im4p"))),
+        ] {
+            let err = build_vm_config(
+                std::path::Path::new("/home/linux-user/.nai"),
+                true,
+                "vm-remote-bad".to_string(),
+                "macos:26.5-headless".to_string(),
+                "headless",
+                "1280x800",
+                false,
+                4,
+                "4G",
+                "overlaybd",
+                fw,
+                kern,
+                kover,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                0,
+                &[],
+                None,
+                None,
+                "auto",
+                None,
+                false,
+                &NetworkCliArgs::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("not supported in remote cluster mode"),
+                "unexpected error: {err:#}"
+            );
+        }
     }
 
     #[test]
