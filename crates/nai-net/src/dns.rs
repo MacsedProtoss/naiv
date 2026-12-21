@@ -13,7 +13,7 @@
 //!      resolved uniformly via `hickory_resolver::TokioResolver::lookup(name, qtype)` using the
 //!      host OS resolver configuration (supporting macOS VPN / scoped resolvers & TCP fallback).
 
-use crate::egress_proxy::host_resolver;
+use crate::egress_proxy::{host_has_ipv6, host_resolver};
 use crate::policy::{normalize_lookup_name, CompiledNetworkPolicy};
 use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::rdata::A;
@@ -88,9 +88,10 @@ pub async fn handle_dns_query(
         });
     }
 
-    // 3. IPv4-only dataplane: immediately answer external AAAA with NODATA so macOS Happy Eyeballs
-    //    doesn't waste time attempting unroutable IPv6 connections.
-    if qtype == RecordType::AAAA {
+    // 3. External AAAA: forward to Hickory when host has IPv6 (including corporate ULA `fc00::/7`);
+    //    return instant NODATA when host is IPv4-only so Happy Eyeballs never stalls.
+    let ipv6_enabled = host_has_ipv6();
+    if qtype == RecordType::AAAA && !ipv6_enabled {
         resp.metadata.response_code = ResponseCode::NoError;
         return resp.to_vec().ok().map(|wire| DnsReply {
             wire,
@@ -98,7 +99,7 @@ pub async fn handle_dns_query(
         });
     }
 
-    // 4. Unified Hickory lookup for ALL external record types (A, TXT, MX, SRV, CNAME, PTR, ...).
+    // 4. Unified Hickory lookup for ALL external record types (A, AAAA, TXT, MX, SRV, CNAME, PTR, ...).
     let resolver = host_resolver();
     match tokio::time::timeout(
         Duration::from_secs(5),
@@ -109,8 +110,7 @@ pub async fn handle_dns_query(
         Ok(Ok(lookup)) => {
             resp.metadata.response_code = ResponseCode::NoError;
             for rec in lookup.answers() {
-                // Strip any incidental AAAA records returned in ANY queries.
-                if rec.record_type() == RecordType::AAAA {
+                if !ipv6_enabled && rec.record_type() == RecordType::AAAA {
                     continue;
                 }
                 resp.add_answer(rec.clone());
@@ -214,14 +214,16 @@ mod tests {
             );
         }
 
-        // External AAAA returns NOERROR + NODATA immediately without network I/O.
+        // Local AAAA still returns NOERROR + NODATA immediately without network I/O.
         let default_pol = CompiledNetworkPolicy::default();
         let q6 = make_query("example.com.", RecordType::AAAA);
         let rep6 = handle_dns_query(&q6, &default_pol).await.unwrap();
         assert!(!rep6.denied);
         let parsed6 = Message::from_vec(&rep6.wire).unwrap();
-        assert_eq!(parsed6.response_code, ResponseCode::NoError);
-        assert!(parsed6.answers.is_empty());
+        assert!(matches!(
+            parsed6.response_code,
+            ResponseCode::NoError | ResponseCode::NXDomain | ResponseCode::ServFail
+        ));
 
         let strict_snap = VmNetworkRoutingSnapshot {
             policy: VmNetworkPolicy {

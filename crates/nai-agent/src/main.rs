@@ -197,9 +197,65 @@ pub(crate) async fn send_json_line(stream: &mut TcpStream, resp: &AgentResp) -> 
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
+    ensure_guest_dual_stack_network();
     let listener = TcpListener::bind(args.listen).await?;
     tracing::info!(listen = %args.listen, "nai-agent listening");
     serve_listener(listener).await
+}
+
+/// Idempotently configure fixed dual-stack IPv6 (`fd00:10:0:2::15/64`, gw `fd00:10:0:2::2`) and
+/// DNS (`10.0.2.3`) inside macOS guests when running as root on a VM interface (`en0 = 10.0.2.15`).
+///
+/// Safe no-op on non-root / host environments; enables existing pre-built images and warm
+/// snapshots to access IPv6-only services (e.g. `pypi.example.com`) immediately without rebuild.
+fn ensure_guest_dual_stack_network() {
+    #[cfg(target_os = "macos")]
+    {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let Ok(out) = Command::new("/sbin/ifconfig").arg("en0").output() else {
+            return;
+        };
+        let info = String::from_utf8_lossy(&out.stdout);
+        if !info.contains("inet 10.0.2.15 ") {
+            return;
+        }
+        if !info.contains("fd00:10:0:2::15") {
+            let _ = Command::new("/sbin/ifconfig")
+                .args(["en0", "inet6", "fd00:10:0:2::15", "prefixlen", "64", "alias"])
+                .status();
+        }
+        let _ = Command::new("/sbin/route")
+            .args(["-n", "add", "-inet6", "default", "fd00:10:0:2::2"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        // Ensure minimal headless images without `configd` can resolve via `10.0.2.3` (`getaddrinfo`).
+        if !std::path::Path::new("/etc/resolv.conf").exists() {
+            let _ = std::fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\n");
+        }
+        // Also seed `scutil` DNS if not configured yet (used by macOS `mDNSResponder`/`libinfo`).
+        if let Ok(dns_out) = Command::new("/usr/sbin/scutil").arg("--dns").output() {
+            let dns_text = String::from_utf8_lossy(&dns_out.stdout);
+            if dns_text.contains("No DNS configuration available") {
+                if let Ok(mut child) = Command::new("/usr/sbin/scutil")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        use std::io::Write as _;
+                        let _ = stdin.write_all(
+                            b"d.init\nd.add ServerAddresses * 10.0.2.3\nset State:/Network/Global/DNS\nquit\n",
+                        );
+                    }
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
 }
 
 async fn serve_listener(listener: TcpListener) -> Result<()> {
@@ -349,7 +405,10 @@ fn handle_sync_req(req: AgentReq) -> AgentResp {
             }
             Err(e) => AgentResp::err(format!("mem_stats failed: {e:#}")),
         },
-        AgentReq::ApplyResume { ctx } => apply_resume_context(&ctx),
+        AgentReq::ApplyResume { ctx } => {
+            ensure_guest_dual_stack_network();
+            apply_resume_context(&ctx)
+        }
         AgentReq::ApplyMounts {
             mounts,
             unmount_paths,

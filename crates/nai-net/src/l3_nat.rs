@@ -7,12 +7,15 @@
 
 use nai_devices::{VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4};
 use smoltcp::phy::ChecksumCapabilities;
+use smoltcp::time::Duration as SmolDuration;
 use smoltcp::wire::{
     checksum, EthernetAddress, EthernetFrame, EthernetProtocol, EthernetRepr, Icmpv4DstUnreachable,
-    Icmpv4Packet, Icmpv4Repr, IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr,
-    TcpControl, TcpPacket, TcpRepr, TcpSeqNumber, UdpPacket, UdpRepr,
+    Icmpv4Packet, Icmpv4Repr, Icmpv6DstUnreachable, Icmpv6Packet, Icmpv6Repr, IpAddress,
+    IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, Ipv6Address, Ipv6Packet, Ipv6Repr,
+    NdiscNeighborFlags, NdiscPrefixInfoFlags, NdiscPrefixInformation, NdiscRepr, NdiscRouterFlags,
+    RawHardwareAddress, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber, UdpPacket, UdpRepr,
 };
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU16, Ordering};
 
 static NEXT_IP_ID: AtomicU16 = AtomicU16::new(1);
@@ -24,6 +27,11 @@ pub fn next_ipv4_id() -> u16 {
 #[inline]
 fn to_smol_v4(ip: Ipv4Addr) -> Ipv4Address {
     Ipv4Address::from_octets(ip.octets())
+}
+
+#[inline]
+fn to_smol_v6(ip: Ipv6Addr) -> Ipv6Address {
+    Ipv6Address::from_octets(ip.octets())
 }
 
 /// RFC 1624 incremental checksum update when replacing a 4-byte IPv4 address (`old_ip` -> `new_ip`).
@@ -57,15 +65,63 @@ pub fn complete_virtio_tx_checksum(hdr: [u8; 12], frame: &mut [u8]) -> bool {
     let csum = !checksum::data(&frame[csum_start..]);
     let is_udp = EthernetFrame::new_checked(&*frame)
         .ok()
-        .filter(|e| e.ethertype() == EthernetProtocol::Ipv4)
-        .and_then(|e| Ipv4Packet::new_checked(e.payload()).ok())
-        .is_some_and(|ip| ip.next_header() == IpProtocol::Udp);
+        .is_some_and(|e| match e.ethertype() {
+            EthernetProtocol::Ipv4 => Ipv4Packet::new_checked(e.payload())
+                .ok()
+                .is_some_and(|ip| ip.next_header() == IpProtocol::Udp),
+            EthernetProtocol::Ipv6 => parse_ipv6_transport(e.payload())
+                .is_some_and(|(proto, _, _)| proto == IpProtocol::Udp),
+            _ => false,
+        });
     let final_csum = if is_udp && csum == 0 { 0xffff } else { csum };
     frame[csum_pos..csum_pos + 2].copy_from_slice(&final_csum.to_be_bytes());
     true
 }
 
-/// Populate IPv4 + VirtIO 1.4 partial checksum offload metadata (`VIRTIO_NET_HDR_F_NEEDS_CSUM`)
+/// Walk an IPv6 header and up to 8 standard extension headers (Hop-by-Hop, Routing, Destination
+/// Options) to locate the L4 transport header. Returns `(next_header, payload_offset, is_fragmented)`.
+pub fn parse_ipv6_transport(ipv6_bytes: &[u8]) -> Option<(IpProtocol, usize, bool)> {
+    let ip = Ipv6Packet::new_checked(ipv6_bytes).ok()?;
+    let payload_end = 40usize.saturating_add(ip.payload_len() as usize);
+    if payload_end > ipv6_bytes.len() {
+        return None;
+    }
+    let mut next = ip.next_header();
+    let mut offset = 40usize;
+    let mut fragmented = false;
+    for _ in 0..8 {
+        match u8::from(next) {
+            // Hop-by-Hop (0), Routing (43), Destination Options (60)
+            0 | 43 | 60 => {
+                if offset + 8 > payload_end {
+                    return None;
+                }
+                let ext_next = IpProtocol::from(ipv6_bytes[offset]);
+                let ext_len = (ipv6_bytes[offset + 1] as usize + 1) * 8;
+                if offset + ext_len > payload_end {
+                    return None;
+                }
+                offset += ext_len;
+                next = ext_next;
+            }
+            // Fragment Header (44): mark fragmented so callers fail-closed on policy bypasses.
+            44 => {
+                if offset + 8 > payload_end {
+                    return None;
+                }
+                fragmented = true;
+                let ext_next = IpProtocol::from(ipv6_bytes[offset]);
+                offset += 8;
+                next = ext_next;
+                break;
+            }
+            _ => break,
+        }
+    }
+    Some((next, offset, fragmented))
+}
+
+/// Populate IPv4/IPv6 + VirtIO 1.4 partial checksum offload metadata (`VIRTIO_NET_HDR_F_NEEDS_CSUM`)
 /// for a non-TSO packet emitted by `smoltcp` while `ChecksumCapabilities::ignored()` is active
 /// (required by `smoltcp 0.14` whenever `segmentation-offload` is enabled).
 pub fn prepare_virtio_csum_hdr(frame: &mut [u8]) -> [u8; 12] {
@@ -73,44 +129,86 @@ pub fn prepare_virtio_csum_hdr(frame: &mut [u8]) -> [u8; 12] {
     let Ok(mut eth) = EthernetFrame::new_checked(frame) else {
         return hdr;
     };
-    if eth.ethertype() != EthernetProtocol::Ipv4 {
-        return hdr;
-    }
-    let Ok(mut ip) = Ipv4Packet::new_checked(eth.payload_mut()) else {
-        return hdr;
-    };
-    let ihl = ip.header_len() as usize;
-    let src = ip.src_addr();
-    let dst = ip.dst_addr();
-    let proto = ip.next_header();
-    let total_len = ip.total_len() as usize;
-    let l4_len = total_len.saturating_sub(ihl);
-    ip.fill_checksum();
+    match eth.ethertype() {
+        EthernetProtocol::Ipv4 => {
+            let Ok(mut ip) = Ipv4Packet::new_checked(eth.payload_mut()) else {
+                return hdr;
+            };
+            let ihl = ip.header_len() as usize;
+            let src = ip.src_addr();
+            let dst = ip.dst_addr();
+            let proto = ip.next_header();
+            let total_len = ip.total_len() as usize;
+            let l4_len = total_len.saturating_sub(ihl);
+            ip.fill_checksum();
 
-    match proto {
-        IpProtocol::Tcp => {
-            if let Ok(mut tcp) = TcpPacket::new_checked(ip.payload_mut()) {
-                let pseudo = checksum::pseudo_header_v4(&src, &dst, IpProtocol::Tcp, l4_len as u32);
-                tcp.set_checksum(pseudo);
-                let csum_start = (14 + ihl) as u16;
-                hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-                hdr[6..8].copy_from_slice(&csum_start.to_le_bytes());
-                hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
+            match proto {
+                IpProtocol::Tcp => {
+                    if let Ok(mut tcp) = TcpPacket::new_checked(ip.payload_mut()) {
+                        let pseudo =
+                            checksum::pseudo_header_v4(&src, &dst, IpProtocol::Tcp, l4_len as u32);
+                        tcp.set_checksum(pseudo);
+                        let csum_start = (14 + ihl) as u16;
+                        hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+                        hdr[6..8].copy_from_slice(&csum_start.to_le_bytes());
+                        hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
+                    }
+                }
+                IpProtocol::Udp => {
+                    if let Ok(mut udp) = UdpPacket::new_checked(ip.payload_mut()) {
+                        let pseudo =
+                            checksum::pseudo_header_v4(&src, &dst, IpProtocol::Udp, l4_len as u32);
+                        udp.set_checksum(pseudo);
+                        let csum_start = (14 + ihl) as u16;
+                        hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+                        hdr[6..8].copy_from_slice(&csum_start.to_le_bytes());
+                        hdr[8..10].copy_from_slice(&6u16.to_le_bytes());
+                    }
+                }
+                IpProtocol::Icmp => {
+                    if let Ok(mut icmp) = Icmpv4Packet::new_checked(ip.payload_mut()) {
+                        icmp.fill_checksum();
+                    }
+                }
+                _ => {}
             }
         }
-        IpProtocol::Udp => {
-            if let Ok(mut udp) = UdpPacket::new_checked(ip.payload_mut()) {
-                let pseudo = checksum::pseudo_header_v4(&src, &dst, IpProtocol::Udp, l4_len as u32);
-                udp.set_checksum(pseudo);
-                let csum_start = (14 + ihl) as u16;
-                hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-                hdr[6..8].copy_from_slice(&csum_start.to_le_bytes());
-                hdr[8..10].copy_from_slice(&6u16.to_le_bytes());
-            }
-        }
-        IpProtocol::Icmp => {
-            if let Ok(mut icmp) = Icmpv4Packet::new_checked(ip.payload_mut()) {
-                icmp.fill_checksum();
+        EthernetProtocol::Ipv6 => {
+            let Ok(mut ip6) = Ipv6Packet::new_checked(eth.payload_mut()) else {
+                return hdr;
+            };
+            let src = ip6.src_addr();
+            let dst = ip6.dst_addr();
+            let proto = ip6.next_header();
+            let l4_len = ip6.payload_len() as usize;
+            let csum_start = (14 + 40) as u16;
+            match proto {
+                IpProtocol::Tcp => {
+                    if let Ok(mut tcp) = TcpPacket::new_checked(ip6.payload_mut()) {
+                        let pseudo =
+                            checksum::pseudo_header_v6(&src, &dst, IpProtocol::Tcp, l4_len as u32);
+                        tcp.set_checksum(pseudo);
+                        hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+                        hdr[6..8].copy_from_slice(&csum_start.to_le_bytes());
+                        hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
+                    }
+                }
+                IpProtocol::Udp => {
+                    if let Ok(mut udp) = UdpPacket::new_checked(ip6.payload_mut()) {
+                        let pseudo =
+                            checksum::pseudo_header_v6(&src, &dst, IpProtocol::Udp, l4_len as u32);
+                        udp.set_checksum(pseudo);
+                        hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+                        hdr[6..8].copy_from_slice(&csum_start.to_le_bytes());
+                        hdr[8..10].copy_from_slice(&6u16.to_le_bytes());
+                    }
+                }
+                IpProtocol::Icmpv6 => {
+                    if let Ok(mut icmp6) = Icmpv6Packet::new_checked(ip6.payload_mut()) {
+                        icmp6.fill_checksum(&src, &dst);
+                    }
+                }
+                _ => {}
             }
         }
         _ => {}
@@ -422,6 +520,303 @@ pub fn build_udp_reply_frames(
         offset += chunk_len;
     }
     frames
+}
+
+/// Synthesize a standard IPv6 TCP `RST+ACK` Ethernet frame using `smoltcp::wire`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tcp_rst_v6_frame(
+    src_mac: EthernetAddress,
+    dst_mac: EthernetAddress,
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    guest_syn_seq: u32,
+) -> Vec<u8> {
+    let src_v6 = to_smol_v6(src_ip);
+    let dst_v6 = to_smol_v6(dst_ip);
+    let tcp_repr = TcpRepr {
+        src_port,
+        dst_port,
+        control: TcpControl::Rst,
+        seq_number: TcpSeqNumber(0),
+        ack_number: Some(TcpSeqNumber(guest_syn_seq.wrapping_add(1) as i32)),
+        window_len: 0,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        timestamp: None,
+        payload: &[],
+    };
+    let ip_repr = Ipv6Repr {
+        src_addr: src_v6,
+        dst_addr: dst_v6,
+        next_header: IpProtocol::Tcp,
+        payload_len: tcp_repr.buffer_len(),
+        hop_limit: 64,
+    };
+    let eth_repr = EthernetRepr {
+        src_addr: src_mac,
+        dst_addr: dst_mac,
+        ethertype: EthernetProtocol::Ipv6,
+    };
+
+    let mut out = vec![0u8; eth_repr.buffer_len() + ip_repr.buffer_len() + tcp_repr.buffer_len()];
+    let mut eth_frame = EthernetFrame::new_unchecked(&mut out);
+    eth_repr.emit(&mut eth_frame);
+    let mut ip_pkt = Ipv6Packet::new_unchecked(eth_frame.payload_mut());
+    ip_repr.emit(&mut ip_pkt);
+    let mut tcp_pkt = TcpPacket::new_unchecked(ip_pkt.payload_mut());
+    tcp_repr.emit(
+        &mut tcp_pkt,
+        &IpAddress::Ipv6(src_v6),
+        &IpAddress::Ipv6(dst_v6),
+        &ChecksumCapabilities::default(),
+    );
+    out
+}
+
+fn emit_icmpv6_frame(
+    src_mac: EthernetAddress,
+    dst_mac: EthernetAddress,
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    hop_limit: u8,
+    repr: Icmpv6Repr<'_>,
+) -> Vec<u8> {
+    let src_v6 = to_smol_v6(src_ip);
+    let dst_v6 = to_smol_v6(dst_ip);
+    let ip_repr = Ipv6Repr {
+        src_addr: src_v6,
+        dst_addr: dst_v6,
+        next_header: IpProtocol::Icmpv6,
+        payload_len: repr.buffer_len(),
+        hop_limit,
+    };
+    let eth_repr = EthernetRepr {
+        src_addr: src_mac,
+        dst_addr: dst_mac,
+        ethertype: EthernetProtocol::Ipv6,
+    };
+    let mut out = vec![0u8; eth_repr.buffer_len() + ip_repr.buffer_len() + repr.buffer_len()];
+    let mut eth_frame = EthernetFrame::new_unchecked(&mut out);
+    eth_repr.emit(&mut eth_frame);
+    let mut ip_pkt = Ipv6Packet::new_unchecked(eth_frame.payload_mut());
+    ip_repr.emit(&mut ip_pkt);
+    let mut icmp_pkt = Icmpv6Packet::new_unchecked(ip_pkt.payload_mut());
+    repr.emit(
+        &src_v6,
+        &dst_v6,
+        &mut icmp_pkt,
+        &ChecksumCapabilities::default(),
+    );
+    out
+}
+
+/// Synthesize an ICMPv6 Echo Reply Ethernet frame using `smoltcp::wire::Icmpv6Repr::EchoReply`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_icmpv6_echo_reply(
+    src_mac: EthernetAddress,
+    dst_mac: EthernetAddress,
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    icmp_id: u16,
+    icmp_seq: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    emit_icmpv6_frame(
+        src_mac,
+        dst_mac,
+        src_ip,
+        dst_ip,
+        64,
+        Icmpv6Repr::EchoReply {
+            ident: icmp_id,
+            seq_no: icmp_seq,
+            data: payload,
+        },
+    )
+}
+
+/// Synthesize an ICMPv6 Destination Unreachable Ethernet frame (`AdminProhibit`, `NoRoute`, etc.).
+pub fn build_icmpv6_dest_unreachable(
+    src_mac: EthernetAddress,
+    dst_mac: EthernetAddress,
+    router_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    reason: Icmpv6DstUnreachable,
+    orig_ipv6_packet: &[u8],
+) -> Vec<u8> {
+    let header = Ipv6Packet::new_checked(orig_ipv6_packet)
+        .and_then(|p| Ipv6Repr::parse(&p))
+        .unwrap_or(Ipv6Repr {
+            src_addr: to_smol_v6(dst_ip),
+            dst_addr: to_smol_v6(router_ip),
+            next_header: IpProtocol::Icmpv6,
+            payload_len: 8,
+            hop_limit: 64,
+        });
+    let quote_data = orig_ipv6_packet
+        .get(40..)
+        .map(|d| &d[..d.len().min(64)])
+        .unwrap_or(&[]);
+    emit_icmpv6_frame(
+        src_mac,
+        dst_mac,
+        router_ip,
+        dst_ip,
+        64,
+        Icmpv6Repr::DstUnreachable {
+            reason,
+            header,
+            data: quote_data,
+        },
+    )
+}
+
+/// Synthesize an ICMPv6 Packet Too Big (Type 2, `mtu = next_hop_mtu`) frame for IPv6 PMTUD.
+pub fn build_icmpv6_packet_too_big(
+    src_mac: EthernetAddress,
+    dst_mac: EthernetAddress,
+    router_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    next_hop_mtu: u32,
+    orig_ipv6_packet: &[u8],
+) -> Vec<u8> {
+    let header = Ipv6Packet::new_checked(orig_ipv6_packet)
+        .and_then(|p| Ipv6Repr::parse(&p))
+        .unwrap_or(Ipv6Repr {
+            src_addr: to_smol_v6(dst_ip),
+            dst_addr: to_smol_v6(router_ip),
+            next_header: IpProtocol::Udp,
+            payload_len: 8,
+            hop_limit: 64,
+        });
+    let quote_data = orig_ipv6_packet
+        .get(40..)
+        .map(|d| &d[..d.len().min(64)])
+        .unwrap_or(&[]);
+    emit_icmpv6_frame(
+        src_mac,
+        dst_mac,
+        router_ip,
+        dst_ip,
+        64,
+        Icmpv6Repr::PktTooBig {
+            mtu: next_hop_mtu,
+            header,
+            data: quote_data,
+        },
+    )
+}
+
+/// Synthesize an NDP Router Advertisement (RFC 4861) advertising prefix `fd00:10:0:2::/64`
+/// (on-link + SLAAC autonomous) and gateway link-layer address `gw_mac`.
+pub fn build_ndp_router_advertisement(
+    gw_mac: EthernetAddress,
+    dst_mac: EthernetAddress,
+    router_ll_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    mtu: u32,
+) -> Vec<u8> {
+    let prefix_info = NdiscPrefixInformation {
+        prefix_len: 64,
+        flags: NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF,
+        valid_lifetime: SmolDuration::from_secs(86_400),
+        preferred_lifetime: SmolDuration::from_secs(14_400),
+        prefix: Ipv6Address::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 0),
+    };
+    let nd = NdiscRepr::RouterAdvert {
+        hop_limit: 64,
+        flags: NdiscRouterFlags::empty(),
+        router_lifetime: SmolDuration::from_secs(1800),
+        reachable_time: SmolDuration::from_millis(0),
+        retrans_time: SmolDuration::from_millis(0),
+        lladdr: Some(RawHardwareAddress::from(gw_mac)),
+        mtu: Some(mtu),
+        prefix_info: Some(prefix_info),
+    };
+    // RFC 4861 §4.2: NDP packets MUST have IPv6 hop_limit = 255.
+    emit_icmpv6_frame(
+        gw_mac,
+        dst_mac,
+        router_ll_ip,
+        dst_ip,
+        255,
+        Icmpv6Repr::Ndisc(nd),
+    )
+}
+
+/// Synthesize an NDP Neighbor Advertisement (RFC 4861) answering NS for the virtual router/DNS IPv6.
+pub fn build_ndp_neighbor_advertisement(
+    gw_mac: EthernetAddress,
+    dst_mac: EthernetAddress,
+    target_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    solicited: bool,
+) -> Vec<u8> {
+    let mut flags = NdiscNeighborFlags::ROUTER | NdiscNeighborFlags::OVERRIDE;
+    if solicited {
+        flags |= NdiscNeighborFlags::SOLICITED;
+    }
+    let nd = NdiscRepr::NeighborAdvert {
+        flags,
+        target_addr: to_smol_v6(target_ip),
+        lladdr: Some(RawHardwareAddress::from(gw_mac)),
+    };
+    emit_icmpv6_frame(
+        gw_mac,
+        dst_mac,
+        target_ip,
+        dst_ip,
+        255,
+        Icmpv6Repr::Ndisc(nd),
+    )
+}
+
+/// Build an Ethernet/IPv6/UDP reply frame via `smoltcp::wire`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_udp_v6_reply_frame(
+    src_mac: EthernetAddress,
+    dst_mac: EthernetAddress,
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let src_v6 = to_smol_v6(src_ip);
+    let dst_v6 = to_smol_v6(dst_ip);
+    let udp_repr = UdpRepr { src_port, dst_port };
+    let udp_len = udp_repr.header_len() + payload.len();
+    let ip_repr = Ipv6Repr {
+        src_addr: src_v6,
+        dst_addr: dst_v6,
+        next_header: IpProtocol::Udp,
+        payload_len: udp_len,
+        hop_limit: 64,
+    };
+    let eth_repr = EthernetRepr {
+        src_addr: src_mac,
+        dst_addr: dst_mac,
+        ethertype: EthernetProtocol::Ipv6,
+    };
+    let mut out = vec![0u8; eth_repr.buffer_len() + ip_repr.buffer_len() + udp_len];
+    let mut eth_frame = EthernetFrame::new_unchecked(&mut out);
+    eth_repr.emit(&mut eth_frame);
+    let mut ip_pkt = Ipv6Packet::new_unchecked(eth_frame.payload_mut());
+    ip_repr.emit(&mut ip_pkt);
+    let mut udp_pkt = UdpPacket::new_unchecked(ip_pkt.payload_mut());
+    udp_repr.emit(
+        &mut udp_pkt,
+        &IpAddress::Ipv6(src_v6),
+        &IpAddress::Ipv6(dst_v6),
+        payload.len(),
+        |buf| buf.copy_from_slice(payload),
+        &ChecksumCapabilities::default(),
+    );
+    out
 }
 
 #[cfg(test)]

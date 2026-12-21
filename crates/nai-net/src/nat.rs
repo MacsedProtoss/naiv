@@ -1,10 +1,10 @@
-//! Per-VM high-throughput event-driven userspace network orchestrator (`10.0.2.15/24`, gw `10.0.2.2`,
-//! DNS `10.0.2.3`) with:
-//! - Single atomic generation-versioned `ActiveNetworkState` (`snapshot` + `policy` + `CancellationToken`)
-//! - Synchronous data-plane policy-switch barrier (`update_policy_applied` -> reactor acks after
-//!   aborting existing outbound sockets, cancelling in-flight tasks, and invalidating stale connects)
-//! - Pluggable `TcpNatEngine` (`SmoltcpEngine` with live `Interface` caps rebuild on VirtIO-Net
-//!   offload negotiation, full-cycle `FramePool` reuse, and TSO4/MTU telemetry).
+//! Per-VM high-throughput event-driven dual-stack (IPv4 + IPv6) userspace network orchestrator:
+//! - Fixed COW-fork-safe topology:
+//!   - IPv4: guest `10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`
+//!   - IPv6: guest `fd00:10:0:2::15/64` (or SLAAC via NDP RA), gw `fd00:10:0:2::2` / `fe80::2`,
+//!     DNS `fd00:10:0:2::3`
+//! - Single atomic generation-versioned `ActiveNetworkState` + synchronous `PolicySwitchBarrier`
+//! - Pluggable `TcpNatEngine` (`SmoltcpEngine` with live `Interface` caps rebuild, `FramePool`, TSO4).
 
 use crate::conntrack::{GuestFrameSink, UdpConntrack};
 use crate::dhcp::maybe_build_dhcp_reply;
@@ -16,13 +16,16 @@ use crate::egress_proxy::{
 };
 use crate::engine::{EngineTelemetry, FramePool, GuestOffloadSink, SmoltcpEngine, TcpNatEngine};
 use crate::fragment::Ipv4FragmentReassembler;
-use crate::icmp::spawn_external_icmp_echo;
+use crate::icmp::{spawn_external_icmp_echo, spawn_external_icmpv6_echo};
 use crate::l3_nat::{
-    build_icmp_dest_unreachable, build_icmp_echo_reply, build_tcp_rst_frame,
-    build_udp_reply_frames, complete_virtio_tx_checksum,
+    build_icmp_dest_unreachable, build_icmp_echo_reply, build_icmpv6_dest_unreachable,
+    build_icmpv6_echo_reply, build_ndp_neighbor_advertisement, build_ndp_router_advertisement,
+    build_tcp_rst_frame, build_tcp_rst_v6_frame, build_udp_reply_frames, build_udp_v6_reply_frame,
+    complete_virtio_tx_checksum, parse_ipv6_transport,
 };
 use crate::policy::{
-    CompiledNetworkPolicy, EgressDecision, GUEST_DNS_IP, GUEST_GATEWAY_IP, GUEST_IP,
+    CompiledNetworkPolicy, EgressDecision, GUEST_DNS_IP, GUEST_DNS_IPV6, GUEST_GATEWAY_IP,
+    GUEST_GATEWAY_IPV6, GUEST_GATEWAY_LL_IPV6, GUEST_IP, GUEST_IPV6,
 };
 use crate::tcp_bridge::{relay_bridge_to_stream, BridgeIo, HOST_READ_CHUNK_BYTES};
 use anyhow::{bail, ensure, Context, Result};
@@ -31,10 +34,11 @@ use nai_protocol::{VmNetworkPolicy, VmNetworkRoutingSnapshot, VmNetworkStats};
 use parking_lot::{Condvar, Mutex, RwLock};
 use smoltcp::wire::{
     ArpPacket, EthernetAddress, EthernetFrame, EthernetProtocol, Icmpv4Message, Icmpv4Packet,
-    IpProtocol, Ipv4Packet, TcpPacket, UdpPacket,
+    Icmpv6DstUnreachable, Icmpv6Message, Icmpv6Packet, IpProtocol, Ipv4Packet, Ipv6Packet,
+    TcpPacket, UdpPacket,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -88,7 +92,8 @@ struct InboundDialReq {
 }
 
 struct DirectConnectResult {
-    flow: (Ipv4Addr, u16, u16),
+    flow: (IpAddr, u16, u16),
+    guest_ip: IpAddr,
     policy_gen: u64,
     syn_frame: Vec<u8>,
     guest_mac: EthernetAddress,
@@ -100,7 +105,6 @@ struct DirectConnectResult {
 struct ActiveNetworkState {
     snapshot: VmNetworkRoutingSnapshot,
     policy: Arc<CompiledNetworkPolicy>,
-    /// Cancelled & rotated whenever a policy update requests `terminate_existing: true`.
     outbound_cancel: CancellationToken,
 }
 
@@ -112,7 +116,7 @@ struct PolicySwitchBarrier {
 
 type DialActivityHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
-/// Per-VM userspace NAT engine exposing `NetFrameChannel` to `VirtioNet`, hosting
+/// Per-VM dual-stack userspace NAT engine exposing `NetFrameChannel` to `VirtioNet`, hosting
 /// `vm-<id>.dial.sock`, and enforcing runtime-updatable `VmNetworkPolicy` rules.
 pub struct VmUserspaceNat {
     queues: Arc<Mutex<SharedQueues>>,
@@ -178,12 +182,10 @@ impl VmUserspaceNat {
         &self.dial_sock_path
     }
 
-    /// Register a host loopback override for a guest port (useful for automated proxy/tunnel tests).
     pub fn register_loopback_override(&self, guest_port: u16, target: SocketAddr) {
         self.loopback_override.lock().insert(guest_port, target);
     }
 
-    /// Atomically replace the VM's routing snapshot & policy (used by `control_sock` `network_sync`).
     pub fn sync_routing(&self, next: VmNetworkRoutingSnapshot) -> Result<()> {
         let compiled = Arc::new(CompiledNetworkPolicy::compile(&next)?);
         let new_gen = {
@@ -209,8 +211,6 @@ impl VmUserspaceNat {
         Ok(())
     }
 
-    /// Synchronously publish an updated policy & optional airgapped flag without waiting for the
-    /// reactor loop barrier (useful for non-async callers and unit tests).
     pub fn update_policy(
         &self,
         new_policy: VmNetworkPolicy,
@@ -223,9 +223,6 @@ impl VmUserspaceNat {
         Ok(snap)
     }
 
-    /// Atomically publish an updated policy, cancel in-flight outbound async tasks when
-    /// `terminate_existing` is true, and **await confirmation from the reactor loop** that active
-    /// outbound `smoltcp` flows & pending connects have been torn down BEFORE returning!
     pub async fn update_policy_applied(
         &self,
         new_policy: VmNetworkPolicy,
@@ -268,7 +265,6 @@ impl VmUserspaceNat {
             (next, old_cancel)
         };
 
-        // Cancel all in-flight outbound connects & domain-proxy tasks immediately!
         if let Some(tok) = old_cancel {
             tok.cancel();
         }
@@ -367,7 +363,6 @@ impl VmUserspaceNat {
         cv.notify_one();
     }
 
-    /// Spawn the background event-driven reactor + `DIAL tcp <port>` listener.
     pub fn spawn(self: &Arc<Self>) -> Result<tokio::task::JoinHandle<()>> {
         if self.dial_sock_path.exists() {
             let _ = std::fs::remove_file(&self.dial_sock_path);
@@ -404,7 +399,7 @@ impl VmUserspaceNat {
             }
         });
 
-        // Task 2: event-driven non-blocking reactor backed by `TcpNatEngine` (`SmoltcpEngine`)
+        // Task 2: event-driven dual-stack (IPv4 + IPv6) reactor backed by `TcpNatEngine`
         let handle = tokio::spawn(async move {
             let nat_plain = Arc::clone(&nat);
             let sink: GuestFrameSink = Arc::new(move |frame| {
@@ -426,7 +421,7 @@ impl VmUserspaceNat {
             ));
             *nat.engine_telemetry.write() = tcp_engine.telemetry();
 
-            let mut pending_direct_flows: HashSet<(Ipv4Addr, u16, u16)> = HashSet::new();
+            let mut pending_direct_flows: HashSet<(IpAddr, u16, u16)> = HashSet::new();
             let (direct_tx, mut direct_rx) = mpsc::channel::<DirectConnectResult>(256);
 
             let default_guest_mac = EthernetAddress(nai_protocol::GUEST_FIXED_MAC);
@@ -439,7 +434,6 @@ impl VmUserspaceNat {
             let mut frag_reasm = Ipv4FragmentReassembler::new();
 
             let mut tmp_buf = vec![0u8; HOST_READ_CHUNK_BYTES];
-            // Reusable drain buffer to avoid allocating a fresh `Vec` on every reactor tick.
             let mut drained: Vec<([u8; 12], Vec<u8>)> = Vec::with_capacity(256);
             let mut last_reap = std::time::Instant::now();
 
@@ -473,8 +467,7 @@ impl VmUserspaceNat {
                     last_reap = std::time::Instant::now();
                 }
 
-                // Process synchronous policy-switch barriers FIRST so `terminate_existing` takes
-                // effect atomically before any new frames or completed connects are admitted.
+                // Process synchronous policy-switch barriers FIRST.
                 let mut barrier_acks: Vec<(u64, oneshot::Sender<u64>)> = Vec::new();
                 while let Ok(b) = barrier_rx.try_recv() {
                     if b.terminate_existing {
@@ -489,7 +482,7 @@ impl VmUserspaceNat {
 
                 let (active_gen, cur_policy, outbound_cancel) = nat.current_active_tuple();
 
-                // 1. Drain guest TX frames into reusable `drained` buffer & classify via `smoltcp::wire`.
+                // 1. Drain guest TX frames into reusable `drained` buffer & dispatch IPv4 + IPv6.
                 drained.clear();
                 {
                     let mut q = nat.queues.lock();
@@ -509,7 +502,7 @@ impl VmUserspaceNat {
                         continue;
                     }
 
-                    // 1b. ARP: ignore self-DAD & random IPs; only allow gateway/DNS ARP into engine.
+                    // 1b. ARP (IPv4): ignore self-DAD & external IPs; only allow gw/DNS ARP.
                     if let Some(allow_arp) = classify_arp_frame(&frame) {
                         if allow_arp {
                             tcp_engine.push_guest_frame(frame);
@@ -523,157 +516,188 @@ impl VmUserspaceNat {
                         nat.frame_pool.release(frame);
                         continue;
                     };
-                    if eth.ethertype() != EthernetProtocol::Ipv4 {
-                        nat.frame_pool.release(frame);
-                        continue;
-                    }
                     let guest_mac = eth.src_addr();
-                    let Ok(ip_pkt) = Ipv4Packet::new_checked(eth.payload()) else {
-                        nat.frame_pool.release(frame);
-                        continue;
-                    };
-                    let total_len = ip_pkt.total_len() as usize;
-                    if total_len < ip_pkt.header_len() as usize || total_len > eth.payload().len() {
-                        nat.frame_pool.release(frame);
-                        continue;
-                    }
-                    let ipv4_slice = &eth.payload()[..total_len];
-                    let proto = ip_pkt.next_header();
-                    let dst_ip = Ipv4Addr::from(ip_pkt.dst_addr().octets());
 
-                    // 1c. ICMP (100% intercepted before `smoltcp`: zero fake `any_ip` pings)
-                    if proto == IpProtocol::Icmp {
-                        handle_guest_icmp(
-                            ipv4_slice,
-                            dst_ip,
-                            guest_mac,
-                            &cur_policy,
-                            &nat.counters,
-                            &sink,
-                        );
-                        nat.frame_pool.release(frame);
-                        continue;
-                    }
-
-                    // 1d. UDP (100% intercepted before `smoltcp`: DNS or independent UdpConntrack)
-                    if proto == IpProtocol::Udp {
-                        handle_guest_udp(
-                            ipv4_slice,
-                            guest_mac,
-                            &cur_policy,
-                            &mut frag_reasm,
-                            &mut udp_conntrack,
-                            &nat.counters,
-                            &nat.guest_mtu_atomic,
-                            &sink,
-                        );
-                        nat.frame_pool.release(frame);
-                        continue;
-                    }
-
-                    // 1e. TCP: policy check on SYN before entering `TcpNatEngine`
-                    if proto == IpProtocol::Tcp {
-                        if let Some((dst_port, src_port, syn_seq)) =
-                            parse_outbound_tcp_syn_details(ipv4_slice, dst_ip)
-                        {
-                            let flow = (dst_ip, dst_port, src_port);
-                            if tcp_engine.has_active_outbound(&flow)
-                                || pending_direct_flows.contains(&flow)
+                    match eth.ethertype() {
+                        EthernetProtocol::Ipv4 => {
+                            let Ok(ip_pkt) = Ipv4Packet::new_checked(eth.payload()) else {
+                                nat.frame_pool.release(frame);
+                                continue;
+                            };
+                            let total_len = ip_pkt.total_len() as usize;
+                            if total_len < ip_pkt.header_len() as usize
+                                || total_len > eth.payload().len()
                             {
                                 nat.frame_pool.release(frame);
                                 continue;
                             }
+                            let ipv4_slice = &eth.payload()[..total_len];
+                            let proto = ip_pkt.next_header();
+                            let dst_ip = Ipv4Addr::from(ip_pkt.dst_addr().octets());
 
-                            // Embedded TCP-53 DNS at 10.0.2.3:53
-                            if dst_ip == GUEST_DNS_IP && dst_port == 53 {
-                                if let Some(io) = tcp_engine.accept_outbound_syn(
-                                    flow,
-                                    frame,
-                                    Arc::clone(&nat.tx_notify),
-                                ) {
-                                    spawn_tcp_dns_task(
-                                        io,
-                                        Arc::clone(&cur_policy),
-                                        Arc::clone(&nat.counters),
+                            if proto == IpProtocol::Icmp {
+                                handle_guest_icmp(
+                                    ipv4_slice,
+                                    dst_ip,
+                                    guest_mac,
+                                    &cur_policy,
+                                    &nat.counters,
+                                    &sink,
+                                );
+                                nat.frame_pool.release(frame);
+                                continue;
+                            }
+
+                            if proto == IpProtocol::Udp {
+                                handle_guest_udp(
+                                    ipv4_slice,
+                                    guest_mac,
+                                    &cur_policy,
+                                    &mut frag_reasm,
+                                    &mut udp_conntrack,
+                                    &nat.counters,
+                                    &nat.guest_mtu_atomic,
+                                    &sink,
+                                );
+                                nat.frame_pool.release(frame);
+                                continue;
+                            }
+
+                            if proto == IpProtocol::Tcp {
+                                if let Some((dst_port, src_port, syn_seq)) =
+                                    parse_outbound_tcp4_syn_details(ipv4_slice, dst_ip)
+                                {
+                                    handle_outbound_tcp_syn(
+                                        IpAddr::V4(GUEST_IP),
+                                        IpAddr::V4(dst_ip),
+                                        dst_port,
+                                        src_port,
+                                        syn_seq,
+                                        guest_mac,
+                                        frame,
+                                        active_gen,
+                                        &cur_policy,
+                                        &outbound_cancel,
+                                        &mut *tcp_engine,
+                                        &mut pending_direct_flows,
+                                        &direct_tx,
+                                        &nat.counters,
+                                        &nat.tx_notify,
+                                        &nat.frame_pool,
+                                        &sink,
                                     );
+                                    continue;
+                                }
+                                tcp_engine.push_guest_frame(frame);
+                                continue;
+                            }
+                            nat.frame_pool.release(frame);
+                        }
+
+                        EthernetProtocol::Ipv6 => {
+                            let Ok(ip6_pkt) = Ipv6Packet::new_checked(eth.payload()) else {
+                                nat.frame_pool.release(frame);
+                                continue;
+                            };
+                            let total_len = 40usize.saturating_add(ip6_pkt.payload_len() as usize);
+                            if total_len > eth.payload().len() {
+                                nat.frame_pool.release(frame);
+                                continue;
+                            }
+                            let ipv6_slice = &eth.payload()[..total_len];
+                            let src_v6 = Ipv6Addr::from(ip6_pkt.src_addr().octets());
+                            let dst_v6 = Ipv6Addr::from(ip6_pkt.dst_addr().octets());
+                            let Some((proto, l4_off, is_frag)) = parse_ipv6_transport(ipv6_slice)
+                            else {
+                                nat.frame_pool.release(frame);
+                                continue;
+                            };
+                            // Fail-closed on fragmented IPv6 packets so attackers cannot split L4
+                            // ports across fragments to bypass policy checks.
+                            if is_frag {
+                                nat.counters
+                                    .udp_dropped_fragment
+                                    .fetch_add(1, Ordering::Relaxed);
+                                nat.frame_pool.release(frame);
+                                continue;
+                            }
+                            let l4_slice = &ipv6_slice[l4_off..];
+
+                            if proto == IpProtocol::Icmpv6 {
+                                let forward_to_smoltcp = handle_guest_icmpv6(
+                                    ipv6_slice,
+                                    l4_slice,
+                                    src_v6,
+                                    dst_v6,
+                                    guest_mac,
+                                    &cur_policy,
+                                    &nat.counters,
+                                    &nat.guest_mtu_atomic,
+                                    &sink,
+                                );
+                                if forward_to_smoltcp {
+                                    tcp_engine.push_guest_frame(frame);
+                                } else {
+                                    nat.frame_pool.release(frame);
                                 }
                                 continue;
                             }
 
-                            match cur_policy.decide_tcp(dst_ip, dst_port) {
-                                EgressDecision::Deny(_) => {
-                                    nat.counters
-                                        .egress_denied_tcp
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    let rst = build_tcp_rst_frame(
-                                        GW_MAC, guest_mac, dst_ip, GUEST_IP, dst_port, src_port,
-                                        syn_seq,
-                                    );
-                                    (sink)(rst);
-                                    nat.frame_pool.release(frame);
-                                }
-                                EgressDecision::AllowDirect | EgressDecision::AllowHostLoopback => {
-                                    let target_ip = if dst_ip == GUEST_GATEWAY_IP {
-                                        Ipv4Addr::LOCALHOST
-                                    } else {
-                                        dst_ip
-                                    };
-                                    pending_direct_flows.insert(flow);
-                                    let tx_done = direct_tx.clone();
-                                    let notify = Arc::clone(&nat.tx_notify);
-                                    let cancel = outbound_cancel.clone();
-                                    let policy_gen = active_gen;
-                                    tokio::spawn(async move {
-                                        let target =
-                                            SocketAddr::V4(SocketAddrV4::new(target_ip, dst_port));
-                                        let stream = tokio::select! {
-                                            _ = cancel.cancelled() => None,
-                                            res = tokio::time::timeout(
-                                                Duration::from_secs(10),
-                                                TcpStream::connect(target),
-                                            ) => res.ok().and_then(|r| r.ok()),
-                                        };
-                                        let _ = tx_done
-                                            .send(DirectConnectResult {
-                                                flow,
-                                                policy_gen,
-                                                syn_frame: frame,
-                                                guest_mac,
-                                                guest_syn_seq: syn_seq,
-                                                stream,
-                                            })
-                                            .await;
-                                        notify.notify_one();
-                                    });
-                                }
-                                EgressDecision::InspectDomain { port } => {
-                                    if let Some(io) = tcp_engine.accept_outbound_syn(
-                                        flow,
-                                        frame,
-                                        Arc::clone(&nat.tx_notify),
-                                    ) {
-                                        spawn_domain_proxy_task(
-                                            io,
-                                            port,
-                                            Arc::clone(&cur_policy),
-                                            Arc::clone(&nat.counters.egress_denied_tcp),
-                                            outbound_cancel.clone(),
-                                        );
-                                    }
-                                }
+                            if proto == IpProtocol::Udp {
+                                handle_guest_udp6(
+                                    ipv6_slice,
+                                    l4_slice,
+                                    src_v6,
+                                    dst_v6,
+                                    guest_mac,
+                                    &cur_policy,
+                                    &mut udp_conntrack,
+                                    &nat.counters,
+                                    &sink,
+                                );
+                                nat.frame_pool.release(frame);
+                                continue;
                             }
-                            continue;
-                        }
-                        // Non-SYN TCP packet: hand straight to TCP engine.
-                        tcp_engine.push_guest_frame(frame);
-                        continue;
-                    }
 
-                    nat.frame_pool.release(frame);
+                            if proto == IpProtocol::Tcp {
+                                if let Some((dst_port, src_port, syn_seq)) =
+                                    parse_outbound_tcp6_syn_details(l4_slice, dst_v6)
+                                {
+                                    handle_outbound_tcp_syn(
+                                        IpAddr::V6(src_v6),
+                                        IpAddr::V6(dst_v6),
+                                        dst_port,
+                                        src_port,
+                                        syn_seq,
+                                        guest_mac,
+                                        frame,
+                                        active_gen,
+                                        &cur_policy,
+                                        &outbound_cancel,
+                                        &mut *tcp_engine,
+                                        &mut pending_direct_flows,
+                                        &direct_tx,
+                                        &nat.counters,
+                                        &nat.tx_notify,
+                                        &nat.frame_pool,
+                                        &sink,
+                                    );
+                                    continue;
+                                }
+                                tcp_engine.push_guest_frame(frame);
+                                continue;
+                            }
+                            nat.frame_pool.release(frame);
+                        }
+
+                        _ => {
+                            nat.frame_pool.release(frame);
+                        }
+                    }
                 }
 
-                // 2. Collect completed direct outbound host connects and re-verify against the
-                //    CURRENT active policy generation before admitting into `smoltcp`!
+                // 2. Collect completed direct outbound host connects (IPv4 & IPv6) and re-verify
+                //    against the CURRENT active policy generation before admitting into `smoltcp`!
                 let (latest_gen, latest_policy, latest_cancel) = nat.current_active_tuple();
                 while let Ok(res) = direct_rx.try_recv() {
                     pending_direct_flows.remove(&res.flow);
@@ -705,29 +729,31 @@ impl VmUserspaceNat {
                             nat.counters
                                 .egress_denied_tcp
                                 .fetch_add(1, Ordering::Relaxed);
-                            let rst = build_tcp_rst_frame(
+                            send_tcp_rst_for_ip(
                                 GW_MAC,
                                 res.guest_mac,
                                 dst_ip,
-                                GUEST_IP,
+                                res.guest_ip,
                                 dst_port,
                                 src_port,
                                 res.guest_syn_seq,
+                                &sink,
                             );
-                            (sink)(rst);
                             nat.frame_pool.release(res.syn_frame);
                         }
                         (true, None) => {
-                            let rst = build_tcp_rst_frame(
+                            // Upstream unreachable / refused (e.g. ENETUNREACH on IPv6): emit
+                            // immediate TCP RST so macOS Happy Eyeballs fails over in < 1 ms!
+                            send_tcp_rst_for_ip(
                                 GW_MAC,
                                 res.guest_mac,
                                 dst_ip,
-                                GUEST_IP,
+                                res.guest_ip,
                                 dst_port,
                                 src_port,
                                 res.guest_syn_seq,
+                                &sink,
                             );
-                            (sink)(rst);
                             nat.frame_pool.release(res.syn_frame);
                         }
                     }
@@ -742,10 +768,9 @@ impl VmUserspaceNat {
                     }
                 }
 
-                // 4. Non-blocking TCP engine poll & full-window pump (also transmits RSTs from aborts!).
+                // 4. Non-blocking TCP engine poll & full-window pump (also flushes abort RSTs!).
                 tcp_engine.poll_and_pump(&mut tmp_buf);
 
-                // Acknowledge all policy-switch barriers ONLY AFTER `poll_and_pump` flushed RSTs!
                 for (gen, ack) in barrier_acks {
                     let _ = ack.send(gen);
                 }
@@ -773,6 +798,122 @@ impl VmUserspaceNat {
         });
 
         Ok(handle)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_tcp_rst_for_ip(
+    gw_mac: EthernetAddress,
+    guest_mac: EthernetAddress,
+    dst_ip: IpAddr,
+    guest_ip: IpAddr,
+    dst_port: u16,
+    src_port: u16,
+    syn_seq: u32,
+    sink: &GuestFrameSink,
+) {
+    let rst = match (dst_ip, guest_ip) {
+        (IpAddr::V4(d4), IpAddr::V4(g4)) => {
+            build_tcp_rst_frame(gw_mac, guest_mac, d4, g4, dst_port, src_port, syn_seq)
+        }
+        (IpAddr::V6(d6), IpAddr::V6(g6)) => {
+            build_tcp_rst_v6_frame(gw_mac, guest_mac, d6, g6, dst_port, src_port, syn_seq)
+        }
+        _ => return,
+    };
+    (sink)(rst);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_outbound_tcp_syn(
+    guest_ip: IpAddr,
+    dst_ip: IpAddr,
+    dst_port: u16,
+    src_port: u16,
+    syn_seq: u32,
+    guest_mac: EthernetAddress,
+    frame: Vec<u8>,
+    active_gen: u64,
+    cur_policy: &Arc<CompiledNetworkPolicy>,
+    outbound_cancel: &CancellationToken,
+    tcp_engine: &mut dyn TcpNatEngine,
+    pending_direct_flows: &mut HashSet<(IpAddr, u16, u16)>,
+    direct_tx: &mpsc::Sender<DirectConnectResult>,
+    counters: &Arc<NatCounters>,
+    tx_notify: &Arc<Notify>,
+    frame_pool: &FramePool,
+    sink: &GuestFrameSink,
+) {
+    let flow = (dst_ip, dst_port, src_port);
+    if tcp_engine.has_active_outbound(&flow) || pending_direct_flows.contains(&flow) {
+        frame_pool.release(frame);
+        return;
+    }
+
+    // Embedded TCP-53 DNS at 10.0.2.3:53 or fd00:10:0:2::3:53
+    if CompiledNetworkPolicy::is_dns_ip(dst_ip) && dst_port == 53 {
+        if let Some(io) = tcp_engine.accept_outbound_syn(flow, frame, Arc::clone(tx_notify)) {
+            spawn_tcp_dns_task(io, Arc::clone(cur_policy), Arc::clone(counters));
+        }
+        return;
+    }
+
+    match cur_policy.decide_tcp(dst_ip, dst_port) {
+        EgressDecision::Deny(_) => {
+            counters.egress_denied_tcp.fetch_add(1, Ordering::Relaxed);
+            send_tcp_rst_for_ip(
+                GW_MAC, guest_mac, dst_ip, guest_ip, dst_port, src_port, syn_seq, sink,
+            );
+            frame_pool.release(frame);
+        }
+        EgressDecision::AllowDirect | EgressDecision::AllowHostLoopback => {
+            let target_ip = if CompiledNetworkPolicy::is_gateway_ip(dst_ip) {
+                match dst_ip {
+                    IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                }
+            } else {
+                dst_ip
+            };
+            pending_direct_flows.insert(flow);
+            let tx_done = direct_tx.clone();
+            let notify = Arc::clone(tx_notify);
+            let cancel = outbound_cancel.clone();
+            let policy_gen = active_gen;
+            tokio::spawn(async move {
+                let target = SocketAddr::new(target_ip, dst_port);
+                let stream = tokio::select! {
+                    _ = cancel.cancelled() => None,
+                    res = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        TcpStream::connect(target),
+                    ) => res.ok().and_then(|r| r.ok()),
+                };
+                let _ = tx_done
+                    .send(DirectConnectResult {
+                        flow,
+                        guest_ip,
+                        policy_gen,
+                        syn_frame: frame,
+                        guest_mac,
+                        guest_syn_seq: syn_seq,
+                        stream,
+                    })
+                    .await;
+                notify.notify_one();
+            });
+        }
+        EgressDecision::InspectDomain { port } => {
+            if let Some(io) = tcp_engine.accept_outbound_syn(flow, frame, Arc::clone(tx_notify)) {
+                spawn_domain_proxy_task(
+                    io,
+                    port,
+                    Arc::clone(cur_policy),
+                    Arc::clone(&counters.egress_denied_tcp),
+                    outbound_cancel.clone(),
+                );
+            }
+        }
     }
 }
 
@@ -840,10 +981,6 @@ impl NetFrameChannel for VmUserspaceNat {
     }
 }
 
-/// Spawn domain-allowlist egress handler over unified `BridgeIo` with immediate cancellation on
-/// `terminate_existing` policy transitions:
-/// - Port 80: real `hyper 1` per-request HTTP/1.1 reverse proxy
-/// - Port 443: `tls-parser` ClientHello SNI + ECH rejection + transparent relay.
 fn spawn_domain_proxy_task(
     mut io: BridgeIo,
     port: u16,
@@ -927,7 +1064,6 @@ fn spawn_domain_proxy_task(
     });
 }
 
-/// Spawn embedded TCP-53 DNS server over unified `BridgeIo`.
 fn spawn_tcp_dns_task(
     mut io: BridgeIo,
     policy: Arc<CompiledNetworkPolicy>,
@@ -1019,6 +1155,121 @@ fn handle_guest_icmp(
     }
 }
 
+/// Handle guest ICMPv6 packets (NDP RS/NS/NA and ICMPv6 Echo Request).
+/// Returns `true` iff the frame should be forwarded into `smoltcp` (e.g. guest Neighbor Advert
+/// answering `smoltcp`'s own Neighbor Solicitation so `smoltcp`'s neighbor cache learns guest MAC).
+#[allow(clippy::too_many_arguments)]
+fn handle_guest_icmpv6(
+    ipv6_slice: &[u8],
+    l4_slice: &[u8],
+    src_v6: Ipv6Addr,
+    dst_v6: Ipv6Addr,
+    guest_mac: EthernetAddress,
+    policy: &CompiledNetworkPolicy,
+    counters: &NatCounters,
+    guest_mtu_atomic: &Arc<AtomicU64>,
+    sink: &GuestFrameSink,
+) -> bool {
+    let Ok(icmp6) = Icmpv6Packet::new_checked(l4_slice) else {
+        return false;
+    };
+    match icmp6.msg_type() {
+        // NDP Router Solicitation (Type 133): respond with RA advertising `fd00:10:0:2::/64`!
+        Icmpv6Message::RouterSolicit => {
+            let reply_dst = if src_v6.is_unspecified() {
+                Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1) // ff02::1 all-nodes multicast
+            } else {
+                src_v6
+            };
+            let mtu = guest_mtu_atomic.load(Ordering::Relaxed).max(1500) as u32;
+            let ra = build_ndp_router_advertisement(
+                GW_MAC,
+                guest_mac,
+                GUEST_GATEWAY_LL_IPV6,
+                reply_dst,
+                mtu,
+            );
+            (sink)(ra);
+            false
+        }
+        // NDP Neighbor Solicitation (Type 135): answer ONLY for virtual gw/DNS; drop DAD & random IPs.
+        Icmpv6Message::NeighborSolicit => {
+            if l4_slice.len() < 24 {
+                return false;
+            }
+            let target = Ipv6Addr::from(icmp6.target_addr().octets());
+            if target == GUEST_GATEWAY_LL_IPV6
+                || target == GUEST_GATEWAY_IPV6
+                || target == GUEST_DNS_IPV6
+            {
+                let solicited = !src_v6.is_unspecified();
+                let reply_dst = if solicited {
+                    src_v6
+                } else {
+                    Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)
+                };
+                let na = build_ndp_neighbor_advertisement(
+                    GW_MAC, guest_mac, target, reply_dst, solicited,
+                );
+                (sink)(na);
+            }
+            false
+        }
+        // NDP Neighbor Advertisement (Type 136): forward into `smoltcp` so its neighbor cache learns
+        // guest MAC when `smoltcp` resolves `fd00:10:0:2::15` (or guest SLAAC address)!
+        Icmpv6Message::NeighborAdvert => true,
+        // ICMPv6 Echo Request (Type 128): intercept 100% before `smoltcp` (no fake `any_ip` ping6!).
+        Icmpv6Message::EchoRequest if icmp6.msg_code() == 0 => {
+            if l4_slice.len() < 8 {
+                return false;
+            }
+            let icmp_id = icmp6.echo_ident();
+            let icmp_seq = icmp6.echo_seq_no();
+            let payload = &l4_slice[8..];
+
+            if dst_v6 == GUEST_GATEWAY_LL_IPV6
+                || dst_v6 == GUEST_GATEWAY_IPV6
+                || dst_v6 == GUEST_DNS_IPV6
+            {
+                let reply = build_icmpv6_echo_reply(
+                    GW_MAC, guest_mac, dst_v6, src_v6, icmp_id, icmp_seq, payload,
+                );
+                (sink)(reply);
+                return false;
+            }
+
+            match policy.decide_icmp(dst_v6) {
+                Ok(()) => {
+                    spawn_external_icmpv6_echo(
+                        GW_MAC,
+                        guest_mac,
+                        src_v6,
+                        dst_v6,
+                        icmp_id,
+                        icmp_seq,
+                        payload.to_vec(),
+                        Arc::clone(sink),
+                    );
+                }
+                Err(_) => {
+                    counters.egress_denied_icmp.fetch_add(1, Ordering::Relaxed);
+                    let unreach = build_icmpv6_dest_unreachable(
+                        GW_MAC,
+                        guest_mac,
+                        GUEST_GATEWAY_IPV6,
+                        src_v6,
+                        Icmpv6DstUnreachable::AdminProhibit,
+                        ipv6_slice,
+                    );
+                    (sink)(unreach);
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_guest_udp(
     ipv4_slice: &[u8],
@@ -1103,6 +1354,7 @@ fn handle_guest_udp(
     match policy.decide_udp(dst_ip, dst_port) {
         EgressDecision::AllowDirect => {
             udp_conntrack.forward_outbound(
+                GUEST_IP,
                 src_port,
                 dst_ip,
                 dst_ip,
@@ -1114,12 +1366,92 @@ fn handle_guest_udp(
         }
         EgressDecision::AllowHostLoopback => {
             udp_conntrack.forward_outbound(
+                GUEST_IP,
                 src_port,
                 dst_ip,
                 Ipv4Addr::LOCALHOST,
                 dst_port,
                 df_set,
                 ipv4,
+                udp.payload(),
+            );
+        }
+        EgressDecision::Deny(_) | EgressDecision::InspectDomain { .. } => {
+            counters.egress_denied_udp.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_guest_udp6(
+    ipv6_slice: &[u8],
+    l4_slice: &[u8],
+    src_v6: Ipv6Addr,
+    dst_v6: Ipv6Addr,
+    guest_mac: EthernetAddress,
+    policy: &Arc<CompiledNetworkPolicy>,
+    udp_conntrack: &mut UdpConntrack,
+    counters: &Arc<NatCounters>,
+    sink: &GuestFrameSink,
+) {
+    if dst_v6.is_multicast() || dst_v6.is_unspecified() || dst_v6 == GUEST_IPV6 {
+        return;
+    }
+    let Ok(udp) = UdpPacket::new_checked(l4_slice) else {
+        return;
+    };
+    let src_port = udp.src_port();
+    let dst_port = udp.dst_port();
+
+    // Embedded IPv6 DNS server at `fd00:10:0:2::3:53`
+    if dst_v6 == GUEST_DNS_IPV6 && dst_port == 53 {
+        counters.dns_queries.fetch_add(1, Ordering::Relaxed);
+        let query = udp.payload().to_vec();
+        let pol = Arc::clone(policy);
+        let sink = Arc::clone(sink);
+        let counters = Arc::clone(counters);
+        tokio::spawn(async move {
+            if let Some(reply) = handle_dns_query(&query, &pol).await {
+                if reply.denied {
+                    counters.egress_denied_dns.fetch_add(1, Ordering::Relaxed);
+                }
+                let frame = build_udp_v6_reply_frame(
+                    GW_MAC,
+                    guest_mac,
+                    GUEST_DNS_IPV6,
+                    src_v6,
+                    53,
+                    src_port,
+                    &reply.wire,
+                );
+                (sink)(frame);
+            }
+        });
+        return;
+    }
+
+    match policy.decide_udp(dst_v6, dst_port) {
+        EgressDecision::AllowDirect => {
+            udp_conntrack.forward_outbound(
+                src_v6,
+                src_port,
+                dst_v6,
+                dst_v6,
+                dst_port,
+                true,
+                ipv6_slice,
+                udp.payload(),
+            );
+        }
+        EgressDecision::AllowHostLoopback => {
+            udp_conntrack.forward_outbound(
+                src_v6,
+                src_port,
+                dst_v6,
+                Ipv6Addr::LOCALHOST,
+                dst_port,
+                true,
+                ipv6_slice,
                 udp.payload(),
             );
         }
@@ -1188,13 +1520,10 @@ async fn handle_dial_client(
     Ok(())
 }
 
-/// Dial a guest TCP port via internal `vm-<id>.dial.sock` (`DIAL tcp <port>\n` -> `OK\n`).
 pub async fn dial_guest_tcp(dial_sock_path: &Path, guest_port: u16) -> Result<UnixStream> {
     dial_guest_tcp_with_cmd(dial_sock_path, guest_port, "DIAL").await
 }
 
-/// Dial a guest TCP port quietly without triggering VM activity hints (used by internal VMM
-/// telemetry pollers such as `ActiveBalloonController` querying `nai-agent` `mem_stats`).
 pub async fn dial_guest_tcp_quiet(dial_sock_path: &Path, guest_port: u16) -> Result<UnixStream> {
     dial_guest_tcp_with_cmd(dial_sock_path, guest_port, "DIAL_QUIET").await
 }
@@ -1236,12 +1565,24 @@ fn classify_arp_frame(frame: &[u8]) -> Option<bool> {
     Some(target == [10, 0, 2, 2] || target == [10, 0, 2, 3])
 }
 
-fn parse_outbound_tcp_syn_details(ipv4: &[u8], dst: Ipv4Addr) -> Option<(u16, u16, u32)> {
+fn parse_outbound_tcp4_syn_details(ipv4: &[u8], dst: Ipv4Addr) -> Option<(u16, u16, u32)> {
     if dst == GUEST_IP || dst.is_broadcast() || dst.is_multicast() {
         return None;
     }
     let ip = Ipv4Packet::new_checked(ipv4).ok()?;
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+    if tcp.syn() && !tcp.ack() {
+        Some((tcp.dst_port(), tcp.src_port(), tcp.seq_number().0 as u32))
+    } else {
+        None
+    }
+}
+
+fn parse_outbound_tcp6_syn_details(l4: &[u8], dst: Ipv6Addr) -> Option<(u16, u16, u32)> {
+    if dst == GUEST_IPV6 || dst.is_multicast() || dst.is_unspecified() {
+        return None;
+    }
+    let tcp = TcpPacket::new_checked(l4).ok()?;
     if tcp.syn() && !tcp.ack() {
         Some((tcp.dst_port(), tcp.src_port(), tcp.seq_number().0 as u32))
     } else {

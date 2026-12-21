@@ -2,7 +2,10 @@
 //! full-cycle buffer reuse, live `Interface` caps rebuild on VirtIO-Net offload negotiation,
 //! `segmentation-offload` -> VirtIO 1.4 `GUEST_TSO4` header emission, and live offload telemetry).
 
-use crate::l3_nat::{prepare_virtio_csum_hdr, prepare_virtio_tso4_hdr};
+use crate::l3_nat::{
+    build_ndp_neighbor_advertisement, prepare_virtio_csum_hdr, prepare_virtio_tso4_hdr,
+};
+use crate::policy::GUEST_GATEWAY_IPV6;
 use crate::tcp_bridge::{new_tcp_bridge, BridgeIo, HostToGuestMsg, TcpBridgeState};
 use bytes::Bytes;
 use nai_devices::NetOffloadCaps;
@@ -15,10 +18,10 @@ use smoltcp::phy::{
 use smoltcp::socket::tcp as smol_tcp;
 use smoltcp::time::Instant;
 use smoltcp::wire::{
-    EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address,
+    EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address, Ipv6Address,
 };
 use std::collections::{HashSet, VecDeque};
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -84,12 +87,12 @@ pub trait TcpNatEngine {
     fn push_guest_frame(&mut self, frame: Vec<u8>);
     fn accept_outbound_syn(
         &mut self,
-        flow: (Ipv4Addr, u16, u16),
+        flow: (IpAddr, u16, u16),
         syn_frame: Vec<u8>,
         notify: Arc<Notify>,
     ) -> Option<BridgeIo>;
     fn connect_inbound(&mut self, guest_port: u16, notify: Arc<Notify>) -> Option<BridgeIo>;
-    fn has_active_outbound(&self, flow: &(Ipv4Addr, u16, u16)) -> bool;
+    fn has_active_outbound(&self, flow: &(IpAddr, u16, u16)) -> bool;
     fn abort_all_outbound(&mut self);
     fn poll_and_pump(&mut self, tmp_buf: &mut [u8]);
     fn poll_delay(&mut self) -> Duration;
@@ -227,7 +230,7 @@ pub struct SmoltcpEngine {
     iface: Interface,
     sockets: SocketSet<'static>,
     bridges: Vec<TcpBridgeState>,
-    active_outbound: HashSet<(Ipv4Addr, u16, u16)>,
+    active_outbound: HashSet<(IpAddr, u16, u16)>,
     tcp_buf_bytes: usize,
     next_ephemeral_port: u16,
     applied_caps: Option<NetOffloadCaps>,
@@ -274,14 +277,41 @@ impl SmoltcpEngine {
         let cfg = Config::new(HardwareAddress::Ethernet(gw_mac));
         let mut iface = Interface::new(cfg, nic, Instant::now());
         iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(IpCidr::new(IpAddress::v4(10, 0, 2, 2), 24));
-            let _ = addrs.push(IpCidr::new(IpAddress::v4(10, 0, 2, 3), 24));
+            // IPv4 virtual gateway & embedded DNS
+            addrs
+                .push(IpCidr::new(IpAddress::v4(10, 0, 2, 2), 24))
+                .expect("iface ipv4 gw slot");
+            addrs
+                .push(IpCidr::new(IpAddress::v4(10, 0, 2, 3), 24))
+                .expect("iface ipv4 dns slot");
+            // IPv6 link-local gateway + ULA gateway/DNS (`fd00:10:0:2::/64`)
+            addrs
+                .push(IpCidr::new(
+                    IpAddress::Ipv6(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2)),
+                    64,
+                ))
+                .expect("iface ipv6 ll gw slot");
+            addrs
+                .push(IpCidr::new(
+                    IpAddress::Ipv6(Ipv6Address::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 2)),
+                    64,
+                ))
+                .expect("iface ipv6 ula gw slot");
+            addrs
+                .push(IpCidr::new(
+                    IpAddress::Ipv6(Ipv6Address::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 3)),
+                    64,
+                ))
+                .expect("iface ipv6 ula dns slot");
         });
         let _ = iface
             .routes_mut()
             .add_default_ipv4_route(Ipv4Address::new(10, 0, 2, 2));
-        // Strictly serves policy-authorized external TCP flows; ARP/ICMP/UDP/DNS are 100%
-        // intercepted in the pre-filter and never reach `smoltcp`.
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv6_route(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2));
+        // Strictly serves policy-authorized external TCP flows (V4 & V6); ARP/NDP/ICMP/UDP/DNS are
+        // intercepted in the pre-filter and never reach `smoltcp` unverified.
         iface.set_any_ip(true);
         iface
     }
@@ -297,18 +327,43 @@ impl SmoltcpEngine {
 
     fn accept_single_syn(
         &mut self,
-        dst_ip: Ipv4Addr,
+        dst_ip: IpAddr,
         dst_port: u16,
         syn_frame: Vec<u8>,
     ) -> Option<SocketHandle> {
         let mut sock = self.make_socket();
-        let oct = dst_ip.octets();
+        let smol_ip = match dst_ip {
+            IpAddr::V4(v4) => IpAddress::Ipv4(Ipv4Address::from_octets(v4.octets())),
+            IpAddr::V6(v6) => IpAddress::Ipv6(Ipv6Address::from_octets(v6.octets())),
+        };
         let listen_ep = IpListenEndpoint {
-            addr: Some(IpAddress::v4(oct[0], oct[1], oct[2], oct[3])),
+            addr: Some(smol_ip),
             port: dst_port,
         };
         sock.listen(listen_ep).ok()?;
         let h = self.sockets.add(sock);
+        // For IPv6 SYNs, pre-seed `smoltcp`'s Neighbor Cache with guest `(src_v6 -> guest_mac)`
+        // before processing the SYN so SYN-ACK emits immediately with zero NS/NA stall!
+        if dst_ip.is_ipv6() {
+            if let Ok(eth) = smoltcp::wire::EthernetFrame::new_checked(&syn_frame) {
+                if let Ok(ip6) = smoltcp::wire::Ipv6Packet::new_checked(eth.payload()) {
+                    let guest_v6 = std::net::Ipv6Addr::from(ip6.src_addr().octets());
+                    let na = build_ndp_neighbor_advertisement(
+                        eth.src_addr(),
+                        self.gw_mac,
+                        guest_v6,
+                        GUEST_GATEWAY_IPV6,
+                        true,
+                    );
+                    self.nic.rx_for_smol.push_front(syn_frame);
+                    self.nic.rx_for_smol.push_front(na);
+                    let _ = self
+                        .iface
+                        .poll(Instant::now(), &mut self.nic, &mut self.sockets);
+                    return Some(h);
+                }
+            }
+        }
         self.nic.rx_for_smol.push_front(syn_frame);
         let _ = self
             .iface
@@ -355,7 +410,7 @@ impl TcpNatEngine for SmoltcpEngine {
 
     fn accept_outbound_syn(
         &mut self,
-        flow: (Ipv4Addr, u16, u16),
+        flow: (IpAddr, u16, u16),
         syn_frame: Vec<u8>,
         notify: Arc<Notify>,
     ) -> Option<BridgeIo> {
@@ -387,7 +442,7 @@ impl TcpNatEngine for SmoltcpEngine {
         Some(io)
     }
 
-    fn has_active_outbound(&self, flow: &(Ipv4Addr, u16, u16)) -> bool {
+    fn has_active_outbound(&self, flow: &(IpAddr, u16, u16)) -> bool {
         self.active_outbound.contains(flow)
     }
 

@@ -20,10 +20,10 @@ use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tls_parser::{
     parse_tls_extensions, parse_tls_handshake_msg_client_hello, parse_tls_raw_record,
     TlsExtension, TlsExtensionType, TlsMessageHandshake, TlsRecordType,
@@ -39,8 +39,67 @@ pub const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const TLS_EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
 
 static HOST_RESOLVER: OnceLock<TokioResolver> = OnceLock::new();
+static IPV6_PROBE_CACHE: OnceLock<parking_lot::Mutex<(Instant, bool)>> = OnceLock::new();
 
-/// Return the process-wide host-side DNS resolver configured from the host OS settings
+/// Detect whether the host Mac has any active non-loopback, non-link-local IPv6 interface
+/// (explicitly including corporate ULA prefixes such as `fc00::/7` / `fd12::/16`), cached for 30s
+/// and overridable via `NAI_NET_IPV6=auto|on|off`.
+pub fn host_has_ipv6() -> bool {
+    if let Ok(raw) = std::env::var("NAI_NET_IPV6") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => return true,
+            "0" | "off" | "false" | "no" => return false,
+            _ => {}
+        }
+    }
+    let cache = IPV6_PROBE_CACHE.get_or_init(|| {
+        parking_lot::Mutex::new((Instant::now() - Duration::from_secs(60), false))
+    });
+    let mut guard = cache.lock();
+    if guard.0.elapsed() < Duration::from_secs(30) {
+        return guard.1;
+    }
+    let detected = probe_host_ipv6_interfaces();
+    *guard = (Instant::now(), detected);
+    detected
+}
+
+fn probe_host_ipv6_interfaces() -> bool {
+    unsafe {
+        let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut addrs) != 0 || addrs.is_null() {
+            return false;
+        }
+        let mut found = false;
+        let mut cur = addrs;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            let flags = ifa.ifa_flags as i32;
+            let up = (flags & libc::IFF_UP) != 0;
+            let loopback = (flags & libc::IFF_LOOPBACK) != 0;
+            if up && !loopback && !ifa.ifa_addr.is_null() {
+                let sa_family = (*ifa.ifa_addr).sa_family as i32;
+                if sa_family == libc::AF_INET6 {
+                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                    let v6 = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                    if !v6.is_loopback()
+                        && !v6.is_unspecified()
+                        && !v6.is_unicast_link_local()
+                        && !v6.is_multicast()
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(addrs);
+        found
+    }
+}
+
+/// Return the process-wide host-side dual-stack DNS resolver configured from the host OS settings
 /// (supporting macOS VPN / scoped resolvers via `system-configuration` / `/etc/resolv.conf`),
 /// falling back to public Google DNS if system configuration cannot be loaded.
 pub fn host_resolver() -> &'static TokioResolver {
@@ -51,30 +110,41 @@ pub fn host_resolver() -> &'static TokioResolver {
                 TokioRuntimeProvider::default(),
             )
         });
-        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4Only;
+        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
         builder.options_mut().timeout = Duration::from_secs(5);
         builder.options_mut().attempts = 2;
         builder.build().expect("build host DNS resolver")
     })
 }
 
-/// Resolve IPv4 addresses for `hostname` using the trusted host-side resolver.
-pub async fn resolve_host_ipv4(hostname: &str) -> Vec<Ipv4Addr> {
+/// Resolve dual-stack IP addresses (`A` + `AAAA`, filtering out IPv6 when host has no IPv6 route)
+/// for `hostname` using the trusted host-side resolver.
+pub async fn resolve_host_ips(hostname: &str) -> Vec<IpAddr> {
+    let allow_v6 = host_has_ipv6();
     let resolver = host_resolver();
     match tokio::time::timeout(Duration::from_secs(5), resolver.lookup_ip(hostname)).await {
         Ok(Ok(lookup)) => lookup
             .iter()
-            .filter_map(|ip| match ip {
-                IpAddr::V4(v4) => Some(v4),
-                IpAddr::V6(_) => None,
-            })
+            .filter(|ip| allow_v6 || ip.is_ipv4())
             .collect(),
         _ => Vec::new(),
     }
 }
 
-/// Resolve `hostname` on the host and select the first IPv4 address permitted by `policy`
-/// (filtering out every address in `always_denied_cidrs` to block DNS rebinding attacks).
+/// Resolve IPv4 addresses for `hostname` using the trusted host-side resolver.
+pub async fn resolve_host_ipv4(hostname: &str) -> Vec<Ipv4Addr> {
+    resolve_host_ips(hostname)
+        .await
+        .into_iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        })
+        .collect()
+}
+
+/// Resolve `hostname` on the host (dual-stack `A` + `AAAA`) and select the first IP permitted by
+/// `policy` (filtering out every address in `always_denied_cidrs` to block V4/V6 DNS rebinding).
 pub async fn resolve_allowed_domain_target(
     policy: &CompiledNetworkPolicy,
     hostname: &str,
@@ -83,10 +153,10 @@ pub async fn resolve_allowed_domain_target(
     if !policy.is_domain_allowed(hostname, None) {
         return None;
     }
-    let ips = resolve_host_ipv4(hostname).await;
+    let ips = resolve_host_ips(hostname).await;
     for ip in ips {
         if policy.is_domain_allowed(hostname, Some(ip)) {
-            return Some(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+            return Some(SocketAddr::new(ip, port));
         }
     }
     None

@@ -1,16 +1,20 @@
-//! Independent non-blocking 5-tuple `UdpConntrack` NAT backed by `lru::LruCache`:
+//! Independent non-blocking dual-stack (IPv4 + IPv6) 5-tuple `UdpConntrack` NAT backed by `lru::LruCache`:
 //! - O(1) per-flow LRU tracking (`MAX_UDP_FLOWS_PER_VM = 512`) and 60s idle expiry
 //! - `TrySendError::Full` tail-drops ONLY the single packet and NEVER deletes the active NAT
 //!   mapping or rotates the host ephemeral source port
 //! - Preserves zero-length UDP datagrams and exact datagram boundaries
-//! - Synthesizes `ICMP Type 3 Code 4 (Next-Hop MTU = 1500)` on `EMSGSIZE` / oversized DF packets.
+//! - Synthesizes `ICMP Type 3 Code 4` (IPv4) or `ICMPv6 Type 2 Packet Too Big` (IPv6, MTU = 1500)
+//!   on `EMSGSIZE` / oversized DF packets.
 
-use crate::l3_nat::{build_icmp_dest_unreachable, build_udp_reply_frames};
-use crate::policy::{GUEST_GATEWAY_IP, GUEST_IP};
+use crate::l3_nat::{
+    build_icmp_dest_unreachable, build_icmpv6_packet_too_big, build_udp_reply_frames,
+    build_udp_v6_reply_frame,
+};
+use crate::policy::{GUEST_GATEWAY_IP, GUEST_GATEWAY_IPV6};
 use bytes::Bytes;
 use lru::LruCache;
 use smoltcp::wire::EthernetAddress;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -25,8 +29,9 @@ pub const HOST_EGRESS_MTU: u16 = 1500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UdpFlowKey {
+    pub guest_ip: IpAddr,
     pub guest_src_port: u16,
-    pub dst_ip: Ipv4Addr,
+    pub dst_ip: IpAddr,
     pub dst_port: u16,
 }
 
@@ -40,8 +45,8 @@ struct UdpFlowEntry {
 
 struct UdpOutboundMsg {
     payload: Bytes,
-    /// Original IPv4 header + first 8 bytes of UDP header (used to synthesize ICMP PTB on EMSGSIZE).
-    orig_ipv4_quote: Vec<u8>,
+    /// Original IPv4/IPv6 header + first bytes of UDP header (used to synthesize ICMP/ICMPv6 PTB on EMSGSIZE).
+    orig_ip_quote: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -50,7 +55,7 @@ pub struct UdpConntrackCounters {
     pub icmp_ptb_sent: AtomicU64,
 }
 
-/// Per-VM 5-tuple connected non-blocking UDP NAT table backed by `lru::LruCache`.
+/// Per-VM dual-stack 5-tuple connected non-blocking UDP NAT table backed by `lru::LruCache`.
 pub struct UdpConntrack {
     gw_mac: EthernetAddress,
     guest_mac: EthernetAddress,
@@ -116,45 +121,64 @@ impl UdpConntrack {
         }
     }
 
-    /// Forward an already policy-authorized UDP datagram from the guest to `target_ip:dst_port`
-    /// while preserving `orig_dst_ip:dst_port` as the source address of reply frames.
+    /// Forward an already policy-authorized IPv4 or IPv6 UDP datagram from the guest to
+    /// `target_ip:dst_port` while preserving `orig_dst_ip:dst_port` as reply source.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_outbound(
         &mut self,
+        guest_ip: impl Into<IpAddr>,
         guest_src_port: u16,
-        orig_dst_ip: Ipv4Addr,
-        target_ip: Ipv4Addr,
+        orig_dst_ip: impl Into<IpAddr>,
+        target_ip: impl Into<IpAddr>,
         dst_port: u16,
         df_set: bool,
-        orig_ipv4_packet: &[u8],
+        orig_ip_packet: &[u8],
         payload: &[u8],
     ) {
-        // PMTUD guard: reject oversized external DF packets with standard ICMP Type 3 Code 4.
-        if !target_ip.is_loopback() && df_set && orig_ipv4_packet.len() > HOST_EGRESS_MTU as usize {
+        let guest_ip = guest_ip.into();
+        let orig_dst_ip = orig_dst_ip.into();
+        let target_ip = target_ip.into();
+
+        // PMTUD guard: reject oversized external DF/IPv6 packets with ICMP / ICMPv6 PTB (MTU=1500).
+        let oversize = !target_ip.is_loopback()
+            && (df_set || target_ip.is_ipv6())
+            && orig_ip_packet.len() > HOST_EGRESS_MTU as usize;
+        if oversize {
             self.counters.icmp_ptb_sent.fetch_add(1, Ordering::Relaxed);
-            let icmp = build_icmp_dest_unreachable(
-                self.gw_mac,
-                self.guest_mac,
-                GUEST_GATEWAY_IP,
-                GUEST_IP,
-                4,
-                HOST_EGRESS_MTU,
-                orig_ipv4_packet,
-            );
-            (self.sink)(icmp);
+            let frame = match guest_ip {
+                IpAddr::V4(gv4) => build_icmp_dest_unreachable(
+                    self.gw_mac,
+                    self.guest_mac,
+                    GUEST_GATEWAY_IP,
+                    gv4,
+                    4,
+                    HOST_EGRESS_MTU,
+                    orig_ip_packet,
+                ),
+                IpAddr::V6(gv6) => build_icmpv6_packet_too_big(
+                    self.gw_mac,
+                    self.guest_mac,
+                    GUEST_GATEWAY_IPV6,
+                    gv6,
+                    HOST_EGRESS_MTU as u32,
+                    orig_ip_packet,
+                ),
+            };
+            (self.sink)(frame);
             return;
         }
 
         let key = UdpFlowKey {
+            guest_ip,
             guest_src_port,
             dst_ip: orig_dst_ip,
             dst_port,
         };
         let now = Instant::now();
-        let quote_len = orig_ipv4_packet.len().min(64);
+        let quote_len = orig_ip_packet.len().min(104);
         let msg = UdpOutboundMsg {
             payload: Bytes::copy_from_slice(payload),
-            orig_ipv4_quote: orig_ipv4_packet[..quote_len].to_vec(),
+            orig_ip_quote: orig_ip_packet[..quote_len].to_vec(),
         };
 
         if let Some(entry) = self.flows.get_mut(&key) {
@@ -162,7 +186,6 @@ impl UdpConntrack {
             match entry.tx.try_send(msg) {
                 Ok(()) => return,
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    // Tail-drop single packet; NEVER delete mapping or rotate host source port!
                     self.counters
                         .dropped_queue_full
                         .fetch_add(1, Ordering::Relaxed);
@@ -182,7 +205,7 @@ impl UdpConntrack {
     fn spawn_and_send(
         &mut self,
         key: UdpFlowKey,
-        target_ip: Ipv4Addr,
+        target_ip: IpAddr,
         first_msg: UdpOutboundMsg,
         now: Instant,
     ) {
@@ -192,7 +215,6 @@ impl UdpConntrack {
 
         let (tx, mut rx) = mpsc::channel::<UdpOutboundMsg>(self.per_flow_queue_cap);
         let _ = tx.try_send(first_msg);
-        // `LruCache::put` automatically evicts the least-recently-used flow in O(1) when full.
         let _ = self.flows.put(
             key,
             UdpFlowEntry {
@@ -208,10 +230,15 @@ impl UdpConntrack {
         let counters = Arc::clone(&self.counters);
 
         tokio::spawn(async move {
-            let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+            let bind_addr = if target_ip.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            let Ok(sock) = UdpSocket::bind(bind_addr).await else {
                 return;
             };
-            let target = SocketAddr::V4(SocketAddrV4::new(target_ip, key.dst_port));
+            let target = SocketAddr::new(target_ip, key.dst_port);
             if sock.connect(target).await.is_err() {
                 return;
             }
@@ -229,15 +256,25 @@ impl UdpConntrack {
                         if let Err(e) = sock.send(&msg.payload).await {
                             if e.raw_os_error() == Some(libc::EMSGSIZE) {
                                 counters.icmp_ptb_sent.fetch_add(1, Ordering::Relaxed);
-                                let icmp = build_icmp_dest_unreachable(
-                                    gw_mac,
-                                    guest_mac,
-                                    GUEST_GATEWAY_IP,
-                                    GUEST_IP,
-                                    4,
-                                    HOST_EGRESS_MTU,
-                                    &msg.orig_ipv4_quote,
-                                );
+                                let icmp = match key.guest_ip {
+                                    IpAddr::V4(gv4) => build_icmp_dest_unreachable(
+                                        gw_mac,
+                                        guest_mac,
+                                        GUEST_GATEWAY_IP,
+                                        gv4,
+                                        4,
+                                        HOST_EGRESS_MTU,
+                                        &msg.orig_ip_quote,
+                                    ),
+                                    IpAddr::V6(gv6) => build_icmpv6_packet_too_big(
+                                        gw_mac,
+                                        guest_mac,
+                                        GUEST_GATEWAY_IPV6,
+                                        gv6,
+                                        HOST_EGRESS_MTU as u32,
+                                        &msg.orig_ip_quote,
+                                    ),
+                                };
                                 (sink)(icmp);
                             }
                         }
@@ -246,19 +283,36 @@ impl UdpConntrack {
                         match res {
                             Ok(n) => {
                                 idle_sleep.as_mut().reset(tokio::time::Instant::now() + UDP_FLOW_IDLE_TIMEOUT);
-                                let mtu = guest_mtu.load(Ordering::Relaxed).max(1500) as usize;
-                                let frames = build_udp_reply_frames(
-                                    gw_mac,
-                                    guest_mac,
-                                    key.dst_ip,
-                                    GUEST_IP,
-                                    key.dst_port,
-                                    key.guest_src_port,
-                                    &recv_buf[..n],
-                                    mtu,
-                                );
-                                for frame in frames {
-                                    (sink)(frame);
+                                match (key.dst_ip, key.guest_ip) {
+                                    (IpAddr::V4(src_v4), IpAddr::V4(dst_v4)) => {
+                                        let mtu = guest_mtu.load(Ordering::Relaxed).max(1500) as usize;
+                                        let frames = build_udp_reply_frames(
+                                            gw_mac,
+                                            guest_mac,
+                                            src_v4,
+                                            dst_v4,
+                                            key.dst_port,
+                                            key.guest_src_port,
+                                            &recv_buf[..n],
+                                            mtu,
+                                        );
+                                        for frame in frames {
+                                            (sink)(frame);
+                                        }
+                                    }
+                                    (IpAddr::V6(src_v6), IpAddr::V6(dst_v6)) => {
+                                        let frame = build_udp_v6_reply_frame(
+                                            gw_mac,
+                                            guest_mac,
+                                            src_v6,
+                                            dst_v6,
+                                            key.dst_port,
+                                            key.guest_src_port,
+                                            &recv_buf[..n],
+                                        );
+                                        (sink)(frame);
+                                    }
+                                    _ => {}
                                 }
                             }
                             Err(_) => break,
@@ -276,9 +330,11 @@ impl UdpConntrack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::{GUEST_IP, GUEST_IPV6};
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[tokio::test]
-    async fn udp_conntrack_preserves_mapping_zero_len_and_emits_icmp_ptb() {
+    async fn udp_conntrack_preserves_mapping_zero_len_and_emits_icmp_ptb_v4_and_v6() {
         let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let echo_port = echo.local_addr().unwrap().port();
         let echo_task = tokio::spawn(async move {
@@ -305,6 +361,7 @@ mod tests {
 
         let dummy_ip = vec![0x45u8; 28];
         ct.forward_outbound(
+            GUEST_IP,
             53000,
             GUEST_GATEWAY_IP,
             Ipv4Addr::LOCALHOST,
@@ -320,6 +377,7 @@ mod tests {
         assert_eq!(&f1[42..], b"hello-udp");
 
         ct.forward_outbound(
+            GUEST_IP,
             53000,
             GUEST_GATEWAY_IP,
             Ipv4Addr::LOCALHOST,
@@ -335,8 +393,10 @@ mod tests {
         assert_eq!(f2.len(), 42);
         echo_task.await.unwrap();
 
+        // IPv4 oversized DF -> ICMP Type 3 Code 4 MTU 1500
         let big_ip = vec![0x45u8; 2000];
         ct.forward_outbound(
+            GUEST_IP,
             53001,
             Ipv4Addr::new(8, 8, 8, 8),
             Ipv4Addr::new(8, 8, 8, 8),
@@ -350,7 +410,50 @@ mod tests {
         assert_eq!(ptb[34], 3);
         assert_eq!(ptb[35], 4);
         assert_eq!(u16::from_be_bytes([ptb[40], ptb[41]]), 1500);
-        assert_eq!(ct.counters.icmp_ptb_sent.load(Ordering::Relaxed), 1);
+
+        // IPv6 loopback UDP echo + oversized IPv6 -> ICMPv6 Type 2 Packet Too Big
+        let echo6 = UdpSocket::bind("[::1]:0").await.unwrap();
+        let echo6_port = echo6.local_addr().unwrap().port();
+        let echo6_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let (n, peer) = echo6.recv_from(&mut buf).await.unwrap();
+            let _ = echo6.send_to(&buf[..n], peer).await;
+        });
+        let dummy_ip6 = vec![0x60u8; 48];
+        ct.forward_outbound(
+            GUEST_IPV6,
+            54000,
+            GUEST_GATEWAY_IPV6,
+            Ipv6Addr::LOCALHOST,
+            echo6_port,
+            false,
+            &dummy_ip6,
+            b"hello-udp6",
+        );
+        let f6 = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&f6[12..14], &0x86ddu16.to_be_bytes());
+        assert_eq!(&f6[62..], b"hello-udp6");
+        echo6_task.await.unwrap();
+
+        let big_ip6 = vec![0x60u8; 2000];
+        let ext6: Ipv6Addr = "2001:4860:4860::8888".parse().unwrap();
+        ct.forward_outbound(
+            GUEST_IPV6,
+            54001,
+            ext6,
+            ext6,
+            443,
+            true,
+            &big_ip6,
+            &vec![1u8; 1952],
+        );
+        let ptb6 = reply_rx.try_recv().unwrap();
+        assert_eq!(&ptb6[12..14], &0x86ddu16.to_be_bytes());
+        assert_eq!(ptb6[54], 2); // ICMPv6 Packet Too Big
+        assert_eq!(ct.counters.icmp_ptb_sent.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
@@ -359,7 +462,6 @@ mod tests {
         let gw_mac = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x02, 0x02]);
         let guest_mac = EthernetAddress([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
 
-        // Test 1: 512-flow LRU eviction stays strictly bounded at cap
         let mut ct = UdpConntrack::new(
             gw_mac,
             guest_mac,
@@ -369,6 +471,7 @@ mod tests {
         let dummy_ip = vec![0x45u8; 28];
         for p in 0..(MAX_UDP_FLOWS_PER_VM as u16 + 20) {
             ct.forward_outbound(
+                GUEST_IP,
                 10000 + p,
                 GUEST_GATEWAY_IP,
                 Ipv4Addr::LOCALHOST,
@@ -379,43 +482,43 @@ mod tests {
             );
         }
         assert_eq!(ct.active_flows(), MAX_UDP_FLOWS_PER_VM);
-        // Oldest flow (10000) must have been evicted, newest must still be present
         assert!(ct
             .flows
             .peek(&UdpFlowKey {
+                guest_ip: IpAddr::V4(GUEST_IP),
                 guest_src_port: 10000,
-                dst_ip: GUEST_GATEWAY_IP,
+                dst_ip: IpAddr::V4(GUEST_GATEWAY_IP),
                 dst_port: 9,
             })
             .is_none());
         assert!(ct
             .flows
             .peek(&UdpFlowKey {
+                guest_ip: IpAddr::V4(GUEST_IP),
                 guest_src_port: 10000 + MAX_UDP_FLOWS_PER_VM as u16 + 19,
-                dst_ip: GUEST_GATEWAY_IP,
+                dst_ip: IpAddr::V4(GUEST_GATEWAY_IP),
                 dst_port: 9,
             })
             .is_some());
 
-        // Test 2: Full per-flow queue drops ONLY the extra packet and retains the exact mapping
         let mut ct_small = UdpConntrack::with_limits(
             gw_mac,
             guest_mac,
             sink,
             Arc::new(AtomicU64::new(1500)),
             16,
-            1, // queue capacity 1
+            1,
         );
         let key = UdpFlowKey {
+            guest_ip: IpAddr::V4(GUEST_IP),
             guest_src_port: 55000,
-            dst_ip: GUEST_GATEWAY_IP,
+            dst_ip: IpAddr::V4(GUEST_GATEWAY_IP),
             dst_port: 9,
         };
-        // Insert a paused dummy receiver so channel stays full deterministically
         let (tx, _rx_held) = mpsc::channel(1);
         tx.try_send(UdpOutboundMsg {
             payload: Bytes::from_static(b"first"),
-            orig_ipv4_quote: dummy_ip.clone(),
+            orig_ip_quote: dummy_ip.clone(),
         })
         .unwrap();
         let tx_ptr = tx.clone();
@@ -427,6 +530,7 @@ mod tests {
             },
         );
         ct_small.forward_outbound(
+            GUEST_IP,
             55000,
             GUEST_GATEWAY_IP,
             Ipv4Addr::LOCALHOST,

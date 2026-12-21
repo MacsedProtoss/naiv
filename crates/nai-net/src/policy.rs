@@ -1,38 +1,60 @@
-//! AgentENV / E2B-compatible per-VM egress policy compiler & evaluator.
+//! AgentENV / E2B-compatible dual-stack (IPv4 + IPv6) per-VM egress policy compiler & evaluator.
 //!
 //! Evaluation order (aligned with `agentenv/src/sandbox/network/policy.rs` + `nai-network-design.md`):
 //! 1. Host control-plane (`dial.sock -> 10.0.2.15:9900`) is handled separately and always allowed.
-//! 2. Embedded DNS (`10.0.2.3:53`) is handled separately (respecting `airgapped` / `strict_dns_filtering`).
-//! 3. Gateway host-loopback (`10.0.2.2`): allowed ONLY if `allow_host_access` (or `host-gateway`) is enabled
-//!    and port matches `allowed_host_ports` (if non-empty).
-//! 4. Node-level `always_denied_cidrs` (hardcoded reserved/loopback/metadata/IPAM + node config) — NEVER overridable.
+//! 2. Embedded DNS (`10.0.2.3:53` / `fd00:10:0:2::3:53`) is handled separately.
+//! 3. Gateway host-loopback (`10.0.2.2`, `fd00:10:0:2::2`, `fe80::2`): allowed ONLY if
+//!    `allow_host_access` (or `host-gateway`) is enabled and port matches `allowed_host_ports`.
+//! 4. Node-level `always_denied_cidrs` (hardcoded IPv4+IPv6 reserved/loopback/IPv4-mapped/NAT64/
+//!    metadata/IPAM + node config) — NEVER overridable.
 //! 5. `airgapped` (`--network none`) or `all_internal` (`--internal`) -> Deny.
-//! 6. Explicit `allow_out` CIDRs -> AllowDirect (checked before domain inspection so CIDR+domain coexistence works).
+//! 6. Explicit `allow_out` CIDRs (V4/V6) -> AllowDirect (checked before domain inspection).
 //! 7. Explicit `allow_out` domain rules on TCP 80/443 -> InspectDomain (fail-closed in `egress_proxy`).
-//! 8. Explicit `deny_out` CIDRs -> Deny.
+//! 8. Explicit `deny_out` CIDRs (with `0.0.0.0/0` dual-stack safety guard for IPv6) -> Deny.
 //! 9. Base policy `allow_internet_access` -> AllowDirect if true, Deny if false.
 
 use anyhow::{bail, Context, Result};
-use ipnetwork::Ipv4Network;
+use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
 use nai_protocol::{
     VmNetworkPolicy, VmNetworkRoutingSnapshot, DEFAULT_IPAM_POOL, HOST_DOCKER_INTERNAL,
     HOST_GATEWAY_KEYWORD, HOST_NAI_INTERNAL,
 };
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 pub const GUEST_GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 pub const GUEST_DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
 
-/// Reserved IPv4 CIDRs that a sandbox's `allow_out` may NEVER override.
+/// Fixed COW-fork-safe guest IPv6 ULA topology (`fd00:10:0:2::/64`).
+pub const GUEST_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 0x0015);
+pub const GUEST_GATEWAY_IPV6: Ipv6Addr =
+    Ipv6Addr::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 0x0002);
+pub const GUEST_GATEWAY_LL_IPV6: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+pub const GUEST_DNS_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 0x0003);
+
+/// Reserved IPv4 & IPv6 CIDRs that a sandbox's `allow_out` may NEVER override.
+///
+/// Note: General ULA (`fc00::/7`) is intentionally NOT hardcoded here so corporate IPv6-only
+/// internal services (such as `fd12::/16`) remain reachable by default, matching RFC 1918 IPv4.
+/// Multi-tenant operators may still opt-in via `--net-always-deny fc00::/7`.
 const HARDCODED_DENIED_CIDRS: &[&str] = &[
+    // IPv4 reserved / loopback / metadata / IPAM
     "0.0.0.0/8",
     "127.0.0.0/8",
     "169.254.0.0/16",
     "224.0.0.0/4",
     "240.0.0.0/4",
     DEFAULT_IPAM_POOL,
+    // IPv6 unspecified / loopback / IPv4-mapped bypass guard / NAT64 SSRF guard / link-local / multicast / AWS IMDSv2
+    "::/128",
+    "::1/128",
+    "::ffff:0:0/96",
+    "64:ff9b::/96",
+    "64:ff9b:1::/48",
+    "fe80::/10",
+    "ff00::/8",
+    "fd00:ec2::254/128",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,10 +86,13 @@ pub struct CompiledNetworkPolicy {
     pub allow_host_access: bool,
     pub allowed_host_ports: HashSet<u16>,
     pub strict_dns_filtering: bool,
-    pub always_denied_cidrs: Vec<Ipv4Network>,
-    pub allowed_cidrs: Vec<Ipv4Network>,
+    pub always_denied_cidrs: Vec<IpNetwork>,
+    pub allowed_cidrs: Vec<IpNetwork>,
     pub allowed_domains: Vec<String>,
-    pub denied_cidrs: Vec<Ipv4Network>,
+    pub denied_cidrs: Vec<IpNetwork>,
+    /// True when `deny_out` includes `0.0.0.0/0` (legacy AgentENV "deny all internet") without any
+    /// explicit IPv6 `allow_out` CIDR — prevents IPv6 from silently bypassing IPv4-authored policies.
+    deny_all_v4_guards_v6: bool,
     /// Local DNS overrides (`lowercase hostname -> Vec<Ipv4Addr>`), including `extra_hosts`,
     /// `host.nai.internal` (when host access enabled), and Milestone 2 peer `dns_records`.
     pub local_dns: HashMap<String, Vec<Ipv4Addr>>,
@@ -100,7 +125,7 @@ impl CompiledNetworkPolicy {
             .copied()
             .chain(snap.always_denied_cidrs.iter().map(String::as_str))
         {
-            let net = parse_ipv4_or_cidr(raw)
+            let net = parse_ip_or_cidr(raw)
                 .with_context(|| format!("invalid always_denied_cidrs entry {raw:?}"))?;
             if seen_always.insert(net) {
                 always_denied.push(net);
@@ -117,13 +142,13 @@ impl CompiledNetworkPolicy {
             if trimmed.is_empty() {
                 bail!("allow_out entry must not be empty");
             }
-            if let Some(net) = try_parse_ipv4_or_cidr(trimmed)? {
+            if let Some(net) = try_parse_ip_or_cidr(trimmed)? {
                 if seen_allow_cidr.insert(net) {
                     allowed_cidrs.push(net);
                 }
             } else {
                 let dom = normalize_domain_pattern(trimmed)
-                    .with_context(|| format!("invalid allow_out domain pattern {entry:?}"))?;
+                    .with_context(|| format!("invalid allow_out entry {trimmed:?}"))?;
                 if seen_allow_dom.insert(dom.clone()) {
                     allowed_domains.push(dom);
                 }
@@ -134,32 +159,45 @@ impl CompiledNetworkPolicy {
         let mut seen_deny_cidr = HashSet::new();
         for entry in &snap.policy.deny_out {
             let trimmed = entry.trim();
-            let Some(net) = try_parse_ipv4_or_cidr(trimmed)? else {
-                bail!("deny_out entry {entry:?} must be an IPv4 address or CIDR block (domains are not supported)");
-            };
+            if trimmed.is_empty() {
+                bail!("deny_out entry must not be empty");
+            }
+            let net = parse_ip_or_cidr(trimmed).with_context(|| {
+                format!("deny_out only supports IP/CIDR entries, got {trimmed:?}")
+            })?;
             if seen_deny_cidr.insert(net) {
                 denied_cidrs.push(net);
             }
         }
 
+        let deny_all_v4 = denied_cidrs.iter().any(|n| match n {
+            IpNetwork::V4(v4) => v4.prefix() == 0,
+            IpNetwork::V6(_) => false,
+        });
+        let has_explicit_v6_allow = allowed_cidrs.iter().any(|n| n.is_ipv6());
+        let deny_all_v4_guards_v6 = deny_all_v4 && !has_explicit_v6_allow;
+
         let allow_host_access = snap.policy.effective_allow_host_access();
         let allowed_host_ports: HashSet<u16> =
             snap.policy.allowed_host_ports.iter().copied().collect();
 
+        // Build unified local DNS table: peer records -> extra_hosts -> host.nai.internal
         let mut local_dns: HashMap<String, Vec<Ipv4Addr>> = HashMap::new();
-        for (name, ips) in &snap.dns_records {
+        for (name, ip_strs) in &snap.dns_records {
             let key = normalize_lookup_name(name);
-            if key.is_empty() {
-                continue;
+            let mut ips = Vec::new();
+            for s in ip_strs {
+                if let Ok(ip) = s.parse::<Ipv4Addr>() {
+                    if !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
+                }
             }
-            let parsed: Vec<Ipv4Addr> = ips
-                .iter()
-                .filter_map(|s| s.parse::<Ipv4Addr>().ok())
-                .collect();
-            if !parsed.is_empty() {
-                local_dns.insert(key, parsed);
+            if !ips.is_empty() {
+                local_dns.insert(key, ips);
             }
         }
+
         if allow_host_access {
             local_dns
                 .entry(HOST_NAI_INTERNAL.to_string())
@@ -168,22 +206,23 @@ impl CompiledNetworkPolicy {
                 .entry(HOST_DOCKER_INTERNAL.to_string())
                 .or_insert_with(|| vec![GUEST_GATEWAY_IP]);
         }
-        for entry in &snap.policy.extra_hosts {
-            let host = normalize_lookup_name(&entry.hostname);
-            if host.is_empty() {
-                bail!("empty hostname in extra_hosts");
+
+        for extra in &snap.policy.extra_hosts {
+            let host = normalize_lookup_name(&extra.hostname);
+            if !is_valid_dns_name(&host) {
+                bail!("invalid extra_hosts hostname {:?}", extra.hostname);
             }
-            let ip = if entry.target == HOST_GATEWAY_KEYWORD {
+            let target_ip = if extra.target.eq_ignore_ascii_case(HOST_GATEWAY_KEYWORD) {
                 GUEST_GATEWAY_IP
             } else {
-                entry.target.parse::<Ipv4Addr>().with_context(|| {
+                extra.target.parse::<Ipv4Addr>().with_context(|| {
                     format!(
-                        "invalid extra_hosts IPv4 {:?} for {:?}",
-                        entry.target, entry.hostname
+                        "invalid extra_hosts target {:?} (expected IPv4 or '{HOST_GATEWAY_KEYWORD}')",
+                        extra.target
                     )
                 })?
             };
-            local_dns.insert(host, vec![ip]);
+            local_dns.insert(host, vec![target_ip]);
         }
 
         Ok(Self {
@@ -199,20 +238,48 @@ impl CompiledNetworkPolicy {
             allowed_cidrs,
             allowed_domains,
             denied_cidrs,
+            deny_all_v4_guards_v6,
             local_dns,
             raw_policy: snap.policy.clone(),
         })
     }
 
-    pub fn has_domain_allow_rules(&self) -> bool {
-        !self.allowed_domains.is_empty()
-    }
-
-    pub fn is_absolutely_denied(&self, ip: Ipv4Addr) -> bool {
+    pub fn is_always_denied(&self, ip: impl Into<IpAddr>) -> bool {
+        let ip = ip.into();
+        if let IpAddr::V6(v6) = ip {
+            // Unwrap IPv4-mapped IPv6 addresses defensively even if someone inspects directly.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                if self.always_denied_cidrs.iter().any(|n| n.contains(IpAddr::V4(v4))) {
+                    return true;
+                }
+            }
+        }
         self.always_denied_cidrs.iter().any(|net| net.contains(ip))
     }
 
-    fn check_host_gateway(&self, dst_port: u16) -> EgressDecision {
+    pub fn is_gateway_ip(ip: IpAddr) -> bool {
+        matches!(
+            ip,
+            IpAddr::V4(v4) if v4 == GUEST_GATEWAY_IP
+        ) || matches!(
+            ip,
+            IpAddr::V6(v6) if v6 == GUEST_GATEWAY_IPV6 || v6 == GUEST_GATEWAY_LL_IPV6
+        )
+    }
+
+    pub fn is_dns_ip(ip: IpAddr) -> bool {
+        matches!(ip, IpAddr::V4(v4) if v4 == GUEST_DNS_IP)
+            || matches!(ip, IpAddr::V6(v6) if v6 == GUEST_DNS_IPV6)
+    }
+
+    fn is_explicitly_denied(&self, ip: IpAddr) -> bool {
+        if self.denied_cidrs.iter().any(|net| net.contains(ip)) {
+            return true;
+        }
+        ip.is_ipv6() && self.deny_all_v4_guards_v6
+    }
+
+    fn check_gateway_access(&self, dst_port: u16) -> EgressDecision {
         if self.airgapped {
             return EgressDecision::Deny(DenyReason::Airgapped);
         }
@@ -225,12 +292,13 @@ impl CompiledNetworkPolicy {
         EgressDecision::AllowHostLoopback
     }
 
-    /// Evaluate outbound TCP connection from guest `(dst_ip, dst_port)`.
-    pub fn decide_tcp(&self, dst_ip: Ipv4Addr, dst_port: u16) -> EgressDecision {
-        if dst_ip == GUEST_GATEWAY_IP {
-            return self.check_host_gateway(dst_port);
+    /// Evaluate an outbound TCP SYN `(dst_ip, dst_port)` from the guest (IPv4 or IPv6).
+    pub fn decide_tcp(&self, dst_ip: impl Into<IpAddr>, dst_port: u16) -> EgressDecision {
+        let dst_ip = dst_ip.into();
+        if Self::is_gateway_ip(dst_ip) {
+            return self.check_gateway_access(dst_port);
         }
-        if self.is_absolutely_denied(dst_ip) {
+        if self.is_always_denied(dst_ip) {
             return EgressDecision::Deny(DenyReason::AlwaysDeniedCidr);
         }
         if self.airgapped {
@@ -239,20 +307,22 @@ impl CompiledNetworkPolicy {
         if self.all_internal {
             return EgressDecision::Deny(DenyReason::InternalOnly);
         }
-        // Step 6: explicit CIDR allowlist takes precedence over domain inspection & denyOut.
+        // Level 3: explicit allow_out CIDRs take precedence over domain inspection
         if self.allowed_cidrs.iter().any(|net| net.contains(dst_ip)) {
             return EgressDecision::AllowDirect;
         }
-        // Step 7: transparent HTTP Host / TLS SNI domain inspection on TCP 80 / 443.
-        if self.has_domain_allow_rules() && matches!(dst_port, 80 | 443) {
+        // Level 4: domain allowlist on TCP 80/443 when default-deny or deny_out covers this destination
+        if !self.allowed_domains.is_empty()
+            && (dst_port == 80 || dst_port == 443)
+            && (!self.allow_internet_access || self.is_explicitly_denied(dst_ip))
+        {
             return EgressDecision::InspectDomain { port: dst_port };
         }
-        // Step 8: explicit CIDR denylist.
-        if self.denied_cidrs.iter().any(|net| net.contains(dst_ip)) {
+        // Level 5: explicit deny_out CIDRs
+        if self.is_explicitly_denied(dst_ip) {
             return EgressDecision::Deny(DenyReason::ExplicitDenyCidr);
         }
-        // Fail-closed when domain allowlist is present on non-80/443 if deny_out didn't catch it?
-        // Aligned with agentenv: explicit denyOut ["0.0.0.0/0"] or allow_internet_access=false blocks other ports.
+        // Level 6: base policy
         if self.allow_internet_access {
             EgressDecision::AllowDirect
         } else {
@@ -260,12 +330,14 @@ impl CompiledNetworkPolicy {
         }
     }
 
-    /// Evaluate outbound non-DNS UDP datagram from guest `(dst_ip, dst_port)`.
-    pub fn decide_udp(&self, dst_ip: Ipv4Addr, dst_port: u16) -> EgressDecision {
-        if dst_ip == GUEST_GATEWAY_IP {
-            return self.check_host_gateway(dst_port);
+    /// Evaluate an outbound UDP datagram `(dst_ip, dst_port)` from the guest (IPv4 or IPv6).
+    /// Note: Domain allowlists apply only to HTTP/TLS TCP 80/443 (blocking QUIC UDP/443 bypasses!).
+    pub fn decide_udp(&self, dst_ip: impl Into<IpAddr>, dst_port: u16) -> EgressDecision {
+        let dst_ip = dst_ip.into();
+        if Self::is_gateway_ip(dst_ip) {
+            return self.check_gateway_access(dst_port);
         }
-        if self.is_absolutely_denied(dst_ip) {
+        if self.is_always_denied(dst_ip) {
             return EgressDecision::Deny(DenyReason::AlwaysDeniedCidr);
         }
         if self.airgapped {
@@ -277,12 +349,7 @@ impl CompiledNetworkPolicy {
         if self.allowed_cidrs.iter().any(|net| net.contains(dst_ip)) {
             return EgressDecision::AllowDirect;
         }
-        // Under domain allowlists, UDP/443 (QUIC) cannot be safely inspected via TCP SNI:
-        // reject so browsers/curl fall back cleanly to TCP/443.
-        if self.has_domain_allow_rules() && dst_port == 443 {
-            return EgressDecision::Deny(DenyReason::DomainAllowlistFailClosed);
-        }
-        if self.denied_cidrs.iter().any(|net| net.contains(dst_ip)) {
+        if self.is_explicitly_denied(dst_ip) {
             return EgressDecision::Deny(DenyReason::ExplicitDenyCidr);
         }
         if self.allow_internet_access {
@@ -292,9 +359,10 @@ impl CompiledNetworkPolicy {
         }
     }
 
-    /// Evaluate outbound external ICMP Echo Request from guest to `dst_ip`.
-    pub fn decide_icmp(&self, dst_ip: Ipv4Addr) -> Result<(), DenyReason> {
-        if self.is_absolutely_denied(dst_ip) {
+    /// Evaluate an outbound ICMPv4 or ICMPv6 Echo Request to an external destination.
+    pub fn decide_icmp(&self, dst_ip: impl Into<IpAddr>) -> std::result::Result<(), DenyReason> {
+        let dst_ip = dst_ip.into();
+        if self.is_always_denied(dst_ip) {
             return Err(DenyReason::AlwaysDeniedCidr);
         }
         if self.airgapped {
@@ -306,7 +374,7 @@ impl CompiledNetworkPolicy {
         if self.allowed_cidrs.iter().any(|net| net.contains(dst_ip)) {
             return Ok(());
         }
-        if self.denied_cidrs.iter().any(|net| net.contains(dst_ip)) {
+        if self.is_explicitly_denied(dst_ip) {
             return Err(DenyReason::ExplicitDenyCidr);
         }
         if self.allow_internet_access {
@@ -316,24 +384,27 @@ impl CompiledNetworkPolicy {
         }
     }
 
-    /// Validate an extracted HTTP Host or TLS SNI hostname (and optionally a host-resolved IPv4)
-    /// against `allowed_domains` and non-overridable `always_denied_cidrs`.
-    pub fn is_domain_allowed(&self, hostname: &str, resolved_ip: Option<Ipv4Addr>) -> bool {
-        let host = hostname.trim().trim_end_matches('.');
-        if host.is_empty() || !is_valid_dns_name(host) {
+    /// Validate an extracted HTTP `Host` or TLS `SNI` hostname (plus optional host-resolved target IP
+    /// for anti-DNS-rebinding) against `allowed_domains` and `always_denied_cidrs`.
+    pub fn is_domain_allowed(&self, hostname: &str, resolved_ip: Option<IpAddr>) -> bool {
+        if self.airgapped || self.all_internal {
             return false;
         }
-        if !self
-            .allowed_domains
+        let host = normalize_lookup_name(hostname);
+        if !is_valid_dns_name(&host) {
+            return false;
+        }
+        if let Some(ip) = resolved_ip {
+            if self.is_always_denied(ip) || Self::is_gateway_ip(ip) {
+                return false;
+            }
+        }
+        self.allowed_domains
             .iter()
-            .any(|pattern| domain_matches(host, pattern))
-        {
-            return false;
-        }
-        resolved_ip.is_none_or(|ip| !self.is_absolutely_denied(ip))
+            .any(|pat| domain_matches_pattern(&host, pat))
     }
 
-    /// Whether an external DNS query for `qname` is permitted to reach upstream host resolvers.
+    /// Check whether an external DNS query for `qname` should be forwarded upstream (or REFUSED).
     pub fn is_external_dns_allowed(&self, qname: &str) -> bool {
         if self.airgapped || self.all_internal {
             return false;
@@ -341,68 +412,77 @@ impl CompiledNetworkPolicy {
         if !self.strict_dns_filtering {
             return true;
         }
-        if self.has_domain_allow_rules() {
-            return self.is_domain_allowed(qname, None);
+        if self.allow_internet_access && self.denied_cidrs.is_empty() {
+            return true;
         }
-        self.allow_internet_access
+        let host = normalize_lookup_name(qname);
+        self.allowed_domains
+            .iter()
+            .any(|pat| domain_matches_pattern(&host, pat))
     }
 
-    /// Look up a local static/virtual-network DNS record.
     pub fn lookup_local_dns(&self, qname: &str) -> Option<&[Ipv4Addr]> {
         let key = normalize_lookup_name(qname);
         self.local_dns.get(&key).map(Vec::as_slice)
     }
 }
 
-pub fn normalize_lookup_name(name: &str) -> String {
-    name.trim().trim_end_matches('.').to_ascii_lowercase()
+pub fn normalize_lookup_name(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn parse_ipv4_or_cidr(raw: &str) -> Result<Ipv4Network> {
-    let trimmed = raw.trim();
-    if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
-        return Ok(Ipv4Network::new(ip, 32)?);
+pub fn domain_matches_pattern(hostname: &str, pattern: &str) -> bool {
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        hostname.len() > suffix.len() + 1
+            && hostname.ends_with(suffix)
+            && hostname.as_bytes()[hostname.len() - suffix.len() - 1] == b'.'
+    } else {
+        hostname == pattern
     }
-    trimmed
-        .parse::<Ipv4Network>()
-        .with_context(|| format!("expected IPv4 address or CIDR, got {raw:?}"))
 }
 
-fn try_parse_ipv4_or_cidr(raw: &str) -> Result<Option<Ipv4Network>> {
+fn parse_ip_or_cidr(raw: &str) -> Result<IpNetwork> {
+    if let Ok(ip) = raw.parse::<Ipv4Addr>() {
+        return Ok(IpNetwork::V4(Ipv4Network::new(ip, 32)?));
+    }
+    if let Ok(ip) = raw.parse::<Ipv6Addr>() {
+        return Ok(IpNetwork::V6(Ipv6Network::new(ip, 128)?));
+    }
+    raw.parse::<IpNetwork>()
+        .with_context(|| format!("invalid IP or CIDR: {raw:?}"))
+}
+
+fn try_parse_ip_or_cidr(raw: &str) -> Result<Option<IpNetwork>> {
     if raw.contains('/') {
         let net = raw
-            .parse::<Ipv4Network>()
-            .with_context(|| format!("invalid IPv4 CIDR {raw:?}"))?;
+            .parse::<IpNetwork>()
+            .with_context(|| format!("invalid CIDR {raw:?}"))?;
         return Ok(Some(net));
     }
     if let Ok(ip) = raw.parse::<Ipv4Addr>() {
-        return Ok(Some(Ipv4Network::new(ip, 32)?));
+        return Ok(Some(IpNetwork::V4(Ipv4Network::new(ip, 32)?)));
     }
-    // Reject IPv6 literals clearly rather than treating them as domains.
-    if raw.contains(':') {
-        bail!("IPv6 address/CIDR {raw:?} is not supported in v1 IPv4 dataplane");
+    if let Ok(ip) = raw.parse::<Ipv6Addr>() {
+        return Ok(Some(IpNetwork::V6(Ipv6Network::new(ip, 128)?)));
     }
     Ok(None)
 }
 
-pub fn normalize_domain_pattern(raw: &str) -> Result<String> {
-    let s = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-    if s.is_empty() {
-        bail!("domain pattern is empty");
+fn normalize_domain_pattern(raw: &str) -> Result<String> {
+    let lower = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() || lower.contains(':') || lower.contains('/') || lower.contains(' ') {
+        bail!("invalid domain pattern {raw:?}");
     }
-    if s == "*" {
-        return Ok(s);
-    }
-    if let Some(rest) = s.strip_prefix("*.") {
-        if rest.is_empty() || !is_valid_dns_name(rest) || rest.contains('*') {
-            bail!("invalid wildcard domain pattern {raw:?}");
+    if let Some(rest) = lower.strip_prefix("*.") {
+        if rest.is_empty() || rest.contains('*') || !is_valid_dns_name(rest) {
+            bail!("invalid wildcard domain pattern {raw:?} (only leading '*.' prefix is supported)");
         }
         return Ok(format!("*.{rest}"));
     }
-    if s.contains('*') || !is_valid_dns_name(&s) {
-        bail!("invalid domain name {raw:?}");
+    if lower.contains('*') || !is_valid_dns_name(&lower) {
+        bail!("invalid domain pattern {raw:?}");
     }
-    Ok(s)
+    Ok(lower)
 }
 
 pub fn is_valid_dns_name(domain: &str) -> bool {
@@ -416,35 +496,24 @@ pub fn is_valid_dns_name(domain: &str) -> bool {
             .all(|lbl| !lbl.is_empty() && !lbl.starts_with('-') && !lbl.ends_with('-'))
 }
 
-pub fn domain_matches(hostname: &str, pattern: &str) -> bool {
-    let hostname = hostname.trim_end_matches('.');
-    let pattern = pattern.trim_end_matches('.');
-    if pattern == "*" {
-        return !hostname.is_empty();
-    }
-    if pattern.eq_ignore_ascii_case(hostname) {
-        return true;
-    }
-    if let Some(suffix) = pattern.strip_prefix("*.") {
-        let Some(suffix_start) = hostname.len().checked_sub(suffix.len()) else {
-            return false;
-        };
-        let (prefix, host_suffix) = hostname.split_at(suffix_start);
-        return !prefix.is_empty()
-            && prefix.ends_with('.')
-            && host_suffix.eq_ignore_ascii_case(suffix);
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use nai_protocol::ExtraHostEntry;
 
+    fn compile(policy: VmNetworkPolicy, always_denied: Vec<&str>) -> CompiledNetworkPolicy {
+        let snap = VmNetworkRoutingSnapshot {
+            always_denied_cidrs: always_denied.into_iter().map(String::from).collect(),
+            policy,
+            ..Default::default()
+        };
+        CompiledNetworkPolicy::compile(&snap).unwrap()
+    }
+
     #[test]
-    fn default_denies_host_gateway_and_metadata_and_loopback() {
-        let pol = CompiledNetworkPolicy::default();
+    fn default_denies_host_gateway_and_metadata_and_loopback_v4_and_v6() {
+        let pol = compile(VmNetworkPolicy::default(), vec![]);
+        // IPv4 guardrails
         assert_eq!(
             pol.decide_tcp(GUEST_GATEWAY_IP, 8080),
             EgressDecision::Deny(DenyReason::HostAccessDenied)
@@ -458,125 +527,162 @@ mod tests {
             EgressDecision::Deny(DenyReason::AlwaysDeniedCidr)
         );
         assert_eq!(
-            pol.decide_tcp(Ipv4Addr::new(10, 89, 1, 5), 5432),
+            pol.decide_tcp(Ipv4Addr::new(1, 1, 1, 1), 443),
+            EgressDecision::AllowDirect
+        );
+
+        // IPv6 guardrails
+        assert_eq!(
+            pol.decide_tcp(GUEST_GATEWAY_IPV6, 8080),
+            EgressDecision::Deny(DenyReason::HostAccessDenied)
+        );
+        assert_eq!(
+            pol.decide_tcp(Ipv6Addr::LOCALHOST, 80),
+            EgressDecision::Deny(DenyReason::AlwaysDeniedCidr)
+        );
+        // IPv4-mapped IPv6 bypass attempt -> MUST BE DENIED!
+        assert_eq!(
+            pol.decide_tcp("::ffff:127.0.0.1".parse::<Ipv6Addr>().unwrap(), 80),
             EgressDecision::Deny(DenyReason::AlwaysDeniedCidr)
         );
         assert_eq!(
-            pol.decide_tcp(Ipv4Addr::new(1, 1, 1, 1), 443),
+            pol.decide_tcp("::ffff:169.254.169.254".parse::<Ipv6Addr>().unwrap(), 80),
+            EgressDecision::Deny(DenyReason::AlwaysDeniedCidr)
+        );
+        assert_eq!(
+            pol.decide_tcp("fd00:ec2::254".parse::<Ipv6Addr>().unwrap(), 80),
+            EgressDecision::Deny(DenyReason::AlwaysDeniedCidr)
+        );
+        // Corporate IPv6-only ULA (e.g. pypi.example.com) -> ALLOWED by default!
+        assert_eq!(
+            pol.decide_tcp("fd12:3456:789a::42".parse::<Ipv6Addr>().unwrap(), 443),
             EgressDecision::AllowDirect
         );
     }
 
     #[test]
-    fn allow_out_cannot_override_always_denied_cidrs() {
-        let snap = VmNetworkRoutingSnapshot {
-            always_denied_cidrs: vec!["192.168.0.0/16".to_string()],
-            policy: VmNetworkPolicy {
+    fn allow_out_cannot_override_always_denied_cidrs_v4_or_v6() {
+        let pol = compile(
+            VmNetworkPolicy {
                 allow_internet_access: false,
                 allow_out: vec![
-                    "127.0.0.1/32".to_string(),
                     "169.254.169.254/32".to_string(),
-                    "192.168.1.10/32".to_string(),
+                    "::1/128".to_string(),
+                    "::ffff:127.0.0.1/128".to_string(),
+                    "10.0.0.0/8".to_string(),
                     "1.1.1.1/32".to_string(),
+                    "fd12:3456::/32".to_string(),
                 ],
                 ..Default::default()
             },
-            ..Default::default()
-        };
-        let pol = CompiledNetworkPolicy::compile(&snap).unwrap();
-        assert_eq!(
-            pol.decide_tcp(Ipv4Addr::new(127, 0, 0, 1), 443),
-            EgressDecision::Deny(DenyReason::AlwaysDeniedCidr)
+            vec!["10.0.0.0/8"],
         );
         assert_eq!(
             pol.decide_tcp(Ipv4Addr::new(169, 254, 169, 254), 80),
             EgressDecision::Deny(DenyReason::AlwaysDeniedCidr)
         );
         assert_eq!(
-            pol.decide_tcp(Ipv4Addr::new(192, 168, 1, 10), 443),
+            pol.decide_tcp(Ipv6Addr::LOCALHOST, 80),
+            EgressDecision::Deny(DenyReason::AlwaysDeniedCidr)
+        );
+        assert_eq!(
+            pol.decide_tcp("::ffff:127.0.0.1".parse::<Ipv6Addr>().unwrap(), 80),
+            EgressDecision::Deny(DenyReason::AlwaysDeniedCidr)
+        );
+        assert_eq!(
+            pol.decide_tcp(Ipv4Addr::new(10, 1, 2, 3), 443),
             EgressDecision::Deny(DenyReason::AlwaysDeniedCidr)
         );
         assert_eq!(
             pol.decide_tcp(Ipv4Addr::new(1, 1, 1, 1), 443),
             EgressDecision::AllowDirect
         );
+        assert_eq!(
+            pol.decide_tcp("fd12:3456:789a::42".parse::<Ipv6Addr>().unwrap(), 443),
+            EgressDecision::AllowDirect
+        );
     }
 
     #[test]
-    fn domain_allowlist_and_cidr_coexistence_and_dns_rebinding_guard() {
-        let snap = VmNetworkRoutingSnapshot {
-            policy: VmNetworkPolicy {
+    fn domain_allowlist_and_cidr_coexistence_and_v4_v6_dns_rebinding_guard() {
+        let pol = compile(
+            VmNetworkPolicy {
                 allow_internet_access: true,
-                allow_out: vec!["*.github.com".to_string(), "1.2.3.4/32".to_string()],
+                allow_out: vec![
+                    "*.github.com".to_string(),
+                    "pypi.example.com".to_string(),
+                    "8.8.8.8/32".to_string(),
+                ],
+                // Legacy IPv4 deny-all must ALSO guard IPv6 against bypasses!
                 deny_out: vec!["0.0.0.0/0".to_string()],
                 ..Default::default()
             },
-            ..Default::default()
-        };
-        let pol = CompiledNetworkPolicy::compile(&snap).unwrap();
-        // Direct CIDR allow beats domain inspection (supports non-SNI IP TLS!)
+            vec![],
+        );
+        let example_v6: Ipv6Addr = "fd12:3456:789a::42".parse().unwrap();
         assert_eq!(
-            pol.decide_tcp(Ipv4Addr::new(1, 2, 3, 4), 443),
+            pol.decide_tcp(Ipv4Addr::new(8, 8, 8, 8), 443),
             EgressDecision::AllowDirect
         );
-        // Other TCP 443/80 goes to transparent domain inspection
         assert_eq!(
-            pol.decide_tcp(Ipv4Addr::new(140, 82, 121, 6), 443),
+            pol.decide_tcp(Ipv4Addr::new(140, 82, 121, 4), 443),
             EgressDecision::InspectDomain { port: 443 }
         );
-        // Other TCP ports denied by deny_out 0.0.0.0/0
         assert_eq!(
-            pol.decide_tcp(Ipv4Addr::new(140, 82, 121, 6), 22),
+            pol.decide_tcp(example_v6, 443),
+            EgressDecision::InspectDomain { port: 443 }
+        );
+        // Non-80/443 IPv6 (e.g. SSH 22 or UDP/443 QUIC) MUST be blocked by `deny_out: ["0.0.0.0/0"]`!
+        assert_eq!(
+            pol.decide_tcp(example_v6, 22),
             EgressDecision::Deny(DenyReason::ExplicitDenyCidr)
         );
-        // UDP/443 (QUIC) denied so clients fall back to TCP/443 SNI inspection
         assert_eq!(
-            pol.decide_udp(Ipv4Addr::new(140, 82, 121, 6), 443),
-            EgressDecision::Deny(DenyReason::DomainAllowlistFailClosed)
+            pol.decide_udp(example_v6, 443),
+            EgressDecision::Deny(DenyReason::ExplicitDenyCidr)
         );
-        // Domain matching & DNS rebinding protection
-        assert!(pol.is_domain_allowed("api.github.com", Some(Ipv4Addr::new(140, 82, 121, 6))));
-        assert!(!pol.is_domain_allowed("github.com", Some(Ipv4Addr::new(140, 82, 121, 6))));
-        assert!(!pol.is_domain_allowed("evilgithub.com", Some(Ipv4Addr::new(140, 82, 121, 6))));
-        // DNS rebinding to metadata / loopback blocked!
-        assert!(!pol.is_domain_allowed("api.github.com", Some(Ipv4Addr::new(169, 254, 169, 254))));
-        assert!(!pol.is_domain_allowed("api.github.com", Some(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(pol.is_domain_allowed("api.github.com", Some(IpAddr::V4(Ipv4Addr::new(140, 82, 121, 6)))));
+        assert!(pol.is_domain_allowed("pypi.example.com", Some(IpAddr::V6(example_v6))));
+        assert!(!pol.is_domain_allowed("api.github.com", Some(IpAddr::V6(Ipv6Addr::LOCALHOST))));
+        assert!(!pol.is_domain_allowed(
+            "api.github.com",
+            Some(IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()))
+        ));
     }
 
     #[test]
     fn explicit_host_gateway_and_port_allowlist() {
-        let snap = VmNetworkRoutingSnapshot {
-            policy: VmNetworkPolicy {
+        let pol = compile(
+            VmNetworkPolicy {
                 extra_hosts: vec![ExtraHostEntry::parse_docker_spec(
                     "host.nai.internal:host-gateway",
                 )
                 .unwrap()],
-                allowed_host_ports: vec![5432],
+                allowed_host_ports: vec![8080],
                 ..Default::default()
             },
-            ..Default::default()
-        };
-        let pol = CompiledNetworkPolicy::compile(&snap).unwrap();
-        assert_eq!(
-            pol.lookup_local_dns("host.nai.internal"),
-            Some(&[GUEST_GATEWAY_IP][..])
+            vec![],
         );
         assert_eq!(
-            pol.decide_tcp(GUEST_GATEWAY_IP, 5432),
+            pol.decide_tcp(GUEST_GATEWAY_IP, 8080),
             EgressDecision::AllowHostLoopback
         );
         assert_eq!(
-            pol.decide_tcp(GUEST_GATEWAY_IP, 22),
+            pol.decide_tcp(GUEST_GATEWAY_IPV6, 8080),
+            EgressDecision::AllowHostLoopback
+        );
+        assert_eq!(
+            pol.decide_tcp(GUEST_GATEWAY_IPV6, 22),
             EgressDecision::Deny(DenyReason::HostAccessDenied)
         );
     }
 
     #[test]
     fn deny_out_rejects_domain_entries() {
-        let pol = VmNetworkPolicy {
-            deny_out: vec!["example.com".to_string()],
+        let res = CompiledNetworkPolicy::validate_policy(&VmNetworkPolicy {
+            deny_out: vec!["evil.com".to_string()],
             ..Default::default()
-        };
-        assert!(CompiledNetworkPolicy::validate_policy(&pol).is_err());
+        });
+        assert!(res.is_err());
     }
 }

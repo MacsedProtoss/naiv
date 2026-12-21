@@ -1,17 +1,19 @@
-//! Unprivileged external ICMPv4 Echo proxy built on `socket2` + `tokio::sync::Semaphore` +
-//! `smoltcp::wire::{Icmpv4Packet, Icmpv4Repr}`.
+//! Unprivileged external ICMPv4 & ICMPv6 Echo proxy built on `socket2` + `tokio::sync::Semaphore`
+//! + `smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr}`.
 //!
-//! Handles the macOS kernel quirk where `recv()` on `SOCK_DGRAM` / `IPPROTO_ICMP` prepends the
-//! outer IPv4 header and overwrites the outbound `icmp_id` (restored to the guest's original
-//! `icmp_id` before injecting back to the guest).
+//! Handles the macOS/BSD `rip_input` quirk where `recv()` on `SOCK_DGRAM` / `IPPROTO_ICMP` prepends
+//! the outer IPv4 header with host-endian `ip_len - ihl` and overwrites `icmp_id`.
 
-use crate::l3_nat::build_icmp_echo_reply;
+use crate::l3_nat::{build_icmp_echo_reply, build_icmpv6_echo_reply};
 use crate::policy::GUEST_IP;
 use smoltcp::phy::ChecksumCapabilities;
-use smoltcp::wire::{EthernetAddress, Icmpv4Message, Icmpv4Packet, Icmpv4Repr};
+use smoltcp::wire::{
+    EthernetAddress, Icmpv4Message, Icmpv4Packet, Icmpv4Repr, Icmpv6Message, Icmpv6Packet,
+    Icmpv6Repr, Ipv6Address,
+};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::mem::MaybeUninit;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -22,7 +24,7 @@ static ICMP_LIMIT: Semaphore = Semaphore::const_new(MAX_IN_FLIGHT_ICMP);
 
 pub type IcmpFrameSink = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 
-/// Spawn an unprivileged `SOCK_DGRAM` / `IPPROTO_ICMP` probe bounded by `ICMP_LIMIT`.
+/// Spawn an unprivileged IPv4 `SOCK_DGRAM` / `IPPROTO_ICMP` probe bounded by `ICMP_LIMIT`.
 pub fn spawn_external_icmp_echo(
     gw_mac: EthernetAddress,
     guest_mac: EthernetAddress,
@@ -45,6 +47,40 @@ pub fn spawn_external_icmp_echo(
                 guest_mac,
                 dst_ip,
                 GUEST_IP,
+                guest_icmp_id,
+                guest_icmp_seq,
+                &reply_data,
+            );
+            (sink)(frame);
+        }
+    });
+}
+
+/// Spawn an unprivileged IPv6 `SOCK_DGRAM` / `IPPROTO_ICMPV6` probe bounded by `ICMP_LIMIT`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_external_icmpv6_echo(
+    gw_mac: EthernetAddress,
+    guest_mac: EthernetAddress,
+    guest_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    guest_icmp_id: u16,
+    guest_icmp_seq: u16,
+    payload: Vec<u8>,
+    sink: IcmpFrameSink,
+) {
+    let Ok(permit) = ICMP_LIMIT.try_acquire() else {
+        return;
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if let Some(reply_data) =
+            send_recv_unprivileged_icmpv6(dst_ip, guest_icmp_id, guest_icmp_seq, &payload)
+        {
+            let frame = build_icmpv6_echo_reply(
+                gw_mac,
+                guest_mac,
+                dst_ip,
+                guest_ip,
                 guest_icmp_id,
                 guest_icmp_seq,
                 &reply_data,
@@ -85,11 +121,49 @@ fn send_recv_unprivileged_icmp(
     extract_icmp_echo_reply_payload(raw)
 }
 
-/// Extract the ICMP Echo Reply payload from a `SOCK_DGRAM` / `IPPROTO_ICMP` `recv()` buffer.
-///
-/// On macOS/BSD, `rip_input` prepends the outer IPv4 header with `ip_len` converted to host byte
-/// order minus IHL, so `Ipv4Packet::new_checked` rejects it; we strip the IPv4 header via
-/// `version == 4 && proto == 1 && ihl >= 20` and parse the inner ICMP frame with `Icmpv4Packet`.
+fn send_recv_unprivileged_icmpv6(
+    dst_ip: Ipv6Addr,
+    icmp_id: u16,
+    icmp_seq: u16,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::ICMPV6)).ok()?;
+    sock.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+
+    let repr = Icmpv6Repr::EchoRequest {
+        ident: icmp_id,
+        seq_no: icmp_seq,
+        data: payload,
+    };
+    let mut req = vec![0u8; repr.buffer_len()];
+    let mut pkt = Icmpv6Packet::new_unchecked(&mut req);
+    // Kernel fills ICMPv6 checksum on SOCK_DGRAM/IPPROTO_ICMPV6; emit with ignored checksum.
+    repr.emit(
+        &Ipv6Address::UNSPECIFIED,
+        &Ipv6Address::from_octets(dst_ip.octets()),
+        &mut pkt,
+        &ChecksumCapabilities::ignored(),
+    );
+
+    let target = SockAddr::from(SocketAddrV6::new(dst_ip, 0, 0, 0));
+    sock.send_to(&req, &target).ok()?;
+
+    let mut raw_buf = [MaybeUninit::<u8>::uninit(); 2048];
+    let n = sock.recv(&mut raw_buf).ok()?;
+    if n < 8 {
+        return None;
+    }
+    // SAFETY: `socket2::Socket::recv` initialized the first `n` bytes of `raw_buf`.
+    let raw: &[u8] = unsafe { std::slice::from_raw_parts(raw_buf.as_ptr().cast::<u8>(), n) };
+    // macOS & Linux both deliver ICMPv6 payload without an IPv6 header on SOCK_DGRAM IPPROTO_ICMPV6.
+    let reply_pkt = Icmpv6Packet::new_checked(raw).ok()?;
+    if reply_pkt.msg_type() != Icmpv6Message::EchoReply {
+        return None;
+    }
+    Some(reply_pkt.payload()[4..].to_vec())
+}
+
+/// Extract the ICMPv4 Echo Reply payload from a `SOCK_DGRAM` / `IPPROTO_ICMP` `recv()` buffer.
 fn extract_icmp_echo_reply_payload(raw: &[u8]) -> Option<Vec<u8>> {
     let icmp_slice = if raw.len() >= 28 && (raw[0] >> 4) == 4 && raw[9] == 1 {
         let ihl = ((raw[0] & 0x0f) as usize) * 4;
@@ -115,8 +189,6 @@ mod tests {
 
     #[test]
     fn parses_macos_dgram_icmp_reply_with_bsd_host_endian_ip_len() {
-        // Real macOS Darwin 25.5 `SOCK_DGRAM` `IPPROTO_ICMP` reply from 1.1.1.1
-        // Note bytes 2..4 = `0c 00` (little-endian payload len 12, BSD rip_input quirk).
         let raw = hex::decode(
             "45000c004af500003601750c01010101c0a802320000366604d2000161626364",
         )

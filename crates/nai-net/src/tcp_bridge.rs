@@ -17,7 +17,7 @@
 use bytes::Bytes;
 use smoltcp::iface::SocketHandle;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -37,10 +37,10 @@ pub enum HostToGuestMsg {
     Abort,
 }
 
-/// Reactor-side state for one active `smoltcp` TCP socket bridge.
+/// Reactor-side state for one active `smoltcp` TCP socket bridge (IPv4 or IPv6).
 pub struct TcpBridgeState {
     pub handle: SocketHandle,
-    pub outbound_flow: Option<(Ipv4Addr, u16, u16)>,
+    pub outbound_flow: Option<(IpAddr, u16, u16)>,
     pub to_host_tx: Option<mpsc::Sender<Bytes>>,
     pub from_host_rx: mpsc::Receiver<HostToGuestMsg>,
     pub pending_to_guest: Option<(Bytes, usize)>,
@@ -68,7 +68,7 @@ impl BridgeIo {
 /// Create a paired `(TcpBridgeState, BridgeIo)` for one `smoltcp` socket handle.
 pub fn new_tcp_bridge(
     handle: SocketHandle,
-    outbound_flow: Option<(Ipv4Addr, u16, u16)>,
+    outbound_flow: Option<(IpAddr, u16, u16)>,
     notify: Arc<Notify>,
 ) -> (TcpBridgeState, BridgeIo) {
     let (to_host_tx, to_host_rx) = mpsc::channel::<Bytes>(BRIDGE_CHANNEL_CAPACITY);

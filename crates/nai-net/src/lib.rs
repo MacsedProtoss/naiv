@@ -487,4 +487,159 @@ mod tests {
 
         nat.notify_shutdown();
     }
+
+    #[tokio::test]
+    async fn ipv6_ndp_ra_na_airgapped_rst_and_icmpv6_prohibited() {
+        use smoltcp::wire::{
+            Icmpv6Message, Icmpv6Packet, Icmpv6Repr, Ipv6Address, Ipv6Packet, Ipv6Repr,
+            NdiscRepr, RawHardwareAddress,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let dial_sock = dir.path().join("vm-ipv6.dial.sock");
+        let snap = VmNetworkRoutingSnapshot {
+            airgapped: true,
+            policy: VmNetworkPolicy::default(),
+            ..Default::default()
+        };
+        let nat = VmUserspaceNat::with_snapshot(&dial_sock, snap).unwrap();
+        let _task = nat.spawn().unwrap();
+
+        let gw_mac = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x02, 0x02]);
+        let guest_mac = EthernetAddress(nai_protocol::GUEST_FIXED_MAC);
+        let guest_v6 = Ipv6Address::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 0x0015);
+        let ext_v6 = Ipv6Address::new(0xfd12, 0x3456, 0x789a, 0, 0, 0, 0, 0x42);
+
+        // 1. NDP Router Solicitation -> receives Router Advertisement advertising fd00:10:0:2::/64
+        let rs = Icmpv6Repr::Ndisc(NdiscRepr::RouterSolicit {
+            lladdr: Some(RawHardwareAddress::from(guest_mac)),
+        });
+        let ip_rs = Ipv6Repr {
+            src_addr: Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x15),
+            dst_addr: Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 0, 2),
+            next_header: IpProtocol::Icmpv6,
+            payload_len: rs.buffer_len(),
+            hop_limit: 255,
+        };
+        let eth_v6 = EthernetRepr {
+            src_addr: guest_mac,
+            dst_addr: gw_mac,
+            ethertype: EthernetProtocol::Ipv6,
+        };
+        let mut rs_frame = vec![0u8; 14 + 40 + rs.buffer_len()];
+        eth_v6.emit(&mut EthernetFrame::new_unchecked(&mut rs_frame));
+        ip_rs.emit(&mut Ipv6Packet::new_unchecked(&mut rs_frame[14..]));
+        rs.emit(
+            &ip_rs.src_addr,
+            &ip_rs.dst_addr,
+            &mut Icmpv6Packet::new_unchecked(&mut rs_frame[54..]),
+            &ChecksumCapabilities::default(),
+        );
+        nat.send_from_guest(&rs_frame);
+        let ra = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(f) = nat.recv_for_guest() {
+                    break f;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("must answer NDP RS with RA");
+        let ra_eth = EthernetFrame::new_checked(&ra).unwrap();
+        assert_eq!(ra_eth.ethertype(), EthernetProtocol::Ipv6);
+        let ra_ip = Ipv6Packet::new_checked(ra_eth.payload()).unwrap();
+        assert_eq!(ra_ip.hop_limit(), 255);
+        let ra_icmp = Icmpv6Packet::new_checked(ra_ip.payload()).unwrap();
+        assert_eq!(ra_icmp.msg_type(), Icmpv6Message::RouterAdvert);
+
+        // 2. Airgapped IPv6 TCP SYN to fd12:3456:... -> immediate IPv6 TCP RST+ACK!
+        let syn_repr = TcpRepr {
+            src_port: 51000,
+            dst_port: 443,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(999),
+            ack_number: None,
+            window_len: 65535,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        };
+        let ip_syn = Ipv6Repr {
+            src_addr: guest_v6,
+            dst_addr: ext_v6,
+            next_header: IpProtocol::Tcp,
+            payload_len: syn_repr.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut syn_frame = vec![0u8; 14 + 40 + syn_repr.buffer_len()];
+        eth_v6.emit(&mut EthernetFrame::new_unchecked(&mut syn_frame));
+        ip_syn.emit(&mut Ipv6Packet::new_unchecked(&mut syn_frame[14..]));
+        syn_repr.emit(
+            &mut TcpPacket::new_unchecked(&mut syn_frame[54..]),
+            &IpAddress::Ipv6(guest_v6),
+            &IpAddress::Ipv6(ext_v6),
+            &ChecksumCapabilities::default(),
+        );
+        nat.send_from_guest(&syn_frame);
+        let rst = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(f) = nat.recv_for_guest() {
+                    break f;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("must synthesize IPv6 TCP RST");
+        let rst_ip = Ipv6Packet::new_checked(&rst[14..]).unwrap();
+        let rst_tcp = TcpPacket::new_checked(rst_ip.payload()).unwrap();
+        assert!(rst_tcp.rst() && rst_tcp.ack());
+        assert_eq!(rst_tcp.ack_number(), TcpSeqNumber(1000));
+        assert_eq!(nat.stats().egress_denied_tcp, 1);
+
+        // 3. Airgapped ICMPv6 Echo Request -> ICMPv6 Destination Unreachable (AdminProhibit, code 1)
+        let ping6 = Icmpv6Repr::EchoRequest {
+            ident: 42,
+            seq_no: 1,
+            data: b"v6ping",
+        };
+        let ip_ping6 = Ipv6Repr {
+            src_addr: guest_v6,
+            dst_addr: ext_v6,
+            next_header: IpProtocol::Icmpv6,
+            payload_len: ping6.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut ping6_frame = vec![0u8; 14 + 40 + ping6.buffer_len()];
+        eth_v6.emit(&mut EthernetFrame::new_unchecked(&mut ping6_frame));
+        ip_ping6.emit(&mut Ipv6Packet::new_unchecked(&mut ping6_frame[14..]));
+        ping6.emit(
+            &guest_v6,
+            &ext_v6,
+            &mut Icmpv6Packet::new_unchecked(&mut ping6_frame[54..]),
+            &ChecksumCapabilities::default(),
+        );
+        nat.send_from_guest(&ping6_frame);
+        let unreach = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(f) = nat.recv_for_guest() {
+                    break f;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("must synthesize ICMPv6 AdminProhibit");
+        let u_ip = Ipv6Packet::new_checked(&unreach[14..]).unwrap();
+        let u_icmp = Icmpv6Packet::new_checked(u_ip.payload()).unwrap();
+        assert_eq!(u_icmp.msg_type(), Icmpv6Message::DstUnreachable);
+        assert_eq!(u_icmp.msg_code(), 1); // AdminProhibit
+        assert_eq!(nat.stats().egress_denied_icmp, 1);
+
+        nat.notify_shutdown();
+    }
 }
