@@ -13,7 +13,7 @@
 
 use crate::egress_proxy::{host_has_ipv6, host_resolver};
 use crate::policy::{normalize_lookup_name, CompiledNetworkPolicy};
-use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::op::{Edns, Message, MessageType, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{RData, Record, RecordType};
 use std::time::Duration;
@@ -47,6 +47,12 @@ pub async fn handle_dns_query_with_ipv6(
     resp.metadata.message_type = MessageType::Response;
     resp.metadata.recursion_desired = req.recursion_desired;
     resp.metadata.recursion_available = true;
+    // RFC 6891 §6.1.1: echo an OPT pseudo-RR on responses to EDNS0 queries.
+    if req.edns.is_some() {
+        let mut edns = Edns::new();
+        edns.set_max_payload(1232);
+        resp.set_edns(edns);
+    }
 
     let Some(query) = req.queries.first().cloned() else {
         resp.metadata.response_code = ResponseCode::FormErr;
@@ -327,7 +333,7 @@ mod tests {
         assert!(udp1.len() <= 512);
         assert!(Message::from_vec(&udp1).unwrap().metadata.truncation);
 
-        // 2. Client advertising EDNS0 max_payload = 4096 -> fits cleanly within 1452B MTU, TC=false!
+        // 2. Client advertising EDNS0 max_payload = 4096 -> fits cleanly within 1452B MTU, TC=false, OPT echoed!
         let mut msg_edns = Message::query();
         msg_edns.metadata.id = 0x5678;
         msg_edns.metadata.recursion_desired = true;
@@ -345,6 +351,7 @@ mod tests {
         let udp2 = truncate_dns_wire_if_needed(rep2.wire, rep2.client_udp_limit, 1452);
         let parsed2 = Message::from_vec(&udp2).unwrap();
         assert!(!parsed2.metadata.truncation);
+        assert!(parsed2.edns.is_some(), "EDNS0 response must include OPT record");
         assert_eq!(parsed2.answers.len(), 24);
     }
 }

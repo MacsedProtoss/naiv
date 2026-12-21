@@ -286,8 +286,8 @@ fn inspect_en0_guest_ips() -> (bool, bool) {
     (has_v4, has_v6)
 }
 
-/// Pure in-kernel FIB route probe via `UdpSocket::connect` (emits zero packets, spawns zero
-/// subprocesses): succeeds iff the guest kernel currently has a routable IPv6 default route.
+/// Low-cost heuristic in-kernel FIB probe via `UdpSocket::connect` (emits zero packets, spawns
+/// zero subprocesses): verifies the guest kernel has a routable path to an external IPv6 address.
 #[cfg(target_os = "macos")]
 fn has_kernel_ipv6_route() -> bool {
     std::net::UdpSocket::bind("[::]:0")

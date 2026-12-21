@@ -18,6 +18,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +30,7 @@ use tls_parser::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -36,10 +38,6 @@ pub const MAX_PREFACE_BYTES: usize = 64 * 1024;
 pub const PREFACE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(150);
-/// RFC 8305 §3 resolution delay: once one address family (`A` or `AAAA`) succeeds with >= 1 IP,
-/// wait at most this grace window for the sibling family before returning immediately so a
-/// stalled `AAAA` (or `A`) upstream never blocks or discards valid results.
-const DNS_SIBLING_GRACE: Duration = Duration::from_millis(300);
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DIAL_CANDIDATES: usize = 8;
 
@@ -124,121 +122,41 @@ pub fn host_resolver() -> &'static TokioResolver {
     })
 }
 
-/// Resolve dual-stack IP addresses (`A` and `AAAA`) independently without letting a slow/timed-out
-/// `AAAA` query discard a fast `A` result (or vice versa):
-/// - When `ipv6_enabled == false`, ONLY queries `A` (zero wasted `AAAA` DNS traffic).
-/// - When `ipv6_enabled == true`, runs `ipv4_lookup` and `ipv6_lookup` concurrently with an
-///   RFC 8305 §3 sibling grace window (`DNS_SIBLING_GRACE`) once either family returns non-empty IPs.
-pub async fn resolve_host_ips(hostname: &str) -> Vec<IpAddr> {
-    resolve_host_ips_with_ipv6(hostname, host_has_ipv6()).await
-}
-
-pub async fn resolve_host_ips_with_ipv6(hostname: &str, ipv6_enabled: bool) -> Vec<IpAddr> {
+async fn lookup_v4_ips(hostname: String) -> Vec<IpAddr> {
     use hickory_proto::rr::RData;
     let resolver = host_resolver();
-    if !ipv6_enabled {
-        return match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, resolver.ipv4_lookup(hostname)).await
-        {
-            Ok(Ok(lookup)) => lookup
-                .answers()
-                .iter()
-                .filter_map(|r| match r.data {
-                    RData::A(a) => Some(IpAddr::V4(a.0)),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+    match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, resolver.ipv4_lookup(&hostname)).await {
+        Ok(Ok(lookup)) => lookup
+            .answers()
+            .iter()
+            .filter_map(|r| match r.data {
+                RData::A(a) => Some(IpAddr::V4(a.0)),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     }
-
-    let v4_fut = async {
-        match resolver.ipv4_lookup(hostname).await {
-            Ok(lookup) => lookup
-                .answers()
-                .iter()
-                .filter_map(|r| match r.data {
-                    RData::A(a) => Some(IpAddr::V4(a.0)),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            Err(_) => Vec::new(),
-        }
-    };
-    let v6_fut = async {
-        match resolver.ipv6_lookup(hostname).await {
-            Ok(lookup) => lookup
-                .answers()
-                .iter()
-                .filter_map(|r| match r.data {
-                    RData::AAAA(a6) => Some(IpAddr::V6(a6.0)),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            Err(_) => Vec::new(),
-        }
-    };
-    resolve_dual_stack_with_grace(v4_fut, v6_fut, DNS_LOOKUP_TIMEOUT, DNS_SIBLING_GRACE).await
 }
 
-/// Concurrently race `A` and `AAAA` lookup futures with a bounded total timeout and an RFC 8305 §3
-/// sibling grace window: once one family returns non-empty IPs, wait at most `sibling_grace` for
-/// the other family so a hung `AAAA` query NEVER causes a valid `A` lookup to fail or stall 5s.
-async fn resolve_dual_stack_with_grace<F4, F6>(
-    v4_fut: F4,
-    v6_fut: F6,
-    total_timeout: Duration,
-    sibling_grace: Duration,
-) -> Vec<IpAddr>
-where
-    F4: std::future::Future<Output = Vec<IpAddr>>,
-    F6: std::future::Future<Output = Vec<IpAddr>>,
-{
-    let deadline = tokio::time::Instant::now() + total_timeout;
-    tokio::pin!(v4_fut);
-    tokio::pin!(v6_fut);
-
-    let mut v4_done: Option<Vec<IpAddr>> = None;
-    let mut v6_done: Option<Vec<IpAddr>> = None;
-
-    tokio::select! {
-        ips4 = &mut v4_fut => { v4_done = Some(ips4); }
-        ips6 = &mut v6_fut => { v6_done = Some(ips6); }
-        _ = tokio::time::sleep_until(deadline) => { return Vec::new(); }
+async fn lookup_v6_ips(hostname: String) -> Vec<IpAddr> {
+    use hickory_proto::rr::RData;
+    let resolver = host_resolver();
+    match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, resolver.ipv6_lookup(&hostname)).await {
+        Ok(Ok(lookup)) => lookup
+            .answers()
+            .iter()
+            .filter_map(|r| match r.data {
+                RData::AAAA(a6) => Some(IpAddr::V6(a6.0)),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     }
-
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if let Some(ref ips4) = v4_done {
-        let wait = if !ips4.is_empty() {
-            remaining.min(sibling_grace)
-        } else {
-            remaining
-        };
-        if !wait.is_zero() {
-            if let Ok(ips6) = tokio::time::timeout(wait, v6_fut).await {
-                v6_done = Some(ips6);
-            }
-        }
-    } else if let Some(ref ips6) = v6_done {
-        let wait = if !ips6.is_empty() {
-            remaining.min(sibling_grace)
-        } else {
-            remaining
-        };
-        if !wait.is_zero() {
-            if let Ok(ips4) = tokio::time::timeout(wait, v4_fut).await {
-                v4_done = Some(ips4);
-            }
-        }
-    }
-
-    let mut out = v4_done.unwrap_or_default();
-    out.extend(v6_done.unwrap_or_default());
-    out
 }
 
 /// Resolve IPv4 addresses for `hostname` using the trusted host-side resolver.
 pub async fn resolve_host_ipv4(hostname: &str) -> Vec<Ipv4Addr> {
-    resolve_host_ips(hostname)
+    lookup_v4_ips(hostname.to_string())
         .await
         .into_iter()
         .filter_map(|ip| match ip {
@@ -248,143 +166,254 @@ pub async fn resolve_host_ipv4(hostname: &str) -> Vec<Ipv4Addr> {
         .collect()
 }
 
-/// Resolve ALL policy-permitted dual-stack candidate `SocketAddr`s for `hostname:port`, interleaved
-/// across address families (`V4, V6, V4, V6, ...`) for RFC 8305 Happy Eyeballs dialing.
-pub async fn resolve_allowed_domain_targets(
-    policy: &CompiledNetworkPolicy,
-    hostname: &str,
-    port: u16,
-) -> Vec<SocketAddr> {
-    if !policy.is_domain_allowed(hostname, None) {
-        return Vec::new();
-    }
-    let ips = resolve_host_ips(hostname).await;
-    let mut v4s = Vec::new();
-    let mut v6s = Vec::new();
-    for ip in ips {
-        if policy.is_domain_allowed(hostname, Some(ip)) {
-            match ip {
-                IpAddr::V4(_) => v4s.push(SocketAddr::new(ip, port)),
-                IpAddr::V6(_) => v6s.push(SocketAddr::new(ip, port)),
-            }
-        }
-    }
-    interleave_families(v4s, v6s, MAX_DIAL_CANDIDATES)
-}
-
-fn interleave_families(
-    v4s: Vec<SocketAddr>,
-    v6s: Vec<SocketAddr>,
-    limit: usize,
-) -> Vec<SocketAddr> {
-    let mut out = Vec::with_capacity((v4s.len() + v6s.len()).min(limit));
-    let mut i4 = v4s.into_iter();
-    let mut i6 = v6s.into_iter();
-    while out.len() < limit {
-        let a = i4.next();
-        let b = i6.next();
-        if a.is_none() && b.is_none() {
-            break;
-        }
-        if let Some(addr) = a {
-            if out.len() < limit {
-                out.push(addr);
-            }
-        }
-        if let Some(addr) = b {
-            if out.len() < limit {
-                out.push(addr);
-            }
-        }
-    }
-    out
-}
-
-/// RFC 8305 Happy-Eyeballs dual-stack TCP connector: races candidate addresses with a bounded
-/// stagger (150ms), immediately launching the next candidate on fast errors (`ENETUNREACH` /
-/// `ECONNREFUSED`), cancelling losers as soon as the first socket connects, and respecting `cancel`.
-pub async fn connect_happy_eyeballs(
-    candidates: Vec<SocketAddr>,
+/// Streaming RFC 8305 Happy-Eyeballs dual-stack connector:
+/// - Begins TCP dialing as soon as the first address family resolves (zero artificial DNS stall).
+/// - Keeps the sibling DNS lookup alive while dialing so late-arriving addresses (e.g. `AAAA`
+///   arriving at 400ms after `A` already failed or is still pending) join the candidate pool and
+///   succeed rather than being prematurely discarded.
+/// - Cancels all remaining DNS lookups and TCP attempts immediately once the first socket connects
+///   or when `cancel` / `total_timeout` fires.
+pub async fn connect_streaming_happy_eyeballs<F4, F6>(
+    v4_lookup: F4,
+    v6_lookup: Option<F6>,
     total_timeout: Duration,
     cancel: CancellationToken,
-) -> std::result::Result<TcpStream, StatusCode> {
-    if candidates.is_empty() {
-        return Err(StatusCode::FORBIDDEN);
-    }
+) -> std::result::Result<TcpStream, StatusCode>
+where
+    F4: std::future::Future<Output = Vec<SocketAddr>> + Send + 'static,
+    F6: std::future::Future<Output = Vec<SocketAddr>> + Send + 'static,
+{
     let deadline = tokio::time::Instant::now() + total_timeout;
-    let mut iter = candidates.into_iter();
-    let mut set: JoinSet<std::io::Result<TcpStream>> = JoinSet::new();
+    let (dns_tx, mut dns_rx) = mpsc::unbounded_channel::<Vec<SocketAddr>>();
+    let mut dns_set: JoinSet<()> = JoinSet::new();
 
-    if let Some(first) = iter.next() {
-        set.spawn(async move { TcpStream::connect(first).await });
+    {
+        let tx = dns_tx.clone();
+        dns_set.spawn(async move {
+            let addrs = v4_lookup.await;
+            let _ = tx.send(addrs);
+        });
     }
+    if let Some(v6_fut) = v6_lookup {
+        let tx = dns_tx.clone();
+        dns_set.spawn(async move {
+            let addrs = v6_fut.await;
+            let _ = tx.send(addrs);
+        });
+    }
+    drop(dns_tx);
+
+    let mut dns_open = true;
+    let mut pending_v4: VecDeque<SocketAddr> = VecDeque::new();
+    let mut pending_v6: VecDeque<SocketAddr> = VecDeque::new();
+    let mut prefer_v6_next = false;
+    let mut dialed_count = 0usize;
+    let mut saw_any_candidate = false;
+    let mut dial_set: JoinSet<std::io::Result<TcpStream>> = JoinSet::new();
+    let mut next_stagger_at: Option<tokio::time::Instant> = None;
+
+    let pop_next_candidate = |v4: &mut VecDeque<SocketAddr>,
+                              v6: &mut VecDeque<SocketAddr>,
+                              prefer_v6: &mut bool,
+                              dialed: &mut usize|
+     -> Option<SocketAddr> {
+        if *dialed >= MAX_DIAL_CANDIDATES {
+            return None;
+        }
+        let next = if *prefer_v6 {
+            v6.pop_front().or_else(|| v4.pop_front())
+        } else {
+            v4.pop_front().or_else(|| v6.pop_front())
+        };
+        if let Some(addr) = next {
+            *prefer_v6 = addr.is_ipv4();
+            *dialed += 1;
+            Some(addr)
+        } else {
+            None
+        }
+    };
 
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            set.abort_all();
+        // If no connect is currently in flight, launch a queued candidate right away!
+        if dial_set.is_empty() {
+            if let Some(addr) = pop_next_candidate(
+                &mut pending_v4,
+                &mut pending_v6,
+                &mut prefer_v6_next,
+                &mut dialed_count,
+            ) {
+                dial_set.spawn(async move { TcpStream::connect(addr).await });
+                next_stagger_at = Some(tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER);
+            } else if !dns_open {
+                dns_set.abort_all();
+                return Err(if saw_any_candidate {
+                    StatusCode::BAD_GATEWAY
+                } else {
+                    StatusCode::FORBIDDEN
+                });
+            }
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            dns_set.abort_all();
+            dial_set.abort_all();
             return Err(StatusCode::GATEWAY_TIMEOUT);
         }
-        let has_more = iter.len() > 0;
-        let wait_dur = if has_more {
-            remaining.min(HAPPY_EYEBALLS_STAGGER)
-        } else {
-            remaining
+
+        let has_queued = (!pending_v4.is_empty() || !pending_v6.is_empty())
+            && dialed_count < MAX_DIAL_CANDIDATES;
+        // If a late-arriving sibling address landed AFTER the stagger window already elapsed,
+        // launch it immediately rather than sleeping again!
+        if has_queued {
+            if let Some(stagger_at) = next_stagger_at {
+                if now >= stagger_at {
+                    if let Some(addr) = pop_next_candidate(
+                        &mut pending_v4,
+                        &mut pending_v6,
+                        &mut prefer_v6_next,
+                        &mut dialed_count,
+                    ) {
+                        dial_set.spawn(async move { TcpStream::connect(addr).await });
+                        next_stagger_at = Some(now + HAPPY_EYEBALLS_STAGGER);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let stagger_sleep = async {
+            match (has_queued, next_stagger_at) {
+                (true, Some(at)) => tokio::time::sleep_until(at.min(deadline)).await,
+                _ => std::future::pending::<()>().await,
+            }
         };
 
         tokio::select! {
             _ = cancel.cancelled() => {
-                set.abort_all();
+                dns_set.abort_all();
+                dial_set.abort_all();
                 return Err(StatusCode::FORBIDDEN);
             }
-            joined = tokio::time::timeout(wait_dur, set.join_next()) => {
+            _ = tokio::time::sleep_until(deadline) => {
+                dns_set.abort_all();
+                dial_set.abort_all();
+                return Err(StatusCode::GATEWAY_TIMEOUT);
+            }
+            maybe_addrs = dns_rx.recv(), if dns_open => {
+                match maybe_addrs {
+                    Some(addrs) => {
+                        for addr in addrs {
+                            saw_any_candidate = true;
+                            if addr.is_ipv4() {
+                                pending_v4.push_back(addr);
+                            } else {
+                                pending_v6.push_back(addr);
+                            }
+                        }
+                    }
+                    None => {
+                        dns_open = false;
+                    }
+                }
+            }
+            Some(joined) = dial_set.join_next(), if !dial_set.is_empty() => {
                 match joined {
-                    Ok(Some(Ok(Ok(stream)))) => {
+                    Ok(Ok(stream)) => {
                         let _ = stream.set_nodelay(true);
-                        set.abort_all();
+                        dns_set.abort_all();
+                        dial_set.abort_all();
                         return Ok(stream);
                     }
-                    Ok(Some(_err)) => {
-                        // Fast failure (e.g. ENETUNREACH / ECONNREFUSED): launch next candidate right away!
-                        if let Some(next_addr) = iter.next() {
-                            set.spawn(async move { TcpStream::connect(next_addr).await });
-                        } else if set.is_empty() {
-                            return Err(StatusCode::BAD_GATEWAY);
+                    _err => {
+                        // Fast failure (e.g. ENETUNREACH / ECONNREFUSED): immediately advance to
+                        // the next queued candidate without waiting for the 150ms stagger!
+                        if let Some(addr) = pop_next_candidate(
+                            &mut pending_v4,
+                            &mut pending_v6,
+                            &mut prefer_v6_next,
+                            &mut dialed_count,
+                        ) {
+                            dial_set.spawn(async move { TcpStream::connect(addr).await });
+                            next_stagger_at = Some(tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER);
                         }
                     }
-                    Ok(None) => {
-                        if let Some(next_addr) = iter.next() {
-                            set.spawn(async move { TcpStream::connect(next_addr).await });
-                        } else {
-                            return Err(StatusCode::BAD_GATEWAY);
-                        }
-                    }
-                    Err(_stagger_or_timeout) => {
-                        if let Some(next_addr) = iter.next() {
-                            set.spawn(async move { TcpStream::connect(next_addr).await });
-                        } else {
-                            set.abort_all();
-                            return Err(StatusCode::GATEWAY_TIMEOUT);
-                        }
-                    }
+                }
+            }
+            _ = stagger_sleep => {
+                if let Some(addr) = pop_next_candidate(
+                    &mut pending_v4,
+                    &mut pending_v6,
+                    &mut prefer_v6_next,
+                    &mut dialed_count,
+                ) {
+                    dial_set.spawn(async move { TcpStream::connect(addr).await });
+                    next_stagger_at = Some(tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER);
                 }
             }
         }
     }
 }
 
-/// Unified dual-stack domain allowlist connector shared by HTTP (port 80) and TLS (port 443) proxies.
+/// Convenience helper for fixed candidate lists (races with RFC 8305 Happy Eyeballs stagger).
+pub async fn connect_happy_eyeballs(
+    candidates: Vec<SocketAddr>,
+    total_timeout: Duration,
+    cancel: CancellationToken,
+) -> std::result::Result<TcpStream, StatusCode> {
+    let (v4s, v6s): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|a| a.is_ipv4());
+    connect_streaming_happy_eyeballs(
+        async move { v4s },
+        if v6s.is_empty() {
+            None
+        } else {
+            Some(async move { v6s })
+        },
+        total_timeout,
+        cancel,
+    )
+    .await
+}
+
+/// Unified streaming dual-stack domain allowlist connector shared by HTTP (port 80) and TLS (port 443)
+/// proxies: validates every resolved IP against `policy` and streams candidates into RFC 8305 Happy Eyeballs.
 pub async fn connect_allowed_domain(
     policy: &CompiledNetworkPolicy,
     hostname: &str,
     port: u16,
     cancel: CancellationToken,
 ) -> std::result::Result<TcpStream, StatusCode> {
-    let candidates = tokio::select! {
-        _ = cancel.cancelled() => return Err(StatusCode::FORBIDDEN),
-        c = resolve_allowed_domain_targets(policy, hostname, port) => c,
+    if !policy.is_domain_allowed(hostname, None) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let pol_v4 = policy.clone();
+    let host_v4 = hostname.to_string();
+    let v4_fut = async move {
+        lookup_v4_ips(host_v4.clone())
+            .await
+            .into_iter()
+            .filter(|ip| pol_v4.is_domain_allowed(&host_v4, Some(*ip)))
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect::<Vec<_>>()
     };
-    connect_happy_eyeballs(candidates, UPSTREAM_CONNECT_TIMEOUT, cancel).await
+
+    let v6_fut = if host_has_ipv6() {
+        let pol_v6 = policy.clone();
+        let host_v6 = hostname.to_string();
+        Some(async move {
+            lookup_v6_ips(host_v6.clone())
+                .await
+                .into_iter()
+                .filter(|ip| pol_v6.is_domain_allowed(&host_v6, Some(*ip)))
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect::<Vec<_>>()
+        })
+    } else {
+        None
+    };
+
+    connect_streaming_happy_eyeballs(v4_fut, v6_fut, UPSTREAM_CONNECT_TIMEOUT, cancel).await
 }
 
 /// Validate and normalize the `Host` header of a parsed `hyper` HTTP/1.1 request targeting port 80.
@@ -714,45 +743,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dual_stack_dns_preserves_fast_a_when_aaaa_stalls_and_supports_ipv6_only() {
-        let v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
-        let v6 = IpAddr::V6("fd12:3456:789a::42".parse().unwrap());
+    async fn streaming_happy_eyeballs_accepts_late_aaaa_after_fast_v4_failure_and_never_stalls_on_hung_sibling() {
+        let dead_v4 = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let live_v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_v4_addr = live_v4.local_addr().unwrap();
+        let live_v6 = TcpListener::bind("[::1]:0").await.unwrap();
+        let live_v6_addr = live_v6.local_addr().unwrap();
 
-        // Case 1: Fast A (5ms) + stalled AAAA (never finishes) -> returns A within ~50ms grace,
-        // NEVER drops A or waits 5s!
-        let t0 = Instant::now();
-        let res1 = resolve_dual_stack_with_grace(
+        // Case 1 (exact review repro!): A returns dead IPv4 in 5ms, AAAA arrives LATE at 400ms
+        // (> old 300ms cutoff!) with reachable IPv6 -> MUST keep AAAA alive & connect over IPv6!
+        let s_late_v6 = connect_streaming_happy_eyeballs(
             async move {
                 tokio::time::sleep(Duration::from_millis(5)).await;
-                vec![v4]
+                vec![dead_v4]
             },
-            async move {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                vec![v6]
-            },
-            Duration::from_secs(5),
-            Duration::from_millis(40),
+            Some(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                vec![live_v6_addr]
+            }),
+            Duration::from_secs(3),
+            CancellationToken::new(),
         )
-        .await;
-        assert_eq!(res1, vec![v4]);
-        assert!(t0.elapsed() < Duration::from_millis(500));
+        .await
+        .expect("late-arriving AAAA at 400ms must succeed after fast IPv4 failure");
+        assert_eq!(s_late_v6.peer_addr().unwrap(), live_v6_addr);
 
-        // Case 2: IPv6-only service (A returns empty in 5ms, AAAA returns in 60ms) -> waits full
-        // total_timeout (not just 40ms grace) and returns AAAA!
-        let res2 = resolve_dual_stack_with_grace(
+        // Case 2: Fast A (5ms, reachable) + hung AAAA (30s) -> connects IMMEDIATELY over IPv4 in
+        // < 100ms (zero 300ms delay!) and cancels the hung AAAA task!
+        let t0 = Instant::now();
+        let s_fast_v4 = connect_streaming_happy_eyeballs(
+            async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                vec![live_v4_addr]
+            },
+            Some(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                vec![live_v6_addr]
+            }),
+            Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("fast reachable A must connect immediately without waiting for hung AAAA");
+        assert_eq!(s_fast_v4.peer_addr().unwrap(), live_v4_addr);
+        assert!(t0.elapsed() < Duration::from_millis(200));
+
+        // Case 3: IPv6-only service (A returns empty in 5ms, AAAA arrives in 60ms) -> connects!
+        let s_v6_only = connect_streaming_happy_eyeballs(
             async {
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 Vec::new()
             },
-            async move {
+            Some(async move {
                 tokio::time::sleep(Duration::from_millis(60)).await;
-                vec![v6]
-            },
+                vec![live_v6_addr]
+            }),
             Duration::from_secs(2),
-            Duration::from_millis(20),
+            CancellationToken::new(),
         )
-        .await;
-        assert_eq!(res2, vec![v6]);
+        .await
+        .expect("IPv6-only service must connect after empty A");
+        assert_eq!(s_v6_only.peer_addr().unwrap(), live_v6_addr);
     }
 
     #[tokio::test]
