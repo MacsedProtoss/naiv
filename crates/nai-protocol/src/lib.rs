@@ -12,6 +12,10 @@ pub use mount_parse::*;
 pub use mounts::*;
 pub use network::*;
 
+pub const NAI_LAYER_MEDIA_TYPE: &str = "application/vnd.nai.overlaybd.layer.v1+zstd";
+pub const NAI_LZ4_LAYER_MEDIA_TYPE: &str = "application/vnd.nai.overlaybd.layer.v1+lz4";
+pub const NAI_RAW_LAYER_MEDIA_TYPE: &str = "application/vnd.nai.overlaybd.layer.v1+raw";
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

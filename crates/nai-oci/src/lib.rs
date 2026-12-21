@@ -21,7 +21,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const DOCKER_MANIFEST_MEDIA_TYPE: &str = "application/vnd.docker.distribution.manifest.v2+json";
 pub const NAI_CONFIG_MEDIA_TYPE: &str = "application/vnd.nai.image.config.v1+json";
-pub const NAI_LAYER_MEDIA_TYPE: &str = "application/vnd.nai.overlaybd.layer.v1+zstd";
+pub use nai_protocol::{NAI_LAYER_MEDIA_TYPE, NAI_LZ4_LAYER_MEDIA_TYPE, NAI_RAW_LAYER_MEDIA_TYPE};
+mod encoding;
+pub use encoding::{image_compression, LayerEncoding};
 pub const NAI_AUX_DISK_MEDIA_TYPE: &str = "application/vnd.nai.aux-disk.v1+raw";
 pub const NAI_KERNEL_MEDIA_TYPE: &str = "application/vnd.nai.kernel.kc.v1+raw";
 pub const NAI_STARTUP_MANIFEST_MEDIA_TYPE: &str = "application/vnd.nai.startup-manifest.v1+json";
@@ -1212,21 +1214,30 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
     let mut layer_descs =
         Vec::with_capacity(effective_refs.len() + usize::from(args.aux_disk.is_some()));
     let mut layer_names = Vec::with_capacity(effective_refs.len());
+    let mut rewritten = BTreeMap::new();
 
     for (idx, layer_ref) in effective_refs.iter().enumerate() {
         match layer_ref {
-            LayerRef::Local { path, .. } => {
-                let fname = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .ok_or_else(|| anyhow!("invalid layer filename: {}", path.display()))?
-                    .to_string();
-                let (digest, size) = client.upload_file_chunked(path, &fname).await?;
+            LayerRef::Local { path, digest: original, .. } => {
+                let staged = encoding::prepare_upload(path, data_dir).await?;
+                let upload_path = staged.as_ref().map_or(path.as_path(), |f| f.path());
+                let codec = LayerEncoding::detect(upload_path)?;
+                let label = format!("layer-{idx}.{}.obd", codec.name());
+                let (digest, size) = client.upload_file_chunked(upload_path, &label).await?;
+                let short = digest.trim_start_matches("sha256:").chars().take(12).collect::<String>();
+                let fname = format!("{idx:02}-{short}.{}.obd", codec.name());
+                if staged.is_some() && args.startup_manifest_path.is_some() {
+                    let old = match original {
+                        Some(d) => d.clone(),
+                        None => sha256_file(path).await?.0,
+                    };
+                    rewritten.insert(old, digest.clone());
+                }
                 let mut ann = BTreeMap::new();
                 ann.insert("org.opencontainers.image.title".to_string(), fname.clone());
                 ann.insert("io.nai.layer.role".to_string(), "overlaybd".to_string());
                 layer_descs.push(OciDescriptor {
-                    media_type: NAI_LAYER_MEDIA_TYPE.to_string(),
+                    media_type: codec.media_type().to_string(),
                     digest,
                     size,
                     annotations: Some(ann),
@@ -1240,9 +1251,10 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
                 media_type,
                 title,
             } => {
-                let label = title
-                    .clone()
-                    .unwrap_or_else(|| format!("layer-{idx}.zstd.obd"));
+                let label = title.clone().unwrap_or_else(|| {
+                    let codec = LayerEncoding::from_media(media_type.as_deref().unwrap_or(NAI_LAYER_MEDIA_TYPE));
+                    format!("layer-{idx}.{}.obd", codec.name())
+                });
                 let mtype = media_type
                     .clone()
                     .unwrap_or_else(|| NAI_LAYER_MEDIA_TYPE.to_string());
@@ -1342,6 +1354,9 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
         uploaded_kernel_digest = Some(digest);
     }
 
+    let compression = image_compression(
+        layer_descs[..effective_refs.len()].iter().map(|d| d.media_type.as_str()),
+    );
     let mut cfg = json!({
         "schemaVersion": 1,
         "os": match args.image_kind {
@@ -1352,7 +1367,7 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
         "architecture": "arm64",
         "profile": args.profile,
         "diskBackend": "overlaybd",
-        "compression": "zstd",
+        "compression": compression,
         "imageKind": args.image_kind,
         "rootfsFs": args.rootfs_fs,
         "bootContract": args.boot_contract,
@@ -1381,6 +1396,7 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
         let sm_bytes = tokio::fs::read(sm_path)
             .await
             .with_context(|| format!("read startup manifest `{}`", sm_path.display()))?;
+        let sm_bytes = encoding::remap_startup_digests(sm_bytes, &rewritten)?;
         let sm_digest = sha256_bytes(&sm_bytes);
         let sm_size = sm_bytes.len() as u64;
         if client.blob_exists(&sm_digest).await? {
@@ -1663,7 +1679,7 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
                 } else if is_kernel {
                     "kernelcache.im4p".to_string()
                 } else {
-                    format!("layer-{idx}.zstd.obd")
+                    format!("layer-{idx}.{}.obd", LayerEncoding::from_media(&layer.media_type).name())
                 }
             });
         // Always materialize small non-disk artifacts (`aux.img`, `kernelcache.im4p`,
@@ -1931,11 +1947,11 @@ mod tests {
                         || req.contains(&format!("Authorization: {exp}"))
                     {
                         let _ = s
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}")
                             .await;
                     } else {
                         let _ = s
-                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\n\r\n")
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                             .await;
                     }
                 });
@@ -1987,7 +2003,9 @@ mod tests {
 
         let base_bytes = b"EXTERNAL-BASE-LAYER-DATA-0001".to_vec();
         let base_digest = format!("sha256:{}", hex::encode(Sha256::digest(&base_bytes)));
-        let local_bytes = b"LOCAL-DELTA-LAYER-DATA-0002".to_vec();
+        let mut local_bytes = vec![0u8; 512];
+        local_bytes[..8].copy_from_slice(b"ZFile\0\x01\0");
+        local_bytes[76] = 1; // LZ4, despite the legacy .zstd.obd filename
         let local_digest = format!("sha256:{}", hex::encode(Sha256::digest(&local_bytes)));
 
         let blobs: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> =
@@ -2235,6 +2253,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(push_res["layers"].as_array().map(|a| a.len()), Some(4));
+        assert_eq!(push_res["layers"][0]["mediaType"], NAI_LAYER_MEDIA_TYPE);
+        assert_eq!(push_res["layers"][1]["mediaType"], NAI_LZ4_LAYER_MEDIA_TYPE);
+        assert_eq!(push_res["layers"][1]["digest"], local_digest);
+        assert!(blobs.lock().unwrap().values().any(|bytes| {
+            serde_json::from_slice::<Value>(bytes)
+                .is_ok_and(|cfg| cfg["compression"] == "mixed")
+        }));
         // External base layer MUST have used cross-repo blob mount (zero re-upload)!
         assert_eq!(
             mount_hits.load(std::sync::atomic::Ordering::SeqCst),

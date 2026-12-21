@@ -50,6 +50,35 @@ pub fn is_nai_dockerfile_name(name: &str) -> bool {
     base.eq_ignore_ascii_case("Dockerfile.nai") || base.eq_ignore_ascii_case("nai.Dockerfile")
 }
 
+/// Canonical names also form part of the build cache key.
+pub fn normalize_compression(value: &str) -> Result<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "zstd" | "compressed" => Ok("zstd"),
+        "lz4" => Ok("lz4"),
+        "raw" | "none" => Ok("raw"),
+        _ => bail!("invalid build compression '{value}' (expected zstd, compressed, lz4, raw or none)"),
+    }
+}
+
+fn compression_directive(input: &str) -> Result<Option<String>> {
+    let mut codec = None;
+    for (n, line) in input.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(comment) = line.strip_prefix('#') else { break };
+        let Some((key, value)) = comment.split_once('=') else { continue };
+        if key.trim().eq_ignore_ascii_case("nai-compression") {
+            if codec.is_some() {
+                bail!("line {}: duplicate # nai-compression directive", n + 1);
+            }
+            codec = Some(normalize_compression(value)?.to_owned());
+        }
+    }
+    Ok(codec)
+}
+
 /// Extract the first `# syntax=<ref>` parser directive from leading comment lines, if present.
 fn detect_syntax_directive(input: &str) -> Option<&str> {
     for line in input.lines() {
@@ -471,6 +500,7 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
     };
 
     Ok(BuildPlan {
+        compression: compression_directive(input)?,
         stages,
         target_stage,
         global_args,
@@ -1569,5 +1599,16 @@ IMPORT --from=builder disk=out kind=data-disk
             )
         });
         assert!(has_kdk_bind, "expected developer-supplied KDK.dmg read-only context bind mount");
+    }
+}
+
+#[test]
+fn compression_is_a_leading_directive_only() {
+    let parse = |text: &str| parse_dockerfile(text, &ParseOptions::default());
+    let df = "# syntax=ghcr.io/nai-vm/syntax:1\n# nai-compression = LZ4\nFROM base\n";
+    assert_eq!(parse(df).unwrap().compression.as_deref(), Some("lz4"));
+    assert_eq!(parse("FROM base\n# nai-compression=raw\n").unwrap().compression, None);
+    for bad in ["# nai-compression=zstd4", "# nai-compression=", "# nai-compression=raw\n# nai-compression=lz4"] {
+        assert!(parse(&format!("{bad}\nFROM base\n")).is_err());
     }
 }

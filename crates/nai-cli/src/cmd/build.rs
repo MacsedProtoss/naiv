@@ -57,7 +57,7 @@ pub struct BuildArgs {
     /// Always pull the latest base image before building.
     #[arg(long)]
     pub pull: bool,
-    /// Squash all changes relative to `FROM` into a single `.zstd.obd` delta layer.
+    /// Squash all changes relative to `FROM` into a single OverlayBD delta layer.
     #[arg(long)]
     pub squash: bool,
     /// Capture a clean standalone warm snapshot of the final output image after build completes.
@@ -78,7 +78,7 @@ pub struct BuildArgs {
     /// Memory allocated to the temporary builder VM (e.g. `4G`, `4096M`, or MiB).
     #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"])]
     pub memory: Option<String>,
-    /// Compression codec for sealed delta layers (`zstd`, `lz4`, `none`).
+    /// Override # nai-compression for new layers: zstd (default, level 3), lz4, raw. Aliases: compressed, none.
     #[arg(long)]
     pub compression: Option<String>,
     /// Network mode for build VM (`nat` or `none`).
@@ -209,6 +209,14 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         },
     )?;
 
+    let compression = args
+        .compression
+        .as_deref()
+        .map(nai_build::dockerfile::normalize_compression)
+        .transpose()?
+        .map(str::to_owned)
+        .or_else(|| plan.compression.clone());
+
     let needs_context = plan.required_stages().into_iter().any(|idx| {
         plan.stages[idx].steps.iter().any(|s| match s {
             BuildStep::Copy(cp) => matches!(cp.source, CopySource::Context { .. }),
@@ -312,7 +320,7 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         pull: args.pull,
         cpus: args.cpus,
         memory_mib,
-        compression: args.compression.clone(),
+        compression,
         save_warm_snapshot: args.snapshot && !args.no_snapshot,
         network_mode: args.network.clone(),
         step_timeout_secs: args.timeout,

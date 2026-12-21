@@ -40,6 +40,8 @@ pub struct OciHistoryEntry {
 #[serde(rename_all = "camelCase")]
 struct NaiConfigExtension {
     schema_version: u32,
+    #[serde(default)]
+    compression: String,
     image_kind: ImageKind,
     rootfs_fs: RootfsFsKind,
     boot_contract: BootContractKind,
@@ -183,7 +185,8 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
                     .chars()
                     .take(12)
                     .collect::<String>();
-                let link_name = format!("{idx:02}-{short}.zstd.obd");
+                let codec = nai_oci::LayerEncoding::detect(&target_blob)?;
+                let link_name = format!("{idx:02}-{short}.{}.obd", codec.name());
                 let link_path = image_dir.join(&link_name);
                 let _ = std::fs::remove_file(&link_path);
                 #[cfg(unix)]
@@ -207,9 +210,13 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
                 let oci_dig = OciDigest::from_str(&resolved_digest)
                     .with_context(|| format!("invalid OCI layer digest '{resolved_digest}'"))?;
                 let desc = DescriptorBuilder::default()
-                    .media_type(MediaType::from(NAI_LAYER_MEDIA_TYPE))
+                    .media_type(MediaType::from(codec.media_type()))
                     .digest(oci_dig)
                     .size(resolved_size)
+                    .annotations(HashMap::from([
+                        ("org.opencontainers.image.title".to_owned(), link_name),
+                        ("io.nai.layer.role".to_owned(), "overlaybd".to_owned()),
+                    ]))
                     .build()
                     .context("build OCI local layer descriptor")?;
                 manifest_layers.push(desc);
@@ -223,6 +230,7 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
             } => {
                 // External layers are NEVER symlinked into images/<name>/ — they remain lazy remote!
                 let mut annotations = HashMap::new();
+                annotations.insert("io.nai.layer.role".to_owned(), "overlaybd".to_owned());
                 annotations.insert("org.naios.layer.oci-ref".to_string(), oci_ref.clone());
                 if let Some(ref t) = title {
                     annotations.insert("org.opencontainers.image.title".to_string(), t.clone());
@@ -485,6 +493,9 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
         oci: oci_img_cfg,
         nai: NaiConfigExtension {
             schema_version: 2,
+            compression: nai_oci::image_compression(
+                manifest_layers.iter().take(input.layer_refs.len()).map(|d| d.media_type().as_ref()),
+            ).to_owned(),
             image_kind: input.image_kind,
             rootfs_fs: input.rootfs_fs,
             boot_contract: input.boot_contract,

@@ -567,7 +567,7 @@ impl BuildSession for MockSession {
             });
         }
         let payload = std::mem::take(&mut self.dirty_payload);
-        let (digest, size_bytes, blob_path) = blob_store.ingest_bytes(&payload)?;
+        let (digest, size_bytes, blob_path) = blob_store.ingest_bytes(&mock_layer(&opts.compression, &payload))?;
         let snap_id = if opts.save_builder_checkpoint {
             Some(format!(
                 "builder-{}",
@@ -611,6 +611,19 @@ impl BuildObserver for CollectingObserver {
     fn on_event(&self, event: BuildEvent) {
         self.events.lock().unwrap().push(event);
     }
+}
+
+// Mock the physical header too: manifest assembly detects the codec from the blob.
+fn mock_layer(codec: &str, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0; 512];
+    if codec == "raw" {
+        bytes[..8].copy_from_slice(b"LSMT\0\x01\x02\0");
+    } else {
+        bytes[..8].copy_from_slice(b"ZFile\0\x01\0");
+        bytes[76] = if codec == "lz4" { 1 } else { 2 };
+    }
+    bytes.extend_from_slice(payload);
+    bytes
 }
 
 fn hybrid_base_image() -> ResolvedBaseImage {
@@ -1843,4 +1856,51 @@ IMPORT --from=builder disk=sim kind=data-disk
     assert!(out_data.primary_image.aux_path.is_none());
     assert!(out_data.primary_image.ecid.is_none());
     assert_eq!(out_data.primary_image.layer_refs.len(), 1);
+}
+
+#[tokio::test]
+async fn compression_precedence_aliases_and_cache_isolation() {
+    let data = tempfile::tempdir().unwrap();
+    let (executor, state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(
+        Arc::new(MockResolver { base: hybrid_base_image() }),
+        Arc::new(executor),
+    );
+    for (idx, (header, flag, wanted, executed)) in [
+        ("", None, "zstd", 1),
+        ("# nai-compression=compressed", None, "zstd", 0),
+        ("# nai-compression=lz4", None, "lz4", 1),
+        ("# nai-compression=raw", Some("lz4"), "lz4", 0),
+        ("# nai-compression=lz4", Some("none"), "raw", 1),
+        ("# nai-compression=raw", None, "raw", 0),
+        ("# nai-compression=raw", Some("zstd"), "zstd", 0),
+    ].into_iter().enumerate() {
+        let out = orch.execute(
+            BuildJob {
+                build_id: format!("codec-{idx}"),
+                node_id: "local".into(),
+                data_dir: data.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(format!("{header}\nFROM base:26.5\nRUN echo codec\n")),
+                    tags: vec![format!("test:codec{idx}")],
+                    compression: flag.map(str::to_owned),
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        ).await.unwrap();
+        assert_eq!(out.executed_steps, executed, "case {idx}");
+        assert!(out.primary_image.layers[0].to_string_lossy().ends_with(&format!(".{wanted}.obd")));
+        let dir = out.primary_image.layers[0].parent().unwrap();
+        let config: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join("config.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(config["nai"]["compression"], if wanted == "zstd" { "zstd" } else { "mixed" });
+        if executed == 1 {
+            assert_eq!(state.commits.lock().unwrap().last().unwrap().compression, wanted);
+        }
+    }
 }
