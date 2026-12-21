@@ -39,7 +39,7 @@ use smoltcp::wire::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -133,6 +133,8 @@ pub struct VmUserspaceNat {
     offload_caps: Arc<RwLock<NetOffloadCaps>>,
     engine_telemetry: Arc<RwLock<EngineTelemetry>>,
     guest_mtu_atomic: Arc<AtomicU64>,
+    /// Deterministic IPv6 mode override (`0` = auto via `host_has_ipv6()`, `1` = force on, `2` = force off).
+    ipv6_override: AtomicU8,
     counters: Arc<NatCounters>,
 }
 
@@ -172,8 +174,28 @@ impl VmUserspaceNat {
             offload_caps: Arc::new(RwLock::new(NetOffloadCaps::default())),
             engine_telemetry: Arc::new(RwLock::new(telemetry)),
             guest_mtu_atomic: Arc::new(AtomicU64::new(1500)),
+            ipv6_override: AtomicU8::new(0),
             counters,
         }))
+    }
+
+    /// Deterministically override IPv6 enablement on this instance (`Some(true)` / `Some(false)` /
+    /// `None` for automatic host detection), enabling host-independent CI unit testing.
+    pub fn set_ipv6_override(&self, override_val: Option<bool>) {
+        let code = match override_val {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        self.ipv6_override.store(code, Ordering::Relaxed);
+    }
+
+    fn ipv6_enabled(&self) -> bool {
+        match self.ipv6_override.load(Ordering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => host_has_ipv6(),
+        }
     }
 
     pub fn set_on_dial_activity(&self, cb: Arc<dyn Fn() + Send + Sync>) {
@@ -475,7 +497,7 @@ impl VmUserspaceNat {
                 // so long-lived SLAAC macOS GUI / Linux guests never lose their default IPv6 route.
                 if guest_seen_ipv6
                     && last_ra_sent.elapsed() >= NDP_RA_RENEWAL_INTERVAL
-                    && host_has_ipv6()
+                    && nat.ipv6_enabled()
                 {
                     let mtu = nat.guest_mtu_atomic.load(Ordering::Relaxed).max(1500) as u32;
                     let ra = build_ndp_router_advertisement(
@@ -619,9 +641,9 @@ impl VmUserspaceNat {
                         }
 
                         EthernetProtocol::Ipv6 => {
-                            // Respect `NAI_NET_IPV6=off` (or IPv4-only host) consistently across
-                            // NDP RA and IPv6 dataplane so disabled IPv6 never leaks or advertises.
-                            if !host_has_ipv6() {
+                            // Respect `NAI_NET_IPV6=off` (or per-instance override / IPv4-only host)
+                            // consistently across NDP RA and IPv6 dataplane.
+                            if !nat.ipv6_enabled() {
                                 nat.frame_pool.release(frame);
                                 continue;
                             }
@@ -1366,6 +1388,9 @@ fn handle_guest_udp(
                     counters.egress_denied_dns.fetch_add(1, Ordering::Relaxed);
                 }
                 let mtu = guest_mtu.load(Ordering::Relaxed).max(1500) as usize;
+                let max_udp4_payload = mtu.saturating_sub(28);
+                let wire =
+                    truncate_dns_wire_if_needed(reply.wire, reply.client_udp_limit, max_udp4_payload);
                 let frames = build_udp_reply_frames(
                     GW_MAC,
                     guest_mac,
@@ -1373,7 +1398,7 @@ fn handle_guest_udp(
                     GUEST_IP,
                     53,
                     src_port,
-                    &reply.wire,
+                    &wire,
                     mtu,
                 );
                 for f in frames {
@@ -1451,8 +1476,9 @@ fn handle_guest_udp6(
                     counters.egress_denied_dns.fetch_add(1, Ordering::Relaxed);
                 }
                 let mtu = guest_mtu.load(Ordering::Relaxed).max(1500) as usize;
-                let max_udp_payload = mtu.saturating_sub(48);
-                let wire = truncate_dns_wire_if_needed(reply.wire, max_udp_payload);
+                let max_udp6_payload = mtu.saturating_sub(48);
+                let wire =
+                    truncate_dns_wire_if_needed(reply.wire, reply.client_udp_limit, max_udp6_payload);
                 let frame = build_udp_v6_reply_frame(
                     GW_MAC,
                     guest_mac,

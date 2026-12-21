@@ -36,6 +36,11 @@ pub const MAX_PREFACE_BYTES: usize = 64 * 1024;
 pub const PREFACE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(150);
+/// RFC 8305 §3 resolution delay: once one address family (`A` or `AAAA`) succeeds with >= 1 IP,
+/// wait at most this grace window for the sibling family before returning immediately so a
+/// stalled `AAAA` (or `A`) upstream never blocks or discards valid results.
+const DNS_SIBLING_GRACE: Duration = Duration::from_millis(300);
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DIAL_CANDIDATES: usize = 8;
 
 /// RFC 9849 Encrypted ClientHello TLS extension ID (`0xfe0d`).
@@ -119,17 +124,116 @@ pub fn host_resolver() -> &'static TokioResolver {
     })
 }
 
-/// Resolve dual-stack IP addresses (`A` + `AAAA`, filtering out IPv6 when IPv6 is disabled).
+/// Resolve dual-stack IP addresses (`A` and `AAAA`) independently without letting a slow/timed-out
+/// `AAAA` query discard a fast `A` result (or vice versa):
+/// - When `ipv6_enabled == false`, ONLY queries `A` (zero wasted `AAAA` DNS traffic).
+/// - When `ipv6_enabled == true`, runs `ipv4_lookup` and `ipv6_lookup` concurrently with an
+///   RFC 8305 §3 sibling grace window (`DNS_SIBLING_GRACE`) once either family returns non-empty IPs.
 pub async fn resolve_host_ips(hostname: &str) -> Vec<IpAddr> {
-    let allow_v6 = host_has_ipv6();
+    resolve_host_ips_with_ipv6(hostname, host_has_ipv6()).await
+}
+
+pub async fn resolve_host_ips_with_ipv6(hostname: &str, ipv6_enabled: bool) -> Vec<IpAddr> {
+    use hickory_proto::rr::RData;
     let resolver = host_resolver();
-    match tokio::time::timeout(Duration::from_secs(5), resolver.lookup_ip(hostname)).await {
-        Ok(Ok(lookup)) => lookup
-            .iter()
-            .filter(|ip| allow_v6 || ip.is_ipv4())
-            .collect(),
-        _ => Vec::new(),
+    if !ipv6_enabled {
+        return match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, resolver.ipv4_lookup(hostname)).await
+        {
+            Ok(Ok(lookup)) => lookup
+                .answers()
+                .iter()
+                .filter_map(|r| match r.data {
+                    RData::A(a) => Some(IpAddr::V4(a.0)),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
     }
+
+    let v4_fut = async {
+        match resolver.ipv4_lookup(hostname).await {
+            Ok(lookup) => lookup
+                .answers()
+                .iter()
+                .filter_map(|r| match r.data {
+                    RData::A(a) => Some(IpAddr::V4(a.0)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            Err(_) => Vec::new(),
+        }
+    };
+    let v6_fut = async {
+        match resolver.ipv6_lookup(hostname).await {
+            Ok(lookup) => lookup
+                .answers()
+                .iter()
+                .filter_map(|r| match r.data {
+                    RData::AAAA(a6) => Some(IpAddr::V6(a6.0)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            Err(_) => Vec::new(),
+        }
+    };
+    resolve_dual_stack_with_grace(v4_fut, v6_fut, DNS_LOOKUP_TIMEOUT, DNS_SIBLING_GRACE).await
+}
+
+/// Concurrently race `A` and `AAAA` lookup futures with a bounded total timeout and an RFC 8305 §3
+/// sibling grace window: once one family returns non-empty IPs, wait at most `sibling_grace` for
+/// the other family so a hung `AAAA` query NEVER causes a valid `A` lookup to fail or stall 5s.
+async fn resolve_dual_stack_with_grace<F4, F6>(
+    v4_fut: F4,
+    v6_fut: F6,
+    total_timeout: Duration,
+    sibling_grace: Duration,
+) -> Vec<IpAddr>
+where
+    F4: std::future::Future<Output = Vec<IpAddr>>,
+    F6: std::future::Future<Output = Vec<IpAddr>>,
+{
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    tokio::pin!(v4_fut);
+    tokio::pin!(v6_fut);
+
+    let mut v4_done: Option<Vec<IpAddr>> = None;
+    let mut v6_done: Option<Vec<IpAddr>> = None;
+
+    tokio::select! {
+        ips4 = &mut v4_fut => { v4_done = Some(ips4); }
+        ips6 = &mut v6_fut => { v6_done = Some(ips6); }
+        _ = tokio::time::sleep_until(deadline) => { return Vec::new(); }
+    }
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if let Some(ref ips4) = v4_done {
+        let wait = if !ips4.is_empty() {
+            remaining.min(sibling_grace)
+        } else {
+            remaining
+        };
+        if !wait.is_zero() {
+            if let Ok(ips6) = tokio::time::timeout(wait, v6_fut).await {
+                v6_done = Some(ips6);
+            }
+        }
+    } else if let Some(ref ips6) = v6_done {
+        let wait = if !ips6.is_empty() {
+            remaining.min(sibling_grace)
+        } else {
+            remaining
+        };
+        if !wait.is_zero() {
+            if let Ok(ips4) = tokio::time::timeout(wait, v4_fut).await {
+                v4_done = Some(ips4);
+            }
+        }
+    }
+
+    let mut out = v4_done.unwrap_or_default();
+    out.extend(v6_done.unwrap_or_default());
+    out
 }
 
 /// Resolve IPv4 addresses for `hostname` using the trusted host-side resolver.
@@ -607,6 +711,48 @@ mod tests {
         .await
         .expect("must fall back from dead IPv6 to live IPv4");
         assert_eq!(s2.peer_addr().unwrap(), live_v4_addr);
+    }
+
+    #[tokio::test]
+    async fn dual_stack_dns_preserves_fast_a_when_aaaa_stalls_and_supports_ipv6_only() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let v6 = IpAddr::V6("fd12:3456:789a::42".parse().unwrap());
+
+        // Case 1: Fast A (5ms) + stalled AAAA (never finishes) -> returns A within ~50ms grace,
+        // NEVER drops A or waits 5s!
+        let t0 = Instant::now();
+        let res1 = resolve_dual_stack_with_grace(
+            async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                vec![v4]
+            },
+            async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                vec![v6]
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(40),
+        )
+        .await;
+        assert_eq!(res1, vec![v4]);
+        assert!(t0.elapsed() < Duration::from_millis(500));
+
+        // Case 2: IPv6-only service (A returns empty in 5ms, AAAA returns in 60ms) -> waits full
+        // total_timeout (not just 40ms grace) and returns AAAA!
+        let res2 = resolve_dual_stack_with_grace(
+            async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Vec::new()
+            },
+            async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                vec![v6]
+            },
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(res2, vec![v6]);
     }
 
     #[tokio::test]

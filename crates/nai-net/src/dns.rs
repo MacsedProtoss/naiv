@@ -16,15 +16,15 @@ use crate::policy::{normalize_lookup_name, CompiledNetworkPolicy};
 use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{RData, Record, RecordType};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-
-static RR_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Result of handling a single raw DNS wire query.
 pub struct DnsReply {
     pub wire: Vec<u8>,
     pub denied: bool,
+    /// Client's advertised UDP payload limit per RFC 1035 / RFC 6891 (`512` without EDNS0, or
+    /// `edns.max_payload().max(512)` when EDNS0 OPT is present).
+    pub client_udp_limit: usize,
 }
 
 /// Process a raw DNS query message using live `host_has_ipv6()` detection.
@@ -42,6 +42,7 @@ pub async fn handle_dns_query_with_ipv6(
     ipv6_enabled: bool,
 ) -> Option<DnsReply> {
     let req = Message::from_vec(query_bytes).ok()?;
+    let client_udp_limit = (req.max_payload() as usize).max(512);
     let mut resp = Message::response(req.id, req.op_code);
     resp.metadata.message_type = MessageType::Response;
     resp.metadata.recursion_desired = req.recursion_desired;
@@ -52,6 +53,7 @@ pub async fn handle_dns_query_with_ipv6(
         return resp.to_vec().ok().map(|wire| DnsReply {
             wire,
             denied: false,
+            client_udp_limit,
         });
     };
     resp.add_query(query.clone());
@@ -66,11 +68,7 @@ pub async fn handle_dns_query_with_ipv6(
         resp.metadata.response_code = ResponseCode::NoError;
         if qtype == RecordType::A || qtype == RecordType::ANY {
             if let Some(ips) = policy.lookup_local_dns(&qname) {
-                let rot = if ips.len() > 1 {
-                    RR_COUNTER.fetch_add(1, Ordering::Relaxed) % ips.len()
-                } else {
-                    0
-                };
+                let rot = policy.next_rr_index(ips.len());
                 for i in 0..ips.len() {
                     let ip = ips[(rot + i) % ips.len()];
                     resp.add_answer(Record::from_rdata(
@@ -83,11 +81,7 @@ pub async fn handle_dns_query_with_ipv6(
         }
         if ipv6_enabled && (qtype == RecordType::AAAA || qtype == RecordType::ANY) {
             if let Some(ips6) = policy.lookup_local_dns_v6(&qname) {
-                let rot = if ips6.len() > 1 {
-                    RR_COUNTER.fetch_add(1, Ordering::Relaxed) % ips6.len()
-                } else {
-                    0
-                };
+                let rot = policy.next_rr_index(ips6.len());
                 for i in 0..ips6.len() {
                     let ip6 = ips6[(rot + i) % ips6.len()];
                     resp.add_answer(Record::from_rdata(
@@ -101,6 +95,7 @@ pub async fn handle_dns_query_with_ipv6(
         return resp.to_vec().ok().map(|wire| DnsReply {
             wire,
             denied: false,
+            client_udp_limit,
         });
     }
 
@@ -110,6 +105,7 @@ pub async fn handle_dns_query_with_ipv6(
         return resp.to_vec().ok().map(|wire| DnsReply {
             wire,
             denied: true,
+            client_udp_limit,
         });
     }
 
@@ -119,6 +115,7 @@ pub async fn handle_dns_query_with_ipv6(
         return resp.to_vec().ok().map(|wire| DnsReply {
             wire,
             denied: false,
+            client_udp_limit,
         });
     }
 
@@ -156,13 +153,19 @@ pub async fn handle_dns_query_with_ipv6(
     resp.to_vec().ok().map(|wire| DnsReply {
         wire,
         denied: false,
+        client_udp_limit,
     })
 }
 
-/// Truncate an oversized DNS wire reply per RFC 1035 (`TC = 1`, answers cleared) so clients fall
-/// back cleanly to TCP-53 instead of receiving a dropped/truncated UDP frame exceeding Guest MTU.
-pub fn truncate_dns_wire_if_needed(wire: Vec<u8>, max_udp_payload: usize) -> Vec<u8> {
-    if wire.len() <= max_udp_payload {
+/// Truncate an oversized DNS UDP wire reply per RFC 1035 / RFC 6891 (`TC = 1`, answers cleared)
+/// respecting `min(client_udp_limit, mtu_payload_limit)` so clients cleanly retry over TCP-53.
+pub fn truncate_dns_wire_if_needed(
+    wire: Vec<u8>,
+    client_udp_limit: usize,
+    mtu_payload_limit: usize,
+) -> Vec<u8> {
+    let limit = client_udp_limit.max(512).min(mtu_payload_limit);
+    if wire.len() <= limit {
         return wire;
     }
     if let Ok(mut msg) = Message::from_vec(&wire) {
@@ -171,12 +174,12 @@ pub fn truncate_dns_wire_if_needed(wire: Vec<u8>, max_udp_payload: usize) -> Vec
         msg.authorities.clear();
         msg.additionals.clear();
         if let Ok(truncated) = msg.to_vec() {
-            if truncated.len() <= max_udp_payload {
+            if truncated.len() <= limit {
                 return truncated;
             }
         }
     }
-    wire[..wire.len().min(max_udp_payload)].to_vec()
+    wire[..wire.len().min(limit)].to_vec()
 }
 
 #[cfg(test)]
@@ -299,5 +302,49 @@ mod tests {
             Message::from_vec(&rep2.wire).unwrap().response_code,
             ResponseCode::Refused
         );
+    }
+
+    #[tokio::test]
+    async fn udp_dns_truncation_enforces_512b_without_edns_and_respects_edns_payload_size() {
+        use hickory_proto::op::Edns;
+        let mut dns_records = BTreeMap::new();
+        let ips: Vec<String> = (1..=24).map(|i| format!("fd12:3456::{i:x}")).collect();
+        dns_records.insert("many6.internal".to_string(), ips);
+        let snap = VmNetworkRoutingSnapshot {
+            dns_records,
+            ..Default::default()
+        };
+        let pol = CompiledNetworkPolicy::compile(&snap).unwrap();
+
+        // 1. Legacy client without EDNS0 -> client_udp_limit == 512 -> 24 AAAA (>512B) sets TC=1!
+        let q_no_edns = make_query("many6.internal.", RecordType::AAAA);
+        let rep1 = handle_dns_query_with_ipv6(&q_no_edns, &pol, true)
+            .await
+            .unwrap();
+        assert_eq!(rep1.client_udp_limit, 512);
+        assert!(rep1.wire.len() > 512);
+        let udp1 = truncate_dns_wire_if_needed(rep1.wire, rep1.client_udp_limit, 1452);
+        assert!(udp1.len() <= 512);
+        assert!(Message::from_vec(&udp1).unwrap().metadata.truncation);
+
+        // 2. Client advertising EDNS0 max_payload = 4096 -> fits cleanly within 1452B MTU, TC=false!
+        let mut msg_edns = Message::query();
+        msg_edns.metadata.id = 0x5678;
+        msg_edns.metadata.recursion_desired = true;
+        msg_edns.add_query(Query::query(
+            Name::from_ascii("many6.internal.").unwrap(),
+            RecordType::AAAA,
+        ));
+        let mut edns = Edns::new();
+        edns.set_max_payload(4096);
+        msg_edns.set_edns(edns);
+        let rep2 = handle_dns_query_with_ipv6(&msg_edns.to_vec().unwrap(), &pol, true)
+            .await
+            .unwrap();
+        assert_eq!(rep2.client_udp_limit, 4096);
+        let udp2 = truncate_dns_wire_if_needed(rep2.wire, rep2.client_udp_limit, 1452);
+        let parsed2 = Message::from_vec(&udp2).unwrap();
+        assert!(!parsed2.metadata.truncation);
+        assert_eq!(parsed2.answers.len(), 24);
     }
 }

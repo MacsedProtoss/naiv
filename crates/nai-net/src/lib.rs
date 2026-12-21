@@ -503,6 +503,8 @@ mod tests {
             ..Default::default()
         };
         let nat = VmUserspaceNat::with_snapshot(&dial_sock, snap).unwrap();
+        // Inject deterministic IPv6 capability so this test NEVER depends on CI host NICs or NAI_NET_IPV6!
+        nat.set_ipv6_override(Some(true));
         let _task = nat.spawn().unwrap();
 
         let gw_mac = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x02, 0x02]);
@@ -655,6 +657,15 @@ mod tests {
             remote_port: 443,
         };
         assert_ne!(k1, k2);
+
+        // 5. When IPv6 is explicitly disabled (`Some(false)`), NDP RS must NOT elicit an RA!
+        nat.set_ipv6_override(Some(false));
+        nat.send_from_guest(&rs_frame);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            nat.recv_for_guest().is_none(),
+            "disabled IPv6 mode must suppress NDP Router Advertisement"
+        );
 
         nat.notify_shutdown();
     }

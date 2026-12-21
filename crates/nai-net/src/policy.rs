@@ -23,6 +23,8 @@ use nai_protocol::{
 };
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 pub const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 pub const GUEST_GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
@@ -103,6 +105,7 @@ pub struct CompiledNetworkPolicy {
     /// Local static IPv6 DNS overrides (`extra_hosts` with IPv6 targets).
     pub local_dns_v6: HashMap<String, Vec<Ipv6Addr>>,
     pub raw_policy: VmNetworkPolicy,
+    rr_counter: Arc<AtomicUsize>,
 }
 
 impl Default for CompiledNetworkPolicy {
@@ -262,7 +265,16 @@ impl CompiledNetworkPolicy {
             local_dns,
             local_dns_v6,
             raw_policy: snap.policy.clone(),
+            rr_counter: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    pub fn next_rr_index(&self, len: usize) -> usize {
+        if len <= 1 {
+            0
+        } else {
+            self.rr_counter.fetch_add(1, Ordering::Relaxed) % len
+        }
     }
 
     pub fn has_domain_allow_rules(&self) -> bool {
