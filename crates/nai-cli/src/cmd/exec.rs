@@ -13,6 +13,7 @@ use nai_protocol::{
 };
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -77,6 +78,82 @@ pub fn parse_env_flags(raw: &[String]) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// Parse Docker-style `--env-file` contents:
+/// - Strips an optional leading UTF-8 BOM.
+/// - Skips blank lines and `#` comment lines.
+/// - `KEY=VALUE` sets `KEY` literally to `VALUE` (preserving `=`, quotes, and trailing spaces).
+/// - `KEY` (without `=`) forwards `KEY` from the host environment if set, otherwise skips it.
+/// - Rejects empty variable names, whitespace in variable names, and NUL bytes.
+pub fn parse_env_file_contents(contents: &str, source: &str) -> Result<Vec<(String, String)>> {
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    let mut out = Vec::new();
+    for (idx, raw_line) in contents.lines().enumerate() {
+        let line_no = idx + 1;
+        if raw_line.contains('\0') {
+            bail!("invalid env file '{source}' line {line_no}: line contains NUL byte");
+        }
+        let trimmed_start = raw_line.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        if let Some((key, val)) = trimmed_start.split_once('=') {
+            if key.is_empty() {
+                bail!("invalid env file '{source}' line {line_no}: empty variable name");
+            }
+            if key.chars().any(char::is_whitespace) {
+                bail!(
+                    "invalid env file '{source}' line {line_no}: variable name '{key}' contains whitespace"
+                );
+            }
+            out.push((key.to_string(), val.to_string()));
+        } else {
+            let key = trimmed_start.trim_end();
+            if key.chars().any(char::is_whitespace) {
+                bail!(
+                    "invalid env file '{source}' line {line_no}: variable name '{key}' contains whitespace"
+                );
+            }
+            if let Ok(v) = std::env::var(key) {
+                out.push((key.to_string(), v));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Read and parse a Docker-style `--env-file`.
+pub fn parse_env_file(path: &Path) -> Result<Vec<(String, String)>> {
+    let contents = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read --env-file '{}'", path.display()))?;
+    parse_env_file_contents(&contents, &path.display().to_string())
+}
+
+/// Merge `--env-file` files (in order) followed by `-e`/`--env` flags (in order),
+/// with later entries overriding earlier ones for the same key.
+pub fn resolve_env_vars(
+    env_files: &[PathBuf],
+    env_flags: &[String],
+) -> Result<Vec<(String, String)>> {
+    let mut resolved: Vec<(String, String)> = Vec::new();
+    let upsert = |out: &mut Vec<(String, String)>, key: String, value: String| {
+        if let Some(existing) = out.iter_mut().find(|(k, _)| k == &key) {
+            existing.1 = value;
+        } else {
+            out.push((key, value));
+        }
+    };
+
+    for path in env_files {
+        for (k, v) in parse_env_file(path)? {
+            upsert(&mut resolved, k, v);
+        }
+    }
+    for (k, v) in parse_env_flags(env_flags) {
+        upsert(&mut resolved, k, v);
+    }
+    Ok(resolved)
 }
 
 /// Look up a VM via `~/.nai/nai.sock` (`GET /v1/vms/{id}`) and ensure it is currently `Running`.
@@ -531,5 +608,88 @@ mod tests {
                 ("NAI_TEST_ENV_INHERIT".to_string(), "from_host".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn parse_env_file_contents_handles_docker_semantics() {
+        std::env::set_var("NAI_TEST_ENVFILE_HOST", "inherited_val");
+        let input = "\u{feff}# leading comment\r\n\
+            \r\n\
+               # indented comment\n\
+            FOO=bar=baz\r\n\
+            EMPTY=\n\
+            QUOTED=\"hello world\"\n\
+            INLINE_HASH=val # not a comment\n\
+            TRAILING_SPACE=abc   \n\
+              INDENTED_KEY=ok\n\
+            NAI_TEST_ENVFILE_HOST\n\
+            NAI_TEST_ENVFILE_UNSET_999\n";
+        let parsed = parse_env_file_contents(input, "test.env").unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("FOO".to_string(), "bar=baz".to_string()),
+                ("EMPTY".to_string(), "".to_string()),
+                ("QUOTED".to_string(), "\"hello world\"".to_string()),
+                ("INLINE_HASH".to_string(), "val # not a comment".to_string()),
+                ("TRAILING_SPACE".to_string(), "abc   ".to_string()),
+                ("INDENTED_KEY".to_string(), "ok".to_string()),
+                (
+                    "NAI_TEST_ENVFILE_HOST".to_string(),
+                    "inherited_val".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_env_file_contents_rejects_malformed_lines() {
+        let err = parse_env_file_contents("=missing_key\n", "bad.env").unwrap_err();
+        assert!(err.to_string().contains("line 1"));
+        assert!(err.to_string().contains("empty variable name"));
+
+        let err = parse_env_file_contents("OK=1\nBAD KEY=2\n", "bad.env").unwrap_err();
+        assert!(err.to_string().contains("line 2"));
+        assert!(err.to_string().contains("whitespace"));
+
+        let err = parse_env_file_contents("BAD KEY\n", "bad.env").unwrap_err();
+        assert!(err.to_string().contains("whitespace"));
+
+        let err = parse_env_file_contents("A=1\02\n", "bad.env").unwrap_err();
+        assert!(err.to_string().contains("NUL"));
+    }
+
+    #[test]
+    fn resolve_env_vars_merges_files_and_flags_with_precedence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file1 = tmp.path().join("first.env");
+        let file2 = tmp.path().join("second.env");
+        std::fs::write(&file1, "A=from_f1\nB=from_f1\nA=from_f1_override\nC=from_f1\n").unwrap();
+        std::fs::write(&file2, "B=from_f2\nD=from_f2\n").unwrap();
+
+        let resolved = resolve_env_vars(
+            &[file1, file2],
+            &[
+                "C=from_flag".to_string(),
+                "E=from_flag".to_string(),
+                "NAI_TEST_ENVFILE_UNSET_999".to_string(),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolved,
+            vec![
+                ("A".to_string(), "from_f1_override".to_string()),
+                ("B".to_string(), "from_f2".to_string()),
+                ("C".to_string(), "from_flag".to_string()),
+                ("D".to_string(), "from_f2".to_string()),
+                ("E".to_string(), "from_flag".to_string()),
+            ]
+        );
+
+        let missing = tmp.path().join("does-not-exist.env");
+        let err = resolve_env_vars(&[missing], &[]).unwrap_err();
+        assert!(err.to_string().contains("failed to read --env-file"));
     }
 }

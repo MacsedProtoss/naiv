@@ -1,5 +1,5 @@
 use crate::client::{percent_encode, NaiClient};
-use crate::cmd::exec::{exec_stream_via_api, parse_env_flags};
+use crate::cmd::exec::{exec_stream_via_api, resolve_env_vars};
 use crate::cmd::network::NetworkCliArgs;
 use crate::error::ExitCodeError;
 use crate::output::{format_mib, format_ports, format_profile, OutputCtx};
@@ -135,6 +135,9 @@ pub struct RunArgs {
     /// Environment variables for the attached command (`KEY=VALUE` or `KEY` from host).
     #[arg(short = 'e', long = "env")]
     pub env: Vec<String>,
+    /// Read in a file of environment variables (repeatable; `-e`/`--env` overrides file entries).
+    #[arg(long = "env-file")]
+    pub env_file: Vec<PathBuf>,
     /// Treat `<TARGET>` explicitly as a local snapshot ID (COW fork).
     #[arg(long, conflicts_with = "from_image")]
     pub from_snapshot: bool,
@@ -715,6 +718,7 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
 /// Start a VM via `nai run`, returning the started `VmRecord` (so `main.rs` can optionally
 /// launch the native Metal desktop viewer on the OS main thread when `--view` was set).
 pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Result<VmRecord> {
+    let resolved_env = resolve_env_vars(&args.env_file, &args.env)?;
     let snap_ids = list_snapshot_ids(client).await?;
 
     let img_details: Vec<ImageDetail> = match client.get_typed::<Vec<ImageDetail>>("/v1/images").await {
@@ -885,7 +889,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
         let params = AgentExecStreamParams {
             cmd,
             args: cmd_args,
-            env: parse_env_flags(&args.env),
+            env: resolved_env,
             workdir: args.workdir.clone(),
             user: args.user.clone(),
             stdin: args.interactive || args.tty,

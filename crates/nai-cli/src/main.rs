@@ -803,9 +803,22 @@ mod tests {
         let c = Cli::try_parse_from(["nai", "image", "tag", "base:v1", "alias:v1"]).unwrap();
         assert!(matches!(c.cmd, Cmd::Image { sub: ImageCmd::Tag(_) }));
 
-        // `nai run --rm -e A=1 demo:v1 -- /bin/sh -c 'exit 7'`
+        // `nai run --rm -e A=1 --env-file .env --env-file .env.local demo:v1 -- /bin/sh -c 'exit 7'`
         let c = Cli::try_parse_from([
-            "nai", "run", "--rm", "-e", "A=1", "demo:v1", "--", "/bin/sh", "-c", "exit 7",
+            "nai",
+            "run",
+            "--rm",
+            "-e",
+            "A=1",
+            "--env-file",
+            ".env",
+            "--env-file",
+            ".env.local",
+            "demo:v1",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 7",
         ])
         .unwrap();
         let Cmd::Run(r) = c.cmd else {
@@ -813,6 +826,10 @@ mod tests {
         };
         assert!(r.rm);
         assert_eq!(r.env, vec!["A=1"]);
+        assert_eq!(
+            r.env_file,
+            vec![PathBuf::from(".env"), PathBuf::from(".env.local")]
+        );
         assert_eq!(r.target, "demo:v1");
         assert_eq!(r.command, vec!["/bin/sh", "-c", "exit 7"]);
     }
