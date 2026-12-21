@@ -9,6 +9,9 @@ use std::path::PathBuf;
 /// Complete parsed Dockerfile represented as a multi-stage DAG.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildPlan {
+    /// Leading # nai-compression directive for newly produced layers only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
     pub stages: Vec<BuildStage>,
     /// Index into `stages` of the final target stage (defaults to the last stage; overridden by `--target`).
     pub target_stage: usize,

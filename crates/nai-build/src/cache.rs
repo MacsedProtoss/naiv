@@ -275,6 +275,7 @@ pub fn compute_inline_content_hash(filename: &str, bytes: &[u8]) -> String {
 /// Inputs that uniquely determine one build step's content-addressed cache key (§7.1).
 pub struct CacheKeyInput<'a> {
     pub parent_key: &'a str,
+    pub compression: &'a str,
     pub arch: &'a str,
     pub os_version: &'a str,
     pub rootfs_fs: RootfsFsKind,
@@ -291,6 +292,9 @@ pub struct CacheKeyInput<'a> {
 pub fn compute_step_cache_key(input: &CacheKeyInput<'_>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(CACHE_VERSION_PREFIX.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(b"compression=");
+    hasher.update(input.compression.as_bytes());
     hasher.update(b"\0");
     hasher.update(input.parent_key.as_bytes());
     hasher.update(b"\0");

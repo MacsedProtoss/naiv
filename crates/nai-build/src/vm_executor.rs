@@ -1943,7 +1943,7 @@ done"#
         let scratch_layer = self
             .vm
             .scratch_dir
-            .join(format!("step-{:03}.zstd.obd", self.step_counter));
+            .join(format!("step-{:03}.obd", self.step_counter));
         let _ = std::fs::remove_file(&scratch_layer);
 
         // Flush guest filesystem buffers (writable `/System/Volumes/Data` + any mounted cache volumes).

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 const OCI_MANIFEST_ACCEPT: &str =
     "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
-const NAI_LAYER_MEDIA_TYPE: &str = "application/vnd.nai.overlaybd.layer.v1+zstd";
+use nai_protocol::{NAI_LAYER_MEDIA_TYPE, NAI_LZ4_LAYER_MEDIA_TYPE, NAI_RAW_LAYER_MEDIA_TYPE};
 const NAI_AUX_DISK_MEDIA_TYPE: &str = "application/vnd.nai.aux-disk.v1+raw";
 const NAI_KERNEL_MEDIA_TYPE: &str = "application/vnd.nai.kernel.kc.v1+raw";
 
@@ -543,7 +543,10 @@ async fn resolve_oci_manifest(reference_uri: &str) -> Result<ResolvedOciManifest
     let typed_obd: Vec<&serde_json::Value> = non_aux
         .iter()
         .copied()
-        .filter(|l| l.get("mediaType").and_then(|v| v.as_str()) == Some(NAI_LAYER_MEDIA_TYPE))
+        .filter(|l| matches!(l.get("mediaType").and_then(|v| v.as_str()),
+            Some(NAI_LAYER_MEDIA_TYPE | NAI_LZ4_LAYER_MEDIA_TYPE | NAI_RAW_LAYER_MEDIA_TYPE
+                | "application/vnd.nai.overlaybd.layer.v1"))
+            || l.pointer("/annotations/io.nai.layer.role").and_then(|v| v.as_str()) == Some("overlaybd"))
         .collect();
     let candidates = if !typed_obd.is_empty() {
         typed_obd
@@ -950,7 +953,7 @@ mod tests {
         // 4. Multi-layer OverlayBD manifest stacks layers bottom-to-top lazily (failing if a layer is invalid).
         *extra_layers.lock().unwrap() = format!(
             r#",{{"mediaType":"{}","digest":"sha256:delta2","size":1024}}"#,
-            NAI_LAYER_MEDIA_TYPE
+            NAI_LZ4_LAYER_MEDIA_TYPE
         );
         assert!(OverlayBdBackend::open_oci(cfg, None, true, 512, None).is_err());
     }

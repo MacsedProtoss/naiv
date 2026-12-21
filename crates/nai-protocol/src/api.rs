@@ -329,7 +329,7 @@ pub struct BuildRequest {
     /// Optional build VM RAM MiB override (`--memory`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mib: Option<u64>,
-    /// Optional per-step compression (`"zstd"` | `"lz4"` | `"none"`).
+    /// Override # nai-compression for new layers (zstd, lz4, raw; aliases compressed, none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compression: Option<String>,
     /// Save a warm snapshot at build completion (default `true`; opt out via `--no-snapshot`)

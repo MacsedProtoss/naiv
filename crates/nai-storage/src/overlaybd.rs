@@ -301,6 +301,17 @@ impl ObdCompression {
     }
 }
 
+/// Export a single sealed Raw layer to an empty, private staging file.
+/// Preserve UUID, parent UUID, user tag and discard mappings, even for a delta.
+pub async fn export_raw_layer_zstd(source: &Path, destination: &Path) -> Result<()> {
+    let layer = LSMTReadOnlyFile::open(Arc::new(LocalFile::open_ro(source)?)).await?;
+    let out = Arc::new(LocalFile::open_rw(destination, false)?);
+    ensure!(out.size().await? == 0, "expected an empty staging file");
+    let args = ObdCompression::Zstd.make_commit_args(out).await?;
+    layer.commit_preserving_metadata(args).await?;
+    Ok(())
+}
+
 /// Multi-layer LSMT COW disk backed directly by upstream `overlaybd::index_file::LSMTFile`.
 pub struct OverlayBdBackend {
     rt: RtOwner,

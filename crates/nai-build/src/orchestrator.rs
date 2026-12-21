@@ -360,10 +360,9 @@ impl BuildOrchestrator {
         let mut cached_steps = 0usize;
         let mut executed_steps = 0usize;
         let host_abi = self.executor.host_abi();
-        let compression = req
-            .compression
-            .clone()
-            .unwrap_or_else(|| "zstd".to_string());
+        let compression = crate::dockerfile::normalize_compression(
+            req.compression.as_deref().or(plan.compression.as_deref()).unwrap_or("zstd"),
+        )?.to_owned();
 
         // 3. Execute required stages in topological order
         for &stage_idx in &required_stages {
@@ -639,6 +638,7 @@ impl BuildOrchestrator {
 
                 let step_key = compute_step_cache_key(&CacheKeyInput {
                     parent_key: &parent_key,
+                    compression: &compression,
                     arch: "arm64",
                     os_version: os_ver,
                     rootfs_fs: base.rootfs_fs,

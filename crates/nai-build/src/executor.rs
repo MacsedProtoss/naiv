@@ -173,7 +173,7 @@ pub struct CommitLayerOpts {
     /// When true (with `final_clean`), capture the build VM's `aux.raw` (NVRAM / LocalPolicy) into
     /// `BlobStore` instead of inheriting `FROM`'s `aux.img` verbatim.
     pub capture_aux: bool,
-    /// Layer compression codec (`"zstd"`, `"lz4"`, `"none"`).
+    /// Layer compression codec (`"zstd"`, `"lz4"`, `"raw"`).
     pub compression: String,
     /// Optional human-readable cache key prefix used to name `builder-<short>` snapshots.
     pub checkpoint_tag: Option<String>,
