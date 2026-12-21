@@ -37,10 +37,20 @@ pub enum HostToGuestMsg {
     Abort,
 }
 
+/// Full 4-tuple dual-stack TCP flow identifier (distinguishes simultaneous connections from
+/// different guest IPv6 source addresses such as fixed ULA vs SLAAC using the same source port).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TcpFlowKey {
+    pub guest_ip: IpAddr,
+    pub guest_port: u16,
+    pub remote_ip: IpAddr,
+    pub remote_port: u16,
+}
+
 /// Reactor-side state for one active `smoltcp` TCP socket bridge (IPv4 or IPv6).
 pub struct TcpBridgeState {
     pub handle: SocketHandle,
-    pub outbound_flow: Option<(IpAddr, u16, u16)>,
+    pub outbound_flow: Option<TcpFlowKey>,
     pub to_host_tx: Option<mpsc::Sender<Bytes>>,
     pub from_host_rx: mpsc::Receiver<HostToGuestMsg>,
     pub pending_to_guest: Option<(Bytes, usize)>,
@@ -68,7 +78,7 @@ impl BridgeIo {
 /// Create a paired `(TcpBridgeState, BridgeIo)` for one `smoltcp` socket handle.
 pub fn new_tcp_bridge(
     handle: SocketHandle,
-    outbound_flow: Option<(IpAddr, u16, u16)>,
+    outbound_flow: Option<TcpFlowKey>,
     notify: Arc<Notify>,
 ) -> (TcpBridgeState, BridgeIo) {
     let (to_host_tx, to_host_rx) = mpsc::channel::<Bytes>(BRIDGE_CHANNEL_CAPACITY);

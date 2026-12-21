@@ -1,22 +1,20 @@
-//! Embedded UDP + TCP DNS responder at `10.0.2.3:53`, 100% unified on `hickory-proto` &
-//! `hickory-resolver` (zero hand-rolled `/etc/resolv.conf` parsing or raw UDP DNS forwarding).
+//! Embedded UDP + TCP DNS responder at `10.0.2.3:53` & `fd00:10:0:2::3:53`, 100% unified on
+//! `hickory-proto` & `hickory-resolver`.
 //!
 //! Resolution order:
-//! 1. Local `dns_records` (peer names/aliases, round-robin A), `extra_hosts`, and
-//!    `host.nai.internal` / `host.docker.internal` (when `allow_host_access` is enabled):
-//!    - `A`    -> `NOERROR` + A record(s) (TTL 5s)
-//!    - `AAAA` -> `NOERROR` + empty Answer (NODATA) so macOS `mDNSResponder` never stalls 5s
+//! 1. Local `dns_records` (peer names/aliases, round-robin A/AAAA), `extra_hosts` (IPv4 & IPv6),
+//!    and `host.nai.internal` / `host.docker.internal` (when `allow_host_access` is enabled):
+//!    - Returns matching `A` or `AAAA` records (TTL 5s), or `NOERROR` + NODATA for unpopulated family
 //! 2. External queries:
 //!    - `airgapped` / `all_internal` / rejected by `strict_dns_filtering` -> `REFUSED`
-//!    - `AAAA` -> `NOERROR` + NODATA (IPv4-only dataplane; prevents Happy Eyeballs stalls)
-//!    - ALL other QTYPEs (`A`, `TXT`, `MX`, `SRV`, `CNAME`, `PTR`, `NS`, `SOA`, ...) ->
-//!      resolved uniformly via `hickory_resolver::TokioResolver::lookup(name, qtype)` using the
-//!      host OS resolver configuration (supporting macOS VPN / scoped resolvers & TCP fallback).
+//!    - `AAAA` when host has no IPv6 (`!ipv6_enabled`) -> `NOERROR` + NODATA (prevents Happy Eyeballs stalls)
+//!    - ALL other QTYPEs (`A`, `AAAA` when IPv6 enabled, `TXT`, `MX`, `SRV`, `CNAME`, `PTR`, ...) ->
+//!      resolved uniformly via `hickory_resolver::TokioResolver::lookup(name, qtype)`.
 
 use crate::egress_proxy::{host_has_ipv6, host_resolver};
 use crate::policy::{normalize_lookup_name, CompiledNetworkPolicy};
 use hickory_proto::op::{Message, MessageType, ResponseCode};
-use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{RData, Record, RecordType};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -29,10 +27,19 @@ pub struct DnsReply {
     pub denied: bool,
 }
 
-/// Process a raw DNS query message (from UDP or TCP-53) under `policy` and return the encoded DNS reply.
+/// Process a raw DNS query message using live `host_has_ipv6()` detection.
 pub async fn handle_dns_query(
     query_bytes: &[u8],
     policy: &CompiledNetworkPolicy,
+) -> Option<DnsReply> {
+    handle_dns_query_with_ipv6(query_bytes, policy, host_has_ipv6()).await
+}
+
+/// Process a raw DNS query message with explicit `ipv6_enabled` flag (also used for deterministic tests).
+pub async fn handle_dns_query_with_ipv6(
+    query_bytes: &[u8],
+    policy: &CompiledNetworkPolicy,
+    ipv6_enabled: bool,
 ) -> Option<DnsReply> {
     let req = Message::from_vec(query_bytes).ok()?;
     let mut resp = Message::response(req.id, req.op_code);
@@ -54,25 +61,43 @@ pub async fn handle_dns_query(
     let qtype = query.query_type();
 
     // 1. Local static / virtual-network DNS records (always checked first, even under internal mode).
-    if let Some(ips) = policy.lookup_local_dns(&qname) {
+    if policy.has_local_dns_entry(&qname) {
         resp.metadata.authoritative = true;
         resp.metadata.response_code = ResponseCode::NoError;
         if qtype == RecordType::A || qtype == RecordType::ANY {
-            let rot = if ips.len() > 1 {
-                RR_COUNTER.fetch_add(1, Ordering::Relaxed) % ips.len()
-            } else {
-                0
-            };
-            for i in 0..ips.len() {
-                let ip = ips[(rot + i) % ips.len()];
-                resp.add_answer(Record::from_rdata(
-                    query.name().clone(),
-                    5,
-                    RData::A(A(ip)),
-                ));
+            if let Some(ips) = policy.lookup_local_dns(&qname) {
+                let rot = if ips.len() > 1 {
+                    RR_COUNTER.fetch_add(1, Ordering::Relaxed) % ips.len()
+                } else {
+                    0
+                };
+                for i in 0..ips.len() {
+                    let ip = ips[(rot + i) % ips.len()];
+                    resp.add_answer(Record::from_rdata(
+                        query.name().clone(),
+                        5,
+                        RData::A(A(ip)),
+                    ));
+                }
             }
         }
-        // For AAAA or other types on a known local host, return NOERROR + empty answer (NODATA).
+        if ipv6_enabled && (qtype == RecordType::AAAA || qtype == RecordType::ANY) {
+            if let Some(ips6) = policy.lookup_local_dns_v6(&qname) {
+                let rot = if ips6.len() > 1 {
+                    RR_COUNTER.fetch_add(1, Ordering::Relaxed) % ips6.len()
+                } else {
+                    0
+                };
+                for i in 0..ips6.len() {
+                    let ip6 = ips6[(rot + i) % ips6.len()];
+                    resp.add_answer(Record::from_rdata(
+                        query.name().clone(),
+                        5,
+                        RData::AAAA(AAAA(ip6)),
+                    ));
+                }
+            }
+        }
         return resp.to_vec().ok().map(|wire| DnsReply {
             wire,
             denied: false,
@@ -88,9 +113,7 @@ pub async fn handle_dns_query(
         });
     }
 
-    // 3. External AAAA: forward to Hickory when host has IPv6 (including corporate ULA `fc00::/7`);
-    //    return instant NODATA when host is IPv4-only so Happy Eyeballs never stalls.
-    let ipv6_enabled = host_has_ipv6();
+    // 3. External AAAA when host IPv6 is disabled -> instant NOERROR + NODATA (zero network I/O).
     if qtype == RecordType::AAAA && !ipv6_enabled {
         resp.metadata.response_code = ResponseCode::NoError;
         return resp.to_vec().ok().map(|wire| DnsReply {
@@ -136,6 +159,26 @@ pub async fn handle_dns_query(
     })
 }
 
+/// Truncate an oversized DNS wire reply per RFC 1035 (`TC = 1`, answers cleared) so clients fall
+/// back cleanly to TCP-53 instead of receiving a dropped/truncated UDP frame exceeding Guest MTU.
+pub fn truncate_dns_wire_if_needed(wire: Vec<u8>, max_udp_payload: usize) -> Vec<u8> {
+    if wire.len() <= max_udp_payload {
+        return wire;
+    }
+    if let Ok(mut msg) = Message::from_vec(&wire) {
+        msg.metadata.truncation = true;
+        msg.answers.clear();
+        msg.authorities.clear();
+        msg.additionals.clear();
+        if let Ok(truncated) = msg.to_vec() {
+            if truncated.len() <= max_udp_payload {
+                return truncated;
+            }
+        }
+    }
+    wire[..wire.len().min(max_udp_payload)].to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,7 +186,7 @@ mod tests {
     use hickory_proto::rr::Name;
     use nai_protocol::{ExtraHostEntry, VmNetworkPolicy, VmNetworkRoutingSnapshot};
     use std::collections::BTreeMap;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn make_query(name: &str, rtype: RecordType) -> Vec<u8> {
         let mut msg = Message::query();
@@ -154,7 +197,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_dns_answers_a_round_robin_and_nodata_for_aaaa() {
+    async fn local_dns_answers_v4_round_robin_v6_extra_hosts_and_nodata() {
         let mut dns_records = BTreeMap::new();
         dns_records.insert(
             "api".to_string(),
@@ -163,10 +206,10 @@ mod tests {
         let snap = VmNetworkRoutingSnapshot {
             dns_records,
             policy: VmNetworkPolicy {
-                extra_hosts: vec![ExtraHostEntry::parse_docker_spec(
-                    "host.nai.internal:host-gateway",
-                )
-                .unwrap()],
+                extra_hosts: vec![
+                    ExtraHostEntry::parse_docker_spec("host.nai.internal:host-gateway").unwrap(),
+                    ExtraHostEntry::parse_docker_spec("myv6.internal:fd12:3456::42").unwrap(),
+                ],
                 ..Default::default()
             },
             ..Default::default()
@@ -174,39 +217,50 @@ mod tests {
         let pol = CompiledNetworkPolicy::compile(&snap).unwrap();
 
         let q_a = make_query("host.nai.internal.", RecordType::A);
-        let rep_a = handle_dns_query(&q_a, &pol).await.unwrap();
+        let rep_a = handle_dns_query_with_ipv6(&q_a, &pol, true).await.unwrap();
         assert!(!rep_a.denied);
         let parsed = Message::from_vec(&rep_a.wire).unwrap();
         assert_eq!(parsed.response_code, ResponseCode::NoError);
         assert_eq!(parsed.answers.len(), 1);
+        assert_eq!(parsed.answers[0].data, RData::A(A(Ipv4Addr::new(10, 0, 2, 2))));
+
+        // Local IPv6 extra_host returns AAAA when ipv6_enabled == true, NODATA when false
+        let q_v6 = make_query("myv6.internal.", RecordType::AAAA);
+        let rep_v6 = handle_dns_query_with_ipv6(&q_v6, &pol, true).await.unwrap();
+        let parsed_v6 = Message::from_vec(&rep_v6.wire).unwrap();
+        assert_eq!(parsed_v6.response_code, ResponseCode::NoError);
         assert_eq!(
-            parsed.answers[0].data,
-            RData::A(A(Ipv4Addr::new(10, 0, 2, 2)))
+            parsed_v6.answers[0].data,
+            RData::AAAA(AAAA("fd12:3456::42".parse::<Ipv6Addr>().unwrap()))
         );
+        let rep_v6_off = handle_dns_query_with_ipv6(&q_v6, &pol, false).await.unwrap();
+        let parsed_v6_off = Message::from_vec(&rep_v6_off.wire).unwrap();
+        assert_eq!(parsed_v6_off.response_code, ResponseCode::NoError);
+        assert!(parsed_v6_off.answers.is_empty());
 
         let q_api = make_query("api.", RecordType::A);
-        let r1 = Message::from_vec(&handle_dns_query(&q_api, &pol).await.unwrap().wire).unwrap();
-        let r2 = Message::from_vec(&handle_dns_query(&q_api, &pol).await.unwrap().wire).unwrap();
+        let r1 = Message::from_vec(
+            &handle_dns_query_with_ipv6(&q_api, &pol, true).await.unwrap().wire,
+        )
+        .unwrap();
+        let r2 = Message::from_vec(
+            &handle_dns_query_with_ipv6(&q_api, &pol, true).await.unwrap().wire,
+        )
+        .unwrap();
         assert_eq!(r1.answers.len(), 2);
         assert_ne!(r1.answers[0].data, r2.answers[0].data);
-
-        let q_aaaa = make_query("host.nai.internal.", RecordType::AAAA);
-        let rep_aaaa = handle_dns_query(&q_aaaa, &pol).await.unwrap();
-        let parsed6 = Message::from_vec(&rep_aaaa.wire).unwrap();
-        assert_eq!(parsed6.response_code, ResponseCode::NoError);
-        assert!(parsed6.answers.is_empty());
     }
 
     #[tokio::test]
-    async fn airgapped_strict_dns_and_external_aaaa_nodata_and_non_a_refusal() {
+    async fn airgapped_strict_dns_and_deterministic_ipv4_only_aaaa_nodata() {
         let snap = VmNetworkRoutingSnapshot {
             airgapped: true,
             ..Default::default()
         };
         let pol = CompiledNetworkPolicy::compile(&snap).unwrap();
-        for rtype in [RecordType::A, RecordType::TXT, RecordType::SRV, RecordType::MX] {
+        for rtype in [RecordType::A, RecordType::AAAA, RecordType::TXT, RecordType::SRV] {
             let q = make_query("example.com.", rtype);
-            let rep = handle_dns_query(&q, &pol).await.unwrap();
+            let rep = handle_dns_query_with_ipv6(&q, &pol, true).await.unwrap();
             assert!(rep.denied);
             assert_eq!(
                 Message::from_vec(&rep.wire).unwrap().response_code,
@@ -214,16 +268,17 @@ mod tests {
             );
         }
 
-        // Local AAAA still returns NOERROR + NODATA immediately without network I/O.
+        // Deterministic offline test: when ipv6_enabled == false, external AAAA ALWAYS returns
+        // instant NOERROR + NODATA with zero network I/O!
         let default_pol = CompiledNetworkPolicy::default();
         let q6 = make_query("example.com.", RecordType::AAAA);
-        let rep6 = handle_dns_query(&q6, &default_pol).await.unwrap();
+        let rep6 = handle_dns_query_with_ipv6(&q6, &default_pol, false)
+            .await
+            .unwrap();
         assert!(!rep6.denied);
         let parsed6 = Message::from_vec(&rep6.wire).unwrap();
-        assert!(matches!(
-            parsed6.response_code,
-            ResponseCode::NoError | ResponseCode::NXDomain | ResponseCode::ServFail
-        ));
+        assert_eq!(parsed6.response_code, ResponseCode::NoError);
+        assert!(parsed6.answers.is_empty());
 
         let strict_snap = VmNetworkRoutingSnapshot {
             policy: VmNetworkPolicy {
@@ -236,7 +291,9 @@ mod tests {
         };
         let strict_pol = CompiledNetworkPolicy::compile(&strict_snap).unwrap();
         let q_txt = make_query("evil.example.com.", RecordType::TXT);
-        let rep2 = handle_dns_query(&q_txt, &strict_pol).await.unwrap();
+        let rep2 = handle_dns_query_with_ipv6(&q_txt, &strict_pol, true)
+            .await
+            .unwrap();
         assert!(rep2.denied);
         assert_eq!(
             Message::from_vec(&rep2.wire).unwrap().response_code,

@@ -1,11 +1,10 @@
 //! Transparent domain-allowlist egress mediation:
 //! - Plaintext HTTP (port 80): `hyper 1` per-request HTTP/1.1 reverse proxy validating `Host:`
-//!   independently on EVERY request (including HTTP/1.1 Keep-Alive connections, preventing Host
-//!   switching across requests on shared CDNs!).
+//!   independently on EVERY request (including HTTP/1.1 Keep-Alive connections).
 //! - HTTPS (port 443): `tls-parser` ClientHello SNI extraction across fragmented TLS records +
 //!   explicit RFC 9849 TLS ECH (`0xfe0d`) fail-closed rejection + transparent TLS stream forwarding.
-//! - Shared host-side trusted DNS resolution via `hickory-resolver` with secondary
-//!   `always_denied_cidrs` filtering (anti-DNS-rebinding & anti-SNI-spoofing).
+//! - Shared dual-stack RFC 8305 Happy-Eyeballs upstream dialer (`connect_allowed_domain`) filtering
+//!   every resolved IPv4 & IPv6 address against `always_denied_cidrs` and racing across families.
 
 use crate::policy::CompiledNetworkPolicy;
 use bytes::Bytes;
@@ -30,10 +29,14 @@ use tls_parser::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 pub const MAX_PREFACE_BYTES: usize = 64 * 1024;
 pub const PREFACE_TIMEOUT: Duration = Duration::from_secs(10);
-pub const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(150);
+const MAX_DIAL_CANDIDATES: usize = 8;
 
 /// RFC 9849 Encrypted ClientHello TLS extension ID (`0xfe0d`).
 const TLS_EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
@@ -41,9 +44,9 @@ const TLS_EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
 static HOST_RESOLVER: OnceLock<TokioResolver> = OnceLock::new();
 static IPV6_PROBE_CACHE: OnceLock<parking_lot::Mutex<(Instant, bool)>> = OnceLock::new();
 
-/// Detect whether the host Mac has any active non-loopback, non-link-local IPv6 interface
-/// (explicitly including corporate ULA prefixes such as `fc00::/7` / `fd12::/16`), cached for 30s
-/// and overridable via `NAI_NET_IPV6=auto|on|off`.
+/// Detect whether the host Mac has any active `IFF_UP | IFF_RUNNING` non-loopback, non-link-local
+/// IPv6 interface (explicitly including corporate ULA prefixes such as `fc00::/7` / `fd12::/16`),
+/// cached for 30s and overridable via `NAI_NET_IPV6=auto|on|off`.
 pub fn host_has_ipv6() -> bool {
     if let Ok(raw) = std::env::var("NAI_NET_IPV6") {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -72,12 +75,13 @@ fn probe_host_ipv6_interfaces() -> bool {
         }
         let mut found = false;
         let mut cur = addrs;
+        let active_mask = libc::IFF_UP | libc::IFF_RUNNING;
         while !cur.is_null() {
             let ifa = &*cur;
             let flags = ifa.ifa_flags as i32;
-            let up = (flags & libc::IFF_UP) != 0;
+            let active = (flags & active_mask) == active_mask;
             let loopback = (flags & libc::IFF_LOOPBACK) != 0;
-            if up && !loopback && !ifa.ifa_addr.is_null() {
+            if active && !loopback && !ifa.ifa_addr.is_null() {
                 let sa_family = (*ifa.ifa_addr).sa_family as i32;
                 if sa_family == libc::AF_INET6 {
                     let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
@@ -99,9 +103,7 @@ fn probe_host_ipv6_interfaces() -> bool {
     }
 }
 
-/// Return the process-wide host-side dual-stack DNS resolver configured from the host OS settings
-/// (supporting macOS VPN / scoped resolvers via `system-configuration` / `/etc/resolv.conf`),
-/// falling back to public Google DNS if system configuration cannot be loaded.
+/// Return the process-wide host-side dual-stack DNS resolver configured from the host OS settings.
 pub fn host_resolver() -> &'static TokioResolver {
     HOST_RESOLVER.get_or_init(|| {
         let mut builder = TokioResolver::builder_tokio().unwrap_or_else(|_| {
@@ -117,8 +119,7 @@ pub fn host_resolver() -> &'static TokioResolver {
     })
 }
 
-/// Resolve dual-stack IP addresses (`A` + `AAAA`, filtering out IPv6 when host has no IPv6 route)
-/// for `hostname` using the trusted host-side resolver.
+/// Resolve dual-stack IP addresses (`A` + `AAAA`, filtering out IPv6 when IPv6 is disabled).
 pub async fn resolve_host_ips(hostname: &str) -> Vec<IpAddr> {
     let allow_v6 = host_has_ipv6();
     let resolver = host_resolver();
@@ -143,31 +144,149 @@ pub async fn resolve_host_ipv4(hostname: &str) -> Vec<Ipv4Addr> {
         .collect()
 }
 
-/// Resolve `hostname` on the host (dual-stack `A` + `AAAA`) and select the first IP permitted by
-/// `policy` (filtering out every address in `always_denied_cidrs` to block V4/V6 DNS rebinding).
-pub async fn resolve_allowed_domain_target(
+/// Resolve ALL policy-permitted dual-stack candidate `SocketAddr`s for `hostname:port`, interleaved
+/// across address families (`V4, V6, V4, V6, ...`) for RFC 8305 Happy Eyeballs dialing.
+pub async fn resolve_allowed_domain_targets(
     policy: &CompiledNetworkPolicy,
     hostname: &str,
     port: u16,
-) -> Option<SocketAddr> {
+) -> Vec<SocketAddr> {
     if !policy.is_domain_allowed(hostname, None) {
-        return None;
+        return Vec::new();
     }
     let ips = resolve_host_ips(hostname).await;
+    let mut v4s = Vec::new();
+    let mut v6s = Vec::new();
     for ip in ips {
         if policy.is_domain_allowed(hostname, Some(ip)) {
-            return Some(SocketAddr::new(ip, port));
+            match ip {
+                IpAddr::V4(_) => v4s.push(SocketAddr::new(ip, port)),
+                IpAddr::V6(_) => v6s.push(SocketAddr::new(ip, port)),
+            }
         }
     }
-    None
+    interleave_families(v4s, v6s, MAX_DIAL_CANDIDATES)
+}
+
+fn interleave_families(
+    v4s: Vec<SocketAddr>,
+    v6s: Vec<SocketAddr>,
+    limit: usize,
+) -> Vec<SocketAddr> {
+    let mut out = Vec::with_capacity((v4s.len() + v6s.len()).min(limit));
+    let mut i4 = v4s.into_iter();
+    let mut i6 = v6s.into_iter();
+    while out.len() < limit {
+        let a = i4.next();
+        let b = i6.next();
+        if a.is_none() && b.is_none() {
+            break;
+        }
+        if let Some(addr) = a {
+            if out.len() < limit {
+                out.push(addr);
+            }
+        }
+        if let Some(addr) = b {
+            if out.len() < limit {
+                out.push(addr);
+            }
+        }
+    }
+    out
+}
+
+/// RFC 8305 Happy-Eyeballs dual-stack TCP connector: races candidate addresses with a bounded
+/// stagger (150ms), immediately launching the next candidate on fast errors (`ENETUNREACH` /
+/// `ECONNREFUSED`), cancelling losers as soon as the first socket connects, and respecting `cancel`.
+pub async fn connect_happy_eyeballs(
+    candidates: Vec<SocketAddr>,
+    total_timeout: Duration,
+    cancel: CancellationToken,
+) -> std::result::Result<TcpStream, StatusCode> {
+    if candidates.is_empty() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    let mut iter = candidates.into_iter();
+    let mut set: JoinSet<std::io::Result<TcpStream>> = JoinSet::new();
+
+    if let Some(first) = iter.next() {
+        set.spawn(async move { TcpStream::connect(first).await });
+    }
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            set.abort_all();
+            return Err(StatusCode::GATEWAY_TIMEOUT);
+        }
+        let has_more = iter.len() > 0;
+        let wait_dur = if has_more {
+            remaining.min(HAPPY_EYEBALLS_STAGGER)
+        } else {
+            remaining
+        };
+
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                set.abort_all();
+                return Err(StatusCode::FORBIDDEN);
+            }
+            joined = tokio::time::timeout(wait_dur, set.join_next()) => {
+                match joined {
+                    Ok(Some(Ok(Ok(stream)))) => {
+                        let _ = stream.set_nodelay(true);
+                        set.abort_all();
+                        return Ok(stream);
+                    }
+                    Ok(Some(_err)) => {
+                        // Fast failure (e.g. ENETUNREACH / ECONNREFUSED): launch next candidate right away!
+                        if let Some(next_addr) = iter.next() {
+                            set.spawn(async move { TcpStream::connect(next_addr).await });
+                        } else if set.is_empty() {
+                            return Err(StatusCode::BAD_GATEWAY);
+                        }
+                    }
+                    Ok(None) => {
+                        if let Some(next_addr) = iter.next() {
+                            set.spawn(async move { TcpStream::connect(next_addr).await });
+                        } else {
+                            return Err(StatusCode::BAD_GATEWAY);
+                        }
+                    }
+                    Err(_stagger_or_timeout) => {
+                        if let Some(next_addr) = iter.next() {
+                            set.spawn(async move { TcpStream::connect(next_addr).await });
+                        } else {
+                            set.abort_all();
+                            return Err(StatusCode::GATEWAY_TIMEOUT);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Unified dual-stack domain allowlist connector shared by HTTP (port 80) and TLS (port 443) proxies.
+pub async fn connect_allowed_domain(
+    policy: &CompiledNetworkPolicy,
+    hostname: &str,
+    port: u16,
+    cancel: CancellationToken,
+) -> std::result::Result<TcpStream, StatusCode> {
+    let candidates = tokio::select! {
+        _ = cancel.cancelled() => return Err(StatusCode::FORBIDDEN),
+        c = resolve_allowed_domain_targets(policy, hostname, port) => c,
+    };
+    connect_happy_eyeballs(candidates, UPSTREAM_CONNECT_TIMEOUT, cancel).await
 }
 
 /// Validate and normalize the `Host` header of a parsed `hyper` HTTP/1.1 request targeting port 80.
-/// Rejects missing, duplicate/conflicting, malformed, or non-80 port `Host` headers.
 pub fn extract_validated_http_host<B>(req: &Request<B>, expected_port: u16) -> Option<String> {
     let mut host_values = req.headers().get_all(http::header::HOST).iter();
     let first = host_values.next()?;
-    // Reject duplicate Host headers to prevent request smuggling.
     if host_values.next().is_some() {
         return None;
     }
@@ -202,8 +321,7 @@ fn text_response(status: StatusCode, msg: String) -> Response<ProxyBody> {
 }
 
 /// Serve a guest plaintext HTTP/1.1 stream using `hyper 1` so EVERY request on a persistent
-/// Keep-Alive connection is independently validated against `policy` and resolved via trusted DNS
-/// (or an injected custom `dial_override` in tests).
+/// Keep-Alive connection is independently validated against `policy` and connected via Happy Eyeballs.
 pub async fn serve_http_domain_proxy<IO, F, Fut>(
     io: IO,
     policy: Arc<CompiledNetworkPolicy>,
@@ -235,7 +353,8 @@ pub async fn serve_http_domain_proxy<IO, F, Fut>(
                     format!("egress domain '{hostname}' denied by network policy\n"),
                 ));
             }
-            let upstream = match dialer(Arc::clone(&policy), hostname.clone(), upstream_port).await {
+            let upstream = match dialer(Arc::clone(&policy), hostname.clone(), upstream_port).await
+            {
                 Ok(s) => s,
                 Err(status) => {
                     if status == StatusCode::FORBIDDEN {
@@ -243,7 +362,9 @@ pub async fn serve_http_domain_proxy<IO, F, Fut>(
                     }
                     return Ok(text_response(
                         status,
-                        format!("egress request to '{hostname}:{upstream_port}' blocked or unreachable\n"),
+                        format!(
+                            "egress request to '{hostname}:{upstream_port}' blocked or unreachable\n"
+                        ),
                     ));
                 }
             };
@@ -276,22 +397,14 @@ pub async fn serve_http_domain_proxy<IO, F, Fut>(
         .await;
 }
 
-/// Default production dialer for `serve_http_domain_proxy`: resolves trusted IPv4 on host, checks
-/// `always_denied_cidrs`, and connects upstream with bounded timeout.
+/// Default production dialer for `serve_http_domain_proxy`.
 pub async fn default_domain_tcp_dial(
     policy: Arc<CompiledNetworkPolicy>,
     hostname: String,
     port: u16,
+    cancel: CancellationToken,
 ) -> std::result::Result<TcpStream, StatusCode> {
-    let Some(target) = resolve_allowed_domain_target(&policy, &hostname, port).await else {
-        return Err(StatusCode::FORBIDDEN);
-    };
-    let stream = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(target))
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let _ = stream.set_nodelay(true);
-    Ok(stream)
+    connect_allowed_domain(&policy, &hostname, port, cancel).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -303,10 +416,7 @@ pub enum InspectSniResult {
 }
 
 /// Extract plaintext TLS ClientHello SNI from buffered bytes, reassembling handshake payload
-/// across multiple TLS records up to `MAX_PREFACE_BYTES`.
-///
-/// Explicitly rejects TLS Encrypted ClientHello (RFC 9849, extension `0xfe0d`) fail-closed because
-/// the inner destination SNI is encrypted and cannot be verified against `allowed_domains`.
+/// across multiple TLS records up to `MAX_PREFACE_BYTES`. Rejects RFC 9849 ECH (`0xfe0d`).
 pub fn extract_tls_sni(buf: &[u8]) -> InspectSniResult {
     if buf.is_empty() {
         return InspectSniResult::NeedMore;
@@ -366,7 +476,6 @@ fn parse_client_hello_sni(hello_body: &[u8]) -> InspectSniResult {
     for ext in exts {
         match ext {
             TlsExtension::Unknown(TlsExtensionType(TLS_EXT_ENCRYPTED_CLIENT_HELLO), _) => {
-                // Fail-closed on RFC 9849 Encrypted ClientHello (inner target SNI is hidden).
                 return InspectSniResult::Invalid;
             }
             TlsExtension::SNI(list) => {
@@ -464,8 +573,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn happy_eyeballs_falls_back_both_v4_to_v6_and_v6_to_v4() {
+        // Reserve guaranteed-closed ephemeral ports on both V4 and V6
+        let dead_v4 = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let dead_v6 = {
+            let l = TcpListener::bind("[::1]:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let live_v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_v4_addr = live_v4.local_addr().unwrap();
+        let live_v6 = TcpListener::bind("[::1]:0").await.unwrap();
+        let live_v6_addr = live_v6.local_addr().unwrap();
+
+        // Case 1: IPv4 unreachable, IPv6 reachable -> connects via IPv6!
+        let s1 = connect_happy_eyeballs(
+            vec![dead_v4, live_v6_addr],
+            Duration::from_secs(3),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("must fall back from dead IPv4 to live IPv6");
+        assert_eq!(s1.peer_addr().unwrap(), live_v6_addr);
+
+        // Case 2: IPv6 unreachable, IPv4 reachable -> connects via IPv4!
+        let s2 = connect_happy_eyeballs(
+            vec![dead_v6, live_v4_addr],
+            Duration::from_secs(3),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("must fall back from dead IPv6 to live IPv4");
+        assert_eq!(s2.peer_addr().unwrap(), live_v4_addr);
+    }
+
+    #[tokio::test]
     async fn hyper_http_proxy_authorizes_each_keepalive_request_independently() {
-        // Spin up a local mock upstream HTTP/1.1 server
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
         tokio::spawn(async move {
@@ -497,15 +642,20 @@ mod tests {
         let (mut guest_side, proxy_side) = tokio::io::duplex(16 * 1024);
         let denied_clone = Arc::clone(&denied);
         let proxy_task = tokio::spawn(async move {
-            serve_http_domain_proxy(proxy_side, policy, denied_clone, 80, move |_pol, _host, _p| async move {
-                TcpStream::connect(upstream_addr)
-                    .await
-                    .map_err(|_| StatusCode::BAD_GATEWAY)
-            })
+            serve_http_domain_proxy(
+                proxy_side,
+                policy,
+                denied_clone,
+                80,
+                move |_pol, _host, _p| async move {
+                    TcpStream::connect(upstream_addr)
+                        .await
+                        .map_err(|_| StatusCode::BAD_GATEWAY)
+                },
+            )
             .await;
         });
 
-        // Request #1 on Keep-Alive connection: allowed domain -> 200 OK
         guest_side
             .write_all(
                 b"GET /one HTTP/1.1\r\nHost: api.allowed.example:80\r\nConnection: keep-alive\r\n\r\n",
@@ -517,11 +667,8 @@ mod tests {
         let r1 = String::from_utf8_lossy(&resp1[..n1]);
         assert!(r1.starts_with("HTTP/1.1 200 OK"), "req 1 should pass: {r1}");
 
-        // Request #2 on the EXACT SAME Keep-Alive connection switches Host to evil.example -> 403 Forbidden!
         guest_side
-            .write_all(
-                b"GET /two HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
-            )
+            .write_all(b"GET /two HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let mut resp2 = vec![0u8; 512];

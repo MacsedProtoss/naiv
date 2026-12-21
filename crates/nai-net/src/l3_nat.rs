@@ -639,7 +639,28 @@ pub fn build_icmpv6_echo_reply(
     )
 }
 
+/// Parse the fixed 40-byte IPv6 header from a potentially truncated packet quote (such as the
+/// 104-byte prefix retained by `UdpConntrack` for ICMPv6 `Packet Too Big` / `Dst Unreachable`).
+fn parse_ipv6_header_from_prefix(raw: &[u8]) -> Option<Ipv6Repr> {
+    if raw.len() < 40 || (raw[0] >> 4) != 6 {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([raw[4], raw[5]]) as usize;
+    let next_header = IpProtocol::from(raw[6]);
+    let hop_limit = raw[7];
+    let src_octets: [u8; 16] = raw[8..24].try_into().ok()?;
+    let dst_octets: [u8; 16] = raw[24..40].try_into().ok()?;
+    Some(Ipv6Repr {
+        src_addr: Ipv6Address::from_octets(src_octets),
+        dst_addr: Ipv6Address::from_octets(dst_octets),
+        next_header,
+        payload_len,
+        hop_limit,
+    })
+}
+
 /// Synthesize an ICMPv6 Destination Unreachable Ethernet frame (`AdminProhibit`, `NoRoute`, etc.).
+/// Returns `None` if `dst_ip` is unspecified or multicast (RFC 4443 §2.4(c)).
 pub fn build_icmpv6_dest_unreachable(
     src_mac: EthernetAddress,
     dst_mac: EthernetAddress,
@@ -647,21 +668,16 @@ pub fn build_icmpv6_dest_unreachable(
     dst_ip: Ipv6Addr,
     reason: Icmpv6DstUnreachable,
     orig_ipv6_packet: &[u8],
-) -> Vec<u8> {
-    let header = Ipv6Packet::new_checked(orig_ipv6_packet)
-        .and_then(|p| Ipv6Repr::parse(&p))
-        .unwrap_or(Ipv6Repr {
-            src_addr: to_smol_v6(dst_ip),
-            dst_addr: to_smol_v6(router_ip),
-            next_header: IpProtocol::Icmpv6,
-            payload_len: 8,
-            hop_limit: 64,
-        });
+) -> Option<Vec<u8>> {
+    if dst_ip.is_unspecified() || dst_ip.is_multicast() {
+        return None;
+    }
+    let header = parse_ipv6_header_from_prefix(orig_ipv6_packet)?;
     let quote_data = orig_ipv6_packet
         .get(40..)
         .map(|d| &d[..d.len().min(64)])
         .unwrap_or(&[]);
-    emit_icmpv6_frame(
+    Some(emit_icmpv6_frame(
         src_mac,
         dst_mac,
         router_ip,
@@ -672,10 +688,12 @@ pub fn build_icmpv6_dest_unreachable(
             header,
             data: quote_data,
         },
-    )
+    ))
 }
 
 /// Synthesize an ICMPv6 Packet Too Big (Type 2, `mtu = next_hop_mtu`) frame for IPv6 PMTUD.
+/// Preserves the real original 40-byte IPv6 header even when `orig_ipv6_packet` is truncated!
+/// Returns `None` if `dst_ip` is unspecified or multicast (RFC 4443 §2.4(c)).
 pub fn build_icmpv6_packet_too_big(
     src_mac: EthernetAddress,
     dst_mac: EthernetAddress,
@@ -683,21 +701,16 @@ pub fn build_icmpv6_packet_too_big(
     dst_ip: Ipv6Addr,
     next_hop_mtu: u32,
     orig_ipv6_packet: &[u8],
-) -> Vec<u8> {
-    let header = Ipv6Packet::new_checked(orig_ipv6_packet)
-        .and_then(|p| Ipv6Repr::parse(&p))
-        .unwrap_or(Ipv6Repr {
-            src_addr: to_smol_v6(dst_ip),
-            dst_addr: to_smol_v6(router_ip),
-            next_header: IpProtocol::Udp,
-            payload_len: 8,
-            hop_limit: 64,
-        });
+) -> Option<Vec<u8>> {
+    if dst_ip.is_unspecified() || dst_ip.is_multicast() {
+        return None;
+    }
+    let header = parse_ipv6_header_from_prefix(orig_ipv6_packet)?;
     let quote_data = orig_ipv6_packet
         .get(40..)
         .map(|d| &d[..d.len().min(64)])
         .unwrap_or(&[]);
-    emit_icmpv6_frame(
+    Some(emit_icmpv6_frame(
         src_mac,
         dst_mac,
         router_ip,
@@ -708,7 +721,7 @@ pub fn build_icmpv6_packet_too_big(
             header,
             data: quote_data,
         },
-    )
+    ))
 }
 
 /// Synthesize an NDP Router Advertisement (RFC 4861) advertising prefix `fd00:10:0:2::/64`
@@ -748,25 +761,29 @@ pub fn build_ndp_router_advertisement(
     )
 }
 
-/// Synthesize an NDP Neighbor Advertisement (RFC 4861) answering NS for the virtual router/DNS IPv6.
+/// Synthesize an NDP Neighbor Advertisement (RFC 4861).
 pub fn build_ndp_neighbor_advertisement(
-    gw_mac: EthernetAddress,
+    src_mac: EthernetAddress,
     dst_mac: EthernetAddress,
     target_ip: Ipv6Addr,
     dst_ip: Ipv6Addr,
     solicited: bool,
+    is_router: bool,
 ) -> Vec<u8> {
-    let mut flags = NdiscNeighborFlags::ROUTER | NdiscNeighborFlags::OVERRIDE;
+    let mut flags = NdiscNeighborFlags::OVERRIDE;
+    if is_router {
+        flags |= NdiscNeighborFlags::ROUTER;
+    }
     if solicited {
         flags |= NdiscNeighborFlags::SOLICITED;
     }
     let nd = NdiscRepr::NeighborAdvert {
         flags,
         target_addr: to_smol_v6(target_ip),
-        lladdr: Some(RawHardwareAddress::from(gw_mac)),
+        lladdr: Some(RawHardwareAddress::from(src_mac)),
     };
     emit_icmpv6_frame(
-        gw_mac,
+        src_mac,
         dst_mac,
         target_ip,
         dst_ip,
@@ -922,5 +939,104 @@ mod tests {
             assert!(f_ip.verify_checksum());
             assert_eq!(f_ip.more_frags(), idx < 2);
         }
+    }
+
+    #[test]
+    fn truncated_ipv6_ptb_preserves_original_dst_and_rfc4443_guards_multicast() {
+        let gw = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x02, 0x02]);
+        let guest = EthernetAddress([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let guest_v6: Ipv6Addr = "fd00:10:0:2::15".parse().unwrap();
+        let router_v6: Ipv6Addr = "fd00:10:0:2::2".parse().unwrap();
+        let orig_dst: Ipv6Addr = "2001:db8::2".parse().unwrap();
+
+        // Build a 1,148-byte IPv6 UDP packet, then truncate to 104 bytes like UdpConntrack does.
+        let full = build_udp_v6_reply_frame(guest, gw, guest_v6, orig_dst, 54000, 443, &vec![0x77; 1100]);
+        let truncated_quote = &full[14..14 + 104];
+
+        let ptb = build_icmpv6_packet_too_big(gw, guest, router_v6, guest_v6, 1500, truncated_quote)
+            .expect("PTB frame");
+        let eth = EthernetFrame::new_checked(&ptb).unwrap();
+        let ip6 = Ipv6Packet::new_checked(eth.payload()).unwrap();
+        let icmp6 = Icmpv6Packet::new_checked(ip6.payload()).unwrap();
+        let parsed = Icmpv6Repr::parse(
+            &ip6.src_addr(),
+            &ip6.dst_addr(),
+            &icmp6,
+            &ChecksumCapabilities::default(),
+        )
+        .unwrap();
+        match parsed {
+            Icmpv6Repr::PktTooBig { mtu, header, .. } => {
+                assert_eq!(mtu, 1500);
+                assert_eq!(Ipv6Addr::from(header.dst_addr.octets()), orig_dst);
+                assert_eq!(header.payload_len, 1108);
+            }
+            other => panic!("expected PktTooBig, got {other:?}"),
+        }
+
+        // RFC 4443 §2.4(c): never emit ICMPv6 error to multicast or unspecified dst
+        assert!(build_icmpv6_packet_too_big(
+            gw,
+            guest,
+            router_v6,
+            Ipv6Addr::UNSPECIFIED,
+            1500,
+            truncated_quote
+        )
+        .is_none());
+        assert!(build_icmpv6_dest_unreachable(
+            gw,
+            guest,
+            router_v6,
+            "ff02::1".parse().unwrap(),
+            Icmpv6DstUnreachable::AdminProhibit,
+            truncated_quote
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn ipv6_virtio_csum_roundtrip_and_extension_header_edge_cases() {
+        let gw = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x02, 0x02]);
+        let guest = EthernetAddress([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let src_v6: Ipv6Addr = "fd12:3456::1".parse().unwrap();
+        let dst_v6: Ipv6Addr = "fd00:10:0:2::15".parse().unwrap();
+
+        let mut frame = build_tcp_rst_v6_frame(gw, guest, src_v6, dst_v6, 443, 50000, 42);
+        // Zero out TCP checksum (simulating smoltcp ChecksumCapabilities::ignored()), then roundtrip
+        frame[54 + 16] = 0;
+        frame[54 + 17] = 0;
+        let hdr = prepare_virtio_csum_hdr(&mut frame);
+        assert_eq!(hdr[0], VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        assert!(complete_virtio_tx_checksum(hdr, &mut frame));
+        let ip6 = Ipv6Packet::new_checked(&frame[14..]).unwrap();
+        let tcp = TcpPacket::new_checked(ip6.payload()).unwrap();
+        assert!(tcp.verify_checksum(
+            &IpAddress::Ipv6(ip6.src_addr()),
+            &IpAddress::Ipv6(ip6.dst_addr())
+        ));
+
+        // Extension header walking: HopByHop(0) + DestOpts(60) -> TCP(6)
+        let mut ext_pkt = vec![0u8; 40 + 8 + 8 + 20];
+        ext_pkt[0] = 0x60;
+        ext_pkt[4..6].copy_from_slice(&(36u16).to_be_bytes());
+        ext_pkt[6] = 0; // Hop-by-Hop
+        ext_pkt[40] = 60; // Next: DestOpts
+        ext_pkt[41] = 0; // 8 bytes
+        ext_pkt[48] = 6; // Next: TCP
+        ext_pkt[49] = 0; // 8 bytes
+        assert_eq!(parse_ipv6_transport(&ext_pkt), Some((IpProtocol::Tcp, 56, false)));
+
+        // Fragment header (44) sets fragmented = true
+        ext_pkt[40] = 44; // Fragment
+        ext_pkt[48] = 17; // Next: UDP inside fragment header
+        assert_eq!(parse_ipv6_transport(&ext_pkt), Some((IpProtocol::Udp, 56, true)));
+
+        // Truncated extension header returns None
+        let mut bad_ext = vec![0u8; 44];
+        bad_ext[0] = 0x60;
+        bad_ext[4..6].copy_from_slice(&4u16.to_be_bytes());
+        bad_ext[6] = 0; // HopByHop needs >= 8 bytes
+        assert_eq!(parse_ipv6_transport(&bad_ext), None);
     }
 }

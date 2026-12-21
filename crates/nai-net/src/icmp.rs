@@ -155,12 +155,17 @@ fn send_recv_unprivileged_icmpv6(
     }
     // SAFETY: `socket2::Socket::recv` initialized the first `n` bytes of `raw_buf`.
     let raw: &[u8] = unsafe { std::slice::from_raw_parts(raw_buf.as_ptr().cast::<u8>(), n) };
-    // macOS & Linux both deliver ICMPv6 payload without an IPv6 header on SOCK_DGRAM IPPROTO_ICMPV6.
+    extract_icmpv6_echo_reply_payload(raw)
+}
+
+/// Extract the ICMPv6 Echo Reply payload from a `SOCK_DGRAM` / `IPPROTO_ICMPV6` `recv()` buffer.
+/// Note: `smoltcp::wire::Icmpv6Packet::payload()` already skips the full 8-byte EchoReply header.
+fn extract_icmpv6_echo_reply_payload(raw: &[u8]) -> Option<Vec<u8>> {
     let reply_pkt = Icmpv6Packet::new_checked(raw).ok()?;
     if reply_pkt.msg_type() != Icmpv6Message::EchoReply {
         return None;
     }
-    Some(reply_pkt.payload()[4..].to_vec())
+    Some(reply_pkt.payload().to_vec())
 }
 
 /// Extract the ICMPv4 Echo Reply payload from a `SOCK_DGRAM` / `IPPROTO_ICMP` `recv()` buffer.
@@ -194,5 +199,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(extract_icmp_echo_reply_payload(&raw), Some(b"abcd".to_vec()));
+    }
+
+    #[test]
+    fn parses_icmpv6_echo_reply_zero_len_and_non_empty_payloads() {
+        for payload in [&b""[..], &b"v6"[..], &b"hello-icmpv6"[..]] {
+            let repr = Icmpv6Repr::EchoReply {
+                ident: 0x1234,
+                seq_no: 7,
+                data: payload,
+            };
+            let mut wire = vec![0u8; repr.buffer_len()];
+            repr.emit(
+                &Ipv6Address::LOCALHOST,
+                &Ipv6Address::LOCALHOST,
+                &mut Icmpv6Packet::new_unchecked(&mut wire),
+                &ChecksumCapabilities::default(),
+            );
+            assert_eq!(
+                extract_icmpv6_echo_reply_payload(&wire),
+                Some(payload.to_vec()),
+                "payload len {} must survive intact without panic or truncation",
+                payload.len()
+            );
+        }
     }
 }

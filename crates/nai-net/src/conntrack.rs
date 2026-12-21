@@ -10,7 +10,7 @@ use crate::l3_nat::{
     build_icmp_dest_unreachable, build_icmpv6_packet_too_big, build_udp_reply_frames,
     build_udp_v6_reply_frame,
 };
-use crate::policy::{GUEST_GATEWAY_IP, GUEST_GATEWAY_IPV6};
+use crate::policy::{GUEST_GATEWAY_IP, GUEST_GATEWAY_IPV6, GUEST_GATEWAY_LL_IPV6};
 use bytes::Bytes;
 use lru::LruCache;
 use smoltcp::wire::EthernetAddress;
@@ -53,6 +53,7 @@ struct UdpOutboundMsg {
 pub struct UdpConntrackCounters {
     pub dropped_queue_full: AtomicU64,
     pub icmp_ptb_sent: AtomicU64,
+    pub dropped_ipv6_oversize: AtomicU64,
 }
 
 /// Per-VM dual-stack 5-tuple connected non-blocking UDP NAT table backed by `lru::LruCache`.
@@ -144,9 +145,8 @@ impl UdpConntrack {
             && (df_set || target_ip.is_ipv6())
             && orig_ip_packet.len() > HOST_EGRESS_MTU as usize;
         if oversize {
-            self.counters.icmp_ptb_sent.fetch_add(1, Ordering::Relaxed);
-            let frame = match guest_ip {
-                IpAddr::V4(gv4) => build_icmp_dest_unreachable(
+            let maybe_frame = match guest_ip {
+                IpAddr::V4(gv4) => Some(build_icmp_dest_unreachable(
                     self.gw_mac,
                     self.guest_mac,
                     GUEST_GATEWAY_IP,
@@ -154,17 +154,27 @@ impl UdpConntrack {
                     4,
                     HOST_EGRESS_MTU,
                     orig_ip_packet,
-                ),
-                IpAddr::V6(gv6) => build_icmpv6_packet_too_big(
-                    self.gw_mac,
-                    self.guest_mac,
-                    GUEST_GATEWAY_IPV6,
-                    gv6,
-                    HOST_EGRESS_MTU as u32,
-                    orig_ip_packet,
-                ),
+                )),
+                IpAddr::V6(gv6) => {
+                    let router = if gv6.is_unicast_link_local() {
+                        GUEST_GATEWAY_LL_IPV6
+                    } else {
+                        GUEST_GATEWAY_IPV6
+                    };
+                    build_icmpv6_packet_too_big(
+                        self.gw_mac,
+                        self.guest_mac,
+                        router,
+                        gv6,
+                        HOST_EGRESS_MTU as u32,
+                        orig_ip_packet,
+                    )
+                }
             };
-            (self.sink)(frame);
+            if let Some(frame) = maybe_frame {
+                self.counters.icmp_ptb_sent.fetch_add(1, Ordering::Relaxed);
+                (self.sink)(frame);
+            }
             return;
         }
 
@@ -255,9 +265,8 @@ impl UdpConntrack {
                         idle_sleep.as_mut().reset(tokio::time::Instant::now() + UDP_FLOW_IDLE_TIMEOUT);
                         if let Err(e) = sock.send(&msg.payload).await {
                             if e.raw_os_error() == Some(libc::EMSGSIZE) {
-                                counters.icmp_ptb_sent.fetch_add(1, Ordering::Relaxed);
-                                let icmp = match key.guest_ip {
-                                    IpAddr::V4(gv4) => build_icmp_dest_unreachable(
+                                let maybe_icmp = match key.guest_ip {
+                                    IpAddr::V4(gv4) => Some(build_icmp_dest_unreachable(
                                         gw_mac,
                                         guest_mac,
                                         GUEST_GATEWAY_IP,
@@ -265,17 +274,27 @@ impl UdpConntrack {
                                         4,
                                         HOST_EGRESS_MTU,
                                         &msg.orig_ip_quote,
-                                    ),
-                                    IpAddr::V6(gv6) => build_icmpv6_packet_too_big(
-                                        gw_mac,
-                                        guest_mac,
-                                        GUEST_GATEWAY_IPV6,
-                                        gv6,
-                                        HOST_EGRESS_MTU as u32,
-                                        &msg.orig_ip_quote,
-                                    ),
+                                    )),
+                                    IpAddr::V6(gv6) => {
+                                        let router = if gv6.is_unicast_link_local() {
+                                            GUEST_GATEWAY_LL_IPV6
+                                        } else {
+                                            GUEST_GATEWAY_IPV6
+                                        };
+                                        build_icmpv6_packet_too_big(
+                                            gw_mac,
+                                            guest_mac,
+                                            router,
+                                            gv6,
+                                            HOST_EGRESS_MTU as u32,
+                                            &msg.orig_ip_quote,
+                                        )
+                                    }
                                 };
-                                (sink)(icmp);
+                                if let Some(icmp) = maybe_icmp {
+                                    counters.icmp_ptb_sent.fetch_add(1, Ordering::Relaxed);
+                                    (sink)(icmp);
+                                }
                             }
                         }
                     }
@@ -301,16 +320,25 @@ impl UdpConntrack {
                                         }
                                     }
                                     (IpAddr::V6(src_v6), IpAddr::V6(dst_v6)) => {
-                                        let frame = build_udp_v6_reply_frame(
-                                            gw_mac,
-                                            guest_mac,
-                                            src_v6,
-                                            dst_v6,
-                                            key.dst_port,
-                                            key.guest_src_port,
-                                            &recv_buf[..n],
-                                        );
-                                        (sink)(frame);
+                                        let mtu = guest_mtu.load(Ordering::Relaxed).max(1500) as usize;
+                                        // Guard against emitting an IPv6 UDP frame larger than Guest MTU
+                                        // (prevents truncated VirtIO RX delivery when MRG_RXBUF=0).
+                                        if 40 + 8 + n > mtu {
+                                            counters
+                                                .dropped_ipv6_oversize
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        } else {
+                                            let frame = build_udp_v6_reply_frame(
+                                                gw_mac,
+                                                guest_mac,
+                                                src_v6,
+                                                dst_v6,
+                                                key.dst_port,
+                                                key.guest_src_port,
+                                                &recv_buf[..n],
+                                            );
+                                            (sink)(frame);
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -454,6 +482,34 @@ mod tests {
         assert_eq!(&ptb6[12..14], &0x86ddu16.to_be_bytes());
         assert_eq!(ptb6[54], 2); // ICMPv6 Packet Too Big
         assert_eq!(ct.counters.icmp_ptb_sent.load(Ordering::Relaxed), 2);
+
+        // Oversized IPv6 UDP reply (> 1500 MTU) must be dropped cleanly instead of emitting truncated RX frame!
+        let big_echo6 = UdpSocket::bind("[::1]:0").await.unwrap();
+        let big_echo6_port = big_echo6.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (_, peer) = big_echo6.recv_from(&mut buf).await.unwrap();
+            let _ = big_echo6.send_to(&vec![0xef; 2000], peer).await;
+        });
+        ct.forward_outbound(
+            GUEST_IPV6,
+            54002,
+            GUEST_GATEWAY_IPV6,
+            Ipv6Addr::LOCALHOST,
+            big_echo6_port,
+            false,
+            &dummy_ip6,
+            b"trigger-oversize",
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "oversized IPv6 UDP reply must NOT be delivered to 1500-MTU guest"
+        );
+        assert_eq!(
+            ct.counters.dropped_ipv6_oversize.load(Ordering::Relaxed),
+            1
+        );
     }
 
     #[tokio::test]

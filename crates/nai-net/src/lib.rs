@@ -640,6 +640,22 @@ mod tests {
         assert_eq!(u_icmp.msg_code(), 1); // AdminProhibit
         assert_eq!(nat.stats().egress_denied_icmp, 1);
 
+        // 4. Two distinct guest IPv6 source addresses using the SAME source port are tracked as
+        //    independent 4-tuple TcpFlowKeys (no collision between fixed ULA and SLAAC!).
+        let k1 = tcp_bridge::TcpFlowKey {
+            guest_ip: std::net::IpAddr::V6("fd00:10:0:2::15".parse().unwrap()),
+            guest_port: 51000,
+            remote_ip: std::net::IpAddr::V6("fd12:3456:789a::42".parse().unwrap()),
+            remote_port: 443,
+        };
+        let k2 = tcp_bridge::TcpFlowKey {
+            guest_ip: std::net::IpAddr::V6("fd00:10:0:2:92:fba4:614e:494a".parse().unwrap()),
+            guest_port: 51000,
+            remote_ip: std::net::IpAddr::V6("fd12:3456:789a::42".parse().unwrap()),
+            remote_port: 443,
+        };
+        assert_ne!(k1, k2);
+
         nat.notify_shutdown();
     }
 }

@@ -6,7 +6,7 @@ use crate::l3_nat::{
     build_ndp_neighbor_advertisement, prepare_virtio_csum_hdr, prepare_virtio_tso4_hdr,
 };
 use crate::policy::GUEST_GATEWAY_IPV6;
-use crate::tcp_bridge::{new_tcp_bridge, BridgeIo, HostToGuestMsg, TcpBridgeState};
+use crate::tcp_bridge::{new_tcp_bridge, BridgeIo, HostToGuestMsg, TcpBridgeState, TcpFlowKey};
 use bytes::Bytes;
 use nai_devices::NetOffloadCaps;
 use parking_lot::Mutex;
@@ -87,12 +87,12 @@ pub trait TcpNatEngine {
     fn push_guest_frame(&mut self, frame: Vec<u8>);
     fn accept_outbound_syn(
         &mut self,
-        flow: (IpAddr, u16, u16),
+        flow: TcpFlowKey,
         syn_frame: Vec<u8>,
         notify: Arc<Notify>,
     ) -> Option<BridgeIo>;
     fn connect_inbound(&mut self, guest_port: u16, notify: Arc<Notify>) -> Option<BridgeIo>;
-    fn has_active_outbound(&self, flow: &(IpAddr, u16, u16)) -> bool;
+    fn has_active_outbound(&self, flow: &TcpFlowKey) -> bool;
     fn abort_all_outbound(&mut self);
     fn poll_and_pump(&mut self, tmp_buf: &mut [u8]);
     fn poll_delay(&mut self) -> Duration;
@@ -230,7 +230,7 @@ pub struct SmoltcpEngine {
     iface: Interface,
     sockets: SocketSet<'static>,
     bridges: Vec<TcpBridgeState>,
-    active_outbound: HashSet<(IpAddr, u16, u16)>,
+    active_outbound: HashSet<TcpFlowKey>,
     tcp_buf_bytes: usize,
     next_ephemeral_port: u16,
     applied_caps: Option<NetOffloadCaps>,
@@ -354,6 +354,7 @@ impl SmoltcpEngine {
                         guest_v6,
                         GUEST_GATEWAY_IPV6,
                         true,
+                        false,
                     );
                     self.nic.rx_for_smol.push_front(syn_frame);
                     self.nic.rx_for_smol.push_front(na);
@@ -410,12 +411,11 @@ impl TcpNatEngine for SmoltcpEngine {
 
     fn accept_outbound_syn(
         &mut self,
-        flow: (IpAddr, u16, u16),
+        flow: TcpFlowKey,
         syn_frame: Vec<u8>,
         notify: Arc<Notify>,
     ) -> Option<BridgeIo> {
-        let (dst_ip, dst_port, _) = flow;
-        let h = self.accept_single_syn(dst_ip, dst_port, syn_frame)?;
+        let h = self.accept_single_syn(flow.remote_ip, flow.remote_port, syn_frame)?;
         self.active_outbound.insert(flow);
         let (state, io) = new_tcp_bridge(h, Some(flow), notify);
         self.bridges.push(state);
@@ -442,7 +442,7 @@ impl TcpNatEngine for SmoltcpEngine {
         Some(io)
     }
 
-    fn has_active_outbound(&self, flow: &(IpAddr, u16, u16)) -> bool {
+    fn has_active_outbound(&self, flow: &TcpFlowKey) -> bool {
         self.active_outbound.contains(flow)
     }
 

@@ -68,9 +68,9 @@ impl ExtraHostEntry {
         if target.is_empty() {
             return Err(format!("empty target in --add-host '{spec}'"));
         }
-        if target != HOST_GATEWAY_KEYWORD && target.parse::<std::net::Ipv4Addr>().is_err() {
+        if target != HOST_GATEWAY_KEYWORD && target.parse::<std::net::IpAddr>().is_err() {
             return Err(format!(
-                "invalid target '{target}' in --add-host '{spec}' (expected IPv4 address or 'host-gateway')"
+                "invalid target '{target}' in --add-host '{spec}' (expected IPv4/IPv6 address or 'host-gateway')"
             ));
         }
         Ok(Self {
