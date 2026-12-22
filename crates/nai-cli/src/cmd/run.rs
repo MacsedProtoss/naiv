@@ -727,6 +727,38 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
     Ok(())
 }
 
+fn strip_oci_scheme(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix("oci+http://")
+        .or_else(|| t.strip_prefix("oci://"))
+        .or_else(|| t.strip_prefix("https://"))
+        .or_else(|| t.strip_prefix("http://"))
+        .unwrap_or(t)
+}
+
+/// Look up a local `ImageDetail` by exact `image_id`, exact `oci_reference`, or scheme-normalized
+/// `oci_reference` (matching `oci://`, `oci+http://`, `http(s)://`, and bare `host/repo:tag`).
+fn find_local_image_detail<'a>(
+    img_details: &'a [ImageDetail],
+    target: &str,
+) -> Option<&'a ImageDetail> {
+    if let Some(d) = img_details.iter().find(|i| i.image_id == target) {
+        return Some(d);
+    }
+    if let Some(d) = img_details
+        .iter()
+        .find(|i| i.oci_reference.as_deref() == Some(target))
+    {
+        return Some(d);
+    }
+    let norm = strip_oci_scheme(target);
+    img_details.iter().find(|i| {
+        i.oci_reference
+            .as_deref()
+            .is_some_and(|r| strip_oci_scheme(r) == norm)
+    })
+}
+
 /// Start a VM via `nai run`, returning the started `VmRecord` (so `main.rs` can optionally
 /// launch the native Metal desktop viewer on the OS main thread when `--view` was set).
 pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Result<VmRecord> {
@@ -756,8 +788,24 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
             // on-demand `--lazy` pull instead of hitting a non-existent `/v1/images/pull` gateway route.
             ResolvedTarget::LocalImage(args.target.clone())
         } else {
+            let matched_local = if !args.from_snapshot
+                && (args.from_image || args.cold || !snap_ids.iter().any(|s| s == &args.target))
+            {
+                find_local_image_detail(&img_details, &args.target)
+            } else {
+                None
+            };
+            let effective_target: &str = match (args.pull, matched_local) {
+                (PullPolicy::Always, Some(d))
+                    if !looks_like_oci_ref(&args.target) && d.oci_reference.is_some() =>
+                {
+                    d.oci_reference.as_deref().unwrap_or(&args.target)
+                }
+                (PullPolicy::Missing | PullPolicy::Never, Some(d)) => d.image_id.as_str(),
+                _ => args.target.as_str(),
+            };
             resolve_run_target(
-                &args.target,
+                effective_target,
                 args.from_snapshot,
                 args.from_image || args.cold,
                 args.pull,
@@ -1373,5 +1421,44 @@ mod tests {
             parse_snapshot_ids_json(&local_resp).unwrap(),
             vec!["snap-local-1".to_string()]
         );
+    }
+
+    #[test]
+    fn find_local_image_detail_matches_image_id_and_oci_reference() {
+        let detail: ImageDetail = serde_json::from_value(json!({
+            "image_id": "nai-macos-26.5-gui-base",
+            "name": "nai-macos-26.5-gui-base",
+            "kind": "image",
+            "oci_reference": "registry.example.com/demo/nai-macos:26.5-gui-base",
+            "backend": "overlaybd",
+            "root_path": "/tmp/layer.obd",
+            "virtual_size_bytes": 1024,
+            "remote_compressed_bytes": 1024,
+            "local_cached_bytes": 1024,
+            "cache_ratio": 1.0,
+            "is_lazy": false,
+            "layers": [],
+            "profile": "macos-gui",
+            "created_at_unix_ms": 1
+        }))
+        .unwrap();
+        let imgs = vec![detail];
+
+        assert_eq!(
+            find_local_image_detail(&imgs, "nai-macos-26.5-gui-base")
+                .map(|d| d.image_id.as_str()),
+            Some("nai-macos-26.5-gui-base")
+        );
+        assert_eq!(
+            find_local_image_detail(&imgs, "registry.example.com/demo/nai-macos:26.5-gui-base")
+                .map(|d| d.image_id.as_str()),
+            Some("nai-macos-26.5-gui-base")
+        );
+        assert_eq!(
+            find_local_image_detail(&imgs, "oci://registry.example.com/demo/nai-macos:26.5-gui-base")
+                .map(|d| d.image_id.as_str()),
+            Some("nai-macos-26.5-gui-base")
+        );
+        assert!(find_local_image_detail(&imgs, "registry.example.com/demo/nai-macos:other").is_none());
     }
 }

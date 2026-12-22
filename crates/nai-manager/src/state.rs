@@ -4019,4 +4019,70 @@ mod tests {
         )
         .unwrap();
     }
+
+    #[test]
+    fn image_detail_reports_external_oci_lazy_layers_and_zero_cache_ratio() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = ManagerState::new(
+            tmp.path().to_path_buf(),
+            PathBuf::from("/bin/true"),
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        let rec = ImageRecord {
+            name: "nai-macos-26.5-headless".to_string(),
+            backend: DiskBackendKind::OverlayBd,
+            root_path: PathBuf::from("oci://hub.example.com/org/nai-macos:26.5-headless"),
+            layers: vec![],
+            layer_refs: vec![
+                nai_protocol::LayerRef::External {
+                    oci_ref: "oci://hub.example.com/org/nai-macos:26.5-headless".to_string(),
+                    digest: "sha256:aaaa".to_string(),
+                    size_bytes: 2_000,
+                    media_type: Some(nai_protocol::NAI_LAYER_MEDIA_TYPE.to_string()),
+                    title: Some("00-aaaa.zstd.obd".to_string()),
+                },
+                nai_protocol::LayerRef::External {
+                    oci_ref: "oci://hub.example.com/org/nai-macos:26.5-headless".to_string(),
+                    digest: "sha256:bbbb".to_string(),
+                    size_bytes: 1_000,
+                    media_type: Some(nai_protocol::NAI_LAYER_MEDIA_TYPE.to_string()),
+                    title: Some("01-bbbb.zstd.obd".to_string()),
+                },
+            ],
+            aux_path: None,
+            aux_digest: None,
+            storage_block_size: None,
+            storage_prefetch: None,
+            startup_manifest_path: None,
+            startup_manifest_digest: None,
+            ecid: None,
+            kernel_path: None,
+            lineage: Default::default(),
+            boot_args: None,
+            oci_reference: Some("hub.example.com/org/nai-macos:26.5-headless".to_string()),
+            oci_digest: Some("sha256:manifest".to_string()),
+            profile: MachineProfile::MacosHeadless,
+            kind: Default::default(),
+            rootfs_fs: Default::default(),
+            boot_contract: Default::default(),
+            runtime_config: Default::default(),
+            warm_snapshot_id: None,
+            build_provenance: None,
+            virtual_size: 3_000,
+            created_at_unix_ms: 1,
+        };
+
+        let detail = st.image_detail(&rec);
+        assert!(detail.is_lazy);
+        assert_eq!(detail.layers.len(), 2);
+        assert_eq!(detail.layers[0].role, "base");
+        assert_eq!(detail.layers[1].role, "top");
+        assert!(detail.layers.iter().all(|l| l.is_lazy));
+        assert_eq!(detail.remote_compressed_bytes, 3_000);
+        assert_eq!(detail.local_cached_bytes, 0);
+        assert_eq!(detail.cache_ratio, 0.0);
+    }
 }

@@ -237,37 +237,69 @@ impl ManagerState {
     }
 
     pub(crate) fn image_detail(&self, rec: &ImageRecord) -> ImageDetail {
-        let mut layers = Vec::new();
+        let effective_refs = rec.effective_layer_refs();
+        let mut layers = Vec::with_capacity(effective_refs.len());
         let mut remote_total = 0u64;
         let mut local_total = 0u64;
         let mut is_lazy = false;
+        let layer_count = effective_refs.len();
 
-        let layer_paths: Vec<PathBuf> = if rec.layers.is_empty() {
-            vec![rec.root_path.clone()]
-        } else {
-            rec.layers.clone()
-        };
-
-        for (index, p) in layer_paths.iter().enumerate() {
-            let path_str = p.display().to_string();
-            let layer_lazy = path_str.ends_with(".registryfs.json")
-                || path_str.ends_with(".lazy.json")
-                || path_str.starts_with("http://")
-                || path_str.starts_with("https://");
+        for (index, lref) in effective_refs.iter().enumerate() {
+            let (path_str, layer_lazy, digest, remote_bytes, cached_bytes) = match lref {
+                nai_protocol::LayerRef::External {
+                    oci_ref,
+                    digest,
+                    size_bytes,
+                    ..
+                } => {
+                    let eff_digest = if digest.is_empty() {
+                        format!("layer-{index}")
+                    } else {
+                        digest.clone()
+                    };
+                    let cache_dir = self
+                        .data_dir
+                        .join("registryfs-cache")
+                        .join(eff_digest.replace(':', "_"));
+                    let cached = dir_size_recursive(&cache_dir).min(*size_bytes);
+                    (oci_ref.clone(), true, eff_digest, *size_bytes, cached)
+                }
+                nai_protocol::LayerRef::Local {
+                    path: p,
+                    digest: ref_digest,
+                    size_bytes,
+                } => {
+                    let path_str = p.display().to_string();
+                    let layer_lazy = path_str.ends_with(".registryfs.json")
+                        || path_str.ends_with(".lazy.json")
+                        || path_str.starts_with("oci://")
+                        || path_str.starts_with("oci+http://")
+                        || path_str.starts_with("s3://")
+                        || path_str.starts_with("oss://")
+                        || path_str.starts_with("http://")
+                        || path_str.starts_with("https://");
+                    let (digest, remote_bytes, cached_bytes) = if layer_lazy && p.is_file() {
+                        inspect_lazy_layer_descriptor(p, &self.data_dir)
+                    } else if layer_lazy {
+                        let d = ref_digest
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("layer-{index}"));
+                        (d, size_bytes.unwrap_or(0), 0)
+                    } else {
+                        let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                        let digest = p
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| format!("layer-{index}"));
+                        (digest, sz, sz)
+                    };
+                    (path_str, layer_lazy, digest, remote_bytes, cached_bytes)
+                }
+            };
             if layer_lazy {
                 is_lazy = true;
             }
-
-            let (digest, remote_bytes, cached_bytes) = if layer_lazy && p.is_file() {
-                inspect_lazy_layer_descriptor(p, &self.data_dir)
-            } else {
-                let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                let digest = p
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| format!("layer-{index}"));
-                (digest, sz, sz)
-            };
 
             let ratio = if remote_bytes == 0 {
                 if layer_lazy {
@@ -281,9 +313,9 @@ impl ManagerState {
             remote_total = remote_total.saturating_add(remote_bytes);
             local_total = local_total.saturating_add(cached_bytes);
 
-            let role = if index == 0 && layer_paths.len() > 1 {
+            let role = if index == 0 && layer_count > 1 {
                 "base".to_string()
-            } else if index + 1 == layer_paths.len() {
+            } else if index + 1 == layer_count {
                 "top".to_string()
             } else {
                 "overlay".to_string()
@@ -315,11 +347,6 @@ impl ManagerState {
             DiskBackendKind::OverlayBd => "overlaybd",
             DiskBackendKind::RawApfs => "raw-apfs",
         };
-
-        let effective_refs = rec.effective_layer_refs();
-        if effective_refs.iter().any(|r| r.is_external()) {
-            is_lazy = true;
-        }
 
         ImageDetail {
             image_id: rec.name.clone(),

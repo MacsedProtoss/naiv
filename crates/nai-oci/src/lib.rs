@@ -1976,6 +1976,48 @@ pub async fn pull_oci_image_with_progress(
         is_kernel: bool,
     }
 
+    // When `--lazy` is requested but every OverlayBD disk layer blob is already materialized in
+    // `<data-dir>/blobs/sha256/`, keep the image local (`LayerRef::Local`) instead of downgrading
+    // it to a remote `oci://` lazy stack (avoiding unnecessary remote Range reads on `nai run --lazy`
+    // or a subsequent `nai pull --lazy`). Note: only promote when *all* disk layers are cached so
+    // we never mix `Local(layer0)` with an `oci://` URI that expands the entire manifest again.
+    let all_disk_layers_cached_locally = if args.lazy {
+        let mut has_disk_layer = false;
+        let mut all_cached = true;
+        for layer in &manifest.layers {
+            let role = layer
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get("io.nai.layer.role"))
+                .map(String::as_str);
+            let is_non_disk = layer.media_type == NAI_STARTUP_MANIFEST_MEDIA_TYPE
+                || layer.media_type == NAI_AUX_DISK_MEDIA_TYPE
+                || layer.media_type == NAI_KERNEL_MEDIA_TYPE
+                || matches!(role, Some("startup-manifest" | "aux-disk" | "kernel"));
+            if is_non_disk {
+                continue;
+            }
+            has_disk_layer = true;
+            let Some(hex_hash) = layer.digest.strip_prefix("sha256:") else {
+                all_cached = false;
+                break;
+            };
+            let blob_path = blobs_dir.join(hex_hash);
+            let ok = tokio::fs::metadata(&blob_path)
+                .await
+                .map(|m| m.is_file() && m.len() == layer.size)
+                .unwrap_or(false);
+            if !ok {
+                all_cached = false;
+                break;
+            }
+        }
+        has_disk_layer && all_cached
+    } else {
+        false
+    };
+    let effective_lazy = args.lazy && !all_disk_layers_cached_locally;
+
     let mut plans: Vec<LayerPlan> = Vec::with_capacity(manifest.layers.len());
     for (idx, layer) in manifest.layers.iter().enumerate() {
         let role = layer
@@ -2009,7 +2051,7 @@ pub async fn pull_oci_image_with_progress(
         // Always materialize small non-disk artifacts (`aux.img`, `kernelcache.im4p`,
         // `startup-manifest.json`) even in `--lazy` mode so boot injection and derived `FROM`
         // builds inherit them locally without extra fetches.
-        if args.lazy && !is_aux && !is_kernel && !is_startup_manifest {
+        if effective_lazy && !is_aux && !is_kernel && !is_startup_manifest {
             emit_layer(
                 progress.as_ref(),
                 idx,
@@ -2171,7 +2213,7 @@ pub async fn pull_oci_image_with_progress(
         }
     }
 
-    let root_path = if args.lazy {
+    let root_path = if effective_lazy {
         PathBuf::from(&oci_uri)
     } else {
         materialized_layers
@@ -2894,5 +2936,24 @@ mod tests {
                 last = e.bytes_done;
             }
         }
+
+        // Re-pulling with `lazy: true` when all disk blobs are already cached locally must keep
+        // the image materialized (`Local`) instead of downgrading it to an `oci://` lazy stack.
+        let lazy_rec = pull_oci_image_with_progress(
+            tmp.path(),
+            PullArgs {
+                reference: format!("http://{addr}/org/app:v1"),
+                local_name: None,
+                username: None,
+                password: None,
+                lazy: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(lazy_rec.layers.len(), 2);
+        assert!(lazy_rec.layer_refs.iter().all(|r| !r.is_external()));
+        assert!(!lazy_rec.root_path.display().to_string().starts_with("oci"));
     }
 }
