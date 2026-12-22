@@ -44,7 +44,10 @@ pub const GUEST_FIXED_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 /// or repo checkout) before falling back to `~/.nai/firmware/ambrosia.bin`.
 pub fn default_firmware_path() -> PathBuf {
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = std::env::current_exe()
+        .ok()
+        .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe))
+    {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("firmware/ambrosia.bin"));
             candidates.push(dir.join("ambrosia.bin"));

@@ -6,7 +6,7 @@
 //! declaratively afterwards via `nai build` + Dockerfiles under `images/macos/`.
 
 use super::{InitArgs, InternalMkrootfsCmd, IpswCmd};
-use crate::client::{find_internal_bin, percent_encode, NaiClient};
+use crate::client::{current_exe, find_internal_bin, percent_encode, NaiClient};
 use crate::output::OutputCtx;
 use crate::parse::{absolutize_path, parse_byte_size};
 use anyhow::{anyhow, bail, Context, Result};
@@ -557,7 +557,7 @@ async fn run_in_builder_vm(
     stage_dir: &Path,
     mkrootfs_args: Vec<String>,
 ) -> Result<()> {
-    let self_exe = std::env::current_exe().context("resolve current nai binary path")?;
+    let self_exe = current_exe().context("resolve current nai binary path")?;
     let bin_dir = self_exe
         .parent()
         .ok_or_else(|| anyhow!("cannot determine directory of nai binary"))?;
@@ -797,7 +797,7 @@ async fn converge_stock_firstboot(
 }
 
 fn invoke_sudo_mkrootfs(args: &[String]) -> Result<()> {
-    let self_exe = std::env::current_exe().context("resolve current nai binary path")?;
+    let self_exe = current_exe().context("resolve current nai binary path")?;
     eprintln!("[init] requesting sudo ONLY for APFS offline disk preparation...");
     let status = Command::new("sudo")
         .arg(&self_exe)
@@ -1279,7 +1279,7 @@ async fn run_shell_in_builder_vm(
     extract_out_dir: &Path,
     shell_cmd: &str,
 ) -> Result<()> {
-    let self_exe = std::env::current_exe()?;
+    let self_exe = current_exe().context("resolve current nai binary path")?;
     let bin_dir = self_exe
         .parent()
         .ok_or_else(|| anyhow!("cannot determine directory of nai binary"))?;

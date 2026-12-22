@@ -7,7 +7,7 @@ mod output;
 mod parse;
 mod progress;
 
-use crate::client::{default_data_dir, percent_encode, NaiClient};
+use crate::client::{current_exe, default_data_dir, percent_encode, NaiClient};
 use crate::cmd::{
     auth::{LoginArgs, LogoutArgs},
     build::{BuildArgs, BuilderCmd},
@@ -479,8 +479,7 @@ fn dispatch_external_plugin(
 
     // Prefer a sibling binary next to `nai` (e.g. `target/release/nai-compose` or Homebrew bin),
     // falling back to searching `$PATH`.
-    let program: PathBuf = std::env::current_exe()
-        .ok()
+    let program: PathBuf = current_exe()
         .and_then(|exe| exe.parent().map(|dir| dir.join(&plugin_name)))
         .filter(|cand| cand.is_file())
         .unwrap_or_else(|| PathBuf::from(&plugin_name));
@@ -537,7 +536,7 @@ fn dispatch_external_plugin(
         crate::output::OutputMode::Json => "json",
     };
     cmd.env("NAI_OUTPUT", out_str);
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = current_exe() {
         cmd.env("NAI_BIN", exe);
     }
 

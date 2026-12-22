@@ -1368,11 +1368,21 @@ pub fn resolve_ctrl_sock(data_dir: &Path, vm_id: &str, explicit: Option<&Path>) 
     default
 }
 
+/// Resolve the current executable to its real path.
+///
+/// Homebrew and Nix expose `nai` through a symlink in their profile bin
+/// directory. `current_exe()` keeps that symlink path, which would make the
+/// peer `../libexec/nai` lookup miss the real installation prefix.
+pub fn current_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(std::fs::canonicalize(&exe).unwrap_or(exe))
+}
+
 /// Locate an internal runtime binary (`nai-manager`, `nai-vmm`):
 /// sibling of `nai` -> `../libexec/nai/<name>` -> `$PATH`.
 #[allow(dead_code)]
 pub fn find_internal_bin(name: &str) -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join(name);
             if sibling.is_file() {
