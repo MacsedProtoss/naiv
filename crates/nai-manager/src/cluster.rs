@@ -654,7 +654,7 @@ pub(crate) async fn query_storaged_inventory(
 
     let stats_tuple = match tokio::time::timeout(Duration::from_secs(2), client.stats()).await {
         Ok(Ok(st)) => {
-            let gib = (1024.0 * 1024.0 * 1024.0) as f64;
+            let gib = 1024.0 * 1024.0 * 1024.0;
             let used_gb = (st.bytes_used as f64) / gib;
             let cap_gb = (st.capacity_bytes as f64) / gib;
             let total_ops = st.cache_hits.saturating_add(st.cache_misses);

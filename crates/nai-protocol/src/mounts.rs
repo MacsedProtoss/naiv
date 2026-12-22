@@ -17,10 +17,11 @@ pub const NAI_TOOLS_VIRTIOFS_TAG: &str = "nai-tools";
 pub const NAI_TOOLS_GUEST_MOUNT_PATH: &str = "/opt/nai";
 
 /// FUSE metadata & data caching mode for `virtio-fs` mounts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FsCacheMode {
     /// Short TTL (1s) + READDIRPLUS, no `FOPEN_KEEP_CACHE`. Default for `:rw` mounts.
+    #[default]
     Auto,
     /// Long TTL (60s) + `FOPEN_KEEP_CACHE`. Default for `:ro` mounts (e.g. `/Applications/xxx.app:ro`).
     Always,
@@ -28,17 +29,12 @@ pub enum FsCacheMode {
     None,
 }
 
-impl Default for FsCacheMode {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
-
 /// Extended attribute (`xattr`) forwarding policy for `virtio-fs` mounts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FsXattrMode {
     /// Forward all host xattrs faithfully (default).
+    #[default]
     On,
     /// Forward all xattrs except hide `com.apple.quarantine` on read (ideal for `:ro` host `.app` bundles).
     NoQuarantine,
@@ -46,28 +42,17 @@ pub enum FsXattrMode {
     Off,
 }
 
-impl Default for FsXattrMode {
-    fn default() -> Self {
-        Self::On
-    }
-}
-
 /// Access / COW isolation mode for attached data `virtio-blk` disks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiskMountMode {
     /// Direct host-file read/write with advisory `flock(LOCK_EX | LOCK_NB)`.
+    #[default]
     Direct,
     /// Read-only (`VIRTIO_BLK_F_RO`) with shared `flock(LOCK_SH | LOCK_NB)`, shareable across VMs/forks.
     ReadOnly,
     /// Per-VM copy-on-write clone (OverlayBD upper stack for `.obd`, APFS `clonefile(2)` for raw images).
     Cow,
-}
-
-impl Default for DiskMountMode {
-    fn default() -> Self {
-        Self::Direct
-    }
 }
 
 /// Host directory (or `.app` bundle or managed `dir` volume) bind mount exposed via `virtio-fs`.

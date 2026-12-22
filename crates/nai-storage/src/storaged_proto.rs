@@ -241,7 +241,7 @@ impl ShmSlotRegion {
             "invalid shm slot_count {slot_count}"
         );
         ensure!(
-            slot_bytes >= 4096 && slot_bytes <= MAX_SHM_SLOT_BYTES,
+            (4096..=MAX_SHM_SLOT_BYTES).contains(&slot_bytes),
             "invalid shm slot_bytes {slot_bytes}"
         );
         let total_len = (slot_count as usize)
@@ -275,7 +275,7 @@ impl ShmSlotRegion {
             "invalid shm slot_count {slot_count}"
         );
         ensure!(
-            slot_bytes >= 4096 && slot_bytes <= MAX_SHM_SLOT_BYTES,
+            (4096..=MAX_SHM_SLOT_BYTES).contains(&slot_bytes),
             "invalid shm slot_bytes {slot_bytes}"
         );
         let total_len = (slot_count as usize)
@@ -365,7 +365,7 @@ fn decode_handshake(buf: &[u8; HANDSHAKE_LEN]) -> Result<(u16, u32)> {
         "handshake slot_count {slot_count} out of range"
     );
     ensure!(
-        slot_bytes >= 4096 && slot_bytes <= MAX_SHM_SLOT_BYTES,
+        (4096..=MAX_SHM_SLOT_BYTES).contains(&slot_bytes),
         "handshake slot_bytes {slot_bytes} out of range"
     );
     Ok((slot_count, slot_bytes))
@@ -2025,7 +2025,7 @@ mod tests {
         {
             let d = OverlayBdBackend::create_and_open(
                 &delta_upper,
-                &[base_out.clone()],
+                std::slice::from_ref(&base_out),
                 vsize,
                 512,
                 "zstd",
@@ -2552,7 +2552,7 @@ mod tests {
         let base_out = tmp.path().join("big-base.zstd.obd");
         let mut raw = vec![0u8; 2 * 1024 * 1024];
         let mut x = 0x1234_5678_9abc_def0u64;
-        for chunk in raw.chunks_exact_mut(8) {
+        for chunk in raw.as_chunks_mut::<8>().0 {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
@@ -2570,7 +2570,7 @@ mod tests {
         {
             let d = OverlayBdBackend::create_and_open(
                 &delta_upper,
-                &[base_out.clone()],
+                std::slice::from_ref(&base_out),
                 vsize,
                 512,
                 "zstd",

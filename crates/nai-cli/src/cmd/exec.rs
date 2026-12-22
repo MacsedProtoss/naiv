@@ -655,7 +655,7 @@ mod tests {
         let err = parse_env_file_contents("BAD KEY\n", "bad.env").unwrap_err();
         assert!(err.to_string().contains("whitespace"));
 
-        let err = parse_env_file_contents("A=1\02\n", "bad.env").unwrap_err();
+        let err = parse_env_file_contents("A=1\u{0}2\n", "bad.env").unwrap_err();
         assert!(err.to_string().contains("NUL"));
     }
 

@@ -92,7 +92,7 @@ impl MmapLayer {
     fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("open ram layer {}", path.display()))?;
         let len = file.metadata()?.len() as usize;
-        ensure!(len > 0 && len % (PAGE_SIZE as usize) == 0, "ram layer size invalid: {len}");
+        ensure!(len > 0 && len.is_multiple_of(PAGE_SIZE as usize), "ram layer size invalid: {len}");
         let ptr = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -435,7 +435,7 @@ impl CanonicalMemory {
 
     /// Allocate fresh zero-filled canonical guest RAM of `size` bytes (16 KiB aligned).
     pub fn allocate(guest_base: u64, size: u64) -> Result<Self> {
-        ensure!(size > 0 && size % PAGE_SIZE == 0, "RAM size must be 16 KiB aligned");
+        ensure!(size > 0 && size.is_multiple_of(PAGE_SIZE), "RAM size must be 16 KiB aligned");
         #[cfg(target_os = "macos")]
         {
             let mut addr: mach_ffi::MachVmAddress = 0;

@@ -277,19 +277,20 @@ fn inspect_en0_guest_ips() -> (bool, bool) {
         let mut cur = addrs;
         while !cur.is_null() {
             let ifa = &*cur;
-            if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
-                if CStr::from_ptr(ifa.ifa_name).to_bytes() == b"en0" {
-                    let family = (*ifa.ifa_addr).sa_family as i32;
-                    if family == libc::AF_INET {
-                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                        if Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)) == GUEST_V4 {
-                            has_v4 = true;
-                        }
-                    } else if family == libc::AF_INET6 {
-                        let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                        if Ipv6Addr::from(sin6.sin6_addr.s6_addr) == GUEST_V6 {
-                            has_v6 = true;
-                        }
+            if !ifa.ifa_name.is_null()
+                && !ifa.ifa_addr.is_null()
+                && CStr::from_ptr(ifa.ifa_name).to_bytes() == b"en0"
+            {
+                let family = (*ifa.ifa_addr).sa_family as i32;
+                if family == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    if Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)) == GUEST_V4 {
+                        has_v4 = true;
+                    }
+                } else if family == libc::AF_INET6 {
+                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                    if Ipv6Addr::from(sin6.sin6_addr.s6_addr) == GUEST_V6 {
+                        has_v6 = true;
                     }
                 }
             }
@@ -517,9 +518,7 @@ fn quiesce_fs(params: &AgentQuiesceFsParams) -> AgentResp {
             let fd = file.as_raw_fd();
             #[cfg(target_os = "macos")]
             unsafe {
-                if nix::libc::fcntl(fd, nix::libc::F_FULLFSYNC) == 0 {
-                    fsynced += 1;
-                } else if nix::libc::fsync(fd) == 0 {
+                if nix::libc::fcntl(fd, nix::libc::F_FULLFSYNC) == 0 || nix::libc::fsync(fd) == 0 {
                     fsynced += 1;
                 }
             }
@@ -534,20 +533,15 @@ fn quiesce_fs(params: &AgentQuiesceFsParams) -> AgentResp {
     let mut trimmed_ubc = false;
     if params.trim_ubc {
         // Custom nai-vm/xnu exposes `vm.naios_reclaim_now`; Stock macOS falls back to `/usr/sbin/purge`.
-        let custom_ok = Command::new("/usr/sbin/sysctl")
+        trimmed_ubc = Command::new("/usr/sbin/sysctl")
             .args(["-w", "vm.naios_reclaim_now=1"])
             .output()
             .map(|o| o.status.success())
-            .unwrap_or(false);
-        if custom_ok {
-            trimmed_ubc = true;
-        } else if Command::new("/usr/sbin/purge")
-            .output()
-            .map(|o| o.status.success())
             .unwrap_or(false)
-        {
-            trimmed_ubc = true;
-        }
+            || Command::new("/usr/sbin/purge")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
     }
     AgentResp::ok_msg(format!(
         "quiesced (fsynced={fsynced}, trim_ubc={trimmed_ubc})"
@@ -570,7 +564,7 @@ fn sysctl_u64(name: &str) -> Option<u64> {
     };
     if rc == 0 {
         if len == 4 {
-            return Some((val64 & 0xffff_ffff) as u64);
+            return Some(val64 & 0xffff_ffff);
         }
         return Some(val64);
     }

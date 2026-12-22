@@ -544,9 +544,9 @@ mod tests {
         let base = 0x1_0000_0000u64;
         let mut ranges = vec![
             (base + 3 * p, p),
-            (base + 1 * p, p),
+            (base + p, p),
             (base + 2 * p, p),
-            (base + 1 * p, 2 * p), // overlapping duplicate
+            (base + p, 2 * p), // overlapping duplicate
             (base + 10 * p, p),
             (base + 11 * p, 7 * p), // merges to 8 * p == 128 KiB
             (base + 4096, p),       // unaligned gpa -> dropped
@@ -557,7 +557,7 @@ mod tests {
         assert_eq!(
             ranges,
             vec![
-                (base + 1 * p, 3 * p),
+                (base + p, 3 * p),
                 (base + 10 * p, 8 * p),
             ]
         );

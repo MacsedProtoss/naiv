@@ -894,11 +894,7 @@ fn parse_run_mount(
                 kv.get("ro").or_else(|| kv.get("readonly")).map(String::as_str),
                 Some("true" | "1")
             );
-            let readonly = if explicit_rw && !explicit_ro {
-                false
-            } else {
-                true
-            };
+            let readonly = !explicit_rw || explicit_ro;
             if !readonly && !matches!(from, BindSource::Context) {
                 bail!(
                     "Dockerfile line {line_no}: --mount=type=bind,from=... with rw is only supported for build context (image/stage binds are read-only)"

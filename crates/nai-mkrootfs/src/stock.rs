@@ -216,7 +216,7 @@ pub(crate) fn relink_nix_libiconv_if_needed(bin: &Path) {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
-        if let Some(tok) = line.trim().split_whitespace().next() {
+        if let Some(tok) = line.split_whitespace().next() {
             if tok.starts_with("/nix/store/") && tok.ends_with("libiconv.2.dylib") {
                 if run_cmd(
                     "install_name_tool",

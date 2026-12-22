@@ -432,6 +432,38 @@ fn build_ambrosia_bundle_cpio(
     out
 }
 
+fn append_cpio_newc_entry(out: &mut Vec<u8>, name: &str, mode: u32, data: &[u8]) {
+    let namesize = name.len() + 1;
+    let header = format!(
+        "070701\
+         {:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}\
+         {:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+        1u32,
+        mode,
+        0u32,
+        0u32,
+        1u32,
+        0u32,
+        data.len(),
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        namesize,
+        0u32,
+    );
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+    out.extend_from_slice(data);
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,37 +514,5 @@ mod tests {
         assert_eq!(entries[2].1.as_slice(), fake_lp);
         assert_eq!(entries[3].0, "override-sfr-apticket.der");
         assert_eq!(entries[3].1.as_slice(), fake_sfr);
-    }
-}
-
-fn append_cpio_newc_entry(out: &mut Vec<u8>, name: &str, mode: u32, data: &[u8]) {
-    let namesize = name.len() + 1;
-    let header = format!(
-        "070701\
-         {:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}\
-         {:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
-        1u32,
-        mode,
-        0u32,
-        0u32,
-        1u32,
-        0u32,
-        data.len(),
-        0u32,
-        0u32,
-        0u32,
-        0u32,
-        namesize,
-        0u32,
-    );
-    out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(name.as_bytes());
-    out.push(0);
-    while out.len() % 4 != 0 {
-        out.push(0);
-    }
-    out.extend_from_slice(data);
-    while out.len() % 4 != 0 {
-        out.push(0);
     }
 }

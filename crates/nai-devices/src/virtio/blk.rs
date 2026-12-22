@@ -299,7 +299,7 @@ impl VirtioBackend for VirtioBlkBackend {
                             ok = false;
                             break;
                         }
-                        for chunk in segs.chunks_exact(16) {
+                        for chunk in segs.as_chunks::<16>().0 {
                             let seg_sector = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
                             let num_sectors = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
                             let byte_off = seg_sector.saturating_mul(512);
@@ -319,7 +319,7 @@ impl VirtioBackend for VirtioBlkBackend {
                                             discard_bytes = total,
                                             "virtio-blk DISCARD negotiated and active"
                                         );
-                                    } else if ops % 4096 == 0 {
+                                    } else if ops.is_multiple_of(4096) {
                                         tracing::debug!(
                                             serial = %self.serial,
                                             kind = ?self.kind,
@@ -335,7 +335,7 @@ impl VirtioBackend for VirtioBlkBackend {
                                 if r.is_ok() {
                                     let ops =
                                         self.write_zeroes_ops.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if ops == 1 || ops % 256 == 0 {
+                                    if ops == 1 || ops.is_multiple_of(256) {
                                         tracing::info!(
                                             serial = %self.serial,
                                             kind = ?self.kind,

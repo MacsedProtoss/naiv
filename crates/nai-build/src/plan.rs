@@ -405,19 +405,15 @@ pub enum RunCommand {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheSharing {
+    #[default]
     Shared,
     Private,
     Locked,
 }
 
-impl Default for CacheSharing {
-    fn default() -> Self {
-        Self::Shared
-    }
-}
 
 /// Source of a standard Docker BuildKit `RUN --mount=type=bind` mount.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

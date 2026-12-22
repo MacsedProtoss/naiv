@@ -222,7 +222,7 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         }
         let mut fork_a_sector = [0u8; 11];
         disk.read_at(4096, &mut fork_a_sector)?;
-        if &fork_a_sector != &[0u8; 11] {
+        if fork_a_sector != [0u8; 11] {
             bail!("COW disk isolation broken: fork-b saw fork-a data!");
         }
 

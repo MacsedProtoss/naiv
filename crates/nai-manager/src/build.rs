@@ -212,6 +212,8 @@ pub(crate) struct ManagerVmProvider {
     attached_caches: parking_lot::Mutex<HashMap<String, Vec<(String, PathBuf)>>>,
 }
 
+type CacheDiskMounts = (Vec<MountSpec>, HashMap<String, String>, Vec<(String, PathBuf)>);
+
 impl ManagerVmProvider {
     pub(crate) fn new(
         state: Arc<ManagerState>,
@@ -303,7 +305,7 @@ impl ManagerVmProvider {
     fn build_cache_disk_mounts(
         &self,
         cache_mount_ids: &[String],
-    ) -> Result<(Vec<MountSpec>, HashMap<String, String>, Vec<(String, PathBuf)>)> {
+    ) -> Result<CacheDiskMounts> {
         let mut mounts: Vec<MountSpec> = Vec::new();
         let mut cache_mounts_map: HashMap<String, String> = HashMap::new();
         let mut cache_records: Vec<(String, PathBuf)> = Vec::new();
@@ -466,7 +468,7 @@ fn maybe_create_isc_mask_delta(
     let header_size = u32::from_le_bytes(primary[12..16].try_into().unwrap()) as usize;
     let backup_lba = u64::from_le_bytes(primary[32..40].try_into().unwrap());
     let array_bytes = num_entries.saturating_mul(entry_size);
-    if header_size < 92 || header_size > 512 || entry_size < 128 || array_bytes > 32 * 512 {
+    if !(92..=512).contains(&header_size) || entry_size < 128 || array_bytes > 32 * 512 {
         return Ok(None);
     }
     if primary[512..528] != GPT_GUID_APPLE_APFS_ISC {
@@ -1873,7 +1875,7 @@ mod tests {
         std::fs::write(&raw_path, &disk).unwrap();
         nai_storage::import_raw_to_layer(&raw_path, &base_obd, "zstd").unwrap();
 
-        let created = maybe_create_isc_mask_delta(&[base_obd.clone()], vsize, &mask_obd)
+        let created = maybe_create_isc_mask_delta(std::slice::from_ref(&base_obd), vsize, &mask_obd)
             .unwrap()
             .expect("expected ISC mask delta to be generated");
         assert!(created.is_file());

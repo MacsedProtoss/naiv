@@ -2562,10 +2562,12 @@ mod tests {
         let local_layer = tmp.path().join("delta.zstd.obd");
         std::fs::write(&local_layer, &local_bytes).unwrap();
 
-        let mut rc = ImageRuntimeConfig::default();
-        rc.workdir = Some("/srv/app".to_string());
+        let mut rc = ImageRuntimeConfig {
+            workdir: Some("/srv/app".to_string()),
+            cmd: vec!["/srv/app/run".to_string()],
+            ..Default::default()
+        };
         rc.env.insert("MODE".to_string(), "hybrid".to_string());
-        rc.cmd = vec!["/srv/app/run".to_string()];
 
         let sm_path = tmp.path().join("startup-manifest.json");
         let sm_bytes = br#"{"schema_version":1,"virtual_size":8388608,"block_size_hint":262144,"ranges":[[0,65536]]}"#;

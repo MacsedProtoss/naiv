@@ -956,7 +956,7 @@ async fn handle_control_rpc(
                 .get("disk_id")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            let m = Arc::clone(&machine);
+            let m = Arc::clone(machine);
             let res = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
                 let target_disk: Arc<dyn nai_storage::BlockBackend> = match disk_id.as_deref() {
                     None | Some("root") => Arc::clone(&m.root_disk),

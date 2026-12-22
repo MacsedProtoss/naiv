@@ -106,7 +106,7 @@ impl ManagerState {
 
                         // Every 5 s, refresh cached `memory_reclaim` telemetry from each VM's
                         // `control_sock` (300 ms timeout) so `/metrics` never fans out UDS RPCs.
-                        if tick_count % 5 == 0 {
+                        if tick_count.is_multiple_of(5) {
                             let pressure = crate::cluster::host_memory_pressure();
                             for (vm_id, _, _, _, ctrl_sock) in targets {
                                 if !ctrl_sock.exists() {

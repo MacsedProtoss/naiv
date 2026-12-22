@@ -429,8 +429,10 @@ impl DyldCacheIndex {
                                 Ok(entries) => {
                                     for (raw_path, img_idx) in entries {
                                         if let Ok(s) = String::from_utf8(raw_path) {
-                                            if !path_to_index.contains_key(&s) {
-                                                path_to_index.insert(s, img_idx);
+                                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                                path_to_index.entry(s)
+                                            {
+                                                e.insert(img_idx);
                                                 alias_count += 1;
                                             }
                                         }
@@ -1184,6 +1186,7 @@ mod tests {
     /// Build a minimal valid 64-bit arm64 Mach-O binary supporting standard LC_LOAD_DYLIB,
     /// LC_LOAD_WEAK_DYLIB, modern `dylib_use_command` (`DYLIB_USE_MARKER = 0x1a741800`),
     /// LC_RPATH, LC_LOAD_DYLINKER, and LC_BUILD_VERSION.
+    #[allow(clippy::too_many_arguments)]
     fn build_synthetic_macho64_full(
         filetype: u32,
         cpusubtype: u32,

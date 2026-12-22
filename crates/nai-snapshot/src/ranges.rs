@@ -27,7 +27,7 @@ pub struct RamRangeTable {
 
 impl RamRangeTable {
     pub fn new(ram_size: u64, ranges: Vec<RamRange>) -> Result<Self> {
-        ensure!(ram_size % PAGE_SIZE == 0, "ram_size must be 16 KiB aligned");
+        ensure!(ram_size.is_multiple_of(PAGE_SIZE), "ram_size must be 16 KiB aligned");
         for r in &ranges {
             ensure!(r.guest_offset % PAGE_SIZE == 0, "guest_offset unaligned");
             ensure!(r.file_offset % PAGE_SIZE == 0, "file_offset unaligned");

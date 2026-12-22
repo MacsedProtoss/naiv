@@ -354,9 +354,9 @@ impl OverlayBdBackend {
 
     async fn open_lsmt_stack(upper_dir: &Path, lower_layers: &[PathBuf]) -> Result<Arc<LSMTFile>> {
         let data_vf: Arc<dyn VirtualFile> =
-            Arc::new(LocalFile::open_rw(&upper_dir.join("upper.data"), false)?);
+            Arc::new(LocalFile::open_rw(upper_dir.join("upper.data"), false)?);
         let index_vf: Arc<dyn VirtualFile> =
-            Arc::new(LocalFile::open_rw(&upper_dir.join("upper.index"), false)?);
+            Arc::new(LocalFile::open_rw(upper_dir.join("upper.index"), false)?);
         let rw_upper = open_file_rw(data_vf, Some(index_vf))
             .await
             .context("open OverlayBD upper LSMTFile")?;
@@ -1079,7 +1079,7 @@ impl BlockBackend for OverlayBdBackend {
                 let cur_off = offset + pos as u64;
                 let chunk = (buf.len() - pos).min(OBD_MAX_IO);
                 let dst = &mut buf[pos..pos + chunk];
-                if cur_off % 512 == 0 && chunk % 512 == 0 {
+                if cur_off.is_multiple_of(512) && chunk.is_multiple_of(512) {
                     let n = img.read_at_into(cur_off, dst).await?;
                     ensure!(n == chunk, "short OverlayBD read: {n}/{chunk}");
                 } else {
@@ -1116,7 +1116,7 @@ impl BlockBackend for OverlayBdBackend {
                 let cur_off = offset + pos as u64;
                 let chunk = (data.len() - pos).min(OBD_MAX_IO);
                 let src = &data[pos..pos + chunk];
-                if cur_off % 512 == 0 && chunk % 512 == 0 {
+                if cur_off.is_multiple_of(512) && chunk.is_multiple_of(512) {
                     let n = img.write_at(cur_off, src).await?;
                     ensure!(n == chunk, "short OverlayBD write: {n}/{chunk}");
                 } else {
@@ -1245,9 +1245,9 @@ impl BlockBackend for OverlayBdBackend {
                 img.commit_with_args(commit_args).await?;
             } else {
                 let data_vf: Arc<dyn VirtualFile> =
-                    Arc::new(LocalFile::open_rw(&self.upper_dir.join("upper.data"), false)?);
+                    Arc::new(LocalFile::open_rw(self.upper_dir.join("upper.data"), false)?);
                 let index_vf: Arc<dyn VirtualFile> =
-                    Arc::new(LocalFile::open_rw(&self.upper_dir.join("upper.index"), false)?);
+                    Arc::new(LocalFile::open_rw(self.upper_dir.join("upper.index"), false)?);
                 let rw_upper = open_file_rw(data_vf, Some(index_vf))
                     .await
                     .context("re-open OverlayBD upper for incremental delta commit")?;
@@ -1385,7 +1385,7 @@ fn push_segment_mappings(
     byte_len: u64,
     zeroed: bool,
 ) {
-    debug_assert!(byte_offset % 512 == 0 && byte_len % 512 == 0);
+    debug_assert!(byte_offset.is_multiple_of(512) && byte_len.is_multiple_of(512));
     if byte_len == 0 {
         return;
     }
@@ -1434,7 +1434,7 @@ fn log2phys_ext(file: &File, offset: u64, max_len: u64) -> Option<(i64, u64)> {
     };
     let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_LOG2PHYS_EXT, &mut l2p) };
     if rc == 0 && l2p.l2p_contigbytes > 0 {
-        Some((l2p.l2p_devoffset as i64, l2p.l2p_contigbytes as u64))
+        Some((l2p.l2p_devoffset, l2p.l2p_contigbytes as u64))
     } else {
         None
     }
@@ -1824,7 +1824,7 @@ pub fn import_raw_diff_to_layer(
 /// Create an empty sealed read-only OverlayBD base layer file of `capacity_bytes`.
 pub fn create_empty_obd_disk(dest_layer: &Path, capacity_bytes: u64) -> Result<()> {
     ensure!(
-        capacity_bytes > 0 && capacity_bytes % 512 == 0,
+        capacity_bytes > 0 && capacity_bytes.is_multiple_of(512),
         "OverlayBD disk size {capacity_bytes} must be a non-zero multiple of 512 bytes"
     );
     compact_raw_mappings_to_layer(None, &[], capacity_bytes, dest_layer, "none")

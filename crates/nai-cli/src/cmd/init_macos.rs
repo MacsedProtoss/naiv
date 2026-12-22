@@ -1624,7 +1624,7 @@ pub async fn handle_ipsw(client: &NaiClient, sub: IpswCmd, out: OutputCtx) -> Re
                     }
                 }
             }
-            files.sort_by(|a, b| b.2.cmp(&a.2));
+            files.sort_by_key(|a| std::cmp::Reverse(a.2));
             let skip = if keep_latest && !files.is_empty() { 1 } else { 0 };
             let mut removed = 0usize;
             let mut reclaimed = 0u64;

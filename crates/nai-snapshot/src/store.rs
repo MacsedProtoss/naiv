@@ -2,7 +2,7 @@
 //! durability state machine, and crash-safe GC.
 
 use crate::lease::{GcExclusiveLock, SnapshotLeaseSet};
-use crate::mach_mem::{CanonicalMemory, MemoryLayerSpec};
+use crate::mach_mem::{CanonicalMemory, GuestFreeBitmap, MemoryLayerSpec};
 use anyhow::{bail, ensure, Context, Result};
 use nai_devices::DeviceStates;
 use nai_hvf::VcpuState;
@@ -575,4 +575,3 @@ mod tests {
         assert_eq!(promoted2, promoted);
     }
 }
-use crate::mach_mem::GuestFreeBitmap;

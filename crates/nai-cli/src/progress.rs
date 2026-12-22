@@ -347,7 +347,7 @@ impl BuildView {
 
     fn println(&self, line: &str) {
         if !line.trim().is_empty() {
-            let _ = self.multi.println(line.to_string());
+            let _ = self.multi.println(line);
         }
     }
 
@@ -379,7 +379,7 @@ impl BuildView {
             let line: String = slot.drain(..=idx).collect();
             let text = line.trim_end_matches(['\r', '\n']);
             if !text.trim().is_empty() {
-                let _ = self.multi.println(text.to_string());
+                let _ = self.multi.println(text);
             }
         }
         // Guard against pathological no-newline streams (e.g. progress dots) ballooning memory.

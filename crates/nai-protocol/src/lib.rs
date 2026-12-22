@@ -113,10 +113,11 @@ pub const NAI_CFG_GPU_MAGIC_OFFSET: usize = 0x0f00;
 pub const NAI_CFG_GPU_MAGIC: u32 = 0x4e41_4947;
 
 /// First-class VM machine profiles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MachineProfile {
     /// Headless macOS/Darwin VM without GPU or WindowServer.
+    #[default]
     MacosHeadless,
     /// GUI macOS VM with upstream `reims-vgpu` acceleration (M2).
     MacosGui,
@@ -128,12 +129,6 @@ impl MachineProfile {
             Self::MacosHeadless => "macos-headless",
             Self::MacosGui => "macos-gui",
         }
-    }
-}
-
-impl Default for MachineProfile {
-    fn default() -> Self {
-        Self::MacosHeadless
     }
 }
 
@@ -168,35 +163,25 @@ pub enum BootMode {
 }
 
 /// Storage backend selection for guest block devices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiskBackendKind {
     /// Raw file + APFS `clonefile` + dirty bitmap (bring-up & baseline).
     RawApfs,
     /// In-process `overlaybd-darwin` (`obd-core-adapter::BlockImage`).
+    #[default]
     OverlayBd,
 }
 
-impl Default for DiskBackendKind {
-    fn default() -> Self {
-        Self::OverlayBd
-    }
-}
-
 /// Inbound networking exposure mode.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum NetworkMode {
     /// Mode A (default, rootless): `nai-manager` dynamic reverse proxy (`*.localhost`, `/proxy`, `HTTP CONNECT`).
+    #[default]
     DynamicProxy,
     /// Mode B (optional privileged `nai-netd`): `utun` 1:1 NAT giving the VM a host-routable private IP.
     UtunNat { host_ip: String },
-}
-
-impl Default for NetworkMode {
-    fn default() -> Self {
-        Self::DynamicProxy
-    }
 }
 
 fn default_port_host_ip() -> String {

@@ -380,11 +380,12 @@ impl BuildOrchestrator {
                                 stage_root_disk_consumed.insert(stage_idx);
                             }
                             let slot = stage_export_paths.entry(stage_idx).or_default();
-                            for opt in [&imp.lineage, &imp.aux, &imp.kernel] {
-                                if let Some(p) = opt {
-                                    if !slot.contains(p) {
-                                        slot.push(p.clone());
-                                    }
+                            for p in [&imp.lineage, &imp.aux, &imp.kernel]
+                                .into_iter()
+                                .flatten()
+                            {
+                                if !slot.contains(p) {
+                                    slot.push(p.clone());
                                 }
                             }
                         }
@@ -742,10 +743,8 @@ impl BuildOrchestrator {
 
                 if let BuildStep::Meta(meta) = step {
                     match meta {
-                        MetaOp::Arg { name, value } => {
-                            if let Some(v) = value {
-                                active_args.insert(name.clone(), v.clone());
-                            }
+                        MetaOp::Arg { name, value: Some(v) } => {
+                            active_args.insert(name.clone(), v.clone());
                         }
                         MetaOp::Env { pairs } => {
                             for (k, v) in pairs {
@@ -1002,9 +1001,12 @@ impl BuildOrchestrator {
 
             if !remaining_has_disk_mutation && !needs_export {
                 // ZERO-VM FAST PATH: only MetaOps/Imports remain (or 100% cache hit)!
-                for i in first_miss_idx..stage.steps.len() {
-                    let step = &stage.steps[i];
-                    let prep = &prepared[i];
+                for (step, prep) in stage
+                    .steps
+                    .iter()
+                    .zip(prepared.iter())
+                    .skip(first_miss_idx)
+                {
                     observer.on_event(BuildEvent::StepStart {
                         stage: stage_label.clone(),
                         step_index: prep.global_idx,
@@ -1447,14 +1449,19 @@ impl BuildOrchestrator {
                         // Materialize any trailing `WORKDIR` steps declared AFTER `last_disk_idx`
                         // before final clean Poweroff so they exist on disk in the sealed image!
                         if is_last_disk {
-                            for j in (i + 1)..stage.steps.len() {
-                                if let BuildStep::Meta(MetaOp::Workdir { path }) = &stage.steps[j] {
+                            for (step, prep) in stage
+                                .steps
+                                .iter()
+                                .zip(prepared.iter())
+                                .skip(i + 1)
+                            {
+                                if let BuildStep::Meta(MetaOp::Workdir { path }) = step {
                                     if path != "/" {
                                         if let Err(e) = session
-                                            .ensure_workdir(path, prepared[j].user.as_deref())
+                                            .ensure_workdir(path, prep.user.as_deref())
                                             .await
                                         {
-                                            step_failure = Some((prepared[j].global_idx, None, e));
+                                            step_failure = Some((prep.global_idx, None, e));
                                             break;
                                         }
                                     }

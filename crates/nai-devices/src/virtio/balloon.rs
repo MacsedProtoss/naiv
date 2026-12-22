@@ -58,6 +58,20 @@ pub struct BalloonStatsSnapshot {
     pub invalid_pfn_count: u64,
 }
 
+/// Error returned when a guest PFN lies outside the tracked RAM region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BalloonPfnError {
+    OutOfRange,
+}
+
+impl std::fmt::Display for BalloonPfnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PFN is outside the balloon RAM region")
+    }
+}
+
+impl std::error::Error for BalloonPfnError {}
+
 /// 4-bit-per-16KiB-page aggregator mapping VirtIO 4 KiB PFNs onto Apple Silicon 16 KiB host pages.
 pub struct BalloonPageTracker {
     ram_base: u64,
@@ -115,11 +129,11 @@ impl BalloonPageTracker {
 
     /// Record a 4 KiB PFN as inflated. Returns `Some(gpa_16k)` when all 4 sub-pages
     /// of its 16 KiB host page transition to `0xF`.
-    pub fn inflate_pfn(&mut self, pfn: u32) -> Result<Option<u64>, ()> {
+    pub fn inflate_pfn(&mut self, pfn: u32) -> Result<Option<u64>, BalloonPfnError> {
         let gpa = (pfn as u64) << 12;
-        let off = gpa.checked_sub(self.ram_base).ok_or(())?;
+        let off = gpa.checked_sub(self.ram_base).ok_or(BalloonPfnError::OutOfRange)?;
         if off.checked_add(BALLOON_PAGE_SIZE).is_none_or(|e| e > self.ram_size) {
-            return Err(());
+            return Err(BalloonPfnError::OutOfRange);
         }
         let host_pg = (off / HOST_PAGE_SIZE) as usize;
         let sub_bit = 1u8 << ((pfn & 3) as u8);
@@ -139,11 +153,11 @@ impl BalloonPageTracker {
 
     /// Record a 4 KiB PFN as deflated. Returns `Some(gpa_16k)` when its 16 KiB host page
     /// transitions out of full `0xF` (triggering `MADV_FREE_REUSE`).
-    pub fn deflate_pfn(&mut self, pfn: u32) -> Result<Option<u64>, ()> {
+    pub fn deflate_pfn(&mut self, pfn: u32) -> Result<Option<u64>, BalloonPfnError> {
         let gpa = (pfn as u64) << 12;
-        let off = gpa.checked_sub(self.ram_base).ok_or(())?;
+        let off = gpa.checked_sub(self.ram_base).ok_or(BalloonPfnError::OutOfRange)?;
         if off.checked_add(BALLOON_PAGE_SIZE).is_none_or(|e| e > self.ram_size) {
-            return Err(());
+            return Err(BalloonPfnError::OutOfRange);
         }
         let host_pg = (off / HOST_PAGE_SIZE) as usize;
         let sub_bit = 1u8 << ((pfn & 3) as u8);
@@ -202,7 +216,7 @@ impl BalloonPageTracker {
         }
         self.nibbles.fill(0);
         let mut cursor = 0usize;
-        for chunk in body.chunks_exact(5) {
+        for chunk in body.as_chunks::<5>().0 {
             let val = chunk[0];
             let run = u32::from_le_bytes(chunk[1..5].try_into().unwrap()) as usize;
             let end = cursor.saturating_add(run).min(self.nibbles.len());
@@ -442,12 +456,12 @@ impl VirtioBackend for VirtioBalloonBackend {
                 let mut invalid = 0u64;
                 let (cur4k, cb) = {
                     let mut g = self.inner.lock();
-                    for chunk in raw.chunks_exact(4) {
-                        let pfn = u32::from_le_bytes(chunk.try_into().unwrap());
+                    for chunk in raw.as_chunks::<4>().0 {
+                        let pfn = u32::from_le_bytes(*chunk);
                         match g.tracker.inflate_pfn(pfn) {
                             Ok(Some(gpa16k)) => ranges.push((gpa16k, HOST_PAGE_SIZE)),
                             Ok(None) => {}
-                            Err(()) => invalid += 1,
+                            Err(BalloonPfnError::OutOfRange) => invalid += 1,
                         }
                     }
                     g.invalid_pfn_count = g.invalid_pfn_count.saturating_add(invalid);
@@ -478,12 +492,12 @@ impl VirtioBackend for VirtioBalloonBackend {
                 let mut invalid = 0u64;
                 let (cur4k, cb) = {
                     let mut g = self.inner.lock();
-                    for chunk in raw.chunks_exact(4) {
-                        let pfn = u32::from_le_bytes(chunk.try_into().unwrap());
+                    for chunk in raw.as_chunks::<4>().0 {
+                        let pfn = u32::from_le_bytes(*chunk);
                         match g.tracker.deflate_pfn(pfn) {
                             Ok(Some(gpa16k)) => reuse_gpas.push(gpa16k),
                             Ok(None) => {}
-                            Err(()) => invalid += 1,
+                            Err(BalloonPfnError::OutOfRange) => invalid += 1,
                         }
                     }
                     g.invalid_pfn_count = g.invalid_pfn_count.saturating_add(invalid);
@@ -577,8 +591,8 @@ mod tests {
         assert_eq!(t.inflated_16k_pages(), 1);
 
         // Out-of-bounds PFN is rejected cleanly
-        assert_eq!(t.inflate_pfn(0), Err(()));
-        assert_eq!(t.inflate_pfn(((base + size) >> 12) as u32), Err(()));
+        assert_eq!(t.inflate_pfn(0), Err(BalloonPfnError::OutOfRange));
+        assert_eq!(t.inflate_pfn(((base + size) >> 12) as u32), Err(BalloonPfnError::OutOfRange));
 
         // RLE + Base64 roundtrip preserves exact counts and bits
         let enc = t.encode_rle_b64();

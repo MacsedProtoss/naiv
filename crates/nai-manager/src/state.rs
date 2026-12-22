@@ -113,6 +113,7 @@ impl ManagerState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn new(
         data_dir: PathBuf,
         vmm_bin: PathBuf,

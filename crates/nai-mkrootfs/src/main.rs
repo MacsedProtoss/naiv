@@ -363,17 +363,18 @@ fn main() -> Result<()> {
             }
             fs::write(&meta_out, serde_json::to_vec_pretty(&res)?)?;
             chown_if(&meta_out, chown_uid, chown_gid);
-            for opt in [
+            for p in [
                 &res.preboot_raw,
                 &res.core_raw,
                 &res.gui_raw,
                 &res.preboot_obd,
                 &res.core_obd,
                 &res.gui_obd,
-            ] {
-                if let Some(p) = opt {
-                    chown_if(p, chown_uid, chown_gid);
-                }
+            ]
+            .into_iter()
+            .flatten()
+            {
+                chown_if(p, chown_uid, chown_gid);
             }
         }
         Cmd::StagePreboot {

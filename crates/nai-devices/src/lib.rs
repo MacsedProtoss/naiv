@@ -99,7 +99,7 @@ mod tests {
         );
 
         // Verify capability chain offsets strictly ascend (4 virtio + 1 MSI-X = 5)
-        let mut ptr = dev.config_read(0x34, 1) as u64;
+        let mut ptr = dev.config_read(0x34, 1);
         let mut prev = 0u64;
         let mut count = 0;
         while ptr != 0 {

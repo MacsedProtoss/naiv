@@ -1222,7 +1222,7 @@ mod tests {
 
         // Program vector 1 in MSI-X table, keeping it masked (vec_ctrl = 1).
         let vec_base = VirtioPciDevice::MSIX_TABLE_OFF as u64 + 16;
-        dev.write(vec_base + 0x0, 4, 0x1fff_0040);
+        dev.write(vec_base, 4, 0x1fff_0040);
         dev.write(vec_base + 0x4, 4, 0);
         dev.write(vec_base + 0x8, 4, 0x55);
         dev.write(vec_base + 0xc, 4, 1); // masked

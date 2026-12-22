@@ -26,7 +26,7 @@ pub fn reconcile_mounts(
 
     // 1. Unmount stale paths from parent snapshot first (reverse depth order so nested paths unmount cleanly).
     let mut to_unmount = unmount_paths.to_vec();
-    to_unmount.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
+    to_unmount.sort_by_key(|path| std::cmp::Reverse(path.as_os_str().len()));
     for path in &to_unmount {
         if is_path_mounted(path) || virtiofs::is_app_wrapper(path) {
             match run_umount(path) {

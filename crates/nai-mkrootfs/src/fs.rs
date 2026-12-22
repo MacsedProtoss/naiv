@@ -175,11 +175,12 @@ fn copy_regular_file(
         .with_context(|| format!("create '{}'", dst.display()))?;
 
     let mut was_stripped = false;
-    if opts.strip_x86_64 && st.len() >= 4096 {
-        if try_write_stripped_fat_file(&src_f, &mut dst_f, src)? {
-            stripped_counter.fetch_add(1, Ordering::Relaxed);
-            was_stripped = true;
-        }
+    if opts.strip_x86_64
+        && st.len() >= 4096
+        && try_write_stripped_fat_file(&src_f, &mut dst_f, src)?
+    {
+        stripped_counter.fetch_add(1, Ordering::Relaxed);
+        was_stripped = true;
     }
     if !was_stripped {
         #[cfg(target_os = "macos")]

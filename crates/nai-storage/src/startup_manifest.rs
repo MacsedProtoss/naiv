@@ -68,7 +68,7 @@ pub struct StorageHints {
 
 /// Validate a block size hint (must be power of two in `[4096, 16 MiB]`).
 pub fn validate_block_size_hint(val: u64) -> Option<u64> {
-    if val >= 4096 && val <= MAX_BLOCK_SIZE_HINT && val.is_power_of_two() {
+    if (4096..=MAX_BLOCK_SIZE_HINT).contains(&val) && val.is_power_of_two() {
         Some(val)
     } else {
         None

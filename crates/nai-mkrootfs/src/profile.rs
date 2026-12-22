@@ -730,12 +730,12 @@ dock_apps = []
         let features_dir = repo_images.join("features");
 
         let core_prof = MkrootfsProfile::load(&profiles_dir.join("core.toml")).unwrap();
-        let core_res = ResolvedProfile::from_profile(&core_prof, Some("26.5"), &[features_dir.clone()], true).unwrap();
+        let core_res = ResolvedProfile::from_profile(&core_prof, Some("26.5"), std::slice::from_ref(&features_dir), true).unwrap();
         assert_eq!(core_res.base, ProfileBase::BuiltinCore);
         assert!(core_res.system_apps.is_empty());
 
         let gui_base = MkrootfsProfile::load(&profiles_dir.join("gui-base.toml")).unwrap();
-        let gui_res = ResolvedProfile::from_profile(&gui_base, Some("26.5"), &[features_dir.clone()], true).unwrap();
+        let gui_res = ResolvedProfile::from_profile(&gui_base, Some("26.5"), std::slice::from_ref(&features_dir), true).unwrap();
         assert_eq!(gui_res.base, ProfileBase::BuiltinGui);
         assert!(gui_res.system_apps.is_empty(), "gui-base must not ship opinionated system apps");
         assert!(gui_res.dock_apps.is_empty(), "gui-base must keep an empty Dock");
@@ -745,7 +745,7 @@ dock_apps = []
         assert!(gui_res.extra_exclude_globs.iter().any(|g| g.contains("AGXMetal")));
 
         let desktop_min = MkrootfsProfile::load(&profiles_dir.join("desktop-minimal.toml")).unwrap();
-        let desktop_res = ResolvedProfile::from_profile(&desktop_min, Some("26.5"), &[features_dir.clone()], true).unwrap();
+        let desktop_res = ResolvedProfile::from_profile(&desktop_min, Some("26.5"), std::slice::from_ref(&features_dir), true).unwrap();
         assert!(!desktop_res.gui_coreservices_excludes.iter().any(|e| e == "Finder.app"));
         assert!(!desktop_res.gui_coreservices_excludes.iter().any(|e| e == "Dock.app"));
         assert_eq!(desktop_res.system_apps, vec!["System/Applications/Utilities/Terminal.app"]);

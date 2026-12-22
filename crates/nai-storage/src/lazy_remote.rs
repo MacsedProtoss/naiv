@@ -231,10 +231,12 @@ pub(crate) fn lazy_bk_download_config() -> Option<DownloadConfig> {
     if !enabled {
         return None;
     }
-    let mut cfg = DownloadConfig::default();
-    cfg.enable = true;
-    cfg.delay = 0;
-    cfg.delay_extra = 0;
+    let mut cfg = DownloadConfig {
+        enable: true,
+        delay: 0,
+        delay_extra: 0,
+        ..Default::default()
+    };
     if let Ok(raw) = std::env::var("NAI_LAZY_BK_DOWNLOAD_MAX_MBPS") {
         if let Ok(mbps) = raw.trim().parse::<i32>() {
             cfg.max_mbps = mbps.max(0);
@@ -692,7 +694,7 @@ mod tests {
 
         let top_path = tmp.path().join("top.zstd.obd");
         let u2 = tmp.path().join("u2");
-        let d2 = OverlayBdBackend::create_and_open(&u2, &[base_path.clone()], vsize, 512, "zstd", None).unwrap();
+        let d2 = OverlayBdBackend::create_and_open(&u2, std::slice::from_ref(&base_path), vsize, 512, "zstd", None).unwrap();
         d2.write_at(0, &vec![0x99; 32 * 1024]).unwrap();
         d2.flush().unwrap();
         d2.export_snapshot_layer(&top_path).unwrap();

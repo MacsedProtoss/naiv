@@ -146,20 +146,12 @@ impl Aes256 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct KeySlot {
     key_len: usize,
     key: [u8; 32],
 }
 
-impl Default for KeySlot {
-    fn default() -> Self {
-        Self {
-            key_len: 0,
-            key: [0u8; 32],
-        }
-    }
-}
 
 fn builtin_key(select: u32) -> KeySlot {
     let mut k = KeySlot::default();
@@ -221,7 +213,7 @@ impl AesInner {
     }
 
     fn has_payload(&self, elems: usize) -> bool {
-        self.fifo_idx >= elems + 1
+        self.fifo_idx > elems
     }
 
     fn iv_bytes(&self, ctxt: usize) -> [u8; 16] {

@@ -1135,15 +1135,14 @@ impl XhciPciDevice {
                 TRB_STATUS_STAGE => {
                     let mut cc = CC_SUCCESS;
                     if let Some(pending) = st.pending_ctrl.take() {
-                        if pending.stalled {
+                        if pending.stalled
+                            || (!pending.executed
+                                && matches!(
+                                    st.camera.handle_control(pending.setup, &pending.data_out),
+                                    ControlResult::Stall
+                                ))
+                        {
                             cc = CC_STALL_ERROR;
-                        } else if !pending.executed {
-                            if matches!(
-                                st.camera.handle_control(pending.setup, &pending.data_out),
-                                ControlResult::Stall
-                            ) {
-                                cc = CC_STALL_ERROR;
-                            }
                         }
                     }
                     if trb.ioc() || cc != CC_SUCCESS {
@@ -1173,19 +1172,17 @@ impl XhciPciDevice {
                         );
                     }
                 }
-                TRB_NOOP_TRANSFER => {
-                    if trb.ioc() {
-                        self.push_transfer_event_locked(
-                            st,
-                            trb.interrupter_target(),
-                            deq,
-                            0,
-                            CC_SUCCESS,
-                            slot_id,
-                            1,
-                            false,
-                        );
-                    }
+                TRB_NOOP_TRANSFER if trb.ioc() => {
+                    self.push_transfer_event_locked(
+                        st,
+                        trb.interrupter_target(),
+                        deq,
+                        0,
+                        CC_SUCCESS,
+                        slot_id,
+                        1,
+                        false,
+                    );
                 }
                 _ => {}
             }

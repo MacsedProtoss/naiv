@@ -295,6 +295,7 @@ fn stage_preboot_from_source(
     Ok((src_uuid, dyld_uuid))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_isc_partition(
     preboot_raw: &Path,
     source_img: &Path,
@@ -388,6 +389,7 @@ fn find_live_root_isc_rdev() -> Result<PathBuf> {
     bail!("could not locate live root Apple_APFS_ISC partition in IORegistry")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_os_cryptex_into_sys(
     src_preboot: &Path,
     dst_sys: &Path,

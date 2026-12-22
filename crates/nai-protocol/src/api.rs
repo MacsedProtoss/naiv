@@ -309,7 +309,7 @@ pub struct BuildContextUploadResp {
 }
 
 /// Request body for `POST /v1/build` (unified local UDS & cluster `nai-gateway` build API).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildRequest {
     /// Context id returned by `POST /v1/build/contexts` (for remote/tarball upload),
     /// OR omitted when `context_path` is provided for local zero-copy `virtio-fs` builds.
@@ -393,36 +393,6 @@ pub struct BuildRequest {
     pub push_password: Option<String>,
 }
 
-impl Default for BuildRequest {
-    fn default() -> Self {
-        Self {
-            context_id: None,
-            context_path: None,
-            dockerfile: None,
-            dockerfile_inline: None,
-            tags: Vec::new(),
-            build_args: std::collections::BTreeMap::new(),
-            target: None,
-            no_cache: false,
-            pull: false,
-            cpus: None,
-            memory_mib: None,
-            compression: None,
-            save_warm_snapshot: false,
-            network_mode: None,
-            step_timeout_secs: None,
-            squash: false,
-            keep_failed_vm: false,
-            capture_aux: false,
-            no_startup_manifest: false,
-            kernel: None,
-            secrets: std::collections::BTreeMap::new(),
-            push: false,
-            push_username: None,
-            push_password: None,
-        }
-    }
-}
 
 /// Summary emitted in the terminal `BuildEvent::Done` SSE frame.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

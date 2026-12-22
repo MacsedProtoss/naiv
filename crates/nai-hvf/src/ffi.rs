@@ -306,9 +306,19 @@ mod gic_dyn {
         })
     }
 
+    /// # Safety
+    ///
+    /// The returned handle is owned by Hypervisor.framework and may only be used with
+    /// the `hv_gic_config_*` functions. It must not be accessed after being passed to
+    /// [`hv_gic_create`].
     pub unsafe fn hv_gic_config_create() -> hv_gic_config_t {
         fns().config_create.map(|f| f()).unwrap_or(std::ptr::null_mut())
     }
+    /// # Safety
+    ///
+    /// `config` must be a live handle returned by [`hv_gic_config_create`], and the memory
+    /// at `distributor_base` must be reserved for the GIC distributor before
+    /// [`hv_gic_create`] is called.
     pub unsafe fn hv_gic_config_set_distributor_base(
         config: hv_gic_config_t,
         distributor_base: hv_ipa_t,
@@ -318,6 +328,11 @@ mod gic_dyn {
             .map(|f| f(config, distributor_base))
             .unwrap_or(HV_UNSUPPORTED)
     }
+    /// # Safety
+    ///
+    /// `config` must be a live handle returned by [`hv_gic_config_create`], and the memory
+    /// at `redistributor_base` must be reserved for the GIC redistributors before
+    /// [`hv_gic_create`] is called.
     pub unsafe fn hv_gic_config_set_redistributor_base(
         config: hv_gic_config_t,
         redistributor_base: hv_ipa_t,
@@ -327,6 +342,10 @@ mod gic_dyn {
             .map(|f| f(config, redistributor_base))
             .unwrap_or(HV_UNSUPPORTED)
     }
+    /// # Safety
+    ///
+    /// `vcpu` must be a live vCPU handle and `base` must be a valid pointer to writable
+    /// memory for one `hv_ipa_t`.
     pub unsafe fn hv_gic_get_redistributor_base(
         vcpu: hv_vcpu_t,
         base: *mut hv_ipa_t,
@@ -337,6 +356,11 @@ mod gic_dyn {
             .unwrap_or(HV_UNSUPPORTED)
     }
 
+    /// # Safety
+    ///
+    /// `config` must be a live handle returned by [`hv_gic_config_create`], and the memory
+    /// at `msi_base` must be reserved for the GIC MSI frame before [`hv_gic_create`] is
+    /// called.
     pub unsafe fn hv_gic_config_set_msi_region_base(
         config: hv_gic_config_t,
         msi_base: hv_ipa_t,
@@ -346,6 +370,10 @@ mod gic_dyn {
             .map(|f| f(config, msi_base))
             .unwrap_or(HV_UNSUPPORTED)
     }
+    /// # Safety
+    ///
+    /// `config` must be a live handle returned by [`hv_gic_config_create`], and the INTID
+    /// range must be valid and unused by other devices in the VM.
     pub unsafe fn hv_gic_config_set_msi_interrupt_range(
         config: hv_gic_config_t,
         msi_intid_base: u32,
@@ -356,46 +384,87 @@ mod gic_dyn {
             .map(|f| f(config, msi_intid_base, msi_intid_count))
             .unwrap_or(HV_UNSUPPORTED)
     }
+    /// # Safety
+    ///
+    /// `config` must be a live handle returned by [`hv_gic_config_create`], and no GIC may
+    /// already have been created for the current VM. The handle is consumed on success.
     pub unsafe fn hv_gic_create(config: hv_gic_config_t) -> hv_return_t {
         fns().create.map(|f| f(config)).unwrap_or(HV_UNSUPPORTED)
     }
+    /// # Safety
+    ///
+    /// The GIC must have been created for the current VM, and `intid` must identify a valid
+    /// SPI wired by that VM's interrupt configuration.
     pub unsafe fn hv_gic_set_spi(intid: u32, level: bool) -> hv_return_t {
         fns().set_spi.map(|f| f(intid, level)).unwrap_or(HV_UNSUPPORTED)
     }
+    /// # Safety
+    ///
+    /// The GIC must have been created for the current VM, and `address` must lie inside the
+    /// MSI region configured for that GIC.
     pub unsafe fn hv_gic_send_msi(address: hv_ipa_t, intid: u32) -> hv_return_t {
         fns().send_msi.map(|f| f(address, intid)).unwrap_or(HV_UNSUPPORTED)
     }
+    /// # Safety
+    ///
+    /// `vcpu` must be a live vCPU handle and `value` must be a valid pointer to writable
+    /// memory for one `u64`.
     pub unsafe fn hv_gic_get_icc_reg(vcpu: hv_vcpu_t, reg: u16, value: *mut u64) -> hv_return_t {
         fns()
             .get_icc_reg
             .map(|f| f(vcpu, reg, value))
             .unwrap_or(HV_UNSUPPORTED)
     }
+    /// # Safety
+    ///
+    /// `vcpu` must be a live vCPU handle.
     pub unsafe fn hv_gic_set_icc_reg(vcpu: hv_vcpu_t, reg: u16, value: u64) -> hv_return_t {
         fns()
             .set_icc_reg
             .map(|f| f(vcpu, reg, value))
             .unwrap_or(HV_UNSUPPORTED)
     }
+    /// # Safety
+    ///
+    /// The returned handle is owned by Hypervisor.framework and may only be used with the
+    /// `hv_gic_state_*` functions. It must be released with the framework's matching destroy
+    /// function once it is no longer needed.
     pub unsafe fn hv_gic_state_create() -> hv_gic_state_t {
         fns().state_create.map(|f| f()).unwrap_or(std::ptr::null_mut())
     }
+    /// # Safety
+    ///
+    /// `state` must be a live handle returned by [`hv_gic_state_create`], and `size` must be
+    /// a valid pointer to writable memory for one `usize`.
     pub unsafe fn hv_gic_state_get_size(state: hv_gic_state_t, size: *mut usize) -> hv_return_t {
         fns()
             .state_get_size
             .map(|f| f(state, size))
             .unwrap_or(HV_UNSUPPORTED)
     }
+    /// # Safety
+    ///
+    /// `state` must be a live handle returned by [`hv_gic_state_create`], and `data` must
+    /// point to a writable buffer at least as large as the size reported by
+    /// [`hv_gic_state_get_size`].
     pub unsafe fn hv_gic_state_get_data(state: hv_gic_state_t, data: *mut c_void) -> hv_return_t {
         fns()
             .state_get_data
             .map(|f| f(state, data))
             .unwrap_or(HV_UNSUPPORTED)
     }
+    /// # Safety
+    ///
+    /// `data` must point to `size` readable bytes containing a valid GIC state captured by
+    /// [`hv_gic_state_get_data`], and no vCPU may be running while the state is installed.
     pub unsafe fn hv_gic_set_state(data: *const c_void, size: usize) -> hv_return_t {
         fns().set_state.map(|f| f(data, size)).unwrap_or(HV_UNSUPPORTED)
     }
     #[allow(dead_code)]
+    /// # Safety
+    ///
+    /// A GIC must have been created for the current VM, and no vCPU may be running while it
+    /// is reset.
     pub unsafe fn hv_gic_reset() -> hv_return_t {
         fns().reset.map(|f| f()).unwrap_or(HV_UNSUPPORTED)
     }

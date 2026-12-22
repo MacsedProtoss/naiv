@@ -191,7 +191,7 @@ pub(crate) fn reconcile_fork_mounts(
 }
 
 pub(crate) fn create_host_data_disk(path: &Path, size_bytes: u64, format: &str) -> Result<()> {
-    if size_bytes == 0 || size_bytes % 512 != 0 {
+    if size_bytes == 0 || !size_bytes.is_multiple_of(512) {
         bail!("disk size ({size_bytes}) must be a non-zero multiple of 512 bytes");
     }
     if let Some(parent) = path.parent() {

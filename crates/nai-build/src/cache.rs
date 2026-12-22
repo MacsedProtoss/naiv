@@ -402,6 +402,7 @@ impl BuildCache {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(&self.lock_path)
             .with_context(|| format!("open cache lock '{}'", self.lock_path.display()))?;
         let op = if mutate { libc::LOCK_EX } else { libc::LOCK_SH };
@@ -1140,6 +1141,7 @@ impl BuildLease {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(&path)
             .with_context(|| format!("create build lease '{}'", path.display()))?;
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };

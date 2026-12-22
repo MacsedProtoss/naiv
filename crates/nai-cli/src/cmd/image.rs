@@ -126,7 +126,7 @@ pub enum ImageCmd {
     /// Pull an OCI OverlayBD image from a registry.
     Pull(PullCmdArgs),
     /// Push a local image or OverlayBD layers to an OCI registry.
-    Push(PushCmdArgs),
+    Push(Box<PushCmdArgs>),
     /// Create a local alias/tag pointing to an existing image.
     Tag(TagArgs),
     /// Remove one or more local images.
@@ -516,7 +516,7 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
         ImageCmd::Ipsw { sub } => handle_ipsw(client, sub, out).await,
         ImageCmd::Ls => handle_images(client, out).await,
         ImageCmd::Pull(args) => handle_pull(client, args, out).await,
-        ImageCmd::Push(args) => handle_push(client, args, out).await,
+        ImageCmd::Push(args) => handle_push(client, *args, out).await,
         ImageCmd::Tag(args) => handle_tag(client, args, out).await,
         ImageCmd::Rm(args) => handle_rmi(client, args, out).await,
         ImageCmd::Inspect { image } => {

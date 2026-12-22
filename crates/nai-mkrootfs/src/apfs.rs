@@ -425,12 +425,15 @@ pub fn ioreg_find_containers(whole_dev: &str) -> Result<Vec<ApfsContainerInfo>> 
     Ok(out)
 }
 
+/// `(container_id, role -> device_id map, volume_id -> uuid map)`.
+type ContainerVolumes = (String, BTreeMap<String, String>, BTreeMap<String, String>);
+
 /// Find the APFS container matching `content_type` (`"Apple_APFS"` or `"Apple_APFS_ISC"`) and return
 /// `(container_id, role -> device_id map, volume_id -> uuid map)`.
 pub fn find_container_and_volumes(
     whole_dev: &str,
     content_type: &str,
-) -> Result<(String, BTreeMap<String, String>, BTreeMap<String, String>)> {
+) -> Result<ContainerVolumes> {
     for c in ioreg_find_containers(whole_dev)? {
         if c.store_content == content_type {
             let mut roles = BTreeMap::new();
@@ -493,6 +496,7 @@ pub fn mount_apfs_rw(vol_dev: &str, mp: &Path, guard: &CleanupGuard) -> Result<(
             let _ = OpenOptions::new()
                 .create(true)
                 .write(true)
+                .truncate(false)
                 .open(mp.join(".metadata_never_index"));
             return Ok(());
         }
@@ -507,6 +511,7 @@ pub fn mount_apfs_rw(vol_dev: &str, mp: &Path, guard: &CleanupGuard) -> Result<(
     let _ = OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(false)
         .open(mp.join(".metadata_never_index"));
     Ok(())
 }

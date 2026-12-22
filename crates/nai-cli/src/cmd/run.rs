@@ -729,10 +729,12 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
         Err(e) => return Err(e),
     };
     let mut img_names: Vec<String> = img_details.iter().map(|i| i.image_id.clone()).collect();
-    if client.is_remote() && !args.from_snapshot && !snap_ids.iter().any(|s| s == &args.target) {
-        if !img_names.iter().any(|i| i == &args.target) {
-            img_names.push(args.target.clone());
-        }
+    if client.is_remote()
+        && !args.from_snapshot
+        && !snap_ids.iter().any(|s| s == &args.target)
+        && !img_names.iter().any(|i| i == &args.target)
+    {
+        img_names.push(args.target.clone());
     }
 
     let resolved = if client.is_remote()
