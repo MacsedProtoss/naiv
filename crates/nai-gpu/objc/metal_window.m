@@ -113,6 +113,17 @@ struct NaiMetalWindow {
     NSData              *cursor_rgba;
     uint64_t             cursor_lru_clock;
     NaiCursorCacheEntry  cursor_cache[NAI_CURSOR_CACHE_CAP];
+
+    /* Pre-first-frame boot console overlay (main-thread owned, auto-dismissed on first frame). */
+    NSView              *boot_overlay;
+    NSProgressIndicator *boot_spinner;
+    NSTextField         *boot_headline;
+    NSTextField         *boot_detail;
+    NSScrollView        *boot_scroll;
+    NSTextView          *boot_text;
+    NSFont              *boot_font_regular;
+    NSFont              *boot_font_bold;
+    atomic_bool          boot_overlay_dismissed;
 };
 
 static void emit_input(NaiMetalWindow *w, NaiWindowInputEvent ev) {
@@ -304,6 +315,39 @@ static bool ensure_mapped_ring(NaiMetalWindow *w, const NaiDisplayFrameInfo *inf
     return true;
 }
 
+static void dismiss_boot_overlay_on_main(NaiMetalWindow *w);
+
+/* Sample an 8x8 grid across the BGRA IOSurface to distinguish real guest display output
+ * (including minimal GUI solid dark-gray desktops) from uninitialized pure-black (0,0,0) frames
+ * emitted before WindowServer initializes. Runs only until the first non-black frame (< 5 us). */
+static bool surface_has_non_black_content(IOSurfaceRef surf) {
+    if (!surf) return false;
+    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return false;
+    size_t w = IOSurfaceGetWidth(surf);
+    size_t h = IOSurfaceGetHeight(surf);
+    size_t bpr = IOSurfaceGetBytesPerRow(surf);
+    const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
+    bool non_black = false;
+    if (base && w >= 16 && h >= 16 && bpr >= w * 4) {
+        for (size_t gy = 0; gy < 8 && !non_black; gy++) {
+            size_t y = (gy == 0) ? 10 : (gy * h) / 8;
+            if (y >= h) y = h - 1;
+            const uint8_t *row = base + y * bpr;
+            for (size_t gx = 0; gx < 8; gx++) {
+                size_t x = ((gx * 2 + 1) * w) / 16;
+                if (x >= w) x = w - 1;
+                const uint8_t *px = row + x * 4;
+                if (px[0] > 4 || px[1] > 4 || px[2] > 4) {
+                    non_black = true;
+                    break;
+                }
+            }
+        }
+    }
+    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+    return non_black;
+}
+
 static void render_frame_on_worker(NaiMetalWindow *w, const NaiDisplayFrameInfo *info) {
     if (!w || !info || atomic_load_explicit(&w->closed, memory_order_acquire)) return;
 
@@ -315,6 +359,17 @@ static void render_frame_on_worker(NaiMetalWindow *w, const NaiDisplayFrameInfo 
     uint32_t slot = info->active_slot % NAI_PVG_RING_SLOTS;
     id<MTLTexture> srcTex = w->ring_textures[slot];
     if (!srcTex) return;
+
+    if (!atomic_load_explicit(&w->boot_overlay_dismissed, memory_order_acquire)
+        && surface_has_non_black_content(w->ring_surfaces[slot])) {
+        if (!atomic_exchange_explicit(&w->boot_overlay_dismissed, true, memory_order_acq_rel)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!atomic_load_explicit(&w->closed, memory_order_acquire)) {
+                    dismiss_boot_overlay_on_main(w);
+                }
+            });
+        }
+    }
 
     CAMetalLayer *ml = w->metal_layer;
     if (!ml) return;
@@ -1078,10 +1133,154 @@ NaiMetalWindow *nai_metal_window_create(
         w->delegate = del;
         w->metal_layer = ml;
 
+        /* Full-window boot serial console (Plan A: fixed top status bar + scrollable full log).
+         * Auto-dismissed on the first non-black guest IOSurface frame. */
+        NSColor *bgDark = [NSColor colorWithRed:0.043 green:0.047 blue:0.055 alpha:1.0];
+        NSColor *barDark = [NSColor colorWithRed:0.078 green:0.082 blue:0.098 alpha:1.0];
+
+        NSView *overlay = [[NSView alloc] initWithFrame:view.bounds];
+        overlay.translatesAutoresizingMaskIntoConstraints = NO;
+        overlay.wantsLayer = YES;
+        overlay.layer.backgroundColor = [bgDark CGColor];
+        overlay.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+
+        NSView *header = [[NSView alloc] initWithFrame:NSZeroRect];
+        header.translatesAutoresizingMaskIntoConstraints = NO;
+        header.wantsLayer = YES;
+        header.layer.backgroundColor = [barDark CGColor];
+
+        NSView *divider = [[NSView alloc] initWithFrame:NSZeroRect];
+        divider.translatesAutoresizingMaskIntoConstraints = NO;
+        divider.wantsLayer = YES;
+        divider.layer.backgroundColor = [[NSColor colorWithWhite:1.0 alpha:0.10] CGColor];
+
+        NSProgressIndicator *spinner = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
+        spinner.translatesAutoresizingMaskIntoConstraints = NO;
+        spinner.style = NSProgressIndicatorStyleSpinning;
+        spinner.controlSize = NSControlSizeSmall;
+        spinner.indeterminate = YES;
+        [spinner startAnimation:nil];
+
+        NSTextField *headline = [NSTextField labelWithString:@"Starting macOS…"];
+        headline.translatesAutoresizingMaskIntoConstraints = NO;
+        headline.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
+        headline.textColor = [NSColor whiteColor];
+        headline.lineBreakMode = NSLineBreakByTruncatingTail;
+
+        NSTextField *detail = [NSTextField labelWithString:@"Elapsed 0s"];
+        detail.translatesAutoresizingMaskIntoConstraints = NO;
+        detail.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+        detail.textColor = [NSColor colorWithRed:0.65 green:0.78 blue:0.95 alpha:1.0];
+        detail.alignment = NSTextAlignmentRight;
+        detail.lineBreakMode = NSLineBreakByTruncatingTail;
+        [detail setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                         forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+        [header addSubview:spinner];
+        [header addSubview:headline];
+        [header addSubview:detail];
+
+        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+        scroll.translatesAutoresizingMaskIntoConstraints = NO;
+        scroll.borderType = NSNoBorder;
+        scroll.hasVerticalScroller = YES;
+        scroll.hasHorizontalScroller = NO;
+        scroll.autohidesScrollers = YES;
+        scroll.drawsBackground = YES;
+        scroll.backgroundColor = bgDark;
+        scroll.scrollerStyle = NSScrollerStyleOverlay;
+
+        NSTextView *tv = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, rect.size.width, rect.size.height)];
+        tv.minSize = NSMakeSize(0.0, 0.0);
+        tv.maxSize = NSMakeSize(FLT_MAX, FLT_MAX);
+        tv.verticallyResizable = YES;
+        tv.horizontallyResizable = NO;
+        tv.autoresizingMask = NSViewWidthSizable;
+        tv.textContainer.containerSize = NSMakeSize(rect.size.width, FLT_MAX);
+        tv.textContainer.widthTracksTextView = YES;
+        tv.editable = NO;
+        tv.selectable = YES;
+        tv.richText = YES;
+        tv.drawsBackground = YES;
+        tv.backgroundColor = bgDark;
+        tv.textContainerInset = NSMakeSize(16.0, 12.0);
+        tv.automaticQuoteSubstitutionEnabled = NO;
+        tv.automaticDashSubstitutionEnabled = NO;
+        tv.automaticTextReplacementEnabled = NO;
+        scroll.documentView = tv;
+
+        [overlay addSubview:header];
+        [overlay addSubview:divider];
+        [overlay addSubview:scroll];
+        [view addSubview:overlay];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [overlay.leadingAnchor constraintEqualToAnchor:view.leadingAnchor],
+            [overlay.trailingAnchor constraintEqualToAnchor:view.trailingAnchor],
+            [overlay.topAnchor constraintEqualToAnchor:view.topAnchor],
+            [overlay.bottomAnchor constraintEqualToAnchor:view.bottomAnchor],
+
+            [header.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor],
+            [header.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor],
+            [header.topAnchor constraintEqualToAnchor:overlay.topAnchor],
+            [header.heightAnchor constraintEqualToConstant:40.0],
+
+            [spinner.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16.0],
+            [spinner.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+
+            [headline.leadingAnchor constraintEqualToAnchor:spinner.trailingAnchor constant:10.0],
+            [headline.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+            [headline.trailingAnchor constraintLessThanOrEqualToAnchor:detail.leadingAnchor constant:-16.0],
+
+            [detail.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-16.0],
+            [detail.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+
+            [divider.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor],
+            [divider.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor],
+            [divider.topAnchor constraintEqualToAnchor:header.bottomAnchor],
+            [divider.heightAnchor constraintEqualToConstant:1.0],
+
+            [scroll.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor],
+            [scroll.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor],
+            [scroll.topAnchor constraintEqualToAnchor:divider.bottomAnchor],
+            [scroll.bottomAnchor constraintEqualToAnchor:overlay.bottomAnchor],
+        ]];
+
+        w->boot_overlay = overlay;
+        w->boot_spinner = spinner;
+        w->boot_headline = headline;
+        w->boot_detail = detail;
+        w->boot_scroll = scroll;
+        w->boot_text = tv;
+        w->boot_font_regular = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+        w->boot_font_bold = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
+        atomic_store_explicit(&w->boot_overlay_dismissed, false, memory_order_release);
+
         if (pthread_create(&w->render_thread, NULL, render_thread_main, w) == 0) {
             w->render_thread_started = true;
         }
         return w;
+    }
+}
+
+static void dismiss_boot_overlay_on_main(NaiMetalWindow *w) {
+    if (!w) return;
+    if (w->boot_spinner) {
+        [w->boot_spinner stopAnimation:nil];
+    }
+    if (w->boot_overlay) {
+        [w->boot_overlay removeFromSuperview];
+        w->boot_overlay = nil;
+    }
+    w->boot_spinner = nil;
+    w->boot_headline = nil;
+    w->boot_detail = nil;
+    w->boot_scroll = nil;
+    w->boot_text = nil;
+    w->boot_font_regular = nil;
+    w->boot_font_bold = nil;
+    if (w->window && w->view) {
+        [w->window makeFirstResponder:w->view];
     }
 }
 
@@ -1145,6 +1344,93 @@ void nai_metal_window_set_title(NaiMetalWindow *w, const char *title_utf8) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!atomic_load_explicit(&w->closed, memory_order_acquire) && w->window) {
             w->window.title = title;
+        }
+    });
+}
+
+void nai_metal_window_set_boot_status(
+    NaiMetalWindow *w,
+    const char     *headline_utf8,
+    const char     *detail_utf8
+) {
+    if (!w || atomic_load_explicit(&w->closed, memory_order_acquire)) return;
+    if (!headline_utf8) {
+        atomic_store_explicit(&w->boot_overlay_dismissed, true, memory_order_release);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!atomic_load_explicit(&w->closed, memory_order_acquire)) {
+                dismiss_boot_overlay_on_main(w);
+            }
+        });
+        return;
+    }
+    if (atomic_load_explicit(&w->boot_overlay_dismissed, memory_order_acquire)) return;
+    NSString *headline = [NSString stringWithUTF8String:headline_utf8];
+    NSString *detail = detail_utf8 ? [NSString stringWithUTF8String:detail_utf8] : @"";
+    if (!headline) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (atomic_load_explicit(&w->closed, memory_order_acquire)
+            || atomic_load_explicit(&w->boot_overlay_dismissed, memory_order_acquire)) {
+            return;
+        }
+        if (w->boot_headline) {
+            w->boot_headline.stringValue = headline;
+        }
+        if (w->boot_detail && detail) {
+            w->boot_detail.stringValue = detail;
+        }
+    });
+}
+
+bool nai_metal_window_is_boot_overlay_dismissed(NaiMetalWindow *w) {
+    if (!w) return true;
+    return atomic_load_explicit(&w->boot_overlay_dismissed, memory_order_acquire);
+}
+
+void nai_metal_window_append_boot_log(
+    NaiMetalWindow *w,
+    const char     *text_utf8,
+    uint32_t        color_rgb,
+    bool            bold
+) {
+    if (!w || !text_utf8 || atomic_load_explicit(&w->closed, memory_order_acquire)) return;
+    if (atomic_load_explicit(&w->boot_overlay_dismissed, memory_order_acquire)) return;
+    NSString *chunk = [NSString stringWithUTF8String:text_utf8];
+    if (!chunk || chunk.length == 0) return;
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (atomic_load_explicit(&w->closed, memory_order_acquire)
+            || atomic_load_explicit(&w->boot_overlay_dismissed, memory_order_acquire)
+            || !w->boot_text || !w->boot_scroll) {
+            return;
+        }
+        NSTextView *tv = w->boot_text;
+        NSScrollView *scroll = w->boot_scroll;
+        NSRect vis = [scroll.contentView documentVisibleRect];
+        CGFloat docH = NSHeight(tv.bounds);
+        BOOL atBottom = (docH <= NSHeight(vis) + 36.0) || (NSMaxY(vis) >= docH - 36.0);
+
+        NSColor *fg = nil;
+        if (color_rgb != 0) {
+            CGFloat r = ((color_rgb >> 16) & 0xff) / 255.0;
+            CGFloat g = ((color_rgb >> 8) & 0xff) / 255.0;
+            CGFloat b = (color_rgb & 0xff) / 255.0;
+            fg = [NSColor colorWithRed:r green:g blue:b alpha:1.0];
+        } else {
+            fg = [NSColor colorWithRed:0.78 green:0.80 blue:0.83 alpha:1.0];
+        }
+        NSFont *font = (bold && w->boot_font_bold) ? w->boot_font_bold : w->boot_font_regular;
+        NSDictionary *attrs = @{
+            NSFontAttributeName: font ?: [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName: fg,
+        };
+        NSAttributedString *as = [[NSAttributedString alloc] initWithString:chunk attributes:attrs];
+        NSTextStorage *ts = tv.textStorage;
+        [ts beginEditing];
+        [ts appendAttributedString:as];
+        [ts endEditing];
+
+        if (atBottom) {
+            [tv scrollRangeToVisible:NSMakeRange(ts.length, 0)];
         }
     });
 }
@@ -1225,6 +1511,14 @@ void nai_metal_window_destroy(NaiMetalWindow *w) {
         w->invisible_cursor = nil;
         w->active_cursor = nil;
         w->cursor_rgba = nil;
+        w->boot_overlay = nil;
+        w->boot_spinner = nil;
+        w->boot_headline = nil;
+        w->boot_detail = nil;
+        w->boot_scroll = nil;
+        w->boot_text = nil;
+        w->boot_font_regular = nil;
+        w->boot_font_bold = nil;
         w->metal_layer = nil;
         w->window = nil;
         w->view = nil;

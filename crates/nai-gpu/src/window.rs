@@ -61,6 +61,18 @@ unsafe extern "C" {
         rgba_len: usize,
     );
     fn nai_metal_window_set_title(w: *mut NaiMetalWindow, title_utf8: *const c_char);
+    fn nai_metal_window_set_boot_status(
+        w: *mut NaiMetalWindow,
+        headline_utf8: *const c_char,
+        detail_utf8: *const c_char,
+    );
+    fn nai_metal_window_append_boot_log(
+        w: *mut NaiMetalWindow,
+        text_utf8: *const c_char,
+        color_rgb: u32,
+        bold: bool,
+    );
+    fn nai_metal_window_is_boot_overlay_dismissed(w: *mut NaiMetalWindow) -> bool;
     fn nai_metal_window_close(w: *mut NaiMetalWindow);
     fn nai_metal_window_run(w: *mut NaiMetalWindow);
     fn nai_metal_window_destroy(w: *mut NaiMetalWindow);
@@ -228,6 +240,47 @@ impl MetalWindowHandle {
         }
     }
 
+    pub fn set_boot_status(&self, headline: Option<&str>, detail: Option<&str>) {
+        let g = self.inner.ptr.lock();
+        if g.is_null() {
+            return;
+        }
+        match headline {
+            None => unsafe {
+                nai_metal_window_set_boot_status(*g, std::ptr::null(), std::ptr::null())
+            },
+            Some(h) => {
+                let Ok(ch) = CString::new(h) else {
+                    return;
+                };
+                let cd = detail.and_then(|d| CString::new(d).ok());
+                let detail_ptr = cd.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+                unsafe { nai_metal_window_set_boot_status(*g, ch.as_ptr(), detail_ptr) };
+            }
+        }
+    }
+
+    pub fn append_boot_log(&self, text: &str, color_rgb: u32, bold: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let g = self.inner.ptr.lock();
+        if g.is_null() {
+            return;
+        }
+        if let Ok(c) = CString::new(text) {
+            unsafe { nai_metal_window_append_boot_log(*g, c.as_ptr(), color_rgb, bold) };
+        }
+    }
+
+    pub fn is_boot_overlay_dismissed(&self) -> bool {
+        let g = self.inner.ptr.lock();
+        if g.is_null() {
+            return true;
+        }
+        unsafe { nai_metal_window_is_boot_overlay_dismissed(*g) }
+    }
+
     pub fn close(&self) {
         let g = self.inner.ptr.lock();
         if !g.is_null() {
@@ -386,7 +439,8 @@ pub fn run_viewer_on_ctrl_sock(
         },
     )?;
     let handle = window.handle();
-    if initial.epoch > 0 {
+    let live_lazy_rate_bps = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    if initial.epoch > 0 && initial.frame_seq > 0 {
         handle.update_frame(&initial);
     }
 
@@ -395,6 +449,7 @@ pub fn run_viewer_on_ctrl_sock(
     let sub_handle = handle.clone();
     let sub_stop = Arc::clone(&stop);
     let sub_title = base_title.clone();
+    let sub_lazy_rate = Arc::clone(&live_lazy_rate_bps);
     let sub_stream_slot: Arc<parking_lot::Mutex<Option<UnixStream>>> =
         Arc::new(parking_lot::Mutex::new(None));
     let sub_stream_slot_bg = Arc::clone(&sub_stream_slot);
@@ -434,7 +489,15 @@ pub fn run_viewer_on_ctrl_sock(
                             let frame_val = v.get("frame").or_else(|| v.get("result"));
                             if let Some(fv) = frame_val {
                                 if let Ok(info) = serde_json::from_value::<DisplayFrameInfo>(fv.clone()) {
+                                    if info.epoch == 0 || info.frame_seq == 0 {
+                                        continue;
+                                    }
                                     sub_handle.update_frame(&info);
+                                    if !sub_handle.is_boot_overlay_dismissed() {
+                                        fps_frames = 0;
+                                        fps_window = Instant::now();
+                                        continue;
+                                    }
                                     fps_frames += 1;
                                     let dt = fps_window.elapsed();
                                     if dt >= Duration::from_secs(1) {
@@ -444,8 +507,17 @@ pub fn run_viewer_on_ctrl_sock(
                                         } else {
                                             String::new()
                                         };
+                                        let lazy_bps = sub_lazy_rate.load(Ordering::Relaxed);
+                                        let lazy_tag = if lazy_bps >= 128 * 1024 {
+                                            format!(
+                                                " · ↓ lazy {:.1} MiB/s",
+                                                lazy_bps as f64 / (1024.0 * 1024.0)
+                                            )
+                                        } else {
+                                            String::new()
+                                        };
                                         sub_handle.set_title(&format!(
-                                            "{sub_title} ({}x{}{stag} · {:.0} fps · zero-copy IOSurface) [Ctrl+Opt+Q to close]",
+                                            "{sub_title} ({}x{}{stag} · {:.0} fps · zero-copy IOSurface{lazy_tag}) [Ctrl+Opt+Q to close]",
                                             info.width, info.height, fps
                                         ));
                                         fps_frames = 0;
@@ -459,6 +531,105 @@ pub fn run_viewer_on_ctrl_sock(
             }
             if !sub_stop.load(Ordering::Relaxed) {
                 sub_handle.close();
+            }
+        })?;
+
+    // Background thread 2: full-window boot serial console (vte-parsed incremental tail)
+    // + top status bar & live lazy block-pull rate monitor.
+    let status_stop = Arc::clone(&stop);
+    let status_handle = handle.clone();
+    let status_title = base_title.clone();
+    let status_lazy_rate = Arc::clone(&live_lazy_rate_bps);
+    let serial_log_path = ctrl_sock.parent().map(|p| p.join("serial.log"));
+    let api_sock_path = ctrl_sock
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(|p| p.join("nai.sock"));
+    let status_thread = std::thread::Builder::new()
+        .name("nai-metal-boot-status".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let base_bytes = api_sock_path
+                .as_deref()
+                .and_then(query_manager_storage_bytes)
+                .unwrap_or(0);
+            let mut prev_bytes = base_bytes;
+            let mut prev_sample = Instant::now();
+            let mut log_parser = crate::boot_log::BootLogParser::new();
+            let mut serial_offset: u64 = 0;
+            let mut last_header_refresh = Instant::now() - Duration::from_secs(1);
+
+            while !status_stop.load(Ordering::Relaxed) {
+                let first_seen = status_handle.is_boot_overlay_dismissed();
+                if !first_seen {
+                    if let Some(ref log_path) = serial_log_path {
+                        if let Some(new_bytes) = read_serial_incremental(log_path, &mut serial_offset)
+                        {
+                            for chunk in log_parser.feed(&new_bytes) {
+                                status_handle.append_boot_log(
+                                    &chunk.text,
+                                    chunk.color_rgb,
+                                    chunk.bold,
+                                );
+                            }
+                        }
+                    }
+
+                    if last_header_refresh.elapsed() >= Duration::from_millis(400) {
+                        last_header_refresh = Instant::now();
+                        let (delta_bytes, rate_bps) = match api_sock_path
+                            .as_deref()
+                            .and_then(query_manager_storage_bytes)
+                        {
+                            Some(cur_bytes) => {
+                                let dt = prev_sample.elapsed().as_secs_f64().max(0.05);
+                                let step = cur_bytes.saturating_sub(prev_bytes);
+                                let rate = (step as f64 / dt) as u64;
+                                prev_bytes = cur_bytes;
+                                prev_sample = Instant::now();
+                                (cur_bytes.saturating_sub(base_bytes), rate)
+                            }
+                            None => (0, 0),
+                        };
+                        status_lazy_rate.store(rate_bps, Ordering::Relaxed);
+
+                        let stage = log_parser.stage();
+                        let secs = started.elapsed().as_secs();
+                        let detail = format_viewer_boot_detail(secs, delta_bytes, rate_bps);
+                        status_handle.set_boot_status(Some(stage), Some(&detail));
+                        let lazy_tag = if delta_bytes > 0 {
+                            if rate_bps >= 1024 {
+                                format!(
+                                    " · ↓ {:.1} MiB ({:.1} MiB/s)",
+                                    delta_bytes as f64 / (1024.0 * 1024.0),
+                                    rate_bps as f64 / (1024.0 * 1024.0)
+                                )
+                            } else {
+                                format!(" · ↓ {:.1} MiB", delta_bytes as f64 / (1024.0 * 1024.0))
+                            }
+                        } else {
+                            String::new()
+                        };
+                        status_handle.set_title(&format!(
+                            "{status_title} · {stage} ({secs}s{lazy_tag}) [Ctrl+Opt+Q to close]"
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                } else {
+                    if let Some(cur_bytes) = api_sock_path
+                        .as_deref()
+                        .and_then(query_manager_storage_bytes)
+                    {
+                        let dt = prev_sample.elapsed().as_secs_f64().max(0.05);
+                        let step = cur_bytes.saturating_sub(prev_bytes);
+                        let rate = (step as f64 / dt) as u64;
+                        prev_bytes = cur_bytes;
+                        prev_sample = Instant::now();
+                        status_lazy_rate.store(rate, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(Duration::from_millis(1000));
+                }
             }
         })?;
 
@@ -520,6 +691,7 @@ pub fn run_viewer_on_ctrl_sock(
     }
     drop(window);
     let _ = sub_thread.join();
+    let _ = status_thread.join();
     let _ = inp_thread.join();
     Ok(())
 }
@@ -625,4 +797,102 @@ fn send_input_rpc(
     };
     writeln!(wr, "{req}")?;
     wr.flush()
+}
+
+/// Query `GET /v1/storage/cached` on `<data_dir>/nai.sock` using a short-timeout UnixStream to
+/// read total cached bytes from `nai-storaged` without adding extra crate dependencies.
+fn query_manager_storage_bytes(api_sock: &std::path::Path) -> Option<u64> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let mut stream = UnixStream::connect(api_sock).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    stream
+        .write_all(b"GET /v1/storage/cached HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut buf = Vec::with_capacity(2048);
+    let _ = stream.read_to_end(&mut buf);
+    parse_http_storage_bytes(&buf)
+}
+
+fn parse_http_storage_bytes(raw_http: &[u8]) -> Option<u64> {
+    let split = raw_http.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let body = &raw_http[split + 4..];
+    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if !val
+        .get("connected")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    val.get("stats")?
+        .get("bytes_used")
+        .and_then(|v| v.as_u64())
+}
+
+fn read_serial_incremental(path: &std::path::Path, offset: &mut u64) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len < *offset {
+        *offset = 0;
+    }
+    if len == *offset {
+        return None;
+    }
+    f.seek(SeekFrom::Start(*offset)).ok()?;
+    let to_read = (len - *offset).min(256 * 1024) as usize;
+    let mut buf = vec![0u8; to_read];
+    let n = f.read(&mut buf).ok()?;
+    if n == 0 {
+        return None;
+    }
+    buf.truncate(n);
+    *offset += n as u64;
+    Some(buf)
+}
+
+fn format_viewer_boot_detail(
+    elapsed_secs: u64,
+    lazy_delta_bytes: u64,
+    lazy_rate_bps: u64,
+) -> String {
+    if lazy_delta_bytes > 0 {
+        let mib = lazy_delta_bytes as f64 / (1024.0 * 1024.0);
+        if lazy_rate_bps >= 1024 {
+            let rate_mib = lazy_rate_bps as f64 / (1024.0 * 1024.0);
+            format!("Elapsed {elapsed_secs}s · ↓ lazy +{mib:.1} MiB ({rate_mib:.1} MiB/s)")
+        } else {
+            format!("Elapsed {elapsed_secs}s · ↓ lazy +{mib:.1} MiB")
+        }
+    } else {
+        format!("Elapsed {elapsed_secs}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_http_storage_bytes_reads_connected_stats() {
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"connected\":true,\"stats\":{\"bytes_used\":52428800}}";
+        assert_eq!(parse_http_storage_bytes(resp), Some(52_428_800));
+
+        let dis = b"HTTP/1.1 200 OK\r\n\r\n{\"connected\":false}";
+        assert_eq!(parse_http_storage_bytes(dis), None);
+    }
+
+    #[test]
+    fn format_viewer_boot_detail_formats_elapsed_and_lazy_rate() {
+        let d1 = format_viewer_boot_detail(5, 0, 0);
+        assert_eq!(d1, "Elapsed 5s");
+
+        let d2 = format_viewer_boot_detail(14, 32 * 1024 * 1024, 8 * 1024 * 1024);
+        assert_eq!(d2, "Elapsed 14s · ↓ lazy +32.0 MiB (8.0 MiB/s)");
+    }
 }

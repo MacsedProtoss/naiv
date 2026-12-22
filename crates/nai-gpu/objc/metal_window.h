@@ -80,6 +80,26 @@ void nai_metal_window_update_cursor(
 /* Thread-safe: updates window title (e.g. resolution / FPS / disconnect status). */
 void nai_metal_window_set_title(NaiMetalWindow *w, const char *title_utf8);
 
+/* Thread-safe: shows or updates the boot console header before the first guest frame.
+ * Pass headline_utf8 == NULL to dismiss the boot console explicitly. */
+void nai_metal_window_set_boot_status(
+    NaiMetalWindow *w,
+    const char     *headline_utf8,
+    const char     *detail_utf8
+);
+
+/* Thread-safe: appends a styled UTF-8 chunk to the full-window boot serial console.
+ * color_rgb == 0 uses the default console foreground; otherwise 0x00RRGGBB. */
+void nai_metal_window_append_boot_log(
+    NaiMetalWindow *w,
+    const char     *text_utf8,
+    uint32_t        color_rgb,
+    bool            bold
+);
+
+/* Thread-safe: returns true once the boot overlay has been dismissed by a non-blank guest frame. */
+bool nai_metal_window_is_boot_overlay_dismissed(NaiMetalWindow *w);
+
 /* Thread-safe: requests closing the window and exiting nai_metal_window_run(). */
 void nai_metal_window_close(NaiMetalWindow *w);
 

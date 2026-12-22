@@ -16,6 +16,7 @@
 //! (`window::MetalWindow`) import those `IOSurfaceID`s once per epoch via `IOSurfaceLookup`
 //! and render straight to `CAMetalLayer` with zero CPU pixel copies.
 
+pub(crate) mod boot_log;
 pub mod recorder;
 pub mod window;
 
