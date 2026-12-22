@@ -207,6 +207,7 @@ fn build_cache_flock_concurrency_and_lease_gc_protection() {
                         layer_digest: Some(digest),
                         layer_size_bytes: sz,
                         empty_layer: false,
+                        rootfs_omitted: false,
                         builder_snapshot_id: None,
                         host_abi: Some("arm64-test".to_string()),
                         aux_digest: None,
@@ -234,6 +235,7 @@ fn build_cache_flock_concurrency_and_lease_gc_protection() {
             layer_digest: Some(pinned_digest.clone()),
             layer_size_bytes: pinned_sz,
             empty_layer: false,
+            rootfs_omitted: false,
             builder_snapshot_id: None,
             host_abi: None,
             aux_digest: None,
@@ -272,6 +274,7 @@ fn build_cache_flock_concurrency_and_lease_gc_protection() {
             layer_digest: Some(pinned_digest.clone()),
             layer_size_bytes: pinned_sz,
             empty_layer: false,
+            rootfs_omitted: false,
             builder_snapshot_id: None,
             host_abi: None,
             aux_digest: None,
@@ -555,7 +558,8 @@ impl BuildSession for MockSession {
         } else {
             None
         };
-        if self.dirty_payload.is_empty() {
+        if opts.skip_root_seal || self.dirty_payload.is_empty() {
+            self.dirty_payload.clear();
             return Ok(CommittedLayer {
                 empty: true,
                 digest: None,
@@ -1856,6 +1860,314 @@ IMPORT --from=builder disk=sim kind=data-disk
     assert!(out_data.primary_image.aux_path.is_none());
     assert!(out_data.primary_image.ecid.is_none());
     assert_eq!(out_data.primary_image.layer_refs.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rootfs_omitted_entry_does_not_falsely_satisfy_root_consuming_target() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let (executor, exec_state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(
+        Arc::new(MockResolver {
+            base: hybrid_base_image(),
+        }),
+        Arc::new(executor),
+    );
+
+    let df = r#"# syntax=ghcr.io/nai-vm/syntax:1
+FROM base:26.5 AS producer
+RUN echo write-root-file
+RUN --mount=type=disk,id=outdisk,size=2M MOCK_WRITE_DISK:outdisk:0:aa
+
+FROM scratch AS disk-out
+IMPORT --from=producer disk=outdisk kind=data-disk
+"#;
+
+    // 1. Build `--target disk-out`: `producer`'s root disk is NOT consumed, so its root seal is
+    //    skipped (`rootfs_omitted = true`).
+    let out1 = orch
+        .execute(
+            BuildJob {
+                build_id: "omit-1".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    target: Some("disk-out".to_string()),
+                    tags: vec!["disk-out:v1".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out1.primary_image.layer_refs.len(), 1);
+    assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 1);
+
+    // 2. Build `--target producer`: now `producer`'s root disk IS consumed! It MUST NOT falsely
+    //    cache-hit the `rootfs_omitted` entry as an empty layer; it must re-run and seal a real layer!
+    let out2 = orch
+        .execute(
+            BuildJob {
+                build_id: "omit-2".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    target: Some("producer".to_string()),
+                    tags: vec!["producer:v1".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        exec_state.sessions_started.load(Ordering::SeqCst),
+        2,
+        "building root-consuming target after rootfs_omitted cache must miss and execute VM"
+    );
+    assert_eq!(
+        out2.primary_image.layer_refs.len(),
+        3,
+        "producer must now include its newly sealed rootfs delta layer on top of base's 2 layers"
+    );
+
+    // 3. Re-building `--target producer` now hits the sealed non-omitted cache entry (0 VM!).
+    let _out3 = orch
+        .execute(
+            BuildJob {
+                build_id: "omit-3".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    target: Some("producer".to_string()),
+                    tags: vec!["producer:v2".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn zero_copy_stage_bind_copy_from_skips_host_export_and_deduplicates_slots() {
+    struct BindCopyState {
+        sessions_started: AtomicUsize,
+        host_exports: AtomicUsize,
+        bind_copies: Mutex<Vec<(String, Vec<String>, String)>>,
+        observed_bind_slots: Mutex<Vec<Vec<String>>>,
+    }
+    struct BindCopyExecutor(Arc<BindCopyState>);
+    struct BindCopySession {
+        state: Arc<BindCopyState>,
+        dirty: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl BuildExecutor for BindCopyExecutor {
+        fn rootfs_fs(&self) -> RootfsFsKind {
+            RootfsFsKind::Apfs
+        }
+        fn image_kind(&self) -> ImageKind {
+            ImageKind::Macos
+        }
+        fn host_abi(&self) -> String {
+            "darwin-arm64-bindcopy-v1".to_string()
+        }
+        fn supports_stage_bind_copy(&self) -> bool {
+            true
+        }
+        async fn start_session(
+            &self,
+            req: SessionStartReq,
+            _cancel: CancellationToken,
+        ) -> Result<Box<dyn BuildSession>> {
+            self.0.sessions_started.fetch_add(1, Ordering::SeqCst);
+            let slots: Vec<String> = req.bind_mounts.iter().map(|b| b.id.clone()).collect();
+            self.0.observed_bind_slots.lock().unwrap().push(slots);
+            Ok(Box::new(BindCopySession {
+                state: Arc::clone(&self.0),
+                dirty: Vec::new(),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl BuildSession for BindCopySession {
+        async fn apply_copy(
+            &mut self,
+            _op: &CopyOp,
+            _staged_host_dir: &Path,
+            _ctx: &StepExecCtx,
+        ) -> Result<()> {
+            panic!("stage-bind COPY --from must not fall back to host-staged apply_copy")
+        }
+        async fn apply_copy_from_stage_bind(
+            &mut self,
+            op: &CopyOp,
+            slot_id: &str,
+            src_paths: &[String],
+            _ctx: &StepExecCtx,
+        ) -> Result<()> {
+            self.state.bind_copies.lock().unwrap().push((
+                slot_id.to_string(),
+                src_paths.to_vec(),
+                op.dest.clone(),
+            ));
+            self.dirty
+                .extend_from_slice(format!("bindcopy:{slot_id}:{:?}->{}", src_paths, op.dest).as_bytes());
+            Ok(())
+        }
+        async fn apply_run(
+            &mut self,
+            op: &RunOp,
+            _ctx: &StepExecCtx,
+            _observer: &dyn BuildObserver,
+            _cancel: CancellationToken,
+        ) -> Result<RunOutcome> {
+            self.dirty.extend_from_slice(format!("{:?}", op.command).as_bytes());
+            Ok(RunOutcome {
+                exit_code: 0,
+                signal: None,
+            })
+        }
+        async fn export_stage_files(
+            &mut self,
+            _guest_paths: &[String],
+            _host_dest_dir: &Path,
+        ) -> Result<()> {
+            self.state.host_exports.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn commit_layer(
+            &mut self,
+            blob_store: &BlobStore,
+            opts: CommitLayerOpts,
+        ) -> Result<CommittedLayer> {
+            if opts.skip_root_seal || self.dirty.is_empty() {
+                self.dirty.clear();
+                return Ok(CommittedLayer {
+                    empty: true,
+                    digest: None,
+                    size_bytes: 0,
+                    blob_path: None,
+                    builder_snapshot_id: None,
+                    host_abi: Some("darwin-arm64-bindcopy-v1".to_string()),
+                    captured_aux: None,
+                });
+            }
+            let payload = std::mem::take(&mut self.dirty);
+            let (digest, size_bytes, blob_path) = blob_store.ingest_bytes(&mock_layer(&opts.compression, &payload))?;
+            Ok(CommittedLayer {
+                empty: false,
+                digest: Some(digest),
+                size_bytes,
+                blob_path: Some(blob_path),
+                builder_snapshot_id: None,
+                host_abi: Some("darwin-arm64-bindcopy-v1".to_string()),
+                captured_aux: None,
+            })
+        }
+        async fn finish(self: Box<Self>, _keep_vm: bool) -> Result<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(BindCopyState {
+        sessions_started: AtomicUsize::new(0),
+        host_exports: AtomicUsize::new(0),
+        bind_copies: Mutex::new(Vec::new()),
+        observed_bind_slots: Mutex::new(Vec::new()),
+    });
+    let orch = BuildOrchestrator::new(
+        Arc::new(MockResolver {
+            base: hybrid_base_image(),
+        }),
+        Arc::new(BindCopyExecutor(Arc::clone(&state))),
+    );
+
+    let df = r#"
+FROM base:26.5 AS clt
+RUN echo install-clt
+
+FROM base:26.5 AS final
+COPY --from=clt /Library/Developer/CommandLineTools /Library/Developer/CommandLineTools
+COPY --from=clt /Library/Apple/System/Library/Receipts/com.apple.pkg.CLTools_Executables.plist /Library/Apple/System/Library/Receipts/com.apple.pkg.CLTools_Executables.plist
+"#;
+
+    let out1 = orch
+        .execute(
+            BuildJob {
+                build_id: "bc-1".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    tags: vec!["bc:v1".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out1.executed_steps, 3);
+    assert_eq!(
+        state.host_exports.load(Ordering::SeqCst),
+        0,
+        "zero-copy COPY --from must NOT invoke host tar export_stage_files"
+    );
+    let slots = state.observed_bind_slots.lock().unwrap().clone();
+    assert_eq!(slots.len(), 2);
+    assert!(slots[0].is_empty());
+    assert_eq!(
+        slots[1],
+        vec!["bind-stg-0".to_string()],
+        "two COPY --from=clt steps must share 1 deduplicated RO virtio-blk bind slot"
+    );
+    assert_eq!(state.bind_copies.lock().unwrap().len(), 2);
+
+    // Second build with identical inputs hits cache cleanly with 0 VMs!
+    let out2 = orch
+        .execute(
+            BuildJob {
+                build_id: "bc-2".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    tags: vec!["bc:v2".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out2.executed_steps, 0);
+    assert_eq!(state.sessions_started.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

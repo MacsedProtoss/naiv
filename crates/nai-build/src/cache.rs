@@ -334,6 +334,12 @@ pub struct CacheEntry {
     pub layer_size_bytes: u64,
     #[serde(default)]
     pub empty_layer: bool,
+    /// True when this step was cached inside a non-root-consumed disk-producer stage that skipped
+    /// sealing its root disk (`skip_root_seal = true`). A subsequent build that needs this step's
+    /// rootfs (either because the stage's rootfs is consumed or because a later step in the same
+    /// stage cache-missed and must boot a VM) MUST treat this entry as a cache miss!
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rootfs_omitted: bool,
     /// Optional local Warm Builder Snapshot ID (`builder-<short>`) associated with this state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder_snapshot_id: Option<String>,
@@ -1313,6 +1319,7 @@ mod prune_disks_tests {
                 layer_digest: Some("sha256:keptblob".to_string()),
                 layer_size_bytes: 1024,
                 empty_layer: false,
+                rootfs_omitted: false,
                 builder_snapshot_id: None,
                 host_abi: None,
                 aux_digest: None,
@@ -1327,6 +1334,7 @@ mod prune_disks_tests {
                 layer_digest: Some("sha256:deadblob".to_string()),
                 layer_size_bytes: 1024,
                 empty_layer: false,
+                rootfs_omitted: false,
                 builder_snapshot_id: None,
                 host_abi: None,
                 aux_digest: None,

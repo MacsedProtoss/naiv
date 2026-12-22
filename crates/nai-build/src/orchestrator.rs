@@ -306,23 +306,79 @@ impl BuildOrchestrator {
             .map(|&s| plan.stages[s].steps.len())
             .sum();
 
-        // Collect guest paths that downstream stages need via `COPY --from=<stage>` or `IMPORT --from=<stage>`
+        // Collect guest paths that downstream stages need via `COPY --from=<stage>` or `IMPORT --from=<stage>`,
+        // plus stages whose root disk is actually consumed downstream (so disk-only producer stages
+        // can skip compressing their disposable root-disk `upper.data` after clean poweroff).
+        // When the executor supports zero-copy RO APFS `virtio-blk` mounts (`Stage1VmExecutor` on
+        // APFS), route `COPY --from=<non-scratch stage>` directly through an attached RO disk +
+        // `ditto` (preserving APFS `UF_COMPRESSED` / ResourceForks and skipping 15-min tar export)
+        // as long as the stage stays within the safe PCIe mount-slot cap (<= 16 distinct sources).
         let mut stage_export_paths: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut stage_root_disk_consumed: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        let mut stage_uses_bind_copy: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        stage_root_disk_consumed.insert(plan.target_stage);
+        let executor_supports_bind_copy = self.executor.supports_stage_bind_copy();
+
         for &s_idx in &required_stages {
+            if let BaseSource::Stage(dep) = plan.stages[s_idx].base {
+                stage_root_disk_consumed.insert(dep);
+            }
+            let mut copy_from_sources: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
+            let mut has_scratch_copy_source = false;
+            for step in &plan.stages[s_idx].steps {
+                if let BuildStep::Copy(cp) = step {
+                    if let CopySource::Stage { stage_idx: src_s, .. } = &cp.source {
+                        if matches!(plan.stages[*src_s].base, BaseSource::Scratch) {
+                            has_scratch_copy_source = true;
+                        } else {
+                            copy_from_sources.insert(*src_s);
+                        }
+                    }
+                }
+            }
+            let bind_copy_for_stage = executor_supports_bind_copy
+                && !has_scratch_copy_source
+                && !copy_from_sources.is_empty()
+                && copy_from_sources.len() <= 16;
+            if bind_copy_for_stage {
+                stage_uses_bind_copy.insert(s_idx);
+            }
+
             for step in &plan.stages[s_idx].steps {
                 match step {
+                    BuildStep::Run(r) => {
+                        for m in &r.mounts {
+                            if let RunMount::Bind {
+                                from: BindSource::Stage { stage_idx: dep },
+                                ..
+                            } = m
+                            {
+                                stage_root_disk_consumed.insert(*dep);
+                            }
+                        }
+                    }
                     BuildStep::Copy(cp) => {
-                        if let CopySource::Stage { stage_idx, paths } = &cp.source {
-                            let slot = stage_export_paths.entry(*stage_idx).or_default();
-                            for p in paths {
-                                if !slot.contains(p) {
-                                    slot.push(p.clone());
+                        if let CopySource::Stage { stage_idx: src_s, paths } = &cp.source {
+                            if bind_copy_for_stage {
+                                stage_root_disk_consumed.insert(*src_s);
+                            } else {
+                                let slot = stage_export_paths.entry(*src_s).or_default();
+                                for p in paths {
+                                    if !slot.contains(p) {
+                                        slot.push(p.clone());
+                                    }
                                 }
                             }
                         }
                     }
                     BuildStep::Import(imp) => {
                         if let ImportSource::Stage(stage_idx) = imp.from {
+                            if imp.disk.is_none() {
+                                stage_root_disk_consumed.insert(stage_idx);
+                            }
                             let slot = stage_export_paths.entry(stage_idx).or_default();
                             for opt in [&imp.lineage, &imp.aux, &imp.kernel] {
                                 if let Some(p) = opt {
@@ -524,36 +580,42 @@ impl BuildOrchestrator {
                             let dep = stage_results.get(src_s).ok_or_else(|| {
                                 anyhow!("COPY --from stage {src_s} has not been built")
                             })?;
-                            let _export_root = dep
-                                .exported_stage_dir
-                                .as_ref()
-                                .ok_or_else(|| {
-                                    anyhow!("COPY --from stage {src_s} had no exported artifacts")
-                                })?;
-                            // Each exported guest path lives in its own isolated slot directory (`p{idx}`)
-                            // so distinct paths sharing a basename (e.g. `/a/foo` and `/b/foo`) never collide!
-                            let mut merged: BTreeMap<String, ContextEntry> = BTreeMap::new();
-                            for gp in paths {
-                                let slot_dir = dep.exported_stage_slots.get(gp).ok_or_else(|| {
-                                    anyhow!(
-                                        "COPY --from stage {src_s} missing exported slot for '{gp}'"
-                                    )
-                                })?;
-                                let rel_name = Path::new(gp)
-                                    .file_name()
-                                    .map(|f| f.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| ".".to_string());
-                                let slot_entries = collect_context_entries(
-                                    slot_dir,
-                                    &DockerIgnore::default(),
-                                    &[rel_name],
-                                )?;
-                                for e in slot_entries {
-                                    merged.insert(e.staged_rel_path.clone(), e);
+                            if stage_uses_bind_copy.contains(&stage_idx) {
+                                // Zero-copy RO APFS bind path: deterministic content hash derived
+                                // directly from the source stage's sealed `.obd` layer digests + paths.
+                                Some(compute_stage_bind_copy_hash(&dep.layer_refs, paths))
+                            } else {
+                                let _export_root = dep
+                                    .exported_stage_dir
+                                    .as_ref()
+                                    .ok_or_else(|| {
+                                        anyhow!("COPY --from stage {src_s} had no exported artifacts")
+                                    })?;
+                                // Each exported guest path lives in its own isolated slot directory (`p{idx}`)
+                                // so distinct paths sharing a basename (e.g. `/a/foo` and `/b/foo`) never collide!
+                                let mut merged: BTreeMap<String, ContextEntry> = BTreeMap::new();
+                                for gp in paths {
+                                    let slot_dir = dep.exported_stage_slots.get(gp).ok_or_else(|| {
+                                        anyhow!(
+                                            "COPY --from stage {src_s} missing exported slot for '{gp}'"
+                                        )
+                                    })?;
+                                    let rel_name = Path::new(gp)
+                                        .file_name()
+                                        .map(|f| f.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| ".".to_string());
+                                    let slot_entries = collect_context_entries(
+                                        slot_dir,
+                                        &DockerIgnore::default(),
+                                        &[rel_name],
+                                    )?;
+                                    for e in slot_entries {
+                                        merged.insert(e.staged_rel_path.clone(), e);
+                                    }
                                 }
+                                copy_entries = merged.into_values().collect();
+                                Some(compute_copy_content_hash(&copy_entries)?)
                             }
-                            copy_entries = merged.into_values().collect();
-                            Some(compute_copy_content_hash(&copy_entries)?)
                         }
                         CopySource::Image { reference, .. } => {
                             bail!(
@@ -725,6 +787,7 @@ impl BuildOrchestrator {
             // by a subsequent cached disk-mutating step (or a cached workdir-only commit).
             let mut unmaterialized_workdirs: Vec<(String, Option<String>, String)> = Vec::new();
 
+            let root_disk_consumed = stage_root_disk_consumed.contains(&stage_idx);
             if req.no_cache || req.squash {
                 first_miss_idx = 0;
             } else {
@@ -742,7 +805,10 @@ impl BuildOrchestrator {
                             if let MetaOp::Workdir { path } = meta {
                                 if path != "/" {
                                     // If a prior build already materialized & cached this workdir-only step, reuse it!
-                                    if let Some(entry) = cache.lookup(&prep.cache_key)? {
+                                    if let Some(entry) = cache
+                                        .lookup(&prep.cache_key)?
+                                        .filter(|e| !(e.rootfs_omitted && root_disk_consumed))
+                                    {
                                         if !entry.empty_layer {
                                             if let Some(ref d) = entry.layer_digest {
                                                 let bp = cache.blob_store().blob_path(d)?;
@@ -823,7 +889,10 @@ impl BuildOrchestrator {
                     }
 
                     if disks_ready_in_cache {
-                        if let Some(entry) = cache.lookup(&prep.cache_key)? {
+                        if let Some(entry) = cache
+                            .lookup(&prep.cache_key)?
+                            .filter(|e| !(e.rootfs_omitted && root_disk_consumed))
+                        {
                             observer.on_event(BuildEvent::StepStart {
                                 stage: stage_label.clone(),
                                 step_index: prep.global_idx,
@@ -891,9 +960,14 @@ impl BuildOrchestrator {
                 .get(&stage_idx)
                 .map(|v| !v.is_empty())
                 .unwrap_or(false);
-            let remaining_has_disk_mutation = stage.steps[first_miss_idx..]
+            let mut remaining_has_disk_mutation = stage.steps[first_miss_idx..]
                 .iter()
                 .any(|s| s.mutates_disk());
+            if remaining_has_disk_mutation && !root_disk_consumed && first_miss_idx > 0 {
+                // Disposable stages skip intermediate root-disk sealing, so partial prefix hits
+                // have empty layers; replay from step 0 in one VM.
+                first_miss_idx = 0;
+            }
 
             let mut exported_stage_dir: Option<tempfile::TempDir> = None;
             let mut exported_stage_slots: HashMap<String, PathBuf> = HashMap::new();
@@ -917,6 +991,11 @@ impl BuildOrchestrator {
                     if all_present {
                         exported_stage_slots = slots;
                         needs_export = false;
+                    } else if !stage_root_disk_consumed.contains(&stage_idx) {
+                        // Stage skipped sealing its disposable root disk; regenerate exports cleanly.
+                        first_miss_idx = 0;
+                        remaining_has_disk_mutation =
+                            stage.steps.iter().any(|s| s.mutates_disk());
                     }
                 }
             }
@@ -1095,6 +1174,26 @@ impl BuildOrchestrator {
                                 RunMount::Secret { .. } => {}
                             }
                         }
+                    } else if let BuildStep::Copy(cp) = step {
+                        if stage_uses_bind_copy.contains(&stage_idx) {
+                            if let CopySource::Stage { stage_idx: src_s, .. } = &cp.source {
+                                let slot_id = BindSource::Stage { stage_idx: *src_s }.slot_id(true);
+                                if seen_bind_ids.insert(slot_id.clone()) {
+                                    let dep = stage_results.get(src_s).ok_or_else(|| {
+                                        anyhow!(
+                                            "COPY --from=stage:{src_s} missing built stage output"
+                                        )
+                                    })?;
+                                    bind_mounts.push(SessionBindMount {
+                                        id: slot_id,
+                                        backing: SessionBindBacking::ImageLayers {
+                                            layers: dep.layer_refs.clone(),
+                                            virtual_size: dep.virtual_size,
+                                        },
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1234,30 +1333,81 @@ impl BuildOrchestrator {
                                 continue;
                             }
                             BuildStep::Copy(cp) => {
-                                let staging_dir = tempfile::tempdir()?;
-                                let stage_res = match &cp.source {
-                                    CopySource::Inline { filename, content } => {
-                                        std::fs::write(staging_dir.path().join(filename), content)
-                                            .map_err(anyhow::Error::from)
+                                if stage_uses_bind_copy.contains(&stage_idx) {
+                                    if let CopySource::Stage { stage_idx: src_s, paths } =
+                                        &cp.source
+                                    {
+                                        let slot_id =
+                                            BindSource::Stage { stage_idx: *src_s }.slot_id(true);
+                                        if let Err(e) = session
+                                            .apply_copy_from_stage_bind(cp, &slot_id, paths, &ctx)
+                                            .await
+                                        {
+                                            step_failure = Some((prep.global_idx, None, e));
+                                            break;
+                                        }
+                                        executed_steps += 1;
+                                    } else {
+                                        let staging_dir = tempfile::tempdir()?;
+                                        let stage_res = match &cp.source {
+                                            CopySource::Inline { filename, content } => {
+                                                std::fs::write(
+                                                    staging_dir.path().join(filename),
+                                                    content,
+                                                )
+                                                .map_err(anyhow::Error::from)
+                                            }
+                                            CopySource::Context { .. } => stage_entries_to_dir(
+                                                &prep.copy_entries,
+                                                staging_dir.path(),
+                                            ),
+                                            CopySource::Stage { .. } => unreachable!(),
+                                            CopySource::Image { reference, .. } => Err(anyhow!(
+                                                "COPY --from image '{reference}' unsupported"
+                                            )),
+                                        };
+                                        if let Err(e) = stage_res {
+                                            step_failure = Some((prep.global_idx, None, e));
+                                            break;
+                                        }
+                                        if let Err(e) =
+                                            session.apply_copy(cp, staging_dir.path(), &ctx).await
+                                        {
+                                            step_failure = Some((prep.global_idx, None, e));
+                                            break;
+                                        }
+                                        executed_steps += 1;
                                     }
-                                    CopySource::Context { .. } | CopySource::Stage { .. } => {
-                                        stage_entries_to_dir(&prep.copy_entries, staging_dir.path())
+                                } else {
+                                    let staging_dir = tempfile::tempdir()?;
+                                    let stage_res = match &cp.source {
+                                        CopySource::Inline { filename, content } => std::fs::write(
+                                            staging_dir.path().join(filename),
+                                            content,
+                                        )
+                                        .map_err(anyhow::Error::from),
+                                        CopySource::Context { .. } | CopySource::Stage { .. } => {
+                                            stage_entries_to_dir(
+                                                &prep.copy_entries,
+                                                staging_dir.path(),
+                                            )
+                                        }
+                                        CopySource::Image { reference, .. } => Err(anyhow!(
+                                            "COPY --from image '{reference}' unsupported"
+                                        )),
+                                    };
+                                    if let Err(e) = stage_res {
+                                        step_failure = Some((prep.global_idx, None, e));
+                                        break;
                                     }
-                                    CopySource::Image { reference, .. } => {
-                                        Err(anyhow!("COPY --from image '{reference}' unsupported"))
+                                    if let Err(e) =
+                                        session.apply_copy(cp, staging_dir.path(), &ctx).await
+                                    {
+                                        step_failure = Some((prep.global_idx, None, e));
+                                        break;
                                     }
-                                };
-                                if let Err(e) = stage_res {
-                                    step_failure = Some((prep.global_idx, None, e));
-                                    break;
+                                    executed_steps += 1;
                                 }
-                                if let Err(e) =
-                                    session.apply_copy(cp, staging_dir.path(), &ctx).await
-                                {
-                                    step_failure = Some((prep.global_idx, None, e));
-                                    break;
-                                }
-                                executed_steps += 1;
                             }
                             BuildStep::Run(run_op) => {
                                 let mut eff_run = run_op.clone();
@@ -1292,7 +1442,7 @@ impl BuildOrchestrator {
 
                         // Layer sealing decision
                         let is_last_disk = last_disk_idx == Some(i);
-                        let should_seal = is_last_disk || !req.squash;
+                        let should_seal = is_last_disk || (!req.squash && root_disk_consumed);
 
                         // Materialize any trailing `WORKDIR` steps declared AFTER `last_disk_idx`
                         // before final clean Poweroff so they exist on disk in the sealed image!
@@ -1358,11 +1508,14 @@ impl BuildOrchestrator {
                             // requested, `nai-manager` runs a clean standalone `warm_image` on the
                             // final registered image after build completion.
                             let _ = stage_has_disk_mounts;
+                            let skip_root_seal =
+                                is_last_disk && !stage_root_disk_consumed.contains(&stage_idx);
                             let committed = match session
                                 .commit_layer(
                                     cache.blob_store(),
                                     CommitLayerOpts {
                                         final_clean: is_last_disk,
+                                        skip_root_seal,
                                         save_builder_checkpoint: false,
                                         capture_aux: req.capture_aux && is_last_disk,
                                         compression: compression.clone(),
@@ -1418,6 +1571,7 @@ impl BuildOrchestrator {
                                     layer_digest: committed.digest,
                                     layer_size_bytes: committed.size_bytes,
                                     empty_layer: committed.empty,
+                                    rootfs_omitted: skip_root_seal,
                                     builder_snapshot_id: committed.builder_snapshot_id,
                                     host_abi: committed.host_abi.or_else(|| Some(host_abi.clone())),
                                     aux_digest: committed.captured_aux.map(|(d, _)| d),
@@ -1432,6 +1586,21 @@ impl BuildOrchestrator {
                                 created_by: step.display_instruction(),
                                 empty_layer: true,
                             });
+                            if !req.squash && !root_disk_consumed {
+                                cache.put(CacheEntry {
+                                    cache_key: prep.cache_key.clone(),
+                                    layer_digest: None,
+                                    layer_size_bytes: 0,
+                                    empty_layer: true,
+                                    rootfs_omitted: true,
+                                    builder_snapshot_id: None,
+                                    host_abi: Some(host_abi.clone()),
+                                    aux_digest: None,
+                                    created_at: 0,
+                                    last_used_at: 0,
+                                    instruction: step.display_instruction(),
+                                })?;
+                            }
                         }
 
                         observer.on_event(BuildEvent::StepDone {
@@ -1987,6 +2156,26 @@ impl BuildOrchestrator {
             exported_disks: HashMap::new(),
         })
     }
+}
+
+fn compute_stage_bind_copy_hash(layer_refs: &[LayerRef], paths: &[String]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"nai-stage-bind-copy-v1\0");
+    for lr in layer_refs {
+        if let Some(d) = lr.digest() {
+            h.update(d.as_bytes());
+        } else if let LayerRef::Local { path, .. } = lr {
+            h.update(path.to_string_lossy().as_bytes());
+        }
+        h.update(b"\0");
+    }
+    h.update(b"paths\0");
+    for p in paths {
+        h.update(p.as_bytes());
+        h.update(b"\0");
+    }
+    format!("sha256:{}", hex::encode(h.finalize()))
 }
 
 fn resolve_import_file_path(

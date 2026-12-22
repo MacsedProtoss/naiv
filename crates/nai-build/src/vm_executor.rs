@@ -1045,6 +1045,10 @@ impl BuildExecutor for Stage1VmExecutor {
         self.provider.host_abi()
     }
 
+    fn supports_stage_bind_copy(&self) -> bool {
+        self.rootfs_fs() == RootfsFsKind::Apfs
+    }
+
     async fn start_session(
         &self,
         req: SessionStartReq,
@@ -1268,29 +1272,15 @@ impl Stage1VmSession {
     }
 }
 
-/// Generate a zero-`diskutil`, zero-`awk` pure POSIX `/bin/sh` guest script that locates the
-/// read-only VirtIO-BLK APFS disk matching `disk_id` via `ioreg -r -c AppleVirtIOBlockStorageDevice -l`,
-/// mounts its synthesized `System`, `Data`, and `Preboot` APFS volumes read-only
-/// (`mount -t apfs -o rdonly,nobrowse`), resolves `src_rel` across the appropriate volume,
-/// and links `target_clean` to it.
-fn build_guest_apfs_bind_script(
-    disk_id: &str,
-    apfs_base: &str,
-    src_rel: &str,
-    target_clean: &str,
-    parent: &str,
-    stash: &str,
-) -> String {
+/// Generate the zero-`diskutil`, zero-`awk` pure POSIX `/bin/sh` preamble that discovers the
+/// read-only VirtIO-BLK APFS disk matching `disk_id` via `ioreg -r -c AppleVirtIOBlockStorageDevice -l`
+/// and mounts its synthesized `System`, `Data`, and `Preboot` volumes read-only under `apfs_base`.
+/// Sets `SYS_MP`, `DATA_MP`, `PREBOOT_MP`, and defines `resolve_apfs_rel <rel>`.
+fn build_guest_apfs_mount_preamble(disk_id: &str, apfs_base: &str) -> String {
     let q_id = shell_single_quote(disk_id);
     let q_base = shell_single_quote(apfs_base);
-    let q_rel = shell_single_quote(src_rel);
-    let q_target = shell_single_quote(target_clean);
-    let q_parent = shell_single_quote(parent);
-    let q_stash = shell_single_quote(stash);
     format!(
-        r#"set -eu
-BASE={q_base}
-REL={q_rel}
+        r#"BASE={q_base}
 ID={q_id}
 /bin/mkdir -p -- "$BASE/sys" "$BASE/data" "$BASE/preboot"
 SYS_DEV=""; DATA_DEV=""; PREBOOT_DEV=""; FIRST_DEV=""
@@ -1384,32 +1374,72 @@ if [ -n "$PREBOOT_DEV" ]; then
     fi
   fi
 fi
-RESOLVED=""
-case "$REL" in
-  System/Volumes/Preboot/*)
-    SUB="${{REL#System/Volumes/Preboot/}}"
-    if [ -n "$PREBOOT_MP" ] && [ -e "$PREBOOT_MP/$SUB" ]; then RESOLVED="$PREBOOT_MP/$SUB"; fi
-    ;;
-  System/Volumes/Preboot)
-    RESOLVED="$PREBOOT_MP"
-    ;;
-  System/Volumes/Data/*)
-    SUB="${{REL#System/Volumes/Data/}}"
-    if [ -n "$DATA_MP" ] && [ -e "$DATA_MP/$SUB" ]; then RESOLVED="$DATA_MP/$SUB"; fi
-    ;;
-  System/Volumes/Data)
-    RESOLVED="$DATA_MP"
-    ;;
-  ""|".")
-    if [ -n "$SYS_MP" ]; then RESOLVED="$SYS_MP"; else RESOLVED="$DATA_MP"; fi
-    ;;
-  *)
-    if [ -n "$SYS_MP" ] && [ -e "$SYS_MP/$REL" ]; then RESOLVED="$SYS_MP/$REL"
-    elif [ -n "$DATA_MP" ] && [ -e "$DATA_MP/$REL" ]; then RESOLVED="$DATA_MP/$REL"
-    elif [ -n "$PREBOOT_MP" ] && [ -e "$PREBOOT_MP/$REL" ]; then RESOLVED="$PREBOOT_MP/$REL"
-    fi
-    ;;
-esac
+resolve_apfs_rel() {{
+  rel="$1"
+  RESOLVED=""
+  case "$rel" in
+    System/Volumes/Preboot/*)
+      sub="${{rel#System/Volumes/Preboot/}}"
+      if [ -n "$PREBOOT_MP" ] && [ -e "$PREBOOT_MP/$sub" ]; then RESOLVED="$PREBOOT_MP/$sub"; fi
+      ;;
+    System/Volumes/Preboot)
+      RESOLVED="$PREBOOT_MP"
+      ;;
+    System/Volumes/Data/*)
+      sub="${{rel#System/Volumes/Data/}}"
+      if [ -n "$DATA_MP" ] && [ -e "$DATA_MP/$sub" ]; then RESOLVED="$DATA_MP/$sub"; fi
+      ;;
+    System/Volumes/Data)
+      RESOLVED="$DATA_MP"
+      ;;
+    ""|".")
+      if [ -n "$DATA_MP" ]; then RESOLVED="$DATA_MP"; else RESOLVED="$SYS_MP"; fi
+      ;;
+    etc/*|var/*|tmp/*|etc|var|tmp)
+      if [ -n "$DATA_MP" ] && [ -e "$DATA_MP/private/$rel" ]; then RESOLVED="$DATA_MP/private/$rel"
+      elif [ -n "$DATA_MP" ] && [ -e "$DATA_MP/$rel" ]; then RESOLVED="$DATA_MP/$rel"
+      elif [ -n "$SYS_MP" ] && [ -e "$SYS_MP/$rel" ]; then RESOLVED="$SYS_MP/$rel"
+      fi
+      ;;
+    System/*|System)
+      if [ -n "$SYS_MP" ] && [ -e "$SYS_MP/$rel" ]; then RESOLVED="$SYS_MP/$rel"
+      elif [ -n "$DATA_MP" ] && [ -e "$DATA_MP/$rel" ]; then RESOLVED="$DATA_MP/$rel"
+      fi
+      ;;
+    *)
+      if [ -n "$DATA_MP" ] && [ -e "$DATA_MP/$rel" ]; then RESOLVED="$DATA_MP/$rel"
+      elif [ -n "$SYS_MP" ] && [ -e "$SYS_MP/$rel" ]; then RESOLVED="$SYS_MP/$rel"
+      elif [ -n "$PREBOOT_MP" ] && [ -e "$PREBOOT_MP/$rel" ]; then RESOLVED="$PREBOOT_MP/$rel"
+      fi
+      ;;
+  esac
+}}"#
+    )
+}
+
+/// Generate a zero-`diskutil`, zero-`awk` pure POSIX `/bin/sh` guest script that locates the
+/// read-only VirtIO-BLK APFS disk matching `disk_id` via `ioreg -r -c AppleVirtIOBlockStorageDevice -l`,
+/// mounts its synthesized `System`, `Data`, and `Preboot` APFS volumes read-only
+/// (`mount -t apfs -o rdonly,nobrowse`), resolves `src_rel` across the appropriate volume,
+/// and links `target_clean` to it.
+fn build_guest_apfs_bind_script(
+    disk_id: &str,
+    apfs_base: &str,
+    src_rel: &str,
+    target_clean: &str,
+    parent: &str,
+    stash: &str,
+) -> String {
+    let preamble = build_guest_apfs_mount_preamble(disk_id, apfs_base);
+    let q_rel = shell_single_quote(src_rel);
+    let q_target = shell_single_quote(target_clean);
+    let q_parent = shell_single_quote(parent);
+    let q_stash = shell_single_quote(stash);
+    format!(
+        r#"set -eu
+{preamble}
+REL={q_rel}
+resolve_apfs_rel "$REL"
 if [ -z "$RESOLVED" ]; then
   echo "bind source '/$REL' not found in image disk '$ID' (sys=$SYS_DEV->$SYS_MP data=$DATA_DEV->$DATA_MP preboot=$PREBOOT_DEV->$PREBOOT_MP)" >&2
   exit 1
@@ -1418,6 +1448,102 @@ fi
 if [ -L {q_target} ]; then /bin/rm -f -- {q_target}
 elif [ -e {q_target} ]; then /bin/rm -rf -- {q_stash} && /bin/mv -- {q_target} {q_stash}; fi
 /bin/ln -s -- "$RESOLVED" {q_target}"#
+    )
+}
+
+/// Generate a zero-`diskutil`, zero-`awk` pure POSIX `/bin/sh` guest script that executes
+/// `COPY --from=<stage>` directly from the source stage's read-only APFS `virtio-blk` via
+/// `/usr/bin/ditto` (preserving APFS `UF_COMPRESSED` / ResourceForks / xattrs / symlinks) and
+/// unconditionally unmounts all temporary read-only mountpoints on exit.
+fn build_guest_apfs_copy_script(
+    disk_id: &str,
+    apfs_base: &str,
+    src_paths: &[String],
+    dest: &str,
+    chown: Option<&str>,
+    chmod: Option<&str>,
+    strip_quarantine: bool,
+) -> String {
+    let preamble = build_guest_apfs_mount_preamble(disk_id, apfs_base);
+    let multi_or_dir_dest = src_paths.len() > 1 || dest.ends_with('/');
+    let dst_clean = if dest == "/" {
+        "/".to_string()
+    } else {
+        dest.trim_end_matches('/').to_string()
+    };
+    let q_dst = shell_single_quote(&dst_clean);
+
+    let mut copy_cmds = String::new();
+    for sp in src_paths {
+        let rel = sp.trim_start_matches('/');
+        let q_rel = shell_single_quote(rel);
+        let q_raw = shell_single_quote(sp);
+        copy_cmds.push_str(&format!(
+            r#"resolve_apfs_rel {q_rel}
+if [ -z "$RESOLVED" ]; then
+  echo "COPY --from source {q_raw} not found in stage APFS disk '$ID' (sys=$SYS_DEV->$SYS_MP data=$DATA_DEV->$DATA_MP preboot=$PREBOOT_DEV->$PREBOOT_MP)" >&2
+  exit 1
+fi
+"#
+        ));
+        if multi_or_dir_dest {
+            copy_cmds.push_str(&format!(
+                r#"/bin/mkdir -p -- {q_dst}
+ITEM_NAME="$(/usr/bin/basename -- "$RESOLVED")"
+TARGET_ITEM="{dst_prefix}/$ITEM_NAME"
+/usr/bin/ditto -- "$RESOLVED" "$TARGET_ITEM"
+"#,
+                dst_prefix = if dst_clean == "/" { "" } else { &dst_clean }
+            ));
+        } else {
+            copy_cmds.push_str(&format!(
+                r#"if [ -d "$RESOLVED" ] && [ ! -L "$RESOLVED" ]; then
+  /bin/mkdir -p -- {q_dst}
+  /usr/bin/ditto -- "$RESOLVED" {q_dst}
+else
+  DST_PARENT="$(/usr/bin/dirname -- {q_dst})"
+  /bin/mkdir -p -- "$DST_PARENT"
+  /usr/bin/ditto -- "$RESOLVED" {q_dst}
+fi
+TARGET_ITEM={q_dst}
+"#
+            ));
+        }
+        if let Some(owner) = chown {
+            let q_owner = shell_single_quote(owner);
+            copy_cmds.push_str(&format!(
+                "/usr/sbin/chown -Rh -- {q_owner} \"$TARGET_ITEM\"\n"
+            ));
+        }
+        if let Some(mode) = chmod {
+            let q_mode = shell_single_quote(mode);
+            let dir_mode = effective_dir_mode(mode);
+            let q_dir_mode = shell_single_quote(&dir_mode);
+            copy_cmds.push_str(&format!(
+                "if [ -d \"$TARGET_ITEM\" ] && [ ! -L \"$TARGET_ITEM\" ]; then \
+                   /usr/bin/find \"$TARGET_ITEM\" -type d -exec /bin/chmod -- {q_dir_mode} {{}} + && \
+                   /usr/bin/find \"$TARGET_ITEM\" -type f -exec /bin/chmod -- {q_mode} {{}} +; \
+                 else /bin/chmod -- {q_mode} \"$TARGET_ITEM\"; fi\n"
+            ));
+        }
+        if strip_quarantine {
+            copy_cmds.push_str(
+                "/usr/bin/xattr -dr com.apple.quarantine \"$TARGET_ITEM\" >/dev/null 2>&1 || true\n",
+            );
+        }
+    }
+
+    format!(
+        r#"set -eu
+{preamble}
+cleanup_apfs_copy() {{
+  for sub in preboot data sys; do
+    /sbin/umount -f -- "$BASE/$sub" >/dev/null 2>&1 || true
+  done
+  /bin/rm -rf -- "$BASE" >/dev/null 2>&1 || true
+}}
+trap cleanup_apfs_copy EXIT
+{copy_cmds}"#
     )
 }
 
@@ -1575,6 +1701,55 @@ impl BuildSession for Stage1VmSession {
             }
         }
         res
+    }
+
+    async fn apply_copy_from_stage_bind(
+        &mut self,
+        op: &CopyOp,
+        slot_id: &str,
+        src_paths: &[String],
+        ctx: &StepExecCtx,
+    ) -> Result<()> {
+        let live_bind = self.vm.bind_mounts.get(slot_id).ok_or_else(|| {
+            anyhow!("COPY --from stage bind slot '{slot_id}' was not attached to build VM")
+        })?;
+        let LiveBindMount::ApfsDisk { disk_id } = live_bind else {
+            bail!("COPY --from stage bind slot '{slot_id}' is not an APFS disk mount");
+        };
+        let disk_id = disk_id.clone();
+        let apfs_base = format!("/tmp/.nai-copy-apfs-{disk_id}-{}", ctx.step_index);
+        let script = build_guest_apfs_copy_script(
+            &disk_id,
+            &apfs_base,
+            src_paths,
+            &op.dest,
+            op.chown.as_deref(),
+            op.chmod.as_deref(),
+            op.strip_quarantine,
+        );
+        let resp = self
+            .agent
+            .rpc_json(&serde_json::json!({
+                "op": "exec",
+                "cmd": "/bin/sh",
+                "args": ["-c", script],
+            }))
+            .await;
+        // Belt-and-suspenders host-driven unmount in case guest script exited early.
+        self.unmount_bind_apfs_roots(std::slice::from_ref(&apfs_base))
+            .await;
+        let resp = resp?;
+        if !resp.ok {
+            bail!(
+                "zero-copy COPY --from ({:?} -> '{}') via APFS bind '{}' failed: {:?} (output: {})",
+                src_paths,
+                op.dest,
+                slot_id,
+                resp.error,
+                resp.output.as_deref().unwrap_or("").trim()
+            );
+        }
+        Ok(())
     }
 
     async fn apply_run(
@@ -2044,6 +2219,26 @@ done"#
                     .await;
                 return Err(e.context("enable per-RUN --network=none isolation on build VM"));
             }
+        } else if !self.dns_ready {
+            // Wait up to 8s once per booted build VM for macOS `configd` to publish DNS into
+            // `SCDynamicStore` (0ms fast-pass on static Manual Minimal images; absorbs DHCP lag
+            // on Stock images so Dockerfiles never need manual curl retry loops).
+            let dns_wait = r#"if [ -x /usr/sbin/scutil ]; then
+  for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32; do
+    /usr/sbin/scutil --dns 2>/dev/null | /usr/bin/grep -q 'nameserver\[0\]' && exit 0
+    /bin/sleep 0.25
+  done
+fi
+exit 0"#;
+            let _ = self
+                .agent
+                .rpc_json(&serde_json::json!({
+                    "op": "exec",
+                    "cmd": "/bin/sh",
+                    "args": ["-c", dns_wait],
+                }))
+                .await;
+            self.dns_ready = true;
         }
 
         let run_res = self
@@ -2112,7 +2307,7 @@ done"#
             .quiesce_fs(&AgentQuiesceFsParams {
                 paths: quiesce_paths,
                 clean_caches: false,
-                trim: opts.final_clean,
+                trim: opts.final_clean && !opts.skip_root_seal,
                 trim_ubc: false,
             })
             .await?;
@@ -2158,6 +2353,18 @@ done"#
             } else {
                 None
             };
+
+            if opts.skip_root_seal {
+                return Ok(CommittedLayer {
+                    empty: true,
+                    digest: None,
+                    size_bytes: 0,
+                    blob_path: None,
+                    builder_snapshot_id,
+                    host_abi: Some(self.provider.host_abi()),
+                    captured_aux,
+                });
+            }
 
             let comp = opts.compression.clone();
             let upper_dir = self.vm.upper_dir.clone();
@@ -2247,5 +2454,78 @@ done"#
         let vm_id = self.vm.vm_id.clone();
         self.provider.destroy_build_vm(&vm_id, keep_vm).await?;
         Ok(if keep_vm { Some(vm_id) } else { None })
+    }
+}
+
+#[cfg(test)]
+mod apfs_script_tests {
+    use super::*;
+
+    #[test]
+    fn apfs_bind_and_copy_scripts_pass_posix_sh_syntax_check() {
+        let bind_sh = build_guest_apfs_bind_script(
+            "bind-stg-0",
+            "/tmp/.nai-bind-apfs-bind-stg-0",
+            "Library/Developer/CommandLineTools",
+            "/tmp/clt",
+            "/tmp",
+            "/tmp/clt.nai-bind-orig-1",
+        );
+        let copy_single = build_guest_apfs_copy_script(
+            "bind-stg-0",
+            "/tmp/.nai-copy-apfs-bind-stg-0-1",
+            &["/Library/Developer/CommandLineTools".to_string()],
+            "/Library/Developer/CommandLineTools",
+            Some("nai:admin"),
+            Some("0644"),
+            true,
+        );
+        let copy_multi = build_guest_apfs_copy_script(
+            "bind-stg-0",
+            "/tmp/.nai-copy-apfs-bind-stg-0-2",
+            &[
+                "/Library/Apple/System/Library/Receipts/com.apple.pkg.CLTools_Executables.plist"
+                    .to_string(),
+                "/Library/Apple/System/Library/Receipts/com.apple.pkg.CLTools_Executables.bom"
+                    .to_string(),
+            ],
+            "/Library/Apple/System/Library/Receipts/",
+            None,
+            None,
+            false,
+        );
+
+        assert!(copy_single.contains("/usr/bin/ditto --"));
+        assert!(copy_single.contains("trap cleanup_apfs_copy EXIT"));
+        assert!(copy_single.contains("/usr/sbin/chown -Rh -- 'nai:admin'"));
+        assert!(copy_single.contains("'0755'")); // effective_dir_mode("0644") -> "0755"
+        assert!(copy_single.contains("com.apple.quarantine"));
+        assert!(copy_multi.contains("ITEM_NAME="));
+
+        for (label, script) in [
+            ("bind", bind_sh),
+            ("copy_single", copy_single),
+            ("copy_multi", copy_multi),
+        ] {
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-n")
+                .stdin(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn /bin/sh -n");
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{label} script failed /bin/sh -n: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

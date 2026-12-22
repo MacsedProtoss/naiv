@@ -182,6 +182,10 @@ impl RunOutcome {
 pub struct CommitLayerOpts {
     /// When true, perform final clean unmount/poweroff + offline seal (Stage 1).
     pub final_clean: bool,
+    /// When true (with `final_clean`), still perform clean guest `poweroff` so attached raw
+    /// `--mount=type=disk` volumes flush cleanly, but skip compressing/sealing the VM's own
+    /// disposable root-disk `upper.data` because no downstream stage consumes this stage's rootfs.
+    pub skip_root_seal: bool,
     /// When true, capture a local Warm Builder Snapshot for fast subsequent incremental builds.
     pub save_builder_checkpoint: bool,
     /// When true (with `final_clean`), capture the build VM's `aux.raw` (NVRAM / LocalPolicy) into
@@ -215,6 +219,13 @@ pub trait BuildExecutor: Send + Sync {
     /// Current host ABI fingerprint used to verify whether cached Warm Builder Snapshots can fork.
     fn host_abi(&self) -> String;
 
+    /// Whether this executor supports executing `COPY --from=<stage>` by attaching the source
+    /// stage's sealed read-only APFS `.obd` stack via `virtio-blk` and copying directly inside the
+    /// target VM (`ditto`), avoiding slow/lossy host tar export/upload round-trips.
+    fn supports_stage_bind_copy(&self) -> bool {
+        false
+    }
+
     /// Boot or fork a build session positioned at `req.base_layers` (or `req.warm_snapshot_id`).
     async fn start_session(
         &self,
@@ -245,6 +256,19 @@ pub trait BuildSession: Send {
         staged_host_dir: &Path,
         ctx: &StepExecCtx,
     ) -> Result<()>;
+
+    /// Execute `COPY --from=<stage>` directly inside the target VM by mounting the source stage's
+    /// attached read-only APFS `virtio-blk` (`slot_id`) and copying `src_paths` with `ditto`
+    /// (preserving APFS compression, ResourceForks, xattrs, symlinks, and ownership).
+    async fn apply_copy_from_stage_bind(
+        &mut self,
+        _op: &CopyOp,
+        _slot_id: &str,
+        _src_paths: &[String],
+        _ctx: &StepExecCtx,
+    ) -> Result<()> {
+        anyhow::bail!("apply_copy_from_stage_bind is not supported by this BuildSession")
+    }
 
     /// Execute a `RUN` instruction, streaming stdout/stderr chunks to `observer` and returning the
     /// exact POSIX exit code.
