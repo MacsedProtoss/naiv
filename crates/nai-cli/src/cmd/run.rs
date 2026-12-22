@@ -1,5 +1,5 @@
 use crate::client::{percent_encode, NaiClient};
-use crate::cmd::exec::{exec_stream_via_api, resolve_env_vars};
+use crate::cmd::exec::{exec_stream_via_api_with_ready_hook, resolve_env_vars};
 use crate::cmd::network::NetworkCliArgs;
 use crate::error::ExitCodeError;
 use crate::output::{format_mib, format_ports, format_profile, OutputCtx};
@@ -153,6 +153,9 @@ pub struct RunArgs {
     /// Enable RegistryFS lazy on-demand pulling when auto-pulling an OCI image.
     #[arg(long)]
     pub lazy: bool,
+    /// Stream guest serial boot logs and lazy block-pull progress to stderr while starting.
+    #[arg(long)]
+    pub verbose: bool,
     /// Number of vCPUs (default `4` for cold boot; inherits snapshot CPUs on fork).
     #[arg(long, alias = "cpu")]
     pub cpus: Option<u32>,
@@ -895,6 +898,12 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
         !args.detach && !args.view && (!args.command.is_empty() || args.interactive || args.tty);
 
     if should_exec {
+        let mut boot_monitor = crate::progress::BootProgressGuard::start(
+            client.clone(),
+            rec.vm_id.clone(),
+            crate::progress::progress_enabled(&out),
+            args.verbose,
+        );
         // Ensure all configured mounts (`-v`, `--mount`, Dockerfile `VOLUME`) are mounted inside
         // the guest before executing the attached command (eliminating the cold-boot mount race).
         let mounts_url = format!("/v1/vms/{}/mounts", percent_encode(&rec.vm_id));
@@ -914,7 +923,11 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                     || !args.image_mounts_ro.is_empty(),
             );
         if has_mounts {
-            wait_and_sync_mounts(client, &rec.vm_id, Duration::from_secs(120)).await?;
+            if let Err(e) = wait_and_sync_mounts(client, &rec.vm_id, Duration::from_secs(120)).await
+            {
+                boot_monitor.stop();
+                return Err(e);
+            }
         }
 
         // Inherit ENTRYPOINT / CMD from image runtime_config when running from a built image.
@@ -957,8 +970,15 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
             detach: false,
             ..Default::default()
         };
-        let exec_res =
-            exec_stream_via_api(client, &rec.vm_id, params, Duration::from_secs(120)).await;
+        let exec_res = exec_stream_via_api_with_ready_hook(
+            client,
+            &rec.vm_id,
+            params,
+            Duration::from_secs(120),
+            Some(boot_monitor.stopper()),
+        )
+        .await;
+        boot_monitor.stop();
         if args.rm {
             let _ = client
                 .delete_json(&format!(

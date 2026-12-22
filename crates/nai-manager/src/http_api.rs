@@ -1271,8 +1271,9 @@ async fn vm_logs(
                     None => 0,
                 };
                 for line in &lines[start..] {
+                    let clean = line.trim_end_matches('\r');
                     if tx
-                        .send(Ok(Event::default().event("log").data(*line)))
+                        .send(Ok(Event::default().event("log").data(clean)))
                         .await
                         .is_err()
                     {
@@ -1296,7 +1297,8 @@ async fn vm_logs(
                             if f.read_to_string(&mut chunk).is_ok() && !chunk.is_empty() {
                                 offset += chunk.len() as u64;
                                 for line in chunk.lines() {
-                                    if tx.send(Ok(Event::default().event("log").data(line))).await.is_err() {
+                                    let clean = line.trim_end_matches('\r');
+                                    if tx.send(Ok(Event::default().event("log").data(clean))).await.is_err() {
                                         return;
                                     }
                                 }

@@ -664,3 +664,370 @@ mod build_view_tests {
         assert!(buf.stdout.is_empty(), "completed line should be flushed");
     }
 }
+
+/// Infer a human-readable guest boot phase from the trailing lines of a VM's serial console log.
+pub fn infer_boot_stage(serial_tail: &str) -> &'static str {
+    let lower = serial_tail.to_ascii_lowercase();
+    if lower.contains("nai-agent")
+        || lower.contains("windowserver")
+        || lower.contains("loginwindow")
+        || lower.contains("launchservices")
+    {
+        "Starting macOS services…"
+    } else if lower.contains("launchd")
+        || lower.contains("bsd root")
+        || lower.contains("rooting via")
+        || lower.contains("apfs_vfsop_mount")
+    {
+        "Booting macOS…"
+    } else if lower.contains("darwin kernel")
+        || lower.contains("vm_page_bootstrap")
+        || lower.contains("virtualmac")
+        || lower.contains("xnu-")
+    {
+        "Booting XNU kernel…"
+    } else if lower.contains("ambrosia")
+        || lower.contains("iboot")
+        || lower.contains("kernelcache")
+    {
+        "Booting firmware…"
+    } else {
+        "Starting VM…"
+    }
+}
+
+/// Extract `(bytes_used, cache_misses, cache_refills)` from `GET /v1/storage/cached`.
+pub fn parse_storage_cached_snapshot(val: &serde_json::Value) -> Option<(u64, u64, u64)> {
+    if !val
+        .get("connected")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let stats = val.get("stats")?;
+    let bytes_used = stats.get("bytes_used").and_then(|v| v.as_u64())?;
+    let misses = stats
+        .get("cache_misses")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let refills = stats
+        .get("cache_refills")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    Some((bytes_used, misses, refills))
+}
+
+/// Format the single-line stderr boot status message shown while waiting for a VM to become ready.
+pub fn format_boot_status_line(
+    stage: &str,
+    elapsed: Duration,
+    lazy_delta_bytes: u64,
+    lazy_rate_bps: f64,
+) -> String {
+    let secs = elapsed.as_secs();
+    if lazy_delta_bytes > 0 {
+        let mib = lazy_delta_bytes as f64 / (1024.0 * 1024.0);
+        if lazy_rate_bps >= 1024.0 {
+            let rate_mib = lazy_rate_bps / (1024.0 * 1024.0);
+            format!("{stage} ({secs}s) · ↓ lazy +{mib:.1} MiB ({rate_mib:.1} MiB/s)")
+        } else {
+            format!("{stage} ({secs}s) · ↓ lazy +{mib:.1} MiB")
+        }
+    } else {
+        format!("{stage} ({secs}s)")
+    }
+}
+
+/// Background stderr boot monitor for `nai run`:
+/// - Default (TTY, non-verbose): waits 300ms (so sub-second Warm Snapshot forks stay silent) and
+///   then shows a single erasable spinner with boot stage + live lazy block pull throughput.
+/// - `--verbose`: streams live serial console logs (`GET /v1/vms/{id}/logs?follow=true`) and
+///   periodic lazy-pull deltas to stderr.
+pub struct BootProgressGuard {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    bar: Arc<Mutex<Option<ProgressBar>>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl BootProgressGuard {
+    pub fn start(
+        client: crate::client::NaiClient,
+        vm_id: String,
+        show_spinner: bool,
+        verbose: bool,
+    ) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bar: Arc<Mutex<Option<ProgressBar>>> = Arc::new(Mutex::new(None));
+        if !verbose && !show_spinner {
+            return Self {
+                stop,
+                bar,
+                task: None,
+            };
+        }
+
+        let stop_bg = Arc::clone(&stop);
+        let bar_bg = Arc::clone(&bar);
+        let task = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let base_storage = client
+                .get_json("/v1/storage/cached")
+                .await
+                .ok()
+                .and_then(|v| parse_storage_cached_snapshot(&v));
+            let base_bytes = base_storage.map(|s| s.0).unwrap_or(0);
+            let mut prev_bytes = base_bytes;
+            let mut prev_sample = std::time::Instant::now();
+
+            if verbose {
+                let logs_url = format!(
+                    "/v1/vms/{}/logs?follow=true",
+                    crate::client::percent_encode(&vm_id)
+                );
+                let stop_lazy = Arc::clone(&stop_bg);
+                let client_lazy = client.clone();
+                let lazy_task = tokio::spawn(async move {
+                    let mut last_reported_bytes = base_bytes;
+                    let mut last_tick = std::time::Instant::now();
+                    while !stop_lazy.load(std::sync::atomic::Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if stop_lazy.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        if let Ok(val) = client_lazy.get_json("/v1/storage/cached").await {
+                            if let Some((cur_bytes, misses, refills)) =
+                                parse_storage_cached_snapshot(&val)
+                            {
+                                let step_bytes = cur_bytes.saturating_sub(last_reported_bytes);
+                                let dt = last_tick.elapsed().as_secs_f64().max(0.01);
+                                if step_bytes >= 512 * 1024 {
+                                    let total_delta_mib =
+                                        cur_bytes.saturating_sub(base_bytes) as f64
+                                            / (1024.0 * 1024.0);
+                                    let rate_mib = (step_bytes as f64 / dt) / (1024.0 * 1024.0);
+                                    eprintln!(
+                                        "[lazy] pulled +{total_delta_mib:.1} MiB ({rate_mib:.1} MiB/s, misses={misses}, refills={refills})"
+                                    );
+                                    last_reported_bytes = cur_bytes;
+                                }
+                                last_tick = std::time::Instant::now();
+                            }
+                        }
+                    }
+                });
+
+                // Retry opening the SSE serial log briefly while `nai-vmm` creates `serial.log`.
+                let mut sse = None;
+                for _ in 0..20 {
+                    if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    match client.open_sse(&logs_url).await {
+                        Ok(s) => {
+                            sse = Some(s);
+                            break;
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(150)).await,
+                    }
+                }
+                if let Some(mut stream) = sse {
+                    while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        match tokio::time::timeout(
+                            Duration::from_millis(250),
+                            stream.next_event(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(ev))) if ev.event == "log" => {
+                                if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                                    break;
+                                }
+                                for raw_line in ev.data.split('\n') {
+                                    let line = raw_line.trim_end_matches('\r');
+                                    if !line.is_empty() {
+                                        eprintln!("[boot] {line}");
+                                    }
+                                }
+                            }
+                            Ok(Ok(Some(_))) => {}
+                            Ok(Ok(None)) | Ok(Err(_)) => break,
+                            Err(_) => {}
+                        }
+                    }
+                }
+                lazy_task.abort();
+                return;
+            }
+
+            // Default spinner mode: delay 300ms so fast Warm Snapshot forks emit zero noise.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+
+            let pb = ProgressBar::new_spinner();
+            pb.set_draw_target(ProgressDrawTarget::stderr_with_hz(10));
+            pb.set_style(
+                ProgressStyle::with_template("{spinner:.cyan} {wide_msg}")
+                    .unwrap_or_else(|_| ProgressStyle::default_spinner()),
+            );
+            pb.enable_steady_tick(Duration::from_millis(100));
+            pb.set_message(format_boot_status_line(
+                "Starting VM…",
+                started.elapsed(),
+                0,
+                0.0,
+            ));
+            {
+                let mut guard = bar_bg.lock().unwrap_or_else(|e| e.into_inner());
+                if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                    pb.finish_and_clear();
+                    return;
+                }
+                *guard = Some(pb);
+            }
+
+            let logs_tail_url = format!(
+                "/v1/vms/{}/logs?tail=12",
+                crate::client::percent_encode(&vm_id)
+            );
+            while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                let stage = match client.get_bytes(&logs_tail_url).await {
+                    Ok((_, bytes)) => infer_boot_stage(&String::from_utf8_lossy(&bytes)),
+                    Err(_) => "Starting VM…",
+                };
+                let (delta_bytes, rate_bps) = match client.get_json("/v1/storage/cached").await {
+                    Ok(val) => {
+                        if let Some((cur_bytes, _, _)) = parse_storage_cached_snapshot(&val) {
+                            let dt = prev_sample.elapsed().as_secs_f64().max(0.05);
+                            let step = cur_bytes.saturating_sub(prev_bytes);
+                            let rate = step as f64 / dt;
+                            prev_bytes = cur_bytes;
+                            prev_sample = std::time::Instant::now();
+                            (cur_bytes.saturating_sub(base_bytes), rate)
+                        } else {
+                            (0, 0.0)
+                        }
+                    }
+                    Err(_) => (0, 0.0),
+                };
+                let msg = format_boot_status_line(stage, started.elapsed(), delta_bytes, rate_bps);
+                if let Some(pb) = bar_bg
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    if !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        pb.set_message(msg);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        });
+
+        Self {
+            stop,
+            bar,
+            task: Some(task),
+        }
+    }
+
+    /// Synchronously stop monitoring and clear the spinner line from stderr.
+    pub fn stop(&mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(pb) = self
+            .bar
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            pb.finish_and_clear();
+        }
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+    }
+
+    /// Return a lightweight stopper closure that can be triggered from an `on_ready` callback
+    /// before guest output is written to stdout/stderr.
+    pub fn stopper(&self) -> Box<dyn FnOnce() + Send> {
+        let stop = Arc::clone(&self.stop);
+        let bar = Arc::clone(&self.bar);
+        Box::new(move || {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(pb) = bar.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                pb.finish_and_clear();
+            }
+        })
+    }
+}
+
+impl Drop for BootProgressGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod boot_progress_tests {
+    use super::*;
+
+    #[test]
+    fn infer_boot_stage_tracks_macos_boot_milestones() {
+        assert_eq!(infer_boot_stage(""), "Starting VM…");
+        assert_eq!(
+            infer_boot_stage("Ambrosia loading kernelcache.im4p"),
+            "Booting firmware…"
+        );
+        assert_eq!(
+            infer_boot_stage("Darwin Kernel Version 25.5.0: RELEASE_ARM64_VMAPPLE"),
+            "Booting XNU kernel…"
+        );
+        assert_eq!(
+            infer_boot_stage("BSD root: disk0s1s1, major 1, minor 2\nlaunchd starting"),
+            "Booting macOS…"
+        );
+        assert_eq!(
+            infer_boot_stage("WindowServer ready\nnai-agent listening on :9900"),
+            "Starting macOS services…"
+        );
+    }
+
+    #[test]
+    fn format_boot_status_line_omits_lazy_when_zero_and_shows_rate_when_pulling() {
+        let plain = format_boot_status_line("Booting macOS…", Duration::from_secs(7), 0, 0.0);
+        assert_eq!(plain, "Booting macOS… (7s)");
+
+        let pulling = format_boot_status_line(
+            "Booting macOS…",
+            Duration::from_secs(12),
+            64 * 1024 * 1024,
+            16.0 * 1024.0 * 1024.0,
+        );
+        assert_eq!(
+            pulling,
+            "Booting macOS… (12s) · ↓ lazy +64.0 MiB (16.0 MiB/s)"
+        );
+    }
+
+    #[test]
+    fn parse_storage_cached_snapshot_extracts_stats_when_connected() {
+        let disconnected = serde_json::json!({ "connected": false });
+        assert!(parse_storage_cached_snapshot(&disconnected).is_none());
+
+        let connected = serde_json::json!({
+            "connected": true,
+            "stats": {
+                "bytes_used": 104857600u64,
+                "cache_misses": 400u64,
+                "cache_refills": 398u64
+            }
+        });
+        assert_eq!(
+            parse_storage_cached_snapshot(&connected),
+            Some((104857600, 400, 398))
+        );
+    }
+}

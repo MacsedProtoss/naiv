@@ -385,6 +385,7 @@ fn run_cli() -> Result<()> {
     match cli.cmd {
         Cmd::Run(args) => {
             let open_view = args.view;
+            let verbose_boot = args.verbose;
             if open_view && (client.is_remote() || !cfg!(target_os = "macos")) {
                 bail!(
                     "`nai run --view` requires a local Apple Silicon macOS host (not supported on Linux or over remote `--endpoint`)"
@@ -393,9 +394,24 @@ fn run_cli() -> Result<()> {
             let auto_rm = args.rm;
             let rec = rt.block_on(cmd::run::handle_run(&client, args, out))?;
             if open_view {
+                let _rt_guard = rt.enter();
+                let mut boot_monitor = if verbose_boot {
+                    Some(progress::BootProgressGuard::start(
+                        client.clone(),
+                        rec.vm_id.clone(),
+                        false,
+                        true,
+                    ))
+                } else {
+                    None
+                };
+                drop(_rt_guard);
                 wait_for_sock(&rec.control_sock, Duration::from_secs(5));
                 let view_res =
                     cmd::gui::run_view(&data_dir, &rec.vm_id, Some(&rec.control_sock), None);
+                if let Some(ref mut mon) = boot_monitor {
+                    mon.stop();
+                }
                 if auto_rm {
                     let _ = rt.block_on(client.delete_json(&format!(
                         "/v1/vms/{}?force=true",

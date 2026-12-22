@@ -247,8 +247,20 @@ pub struct ExecStreamOutcome {
 pub async fn exec_stream_via_api(
     client: &NaiClient,
     vm_id: &str,
+    params: AgentExecStreamParams,
+    retry_timeout: Duration,
+) -> Result<ExecStreamOutcome> {
+    exec_stream_via_api_with_ready_hook(client, vm_id, params, retry_timeout, None).await
+}
+
+/// Same as [`exec_stream_via_api`], invoking `on_ready` once the guest agent produces its first
+/// output or exit frame (useful for clearing a boot spinner before writing guest stdio).
+pub async fn exec_stream_via_api_with_ready_hook(
+    client: &NaiClient,
+    vm_id: &str,
     mut params: AgentExecStreamParams,
     retry_timeout: Duration,
+    mut on_ready: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<ExecStreamOutcome> {
     let local_stdin_is_tty = std::io::stdin().is_terminal();
     if params.tty && params.cols.is_none() {
@@ -260,7 +272,7 @@ pub async fn exec_stream_via_api(
 
     let deadline = Instant::now() + retry_timeout;
     loop {
-        match run_ws_exec_once(client, vm_id, &params, local_stdin_is_tty).await {
+        match run_ws_exec_once(client, vm_id, &params, local_stdin_is_tty, &mut on_ready).await {
             Ok(outcome) => return Ok(outcome),
             Err(ExecAttemptError::TransientBeforeOutput(e)) if Instant::now() < deadline => {
                 let _ = e;
@@ -283,6 +295,7 @@ async fn run_ws_exec_once(
     vm_id: &str,
     params: &AgentExecStreamParams,
     local_stdin_is_tty: bool,
+    on_ready: &mut Option<Box<dyn FnOnce() + Send>>,
 ) -> std::result::Result<ExecStreamOutcome, ExecAttemptError> {
     let ws_path = format!("/v1/vms/{}/exec", percent_encode(vm_id));
     let mut ws = client
@@ -495,16 +508,25 @@ async fn run_ws_exec_once(
                         let payload = &frame[1..];
                         match tag {
                             AgentStreamTag::Stdout => {
+                                if let Some(cb) = on_ready.take() {
+                                    cb();
+                                }
                                 saw_output = true;
                                 let _ = stdout.write_all(payload);
                                 let _ = stdout.flush();
                             }
                             AgentStreamTag::Stderr => {
+                                if let Some(cb) = on_ready.take() {
+                                    cb();
+                                }
                                 saw_output = true;
                                 let _ = stderr.write_all(payload);
                                 let _ = stderr.flush();
                             }
                             AgentStreamTag::Exit => {
+                                if let Some(cb) = on_ready.take() {
+                                    cb();
+                                }
                                 saw_output = true;
                                 if let Some((code, sig)) = decode_exit_payload(payload) {
                                     exit_code = Some(posix_exit_code(code, sig));
