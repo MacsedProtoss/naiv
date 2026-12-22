@@ -121,6 +121,207 @@ fn build_dock_tile(app_path: &str) -> Value {
     ]))
 }
 
+/// Provision the default non-root admin user (`user` / `password`, uid 501, gid 20) onto
+/// headless `core` (`stage_data`): `dslocal` user/group records with PBKDF2-HMAC-SHA512 password,
+/// `/private/etc/{passwd,master.passwd,group}`, NOPASSWD sudoers, and `/Users/<user>/Library/{Preferences,Keychains}`.
+pub fn provision_core_user(
+    stage_data: &Path,
+    user: &str,
+    password: &str,
+    is_root: bool,
+) -> Result<()> {
+    let dslocal_dir = stage_data.join("private/var/db/dslocal");
+    if dslocal_dir.exists() {
+        let _ = Command::new("chmod")
+            .args(["-R", "u+rwX"])
+            .arg(&dslocal_dir)
+            .output();
+    }
+
+    let user_home_rel = format!("Users/{user}");
+    for d in [
+        "private/var/db/dslocal/nodes/Default/users",
+        "private/var/db/dslocal/nodes/Default/groups",
+        "private/etc/sudoers.d",
+        "private/var/empty",
+        "Users/Shared",
+    ] {
+        fs::create_dir_all(stage_data.join(d))?;
+    }
+    for sub in [
+        "Library/Preferences",
+        "Library/Keychains",
+        "Library/Caches",
+        "Library/Application Support",
+    ] {
+        fs::create_dir_all(stage_data.join(&user_home_rel).join(sub))?;
+    }
+    for d in ["Users/Shared", "private/tmp", "private/var/tmp"] {
+        let p = stage_data.join(d);
+        fs::create_dir_all(&p)?;
+        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o1777));
+    }
+    let _ = fs::set_permissions(
+        stage_data.join("private/var/empty"),
+        fs::Permissions::from_mode(0o555),
+    );
+
+    let ds_root = stage_data.join("private/var/db/dslocal/nodes/Default");
+    let users_dir = ds_root.join("users");
+    let groups_dir = ds_root.join("groups");
+
+    let uid: i64 = 501;
+    let mut salt = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut salt);
+    let iters: u32 = 45_000;
+    let entropy = pbkdf2_hmac_sha512(password.as_bytes(), &salt, iters, 128);
+    let inner_hash = dict_from_pairs(vec![
+        ("entropy", Value::Data(entropy)),
+        ("iterations", Value::Integer((iters as u64).into())),
+        ("salt", Value::Data(salt.to_vec())),
+    ]);
+    let shadow_outer = dict_from_pairs(vec![("SALTED-SHA512-PBKDF2", Value::Dictionary(inner_hash))]);
+    let mut shadow_bytes = Vec::new();
+    plist::to_writer_binary(&mut shadow_bytes, &Value::Dictionary(shadow_outer))?;
+
+    let admin_guid = Uuid::new_v5(&Uuid::NAMESPACE_DNS, format!("naios.user.{user}").as_bytes())
+        .hyphenated()
+        .to_string()
+        .to_ascii_uppercase();
+    let uid_str = uid.to_string();
+    let home_str = format!("/Users/{user}");
+    let user_dict = dict_from_pairs(vec![
+        ("name", str_arr(&[user])),
+        ("uid", str_arr(&[&uid_str])),
+        ("gid", str_arr(&["20"])),
+        ("home", str_arr(&[&home_str])),
+        ("shell", str_arr(&["/bin/zsh"])),
+        ("realname", str_arr(&["naiOS Admin"])),
+        ("generateduid", str_arr(&[&admin_guid])),
+        ("passwd", str_arr(&["********"])),
+        (
+            "authentication_authority",
+            str_arr(&[";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"]),
+        ),
+        ("ShadowHashData", Value::Array(vec![Value::Data(shadow_bytes)])),
+    ]);
+    dump_binary_plist(&users_dir.join(format!("{user}.plist")), &user_dict, 0o600)?;
+
+    for (gname, gid, gguid) in [
+        ("admin", "80", "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000050"),
+        ("staff", "20", "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000014"),
+    ] {
+        let gp = groups_dir.join(format!("{gname}.plist"));
+        let mut g = if gp.is_file() {
+            plist::from_file::<_, Value>(&gp)
+                .ok()
+                .and_then(|v| v.into_dictionary())
+                .unwrap_or_else(|| {
+                    dict_from_pairs(vec![
+                        ("name", str_arr(&[gname])),
+                        ("gid", str_arr(&[gid])),
+                        ("generateduid", str_arr(&[gguid])),
+                    ])
+                })
+        } else {
+            dict_from_pairs(vec![
+                ("name", str_arr(&[gname])),
+                ("gid", str_arr(&[gid])),
+                ("generateduid", str_arr(&[gguid])),
+            ])
+        };
+        let mut users_set: BTreeSet<String> = g
+            .get("users")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_string().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        users_set.insert(user.to_string());
+        g.insert(
+            "users".to_string(),
+            Value::Array(users_set.into_iter().map(Value::String).collect()),
+        );
+        let mut gm_set: BTreeSet<String> = g
+            .get("groupmembers")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_string().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        gm_set.insert(admin_guid.clone());
+        g.insert(
+            "groupmembers".to_string(),
+            Value::Array(gm_set.into_iter().map(Value::String).collect()),
+        );
+        dump_binary_plist(&gp, &g, 0o600)?;
+    }
+
+    // Ensure passwd & master.passwd also carry the user for tools reading flat files directly
+    let passwd_path = stage_data.join("private/etc/passwd");
+    let mut pw_lines: Vec<String> = if passwd_path.is_file() {
+        fs::read_to_string(&passwd_path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let existing: BTreeSet<String> = pw_lines
+        .iter()
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && l.contains(':'))
+        .map(|l| l.split(':').next().unwrap_or("").to_string())
+        .collect();
+    if !existing.contains(user) {
+        pw_lines.push(format!("{user}:*:{uid}:20:naiOS Admin:/Users/{user}:/bin/zsh"));
+        fs::write(&passwd_path, format!("{}\n", pw_lines.join("\n")))?;
+        let _ = fs::set_permissions(&passwd_path, fs::Permissions::from_mode(0o644));
+        let mpw_lines: Vec<String> = pw_lines
+            .iter()
+            .map(|l| {
+                if l.is_empty() || l.starts_with('#') {
+                    return l.clone();
+                }
+                let parts: Vec<&str> = l.split(':').collect();
+                if parts.len() == 7 {
+                    format!(
+                        "{}:{}:{}:{}::0:0:{}:{}:{}",
+                        parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6]
+                    )
+                } else {
+                    l.clone()
+                }
+            })
+            .collect();
+        let mpw_file = stage_data.join("private/etc/master.passwd");
+        fs::write(&mpw_file, format!("{}\n", mpw_lines.join("\n")))?;
+        let _ = fs::set_permissions(&mpw_file, fs::Permissions::from_mode(0o600));
+    }
+
+    // Add NOPASSWD sudoers drop-in for the default user
+    let sudoers_dropin = stage_data.join(format!("private/etc/sudoers.d/90-nai-{user}"));
+    fs::write(&sudoers_dropin, format!("{user} ALL=(ALL) NOPASSWD: ALL\n"))?;
+    let _ = fs::set_permissions(&sudoers_dropin, fs::Permissions::from_mode(0o440));
+
+    if is_root {
+        let home = stage_data.join(&user_home_rel);
+        let _ = Command::new("chown")
+            .args(["-R", "501:20"])
+            .arg(&home)
+            .output();
+        let _ = fs::set_permissions(
+            stage_data.join("private/var/db/dslocal/nodes/Default"),
+            fs::Permissions::from_mode(0o700),
+        );
+    }
+    Ok(())
+}
+
 /// Provision GUI auto-login (`user` / `password`, uid 501), `dslocal`, `SetupAssistant` bypass,
 /// PowerManagement, and default Terminal Dock preferences onto `stage_data`.
 pub fn provision_gui_data(
@@ -178,6 +379,7 @@ pub fn provision_gui_data_with_opts(
         "Library/Containers",
         "Library/Group Containers",
         "Library/Preferences",
+        "Library/Keychains",
         "Library/Caches",
         "Library/Application Support",
         "Desktop",

@@ -1521,19 +1521,18 @@ IMPORT --from=builder disk=out kind=data-disk
         // 1. layered.Dockerfile: verify all 4 targets select exact minimal topological stage subsets!
         let layered_raw = std::fs::read_to_string(images_dir.join("layered.Dockerfile")).unwrap();
         for (target, expected_names) in [
-            ("headless", vec!["builder", "l0-preboot", "l1-core", "headless"]),
+            ("headless", vec!["l0-preboot", "l1-core", "headless"]),
             (
                 "apfs-builder",
-                vec!["builder", "l0-preboot", "l1-core", "l1-apfs-builder", "apfs-builder"],
+                vec!["l0-preboot", "l1-core", "l1-apfs-builder", "apfs-builder"],
             ),
             (
                 "gui-base",
-                vec!["builder", "l0-preboot", "l1-core", "l2-gui-base", "gui-base"],
+                vec!["l0-preboot", "l1-core", "l2-gui-base", "gui-base"],
             ),
             (
                 "desktop-minimal",
                 vec![
-                    "builder",
                     "l0-preboot",
                     "l1-core",
                     "l2-desktop-minimal",
@@ -1599,6 +1598,39 @@ IMPORT --from=builder disk=out kind=data-disk
             )
         });
         assert!(has_kdk_bind, "expected developer-supplied KDK.dmg read-only context bind mount");
+
+        // 5. dev.Dockerfile (CLT via softwareupdate + deduplicated Homebrew stage via `FROM clt-${VARIANT}`)
+        let dev_raw = std::fs::read_to_string(images_dir.join("dev.Dockerfile")).unwrap();
+        for (variant, target, expected_names) in [
+            (None, None, vec!["clt-stock", "clt-minimal", "dev"]),
+            (Some("stock"), None, vec!["clt-stock", "dev"]),
+            (None, Some("clt-stock"), vec!["clt-stock"]),
+        ] {
+            let mut build_args = BTreeMap::new();
+            if let Some(v) = variant {
+                build_args.insert("VARIANT".to_string(), v.to_string());
+            }
+            let plan = parse_dockerfile(
+                &dev_raw,
+                &ParseOptions {
+                    target: target.map(str::to_string),
+                    build_args,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| {
+                panic!("failed to parse dev.Dockerfile variant={variant:?} target={target:?}: {e}")
+            });
+            let names: Vec<&str> = plan
+                .required_stages()
+                .into_iter()
+                .map(|i| plan.stages[i].name.as_deref().unwrap())
+                .collect();
+            assert_eq!(
+                names, expected_names,
+                "DAG mismatch for dev.Dockerfile variant={variant:?} target={target:?}"
+            );
+        }
     }
 }
 

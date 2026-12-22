@@ -15,13 +15,14 @@ use crate::apfs::{
     ISC_P1_LEN, ISC_P1_OFF,
 };
 use crate::config::{
-    launchd_allow_exact_set, CORE_FILESYSTEMS, CORE_SYSLIB_EXCLUDES, CORE_SYSLIB_SUBS,
+    launchd_allow_core_set, launchd_allow_exact_set, CORE_FILESYSTEMS, CORE_SYSLIB_EXCLUDES,
+    CORE_SYSLIB_SUBS,
     CRYPTEX_CURRENT_FILES, GUI_EXTRA_LIBEXEC_BINS, GUI_HID_PLUGINS, GUI_LIBEXEC_ALLOW,
     GUI_METAL_EXTENSIONS, GUI_REMOVE_LAUNCHD_PLISTS, GUI_RESTORE_PRIVATEFRAMEWORKS,
     GUI_SUPPORT_SUBS, LIBEXEC_ALLOW, USR_CORE_ONLY_EXCLUDES,
 };
 use crate::fs::{copy_tree, cow_clone_file, symlink_force, CopyOpts};
-use crate::gui_provision::{provision_gui_data_with_opts, GuiProvisionOpts};
+use crate::gui_provision::{provision_core_user, provision_gui_data_with_opts, GuiProvisionOpts};
 use crate::launchd_tune::{tune_launchd, LaunchdScope, LaunchdTuneArgs};
 use crate::macho::extract_dyld_uuid;
 use crate::profile::{FeaturePack, MkrootfsProfile, ProfileBase, ResolvedProfile};
@@ -352,6 +353,11 @@ fn finalize_isc_partition(
             },
         )?;
     }
+    if new_dir.is_dir() {
+        // Protect iSCPreboot/<vg_uuid>/LocalPolicy from macOS `opendirectoryd` (`libbootpolicy`)
+        // garbage-collecting the boot policy on GUI auto-login (which otherwise breaks Ambrosia boot).
+        let _ = run_cmd("/usr/bin/chflags", &["-R", "uchg", &new_dir.to_string_lossy()]);
+    }
 
     unmount_fsck_and_detach(&[isc_mp], &isc_cont, Some(&attached), guard)?;
     Ok(())
@@ -516,21 +522,21 @@ fn install_agent_bootstrap(
                 let _ = fs::remove_file(&p);
             }
         }
-        let ld_dir = dst_sys.join("System/Library/LaunchDaemons");
-        fs::create_dir_all(&ld_dir)?;
-        let ap = ld_dir.join("com.naios.agent.plist");
-        fs::write(&ap, COM_NAIOS_AGENT_PLIST)?;
-        fs::set_permissions(&ap, fs::Permissions::from_mode(0o644))?;
-        chown_root(&ap);
     } else {
         fs::write(&rc_server, RC_SERVER_CORE)?;
     }
+    let ld_dir = dst_sys.join("System/Library/LaunchDaemons");
+    fs::create_dir_all(&ld_dir)?;
+    let ap = ld_dir.join("com.naios.agent.plist");
+    fs::write(&ap, COM_NAIOS_AGENT_PLIST)?;
+    fs::set_permissions(&ap, fs::Permissions::from_mode(0o644))?;
+    chown_root(&ap);
     fs::set_permissions(&rc_server, fs::Permissions::from_mode(0o755))?;
     chown_root(&rc_server);
     Ok(())
 }
 
-fn setup_system_symlinks(src_sys: &Path, dst_sys: &Path, is_gui: bool) -> Result<()> {
+fn setup_system_symlinks(src_sys: &Path, dst_sys: &Path, _is_gui: bool) -> Result<()> {
     for req in ["sbin/launchd", "usr/lib/dyld"] {
         if !dst_sys.join(req).is_file() {
             bail!("required binary missing from staged System volume: {req}");
@@ -556,17 +562,21 @@ fn setup_system_symlinks(src_sys: &Path, dst_sys: &Path, is_gui: bool) -> Result
     ] {
         fs::create_dir_all(dst_sys.join(d))?;
     }
-    if !is_gui {
-        for (target, link) in [
-            ("/System/Volumes/Data/private/var", "private/var"),
-            ("/System/Volumes/Data/private/etc", "private/etc"),
-            ("/System/Volumes/Data/private/tmp", "private/tmp"),
-            ("/System/Volumes/Data/Applications", "Applications"),
-            ("/System/Volumes/Data/Library", "Library"),
-            ("/System/Volumes/Data/Users", "Users"),
-        ] {
-            symlink_force(target, &dst_sys.join(link))?;
+    for d in [
+        "private/var",
+        "private/etc",
+        "private/tmp",
+        "Applications",
+        "Library",
+        "Users",
+    ] {
+        let p = dst_sys.join(d);
+        if p.symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            let _ = fs::remove_file(&p);
         }
+        fs::create_dir_all(&p)?;
     }
     for (target, link) in [
         ("/System/Volumes/Data/Volumes", "Volumes"),
@@ -664,6 +674,25 @@ fn stage_core_system(
             )?;
         }
     }
+    // Retain minimal UTF-8 locales (~48 KiB) so `tar`, Ruby/Homebrew, Python, and CLI tools work
+    // cleanly with `LANG=en_US.UTF-8` / `C.UTF-8` in headless `core`.
+    for loc in ["UTF-8", "en_US.UTF-8", "C.UTF-8"] {
+        let sp = src_sys.join("usr/share/locale").join(loc);
+        if sp.symlink_metadata().is_ok() {
+            copy_tree(
+                &sp,
+                &dst_sys.join("usr/share/locale").join(loc),
+                &CopyOpts {
+                    is_root,
+                    ..Default::default()
+                },
+            )?;
+        }
+    }
+
+    // Stage signed /System/Library/xpc & default-deny launchd disabled.plist whitelist for `core`
+    let core_allow = launchd_allow_core_set();
+    write_launchd_disabled_plists(src_sys, dst_sys, dst_data, &core_allow, profile, is_root)?;
 
     // Apply profile extra include_paths & core-level feature packs if base is core/empty
     if profile.base != ProfileBase::BuiltinGui {
@@ -681,15 +710,66 @@ fn stage_core_system(
     Ok(stripped)
 }
 
+/// Mirror top-level directory skeleton of `src_data/private/var/*` into `dst_data/private/var/*`
+/// as empty directories while preserving original mode bits (`0750`, `0555`, `1777`, `0775`, etc.)
+/// and ownership (`uid:gid` when `is_root`). Zero data bloat, and automatically stays aligned with
+/// future macOS versions without maintaining a hand-coded `/private/var` allowlist.
+fn mirror_var_skeleton(src_data: &Path, dst_data: &Path, is_root: bool) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let src_var = src_data.join("private/var");
+    let dst_var = dst_data.join("private/var");
+    if !src_var.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(&dst_var)?;
+    let Ok(entries) = fs::read_dir(&src_var) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.as_bytes().starts_with(b".") {
+            continue;
+        }
+        let Ok(meta) = entry.path().symlink_metadata() else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let dst_dir = dst_var.join(&name);
+        fs::create_dir_all(&dst_dir)?;
+        let mode = meta.mode() & 0o7777;
+        let _ = fs::set_permissions(&dst_dir, fs::Permissions::from_mode(mode));
+        if is_root {
+            if let Ok(c_path) = std::ffi::CString::new(dst_dir.as_os_str().as_bytes()) {
+                unsafe {
+                    let _ = libc::chown(c_path.as_ptr(), meta.uid(), meta.gid());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn stage_base_data(src_data: &Path, dst_data: &Path, is_root: bool) -> Result<()> {
+    mirror_var_skeleton(src_data, dst_data, is_root)?;
     for d in [
         "private/etc",
         "private/var/db/timezone",
+        "private/var/db/mds/messages",
+        "private/var/db/crls",
+        "private/var/folders",
         "private/var/run",
         "private/var/tmp",
+        "private/var/root/Library/Preferences",
+        "private/var/root/Library/Caches",
+        "private/var/root/Library/Keychains",
         "private/var/log/com.apple.xpc.launchd",
         "private/tmp",
         "Library/LaunchDaemons",
+        "Library/Keychains",
         "Library/Preferences",
         "Users/admin",
         "Volumes",
@@ -699,9 +779,15 @@ fn stage_base_data(src_data: &Path, dst_data: &Path, is_root: bool) -> Result<()
     ] {
         fs::create_dir_all(dst_data.join(d))?;
     }
+    let _ = fs::set_permissions(
+        dst_data.join("private/var/root"),
+        fs::Permissions::from_mode(0o750),
+    );
     for (rel, ex) in [
         ("private/etc", &["rc.server"][..]),
         ("private/var/db/dslocal", &[][..]),
+        ("private/var/db/mds", &[][..]),
+        ("Library/Keychains", &[][..]),
         ("Users/admin/.ssh", &[][..]),
     ] {
         let s = src_data.join(rel);
@@ -714,6 +800,203 @@ fn stage_base_data(src_data: &Path, dst_data: &Path, is_root: bool) -> Result<()
                     excludes: ex,
                     ..Default::default()
                 },
+            )?;
+        }
+    }
+    let syskey_src = src_data.join("private/var/db/SystemKey");
+    if syskey_src.is_file() {
+        let _ = fs::copy(&syskey_src, dst_data.join("private/var/db/SystemKey"));
+    }
+    // Copy Gatekeeper/syspolicyd base database & policy plists (~600 KiB) so `spctl --assess`
+    // evaluates code signatures cleanly instead of returning errSecInternalError (99999).
+    let sp_src = src_data.join("private/var/db/SystemPolicyConfiguration");
+    let sp_dst = dst_data.join("private/var/db/SystemPolicyConfiguration");
+    fs::create_dir_all(&sp_dst)?;
+    for fname in [
+        "Default.plist",
+        "SystemPolicy",
+        "SystemPolicy-prefs.plist",
+        "KextClassification.plist",
+        "TamperExceptions.plist",
+    ] {
+        let p = sp_src.join(fname);
+        if p.is_file() {
+            let _ = fs::copy(&p, sp_dst.join(fname));
+        }
+    }
+    for dname in ["gke", "gke.bundle"] {
+        let p = sp_src.join(dname);
+        if p.is_dir() {
+            let _ = copy_tree(
+                &p,
+                &sp_dst.join(dname),
+                &CopyOpts {
+                    is_root,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    // Copy network service definitions (`preferences.plist`, `NetworkInterfaces.plist`) and patch
+    // `en0` from DHCP to static Manual (`10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`) matching
+    // `nai-net`'s fixed COW-fork-safe guest topology. This lets `configd` publish
+    // `State:/Network/Global/{IPv4,DNS}` immediately on startup without a 5-7s DHCP/ARP wait.
+    let sc_src = src_data.join("Library/Preferences/SystemConfiguration");
+    let sc_dst = dst_data.join("Library/Preferences/SystemConfiguration");
+    fs::create_dir_all(&sc_dst)?;
+    for fname in ["preferences.plist", "NetworkInterfaces.plist"] {
+        let sp = sc_src.join(fname);
+        if sp.is_file() {
+            let _ = fs::copy(&sp, sc_dst.join(fname));
+        }
+    }
+    patch_static_network_preferences(&sc_dst.join("preferences.plist"))?;
+
+    // Provision the standard `nai` admin user (uid 501, password `password`, NOPASSWD sudoers,
+    // `/Users/nai/Library/{Preferences,Keychains}`) directly in Layer 1 `core` so Stock, headless,
+    // gui-base, dev, and gui-dev all share the exact same out-of-the-box user.
+    provision_core_user(dst_data, "nai", "password", is_root)?;
+    Ok(())
+}
+
+/// Rewrite `en0` in macOS `preferences.plist` to static `Manual` IPv4 (`10.0.2.15/24`, router
+/// `10.0.2.2`) + static DNS (`10.0.2.3`) + `LocalHostName`/`ComputerName = "nai"` so `configd`
+/// and `mDNSResponder` resolve DNS immediately at boot without waiting for a DHCP/ARP probe.
+fn patch_static_network_preferences(path: &Path) -> Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let Ok(Value::Dictionary(mut root)) = plist::from_file::<_, Value>(path) else {
+        return Ok(());
+    };
+    if let Some(Value::Dictionary(services)) = root.get_mut("NetworkServices") {
+        for (_svc_id, svc_val) in services.iter_mut() {
+            let Value::Dictionary(svc) = svc_val else {
+                continue;
+            };
+            let is_en0 = svc
+                .get("Interface")
+                .and_then(|v| v.as_dictionary())
+                .and_then(|d| d.get("DeviceName"))
+                .and_then(|v| v.as_string())
+                == Some("en0");
+            if !is_en0 {
+                continue;
+            }
+            let mut ipv4 = Dictionary::new();
+            ipv4.insert("ConfigMethod".into(), Value::String("Manual".into()));
+            ipv4.insert(
+                "Addresses".into(),
+                Value::Array(vec![Value::String("10.0.2.15".into())]),
+            );
+            ipv4.insert(
+                "SubnetMasks".into(),
+                Value::Array(vec![Value::String("255.255.255.0".into())]),
+            );
+            ipv4.insert("Router".into(), Value::String("10.0.2.2".into()));
+            svc.insert("IPv4".into(), Value::Dictionary(ipv4));
+
+            let mut dns = Dictionary::new();
+            dns.insert(
+                "ServerAddresses".into(),
+                Value::Array(vec![Value::String("10.0.2.3".into())]),
+            );
+            svc.insert("DNS".into(), Value::Dictionary(dns));
+        }
+    }
+    let mut hostnames = Dictionary::new();
+    hostnames.insert("LocalHostName".into(), Value::String("nai".into()));
+    let mut net_sys = Dictionary::new();
+    net_sys.insert("HostNames".into(), Value::Dictionary(hostnames));
+    let mut sys_inner = Dictionary::new();
+    sys_inner.insert("ComputerName".into(), Value::String("nai".into()));
+    sys_inner.insert("ComputerNameEncoding".into(), Value::Integer(134_217_984u64.into()));
+    let mut sys_root = Dictionary::new();
+    sys_root.insert("Network".into(), Value::Dictionary(net_sys));
+    sys_root.insert("System".into(), Value::Dictionary(sys_inner));
+    root.insert("System".into(), Value::Dictionary(sys_root));
+
+    plist::to_file_xml(path, &Value::Dictionary(root))
+        .with_context(|| format!("write static preferences.plist '{}'", path.display()))?;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+    Ok(())
+}
+
+fn write_launchd_disabled_plists(
+    src_sys: &Path,
+    dst_sys: &Path,
+    dst_data: &Path,
+    allow: &std::collections::HashSet<&str>,
+    profile: &ResolvedProfile,
+    is_root: bool,
+) -> Result<()> {
+    let skip_opts = CopyOpts {
+        is_root,
+        skip_existing: true,
+        ..Default::default()
+    };
+    fs::create_dir_all(dst_sys.join("System/Library/xpc"))?;
+    fs::create_dir_all(dst_data.join("private/var/db/com.apple.xpc.launchd"))?;
+    fs::create_dir_all(dst_data.join("private/var/log/com.apple.xpc.launchd"))?;
+    if src_sys.join("System/Library/xpc").is_dir() {
+        copy_tree(
+            &src_sys.join("System/Library/xpc"),
+            &dst_sys.join("System/Library/xpc"),
+            &skip_opts,
+        )?;
+    }
+
+    let src_ld = src_sys.join("System/Library/xpc/launchd.plist");
+    if src_ld.is_file() {
+        if let Ok(Value::Dictionary(mut doc)) = plist::from_file::<_, Value>(&src_ld) {
+            let mut sys_disabled = Dictionary::new();
+            let mut u501_disabled = Dictionary::new();
+            let mut configd_patched = false;
+            if let Some(Value::Dictionary(ld)) = doc.get_mut("LaunchDaemons") {
+                for (path_key, entry) in ld.iter_mut() {
+                    let Some(dict) = entry.as_dictionary_mut() else {
+                        continue;
+                    };
+                    let Some(label) = dict.get("Label").and_then(|v| v.as_string()).map(str::to_string) else {
+                        continue;
+                    };
+                    if path_key == "/System/Library/LaunchDaemons/com.apple.configd.plist" {
+                        dict.insert("RunAtLoad".to_string(), Value::Boolean(true));
+                        configd_patched = true;
+                    }
+                    if !allow.contains(path_key.as_str()) {
+                        if path_key.contains("/LaunchDaemons/") {
+                            sys_disabled.insert(label, Value::Boolean(true));
+                        } else {
+                            u501_disabled.insert(label, Value::Boolean(true));
+                        }
+                    }
+                }
+            }
+            if configd_patched {
+                let dst_ld = dst_sys.join("System/Library/xpc/launchd.plist");
+                let _ = plist::to_file_binary(&dst_ld, &Value::Dictionary(doc));
+                let cfgd_plist = dst_sys.join("System/Library/LaunchDaemons/com.apple.configd.plist");
+                if let Ok(Value::Dictionary(mut cd)) = plist::from_file::<_, Value>(&cfgd_plist) {
+                    cd.insert("RunAtLoad".to_string(), Value::Boolean(true));
+                    let _ = plist::to_file_xml(&cfgd_plist, &Value::Dictionary(cd));
+                }
+            }
+            for label in &profile.launchd_enable {
+                sys_disabled.insert(label.clone(), Value::Boolean(false));
+                u501_disabled.insert(label.clone(), Value::Boolean(false));
+            }
+            for label in &profile.launchd_disable {
+                sys_disabled.insert(label.clone(), Value::Boolean(true));
+                u501_disabled.insert(label.clone(), Value::Boolean(true));
+            }
+            plist::to_file_xml(
+                dst_data.join("private/var/db/com.apple.xpc.launchd/disabled.plist"),
+                &Value::Dictionary(sys_disabled),
+            )?;
+            plist::to_file_xml(
+                dst_data.join("private/var/db/com.apple.xpc.launchd/disabled.501.plist"),
+                &Value::Dictionary(u501_disabled),
             )?;
         }
     }
@@ -978,59 +1261,11 @@ fn stage_gui_layer2(
         }
     }
 
-    // Signed /System/Library/xpc/ & launchd disabled.plist whitelist
-    fs::create_dir_all(dst_sys.join("System/Library/xpc"))?;
-    fs::create_dir_all(dst_data.join("private/var/db/com.apple.xpc.launchd"))?;
-    fs::create_dir_all(dst_data.join("private/var/log/com.apple.xpc.launchd"))?;
-    copy_tree(
-        &src_sys.join("System/Library/xpc"),
-        &dst_sys.join("System/Library/xpc"),
-        &skip_opts,
-    )?;
-
-    let src_ld = src_sys.join("System/Library/xpc/launchd.plist");
-    if src_ld.is_file() {
-        let allow = launchd_allow_exact_set();
-        if let Ok(Value::Dictionary(doc)) = plist::from_file::<_, Value>(&src_ld) {
-            let mut sys_disabled = Dictionary::new();
-            let mut u501_disabled = Dictionary::new();
-            if let Some(Value::Dictionary(ld)) = doc.get("LaunchDaemons") {
-                for (path_key, entry) in ld {
-                    let Some(label) = entry
-                        .as_dictionary()
-                        .and_then(|d| d.get("Label"))
-                        .and_then(|v| v.as_string())
-                    else {
-                        continue;
-                    };
-                    if !allow.contains(path_key.as_str()) {
-                        if path_key.contains("/LaunchDaemons/") {
-                            sys_disabled.insert(label.to_string(), Value::Boolean(true));
-                        } else {
-                            u501_disabled.insert(label.to_string(), Value::Boolean(true));
-                        }
-                    }
-                }
-            }
-            // Apply profile/feature launchd enable/disable overrides
-            for label in &profile.launchd_enable {
-                sys_disabled.insert(label.clone(), Value::Boolean(false));
-                u501_disabled.insert(label.clone(), Value::Boolean(false));
-            }
-            for label in &profile.launchd_disable {
-                sys_disabled.insert(label.clone(), Value::Boolean(true));
-                u501_disabled.insert(label.clone(), Value::Boolean(true));
-            }
-            plist::to_file_xml(
-                dst_data.join("private/var/db/com.apple.xpc.launchd/disabled.plist"),
-                &Value::Dictionary(sys_disabled),
-            )?;
-            plist::to_file_xml(
-                dst_data.join("private/var/db/com.apple.xpc.launchd/disabled.501.plist"),
-                &Value::Dictionary(u501_disabled),
-            )?;
-        }
-    }
+    // Signed /System/Library/xpc/ & launchd disabled.plist whitelist (expanded for GUI)
+    // Ensure GUI never disables any LaunchDaemon already enabled in headless `core`.
+    let mut gui_allow = launchd_allow_exact_set();
+    gui_allow.extend(launchd_allow_core_set());
+    write_launchd_disabled_plists(src_sys, dst_sys, dst_data, &gui_allow, profile, is_root)?;
 
     // Apply profile escape-hatch extra_include_paths and referenced feature packs
     for rel in &profile.extra_include_paths {
@@ -1319,6 +1554,7 @@ pub fn build_layered(args: &LayeredBuildArgs) -> Result<LayeredBuildResult> {
         )?;
     }
     stage_base_data(&src_data_mp, &dst_data_mp_l1, is_root)?;
+    materialize_data_into_sys(&dst_data_mp_l1, &dst_sys_mp_l1, is_root)?;
     unmount_fsck_and_detach(&l1_mps, &dst_cont_l1, Some(&attached_l1), &guard)?;
     eprintln!(
         "[nai-mkrootfs] [timing] Layer 1 (core): {:.2}s",
@@ -1859,6 +2095,9 @@ pub fn stage_preboot(args: &StagePrebootArgs) -> Result<StagePrebootResult> {
         if !new_dir.is_dir() {
             bail!("failed to populate ISC LocalPolicy '{}'", new_dir.display());
         }
+        // Protect iSCPreboot/<vg_uuid>/LocalPolicy from macOS `opendirectoryd` (`libbootpolicy`)
+        // garbage-collecting the boot policy during GUI auto-login (which otherwise breaks Ambrosia boot).
+        let _ = run_cmd("/usr/bin/chflags", &["-R", "uchg", &new_dir.to_string_lossy()]);
         unmount_fsck_and_detach(&[isc_mp], &isc_cont, Some(&isc_att), &guard)?;
 
         // Copy finalized ISC partition bytes `[ISC_P1_OFF..]` straight into `/dev/rdiskNs1`
@@ -2013,6 +2252,7 @@ pub fn stage_core(args: &StageCoreArgs) -> Result<StageCoreResult> {
         )?;
     }
     stage_base_data(&src_data_mp, &dst_data_mp, is_root)?;
+    materialize_data_into_sys(&dst_data_mp, &dst_sys_mp, is_root)?;
     unmount_fsck_and_detach(&mps, &dst_cont, dst_detach.as_deref(), &guard)?;
     if !args.target.is_block_dev {
         set_gpt_p1_type_guid(&args.target.path, GPT_TYPE_APPLE_APFS_ISC)?;
@@ -2441,5 +2681,46 @@ disable = ["com.apple.unused.agent"]
         let (sys_ld, _) = crate::launchd_tune::list_launchd_overrides(&dst_data, 501).unwrap();
         assert_eq!(sys_ld.get("com.apple.diskimagesiod"), Some(&false));
         assert_eq!(sys_ld.get("com.apple.unused.agent"), Some(&true));
+    }
+
+    #[test]
+    fn mirror_var_skeleton_preserves_dirs_and_modes_without_copying_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src_data");
+        let dst = tmp.path().join("dst_data");
+        let src_var = src.join("private/var");
+        fs::create_dir_all(src_var.join("root")).unwrap();
+        fs::create_dir_all(src_var.join("select")).unwrap();
+        fs::create_dir_all(src_var.join("tmp")).unwrap();
+        fs::create_dir_all(src_var.join(".hidden")).unwrap();
+        fs::write(src_var.join("root/secret.txt"), b"must not be copied").unwrap();
+        fs::set_permissions(src_var.join("root"), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(src_var.join("tmp"), fs::Permissions::from_mode(0o1777)).unwrap();
+
+        mirror_var_skeleton(&src, &dst, false).unwrap();
+
+        assert!(dst.join("private/var/root").is_dir());
+        assert!(dst.join("private/var/select").is_dir());
+        assert!(dst.join("private/var/tmp").is_dir());
+        assert!(!dst.join("private/var/.hidden").exists());
+        assert!(!dst.join("private/var/root/secret.txt").exists());
+        assert_eq!(
+            fs::metadata(dst.join("private/var/root"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o750
+        );
+        assert_eq!(
+            fs::metadata(dst.join("private/var/tmp"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o1777
+        );
     }
 }

@@ -15,17 +15,14 @@ ARG BASE_IMAGE=macos:26.5-base
 ARG DISK_SIZE=64G
 ARG STRIP_ROSETTA=true
 
-FROM ${BASE_IMAGE} AS builder
-COPY --chmod=0755 nai-mkrootfs /usr/local/bin/nai-mkrootfs
-COPY --chmod=0755 nai-netinit  /usr/local/bin/nai-netinit
-
 # ── Stage 1: Layer 0 — Preboot + Cryptexes/OS + ISC (100% shared across all targets) ──
-FROM builder AS l0-preboot
+FROM ${BASE_IMAGE} AS l0-preboot
 ARG DISK_SIZE
 ARG STRIP_ROSETTA
-RUN --mount=type=disk,id=preboot,size=${DISK_SIZE} \
+RUN --mount=type=bind,source=.,target=/tmp/ctx,ro \
+    --mount=type=disk,id=preboot,size=${DISK_SIZE} \
     /bin/mkdir -p /tmp/nai-out \
- && /usr/local/bin/nai-mkrootfs stage-preboot \
+ && /tmp/ctx/nai-mkrootfs stage-preboot \
       --source-live-root \
       --target-disk "$NAI_DISK_PREBOOT" \
       --target-is-block-dev \
@@ -33,25 +30,28 @@ RUN --mount=type=disk,id=preboot,size=${DISK_SIZE} \
       --meta-out /tmp/nai-out/lineage.json
 
 # ── Stage 2: Layer 1 — Headless Core (CoW-cloned from l0-preboot) ──
-FROM builder AS l1-core
+FROM ${BASE_IMAGE} AS l1-core
 ARG STRIP_ROSETTA
 COPY profiles/core.toml /tmp/core.toml
-RUN --mount=type=disk,id=core,from=l0-preboot:preboot,mode=cow \
-    /usr/local/bin/nai-mkrootfs stage-core \
+COPY --chmod=0755 nai-netinit /tmp/nai-netinit
+RUN --mount=type=bind,source=.,target=/tmp/ctx,ro \
+    --mount=type=disk,id=core,from=l0-preboot:preboot,mode=cow \
+    /tmp/ctx/nai-mkrootfs stage-core \
       --source-live-root \
       --target-disk "$NAI_DISK_CORE" \
       --target-is-block-dev \
       --profile /tmp/core.toml \
       --agent-bin "/Library/Application Support/nai/nai-agent" \
-      --netinit-bin /usr/local/bin/nai-netinit \
+      --netinit-bin /tmp/nai-netinit \
       --strip-rosetta
 
 # ── Stage 2b: Layer 1b — Ultra-fast APFS Headless Builder (~3 MiB delta over core) ──
-FROM builder AS l1-apfs-builder
+FROM ${BASE_IMAGE} AS l1-apfs-builder
 ARG STRIP_ROSETTA
 COPY features/apfs-tools /var/db/nai-build/feat-apfs
-RUN --mount=type=disk,id=bldr,from=l1-core:core,mode=cow \
-    /usr/local/bin/nai-mkrootfs stage-addon \
+RUN --mount=type=bind,source=.,target=/tmp/ctx,ro \
+    --mount=type=disk,id=bldr,from=l1-core:core,mode=cow \
+    /tmp/ctx/nai-mkrootfs stage-addon \
       --source-live-root \
       --target-disk "$NAI_DISK_BLDR" \
       --target-is-block-dev \
@@ -59,37 +59,41 @@ RUN --mount=type=disk,id=bldr,from=l1-core:core,mode=cow \
       --strip-rosetta
 
 # ── Stage 3a: Layer 2 — Pure Graphical Runtime (`gui-base`, no Dock/Finder/Terminal) ──
-FROM builder AS l2-gui-base
+FROM ${BASE_IMAGE} AS l2-gui-base
 ARG STRIP_ROSETTA
 ARG GUI_USER=nai
-ARG GUI_PASSWORD=nai
+ARG GUI_PASSWORD=password
 COPY profiles/gui-base.toml /var/db/nai-build/gui-base.toml
-RUN --mount=type=disk,id=gui,from=l1-core:core,mode=cow \
-    /usr/local/bin/nai-mkrootfs stage-gui \
+COPY --chmod=0755 nai-netinit /tmp/nai-netinit
+RUN --mount=type=bind,source=.,target=/tmp/ctx,ro \
+    --mount=type=disk,id=gui,from=l1-core:core,mode=cow \
+    /tmp/ctx/nai-mkrootfs stage-gui \
       --source-live-root \
       --target-disk "$NAI_DISK_GUI" \
       --target-is-block-dev \
       --profile /var/db/nai-build/gui-base.toml \
       --agent-bin "/Library/Application Support/nai/nai-agent" \
-      --netinit-bin /usr/local/bin/nai-netinit \
+      --netinit-bin /tmp/nai-netinit \
       --user "${GUI_USER}" \
       --password "${GUI_PASSWORD}" \
       --strip-rosetta
 
 # ── Stage 3b: Layer 2 — Minimal Interactive Desktop (`desktop-minimal`, Finder + Dock + Terminal) ──
-FROM builder AS l2-desktop-minimal
+FROM ${BASE_IMAGE} AS l2-desktop-minimal
 ARG STRIP_ROSETTA
 ARG GUI_USER=nai
-ARG GUI_PASSWORD=nai
+ARG GUI_PASSWORD=password
 COPY profiles/desktop-minimal.toml /var/db/nai-build/desktop-minimal.toml
-RUN --mount=type=disk,id=desktop,from=l1-core:core,mode=cow \
-    /usr/local/bin/nai-mkrootfs stage-gui \
+COPY --chmod=0755 nai-netinit /tmp/nai-netinit
+RUN --mount=type=bind,source=.,target=/tmp/ctx,ro \
+    --mount=type=disk,id=desktop,from=l1-core:core,mode=cow \
+    /tmp/ctx/nai-mkrootfs stage-gui \
       --source-live-root \
       --target-disk "$NAI_DISK_DESKTOP" \
       --target-is-block-dev \
       --profile /var/db/nai-build/desktop-minimal.toml \
       --agent-bin "/Library/Application Support/nai/nai-agent" \
-      --netinit-bin /usr/local/bin/nai-netinit \
+      --netinit-bin /tmp/nai-netinit \
       --user "${GUI_USER}" \
       --password "${GUI_PASSWORD}" \
       --strip-rosetta

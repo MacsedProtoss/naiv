@@ -146,7 +146,7 @@ enum Cmd {
         netinit_bin: Option<PathBuf>,
         #[arg(long, default_value = "nai")]
         user: String,
-        #[arg(long, default_value = "nai")]
+        #[arg(long, default_value = "password")]
         password: String,
         #[arg(long)]
         meta_out: Option<PathBuf>,

@@ -47,7 +47,7 @@ pub struct InitArgs {
     pub user: String,
 
     /// Default guest administrator account password.
-    #[arg(long, default_value = "nai", help_heading = "Advanced Options")]
+    #[arg(long, default_value = "password", help_heading = "Advanced Options")]
     pub password: String,
 
     /// Skip capturing a default local APFS Warm Snapshot after initialization.

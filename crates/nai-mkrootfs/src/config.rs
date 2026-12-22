@@ -27,7 +27,7 @@ pub const USR_CORE_EXCLUDES: &[&str] = &[
     "bin/kmutil",
 ];
 
-pub const USR_CORE_ONLY_EXCLUDES: &[&str] = &["share/i18n", "share/locale", "share/icu/icudt*.dat"];
+pub const USR_CORE_ONLY_EXCLUDES: &[&str] = &["share/locale"];
 
 pub const LIBEXEC_ALLOW: &[&str] = &[
     "xpcproxy",
@@ -59,13 +59,17 @@ pub const LIBEXEC_ALLOW: &[&str] = &[
     "syspolicyd",
     "taskgated",
     "trustd",
+    "trustdFileHelper",
     "secinitd",
     "secd",
+    "securityd_system",
     "SecurityAgent",
     "authopen",
     "security_authtrampoline",
     "apfs_boot_util",
     "apfsd",
+    "diskarbitrationd",
+    "diskimagesiod",
     "diskmanagementd",
     "storagekitd",
     "mount_apfs",
@@ -89,10 +93,20 @@ pub const CORE_SYSLIB_SUBS: &[&str] = &[
     "LaunchAgents",
     "Sandbox",
     "Security",
+    "Keychains",
+    "Frameworks/Security.framework",
+    "Perl/5.34",
+    "PrivateFrameworks/APFS.framework",
+    "PrivateFrameworks/DiskImages.framework",
+    "PrivateFrameworks/DiskImages2.framework",
+    "PrivateFrameworks/MediaKit.framework",
+    "PrivateFrameworks/StorageKit.framework",
+    "PrivateFrameworks/DiskManagement.framework",
     "DirectoryServices",
     "OpenDirectory",
     "LifecyclePolicy",
     "RunningBoard",
+    "SystemConfiguration",
     "CoreServices/SystemVersion.plist",
     "CoreServices/SystemVersionCompat.plist",
 ];
@@ -106,7 +120,7 @@ pub const CORE_SYSLIB_EXCLUDES: &[&str] = &[
     "Resources/*.mov",
 ];
 
-pub const CORE_FILESYSTEMS: &[&str] = &["apfs.fs", "lifs.fs", "virtiofs.fs", "devfs.fs"];
+pub const CORE_FILESYSTEMS: &[&str] = &["apfs.fs", "hfs.fs", "lifs.fs", "virtiofs.fs", "devfs.fs"];
 
 pub const GUI_LIBEXEC_ALLOW: &[&str] = &[
     "hidd",
@@ -115,8 +129,6 @@ pub const GUI_LIBEXEC_ALLOW: &[&str] = &[
     "displaypolicyd",
     "colorsync.displayservices",
     "pboard",
-    "securityd_system",
-    "trustdFileHelper",
     "coreauthd",
     "containermanagerd_system",
     "containermanagerd",
@@ -149,7 +161,6 @@ pub const GUI_SUPPORT_SUBS: &[&str] = &[
     "Keyboard Layouts",
     "Input Methods",
     "CoreImage",
-    "SystemConfiguration",
     "UserEventPlugins",
     "User Template",
     "ImageIO",
@@ -399,6 +410,7 @@ pub const GUI_REMOVE_LAUNCHD_PLISTS: &[&str] = &[
 ];
 
 pub const LAUNCHD_ALLOW_EXACT_RAW: &str = include_str!("../data/launchd_allow_exact.txt");
+pub const LAUNCHD_ALLOW_CORE_RAW: &str = include_str!("../data/launchd_allow_core.txt");
 
 pub const CRYPTEX_CURRENT_FILES: &[&str] = &[
     "os.dmg",
@@ -414,6 +426,14 @@ pub const CRYPTEX_CURRENT_FILES: &[&str] = &[
 
 pub fn launchd_allow_exact_set() -> std::collections::HashSet<&'static str> {
     LAUNCHD_ALLOW_EXACT_RAW
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect()
+}
+
+pub fn launchd_allow_core_set() -> std::collections::HashSet<&'static str> {
+    LAUNCHD_ALLOW_CORE_RAW
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))

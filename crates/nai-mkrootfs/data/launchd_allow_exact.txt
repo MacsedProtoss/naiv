@@ -40,6 +40,10 @@
 /System/Library/LaunchDaemons/com.apple.lsd.plist
 /System/Library/LaunchDaemons/com.apple.nehelper.plist
 /System/Library/LaunchDaemons/com.apple.storagekitd.plist
+/System/Library/LaunchDaemons/com.apple.diskimagesiod.plist
+/System/Library/LaunchDaemons/com.apple.diskimagesiod.ram.plist
+/System/Library/LaunchDaemons/com.apple.diskimagesiod.spb.plist
+/System/Library/LaunchDaemons/com.apple.hdiejectd.plist
 # WindowServer / HID / CoreServices / LoginWindow
 /System/Library/LaunchDaemons/com.apple.WindowServer.plist
 /System/Library/LaunchDaemons/com.apple.loginwindow.plist

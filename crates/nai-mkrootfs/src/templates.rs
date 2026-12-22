@@ -47,6 +47,7 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
   if /sbin/ifconfig en0 >/dev/null 2>&1; then
     /sbin/ifconfig en0 10.0.2.15 netmask 255.255.255.0 up
     /sbin/route -n add default 10.0.2.2 >/dev/null 2>&1 || true
+    printf 'd.init\nd.add LocalHostName nai\nset Setup:/Network/HostNames\nd.init\nd.add ComputerName nai\nd.add ComputerNameEncoding 134217984\nset Setup:/System\nquit\n' | /usr/sbin/scutil >/dev/null 2>&1 || true
     echo "[naios] en0 UP: $(/sbin/ifconfig en0 | grep 'inet ')"
     break
   fi
@@ -92,12 +93,13 @@ if [ ! -f /private/var/db/.naios-chown-done ]; then
   /bin/sync
 fi
 /bin/rm -rf /private/var/run/* /private/tmp/* 2>/dev/null || true
+/usr/bin/chflags -R uchg /System/Volumes/iSCPreboot/* 2>/dev/null || true
 exit 0
 "#;
 
 pub const RC_SERVER_CORE: &str = r#"#!/bin/sh
 echo "[naios] /etc/rc.server invoked (pid=$$)" >/dev/console 2>&1
-(/bin/sh /usr/bin/nai-init.sh </dev/null >/dev/console 2>&1 &)
+/sbin/mount -uw / 2>/dev/null || true
 exit 0
 "#;
 
@@ -215,16 +217,34 @@ for _i in 1 2 3 4 5 6 7 8 9 10; do
 done
 
 if ! /usr/bin/id "$USER_NAME" >/dev/null 2>&1; then
-  /usr/sbin/sysadminctl -addUser "$USER_NAME" -fullName "NAI User" -password "$USER_PASS" -admin -home "/Users/$USER_NAME" 2>&1 || true
+  if ! /usr/sbin/sysadminctl -addUser "$USER_NAME" -fullName "NAI User" -password "$USER_PASS" -admin -home "/Users/$USER_NAME" 2>&1; then
+    echo "[nai-firstboot] sysadminctl failed; falling back to dscl for $USER_NAME"
+    NEXT_UID=$(( $(/usr/bin/dscl . -list /Users UniqueID | /usr/bin/awk '$2 >= 500 && $2 < 600 {{if ($2 > m) m = $2}} END {{print (m ? m : 500)}}') + 1 ))
+    /usr/bin/dscl . -create "/Users/$USER_NAME"
+    /usr/bin/dscl . -create "/Users/$USER_NAME" UserShell /bin/zsh
+    /usr/bin/dscl . -create "/Users/$USER_NAME" RealName "NAI User"
+    /usr/bin/dscl . -create "/Users/$USER_NAME" UniqueID "$NEXT_UID"
+    /usr/bin/dscl . -create "/Users/$USER_NAME" PrimaryGroupID 20
+    /usr/bin/dscl . -create "/Users/$USER_NAME" NFSHomeDirectory "/Users/$USER_NAME"
+    /usr/bin/dscl . -passwd "/Users/$USER_NAME" "$USER_PASS"
+    /usr/bin/dscl . -append /Groups/admin GroupMembership "$USER_NAME"
+    /usr/sbin/createhomedir -c -u "$USER_NAME" 2>&1 || true
+  fi
+fi
+
+if ! /usr/bin/id "$USER_NAME" >/dev/null 2>&1; then
+  echo "[nai-firstboot] ERROR: failed to create user $USER_NAME"
+  exit 1
 fi
 
 /bin/mkdir -p /etc/sudoers.d
 printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$USER_NAME" > "/etc/sudoers.d/90-nai-$USER_NAME"
 /bin/chmod 440 "/etc/sudoers.d/90-nai-$USER_NAME"
 
-# Disable background noise (Spotlight, automatic software updates, Siri)
+# Disable background noise (Spotlight, automatic software updates, persistent unified logging)
 /usr/bin/mdutil -a -i off >/dev/null 2>&1 || true
 /usr/sbin/softwareupdate --schedule off >/dev/null 2>&1 || true
+/usr/bin/log config --mode "persist:off" >/dev/null 2>&1 || true
 /usr/bin/defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled -bool false >/dev/null 2>&1 || true
 /usr/bin/defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool false >/dev/null 2>&1 || true
 /usr/bin/touch /var/db/.AppleSetupDone
@@ -239,3 +259,4 @@ echo "[nai-firstboot] convergence complete"
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
+

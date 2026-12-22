@@ -20,6 +20,7 @@ frameworks = [
   "System/Library/PrivateFrameworks/MediaKit.framework",
 ]
 paths = [
+  "System/Library/Filesystems/hfs.fs",
   "System/Library/LaunchDaemons/com.apple.diskimagesiod.plist",
   "System/Library/LaunchDaemons/com.apple.diskimagesiod.ram.plist",
   "System/Library/LaunchDaemons/com.apple.diskimagesiod.spb.plist",
