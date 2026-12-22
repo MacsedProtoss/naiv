@@ -18,6 +18,8 @@ members = [
     "crates/nai-cli",
     "crates/nai-agent",
     "crates/nai-storage-ffi",
+    "crates/nai-pack",
+    "crates/nai-git-delta",
 ]
 default-members = [
     "crates/nai-protocol",

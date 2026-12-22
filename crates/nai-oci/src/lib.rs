@@ -790,6 +790,9 @@ impl OciClient {
     pub fn new(image: ImageRef, auth: Option<RegistryAuth>, scope_actions: &str) -> Result<Self> {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(120))
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .context("build reqwest client")?;
         Ok(Self {
@@ -1157,7 +1160,7 @@ impl OciClient {
         Ok(digest)
     }
 
-    async fn get_manifest(&mut self) -> Result<(OciManifest, Vec<u8>, String)> {
+    async fn get_manifest_optional(&mut self) -> Result<Option<(OciManifest, Vec<u8>, String)>> {
         let path = format!("/v2/{}/manifests/{}", self.image.repo, self.image.reference);
         let mut hdrs = HeaderMap::new();
         hdrs.insert(
@@ -1167,6 +1170,9 @@ impl OciClient {
             ))?,
         );
         let resp = self.send_bytes(Method::GET, &path, hdrs, None).await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !resp.status().is_success() {
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -1184,7 +1190,16 @@ impl OciClient {
         let digest = hdr_digest.unwrap_or_else(|| sha256_bytes(&bytes));
         let manifest: OciManifest =
             serde_json::from_slice(&bytes).context("parse OCI manifest JSON")?;
-        Ok((manifest, bytes, digest))
+        Ok(Some((manifest, bytes, digest)))
+    }
+
+    async fn get_manifest(&mut self) -> Result<(OciManifest, Vec<u8>, String)> {
+        self.get_manifest_optional().await?.ok_or_else(|| {
+            anyhow!(
+                "GET manifest {} failed (404 Not Found)",
+                self.image.reference
+            )
+        })
     }
 
     async fn get_blob_bytes(&mut self, digest: &str) -> Result<Vec<u8>> {
@@ -1331,8 +1346,44 @@ pub struct PushArgs {
     /// Optional path to a recorded `StartupManifestV1` JSON file uploaded alongside the layers
     /// (`org.naios.storage.startup-manifest.digest`).
     pub startup_manifest_path: Option<PathBuf>,
+    /// Additional custom OCI manifest annotations.
+    pub extra_annotations: BTreeMap<String, String>,
     pub username: Option<String>,
     pub password: Option<String>,
+}
+
+/// Fetch an OCI manifest by reference. Returns `Ok(None)` when the tag/digest does not exist (404).
+pub async fn fetch_manifest(
+    data_dir: &Path,
+    reference: &str,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<Option<(OciManifest, Vec<u8>, String)>> {
+    let nai_cfg = load_nai_config(data_dir);
+    let img = ImageRef::parse_with_config(reference, &nai_cfg)?;
+    let auth = resolve_auth(&img.host, &nai_cfg, username, password);
+    let mut client = OciClient::new(img, auth, "pull")?;
+    client.get_manifest_optional().await
+}
+
+/// Download a single OCI layer blob into `<data_dir>/blobs/sha256/<hex>` (reusing cached copies).
+pub async fn download_layer_blob(
+    data_dir: &Path,
+    reference: &str,
+    digest: &str,
+    expected_size: u64,
+    label: &str,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<PathBuf> {
+    let nai_cfg = load_nai_config(data_dir);
+    let img = ImageRef::parse_with_config(reference, &nai_cfg)?;
+    let auth = resolve_auth(&img.host, &nai_cfg, username, password);
+    let mut client = OciClient::new(img, auth, "pull")?;
+    let blobs_dir = data_dir.join("blobs/sha256");
+    client
+        .download_blob_to_store(&blobs_dir, digest, expected_size, label, 0, None)
+        .await
 }
 
 pub fn parse_ecid(raw: &str) -> Result<u64> {
@@ -1753,6 +1804,9 @@ pub async fn push_oci_image_with_progress(
     }
     if let Some(ref d) = uploaded_kernel_digest.or_else(|| args.lineage.kernel_digest.clone()) {
         manifest_annotations.insert(NAI_ANNOTATION_KERNEL_DIGEST.to_string(), d.clone());
+    }
+    for (k, v) in args.extra_annotations {
+        manifest_annotations.entry(k).or_insert(v);
     }
 
     let manifest = OciManifest {
@@ -2702,6 +2756,7 @@ mod tests {
                 block_size_hint: Some(262_144),
                 prefetch_hint: None,
                 startup_manifest_path: Some(sm_path),
+                extra_annotations: BTreeMap::new(),
                 username: None,
                 password: None,
             },

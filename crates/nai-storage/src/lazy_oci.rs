@@ -30,6 +30,8 @@ pub struct LazyOciConfig {
     pub reference: String,
     /// Root directory for upstream `FileCacheBackend` (`CachedFs`), isolated by blob digest.
     pub cache_dir: PathBuf,
+    /// Optional explicit lazy read block size override in bytes (avoids process-global env mutation).
+    pub block_size_override: Option<u64>,
 }
 
 impl LazyOciConfig {
@@ -37,7 +39,13 @@ impl LazyOciConfig {
         Self {
             reference: reference.into(),
             cache_dir: cache_dir.into(),
+            block_size_override: None,
         }
+    }
+
+    pub fn with_block_size(mut self, block_size: u64) -> Self {
+        self.block_size_override = Some(block_size);
+        self
     }
 }
 
@@ -785,10 +793,12 @@ pub(crate) async fn open_lazy_oci_layers_from_resolved(
                 .await?
             }
             None => {
-                let block_size = crate::resolve_effective_block_size(
-                    hints.block_size,
-                    crate::lazy_remote::lazy_cache_block_size(),
-                );
+                let block_size = cfg.block_size_override.unwrap_or_else(|| {
+                    crate::resolve_effective_block_size(
+                        hints.block_size,
+                        crate::lazy_remote::lazy_cache_block_size(),
+                    )
+                });
                 let layer_cache_dir = cfg.cache_dir.join(format!(
                     "{}-bs{}",
                     resolved.digest.replace(':', "_"),

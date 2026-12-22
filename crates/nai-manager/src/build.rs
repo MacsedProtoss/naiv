@@ -1529,6 +1529,7 @@ async fn push_built_image_record(
             startup_manifest_path: rec.startup_manifest_path.clone(),
             kernel_path: rec.kernel_path.clone(),
             lineage: rec.lineage.clone(),
+            extra_annotations: std::collections::BTreeMap::new(),
             username,
             password,
         },

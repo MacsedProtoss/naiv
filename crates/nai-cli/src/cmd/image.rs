@@ -442,6 +442,7 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             block_size_hint,
             prefetch_hint,
             startup_manifest_path,
+            extra_annotations: std::collections::BTreeMap::new(),
             username: args.username,
             password: args.password,
         },
