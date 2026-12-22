@@ -193,7 +193,7 @@ pub async fn handle(client: &NaiClient, sub: SnapshotCmd, out: OutputCtx) -> Res
             }
             let accepted: TaskAccepted = client.post_typed(&url, &json!({})).await?;
             let task = client
-                .wait_for_task(&accepted.task_id, !out.is_json())
+                .wait_for_task(&accepted.task_id, crate::progress::progress_enabled(&out))
                 .await?;
             if out.quiet || !out.is_json() {
                 out.print_id(&snapshot_id);

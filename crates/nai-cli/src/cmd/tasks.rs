@@ -33,7 +33,9 @@ pub async fn handle(client: &NaiClient, sub: TaskCmd, out: OutputCtx) -> Result<
             }
         }
         TaskCmd::Watch { task_id } => {
-            let info = client.wait_for_task(&task_id, !out.is_json()).await?;
+            let info = client
+                .wait_for_task(&task_id, crate::progress::progress_enabled(&out))
+                .await?;
             if out.is_json() {
                 out.print_json(&info)
             } else {

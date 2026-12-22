@@ -113,7 +113,7 @@ pub struct SessionDiskMount {
 
 /// Parameters passed to [`BuildExecutor::start_session`] to materialize a build environment at a
 /// specific layer stack or Warm Builder Snapshot.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SessionStartReq {
     pub build_id: String,
     pub stage_name: String,
@@ -135,6 +135,20 @@ pub struct SessionStartReq {
     pub bind_mounts: Vec<SessionBindMount>,
     /// Deduplicated `# syntax=ghcr.io/nai-vm/syntax:1` `RUN --mount=type=disk` raw block devices.
     pub disk_mounts: Vec<SessionDiskMount>,
+    /// Observer used to emit `StepProgress` for slow session-level work (VM boot, `COPY` upload).
+    /// `None` for silent/test executors.
+    pub observer: Option<std::sync::Arc<dyn BuildObserver>>,
+}
+
+impl std::fmt::Debug for SessionStartReq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionStartReq")
+            .field("build_id", &self.build_id)
+            .field("stage_name", &self.stage_name)
+            .field("base_layers", &self.base_layers.len())
+            .field("virtual_size", &self.virtual_size)
+            .finish()
+    }
 }
 
 /// Effective execution context for a single build step (`COPY` or `RUN`).

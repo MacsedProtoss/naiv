@@ -101,6 +101,24 @@ pub struct TaskAccepted {
     pub task_id: String,
 }
 
+/// Per-layer transfer progress for Docker-style multi-line progress rendering.
+/// `state` is one of `waiting`, `hashing`, `downloading`, `uploading`, `cached`, `lazy`,
+/// `done`, `failed`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLayerProgress {
+    /// Layer display label (e.g. `aux.img`, `layer-0.obd`).
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// Position in the manifest layer order (0-based).
+    #[serde(default)]
+    pub index: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    #[serde(default)]
+    pub state: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskInfo {
     pub task_id: String,
@@ -113,6 +131,8 @@ pub struct TaskInfo {
     pub bytes_done: Option<u64>,
     #[serde(default)]
     pub bytes_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<TaskLayerProgress>,
     #[serde(default)]
     pub result: Option<Value>,
     #[serde(default)]
@@ -445,6 +465,22 @@ pub enum BuildEvent {
         step_index: usize,
         stream: String, // "stdout" | "stderr" | "system"
         data: String,
+    },
+    /// Coarse phase progress for slow, non-`RUN` work (base image pull, builder VM boot,
+    /// `COPY` staging upload, layer seal, warm snapshot, push) so `nai build --progress=tty`
+    /// never sits silently for minutes. Purely additive: older clients ignore unknown events.
+    StepProgress {
+        step_index: usize,
+        /// Phase identifier: `base` | `vm` | `copy` | `seal` | `snapshot` | `push`.
+        phase: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes_done: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes_total: Option<u64>,
+        /// True when the phase finished (either successfully or as the terminal update).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        done: bool,
     },
     StepSeal {
         step_index: usize,

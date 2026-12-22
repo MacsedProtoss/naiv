@@ -814,7 +814,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                 .post_typed("/v1/images/pull", &serde_json::to_value(&pull_req)?)
                 .await?;
             let task = client
-                .wait_for_task(&accepted.task_id, !out.is_json())
+                .wait_for_task(&accepted.task_id, crate::progress::progress_enabled(&out))
                 .await?;
             let image_name = task
                 .result

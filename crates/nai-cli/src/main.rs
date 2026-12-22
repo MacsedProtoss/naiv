@@ -5,6 +5,7 @@ mod cmd;
 mod error;
 mod output;
 mod parse;
+mod progress;
 
 use crate::client::{default_data_dir, percent_encode, NaiClient};
 use crate::cmd::{

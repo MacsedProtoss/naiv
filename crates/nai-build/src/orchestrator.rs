@@ -406,7 +406,28 @@ impl BuildOrchestrator {
             // Resolve base image or parent stage
             let base: ResolvedBaseImage = match &stage.base {
                 BaseSource::ImageRef { reference } => {
-                    self.resolver.resolve_base_image(reference).await?
+                    observer.on_event(BuildEvent::StepProgress {
+                        step_index: global_step_cursor,
+                        phase: "base".to_string(),
+                        message: format!("Pulling base image {reference}"),
+                        bytes_done: None,
+                        bytes_total: None,
+                        done: false,
+                    });
+                    let resolved = self.resolver.resolve_base_image(reference).await?;
+                    observer.on_event(BuildEvent::StepProgress {
+                        step_index: global_step_cursor,
+                        phase: "base".to_string(),
+                        message: format!(
+                            "Base image {reference} ready ({} layer(s), {:.1} GiB)",
+                            resolved.layer_refs.len(),
+                            resolved.virtual_size as f64 / 1_073_741_824.0
+                        ),
+                        bytes_done: None,
+                        bytes_total: None,
+                        done: true,
+                    });
+                    resolved
                 }
                 BaseSource::Stage(parent_idx) => {
                     let parent = stage_results.get(parent_idx).ok_or_else(|| {
@@ -1100,6 +1121,7 @@ impl BuildOrchestrator {
                             cache_mount_ids,
                             bind_mounts,
                             disk_mounts,
+                            observer: Some(Arc::clone(&observer)),
                         },
                         cancel.clone(),
                     )
@@ -1314,6 +1336,14 @@ impl BuildOrchestrator {
 
                         if should_seal {
                             let seal_start = Instant::now();
+                            observer.on_event(BuildEvent::StepProgress {
+                                step_index: prep.global_idx,
+                                phase: "seal".to_string(),
+                                message: format!("Sealing layer ({compression} delta)"),
+                                bytes_done: None,
+                                bytes_total: None,
+                                done: true,
+                            });
                             let tag_short = prep
                                 .cache_key
                                 .strip_prefix("sha256:")

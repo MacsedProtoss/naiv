@@ -64,6 +64,7 @@ hmac = "0.12"
 http = "1"
 http-body-util = "0.1"
 httparse = "1.10"
+indicatif = "0.17"
 hyper = { version = "1", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 ipnetwork = { version = "0.21", features = ["serde"] }

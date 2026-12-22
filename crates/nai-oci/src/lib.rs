@@ -13,7 +13,7 @@ use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,6 +39,80 @@ pub const NAI_ANNOTATION_KERNEL_TYPE: &str = "org.naios.kernel.type";
 pub const NAI_ANNOTATION_KERNEL_DIGEST: &str = "org.naios.kernel.digest";
 
 const UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (resilient over office Wi-Fi/VPN)
+
+/// Maximum number of layers downloaded in parallel during a pull.
+const PULL_CONCURRENCY: usize = 4;
+/// Maximum number of layers uploaded/copied in parallel during a push.
+const PUSH_CONCURRENCY: usize = 3;
+/// Minimum interval between per-layer progress updates emitted to the sink.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Lifecycle state of a single OCI layer transfer (mirrors Docker's per-layer bars).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LayerPhase {
+    Waiting,
+    Hashing,
+    Downloading,
+    Uploading,
+    Cached,
+    Lazy,
+    Done,
+    Failed,
+}
+
+impl LayerPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Hashing => "hashing",
+            Self::Downloading => "downloading",
+            Self::Uploading => "uploading",
+            Self::Cached => "cached",
+            Self::Lazy => "lazy",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Progress snapshot for one layer, delivered to a [`ProgressSink`].
+#[derive(Clone, Debug)]
+pub struct LayerProgress {
+    /// Position in the manifest layer order (0-based).
+    pub index: usize,
+    /// Layer display label (e.g. `aux.img`, `layer-0.obd`).
+    pub label: String,
+    pub digest: Option<String>,
+    pub phase: LayerPhase,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+/// Callback invoked for per-layer transfer progress. Must be cheap and non-blocking;
+/// callers should throttle at the sink level if needed.
+pub type ProgressSink = std::sync::Arc<dyn Fn(LayerProgress) + Send + Sync>;
+
+/// Emit one [`LayerProgress`] event when a sink is attached.
+pub fn emit_layer(
+    sink: Option<&ProgressSink>,
+    index: usize,
+    label: &str,
+    digest: Option<&str>,
+    phase: LayerPhase,
+    bytes_done: u64,
+    bytes_total: u64,
+) {
+    if let Some(sink) = sink {
+        sink(LayerProgress {
+            index,
+            label: label.to_string(),
+            digest: digest.map(str::to_string),
+            phase,
+            bytes_done,
+            bytes_total,
+        });
+    }
+}
 
 pub const DEFAULT_PUBLIC_REGISTRY: &str = "ghcr.io";
 pub const DEFAULT_PUBLIC_NAMESPACE: &str = "nai-vm";
@@ -732,6 +806,18 @@ impl OciClient {
         }
     }
 
+    /// Independent client handle sharing the same HTTP pool, credentials, and bearer token.
+    /// Used to run several layer transfers concurrently (each with its own `&mut self`).
+    fn fork(&self) -> Self {
+        Self {
+            http: self.http.clone(),
+            image: self.image.clone(),
+            auth: self.auth.clone(),
+            bearer: self.bearer.clone(),
+            scope_actions: self.scope_actions.clone(),
+        }
+    }
+
     async fn exchange_bearer_token(&mut self, www_auth: &str) -> Result<()> {
         let params = parse_bearer_challenge(www_auth)
             .ok_or_else(|| anyhow!("unsupported WWW-Authenticate challenge: {www_auth}"))?;
@@ -847,19 +933,49 @@ impl OciClient {
         Ok((digest, data.len() as u64))
     }
 
-    async fn upload_file_chunked(&mut self, path: &Path, label: &str) -> Result<(String, u64)> {
+    async fn upload_file_chunked(
+        &mut self,
+        path: &Path,
+        label: &str,
+        index: usize,
+        progress: Option<&ProgressSink>,
+    ) -> Result<(String, u64)> {
+        let emit = |phase: LayerPhase, done: u64, total: u64| {
+            if let Some(sink) = progress {
+                sink(LayerProgress {
+                    index,
+                    label: label.to_string(),
+                    digest: None,
+                    phase,
+                    bytes_done: done,
+                    bytes_total: total,
+                });
+            }
+        };
         let t0 = Instant::now();
-        eprintln!("[push] hashing {} ({}) ...", label, path.display());
+        let file_size = tokio::fs::metadata(path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        emit(LayerPhase::Hashing, 0, file_size);
+        if progress.is_none() {
+            eprintln!("[push] hashing {} ({}) ...", label, path.display());
+        }
         let (digest, total) = sha256_file(path).await?;
+        emit(LayerPhase::Hashing, total, total);
         if self.blob_exists(&digest).await? {
-            eprintln!(
-                "[push] {label}: already exists in registry ({:.1} MiB, {}, skipped)",
-                total as f64 / 1048576.0,
-                &digest[..digest.len().min(19)]
-            );
+            emit(LayerPhase::Cached, total, total);
+            if progress.is_none() {
+                eprintln!(
+                    "[push] {label}: already exists in registry ({:.1} MiB, {}, skipped)",
+                    total as f64 / 1048576.0,
+                    &digest[..digest.len().min(19)]
+                );
+            }
             return Ok((digest, total));
         }
 
+        emit(LayerPhase::Uploading, 0, total);
         let init_path = format!("/v2/{}/blobs/uploads/", self.image.repo);
         let resp = self
             .send_bytes(Method::POST, &init_path, HeaderMap::new(), None)
@@ -953,14 +1069,17 @@ impl OciClient {
                 loc = next_loc.to_string();
             }
             offset += filled as u64;
-            let elapsed = t0.elapsed().as_secs_f64().max(0.01);
-            eprintln!(
-                "[push] {label}: {:.1}/{:.1} MiB ({:.1}%, {:.1} MiB/s)",
-                offset as f64 / 1048576.0,
-                total as f64 / 1048576.0,
-                100.0 * offset as f64 / total.max(1) as f64,
-                (offset as f64 / 1048576.0) / elapsed
-            );
+            emit(LayerPhase::Uploading, offset, total);
+            if progress.is_none() {
+                let elapsed = t0.elapsed().as_secs_f64().max(0.01);
+                eprintln!(
+                    "[push] {label}: {:.1}/{:.1} MiB ({:.1}%, {:.1} MiB/s)",
+                    offset as f64 / 1048576.0,
+                    total as f64 / 1048576.0,
+                    100.0 * offset as f64 / total.max(1) as f64,
+                    (offset as f64 / 1048576.0) / elapsed
+                );
+            }
         }
 
         let sep = if loc.contains('?') { '&' } else { '?' };
@@ -979,12 +1098,15 @@ impl OciClient {
             let body = resp.text().await.unwrap_or_default();
             bail!("final PUT failed for {label} ({st}): {body}");
         }
-        eprintln!(
-            "[push] {label}: uploaded ({:.1} MiB in {:.1}s, {})",
-            total as f64 / 1048576.0,
-            t0.elapsed().as_secs_f64(),
-            &digest[..digest.len().min(19)]
-        );
+        emit(LayerPhase::Done, total, total);
+        if progress.is_none() {
+            eprintln!(
+                "[push] {label}: uploaded ({:.1} MiB in {:.1}s, {})",
+                total as f64 / 1048576.0,
+                t0.elapsed().as_secs_f64(),
+                &digest[..digest.len().min(19)]
+            );
+        }
         Ok((digest, total))
     }
 
@@ -1070,7 +1192,21 @@ impl OciClient {
         digest: &str,
         expected_size: u64,
         label: &str,
+        index: usize,
+        progress: Option<&ProgressSink>,
     ) -> Result<PathBuf> {
+        let emit = |phase: LayerPhase, done: u64| {
+            if let Some(sink) = progress {
+                sink(LayerProgress {
+                    index,
+                    label: label.to_string(),
+                    digest: Some(digest.to_string()),
+                    phase,
+                    bytes_done: done,
+                    bytes_total: expected_size,
+                });
+            }
+        };
         let hex_hash = digest
             .strip_prefix("sha256:")
             .ok_or_else(|| anyhow!("unsupported digest algorithm (expected sha256): {digest}"))?;
@@ -1078,15 +1214,19 @@ impl OciClient {
         let final_path = blobs_dir.join(hex_hash);
         if let Ok(meta) = tokio::fs::metadata(&final_path).await {
             if meta.is_file() && meta.len() == expected_size {
-                eprintln!(
-                    "[pull] {label}: cached ({:.1} MiB, sha256:{})",
-                    expected_size as f64 / 1048576.0,
-                    &hex_hash[..hex_hash.len().min(12)]
-                );
+                emit(LayerPhase::Cached, expected_size);
+                if progress.is_none() {
+                    eprintln!(
+                        "[pull] {label}: cached ({:.1} MiB, sha256:{})",
+                        expected_size as f64 / 1048576.0,
+                        &hex_hash[..hex_hash.len().min(12)]
+                    );
+                }
                 return Ok(final_path);
             }
         }
 
+        emit(LayerPhase::Downloading, 0);
         let t0 = Instant::now();
         let path = format!("/v2/{}/blobs/{}", self.image.repo, digest);
         let resp = self
@@ -1105,13 +1245,18 @@ impl OciClient {
         let mut hasher = Sha256::new();
         let mut downloaded: u64 = 0;
         let mut last_log = Instant::now();
+        let mut last_emit = Instant::now();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.context("read OCI blob stream")?;
             hasher.update(&chunk);
             out.write_all(&chunk).await?;
             downloaded += chunk.len() as u64;
-            if last_log.elapsed() >= Duration::from_secs(3) {
+            if last_emit.elapsed() >= PROGRESS_INTERVAL {
+                emit(LayerPhase::Downloading, downloaded);
+                last_emit = Instant::now();
+            }
+            if last_log.elapsed() >= Duration::from_secs(3) && progress.is_none() {
                 let elapsed = t0.elapsed().as_secs_f64().max(0.01);
                 eprintln!(
                     "[pull] {label}: {:.1}/{:.1} MiB ({:.1}%, {:.1} MiB/s)",
@@ -1132,12 +1277,15 @@ impl OciClient {
             bail!("digest mismatch for {label}: expected {digest}, got {actual}");
         }
         tokio::fs::rename(&tmp_path, &final_path).await?;
-        eprintln!(
-            "[pull] {label}: downloaded ({:.1} MiB in {:.1}s, sha256:{})",
-            downloaded as f64 / 1048576.0,
-            t0.elapsed().as_secs_f64(),
-            &hex_hash[..hex_hash.len().min(12)]
-        );
+        emit(LayerPhase::Done, expected_size);
+        if progress.is_none() {
+            eprintln!(
+                "[pull] {label}: downloaded ({:.1} MiB in {:.1}s, sha256:{})",
+                downloaded as f64 / 1048576.0,
+                t0.elapsed().as_secs_f64(),
+                &hex_hash[..hex_hash.len().min(12)]
+            );
+        }
         Ok(final_path)
     }
 }
@@ -1190,6 +1338,14 @@ fn strip_oci_scheme(raw: &str) -> &str {
 }
 
 pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
+    push_oci_image_with_progress(data_dir, args, None).await
+}
+
+pub async fn push_oci_image_with_progress(
+    data_dir: &Path,
+    args: PushArgs,
+    progress: Option<ProgressSink>,
+) -> Result<Value> {
     let effective_refs: Vec<LayerRef> = if !args.layer_refs.is_empty() {
         args.layer_refs.clone()
     } else {
@@ -1216,110 +1372,214 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
     let mut layer_names = Vec::with_capacity(effective_refs.len());
     let mut rewritten = BTreeMap::new();
 
-    for (idx, layer_ref) in effective_refs.iter().enumerate() {
-        match layer_ref {
-            LayerRef::Local { path, digest: original, .. } => {
-                let staged = encoding::prepare_upload(path, data_dir).await?;
-                let upload_path = staged.as_ref().map_or(path.as_path(), |f| f.path());
-                let codec = LayerEncoding::detect(upload_path)?;
-                let label = format!("layer-{idx}.{}.obd", codec.name());
-                let (digest, size) = client.upload_file_chunked(upload_path, &label).await?;
-                let short = digest.trim_start_matches("sha256:").chars().take(12).collect::<String>();
-                let fname = format!("{idx:02}-{short}.{}.obd", codec.name());
-                if staged.is_some() && args.startup_manifest_path.is_some() {
-                    let old = match original {
-                        Some(d) => d.clone(),
-                        None => sha256_file(path).await?.0,
+    // Show one bar per layer up-front so the CLI can render a Docker-style per-layer view.
+    if let Some(ref sink) = progress {
+        let total_slots = effective_refs.len()
+            + usize::from(args.aux_disk.is_some())
+            + usize::from(args.kernel_path.is_some());
+        for idx in 0..total_slots {
+            sink(LayerProgress {
+                index: idx,
+                label: format!("layer-{idx}"),
+                digest: None,
+                phase: LayerPhase::Waiting,
+                bytes_done: 0,
+                bytes_total: 0,
+            });
+        }
+    }
+
+    // Upload/copy layers concurrently (bounded) so per-layer bars advance in parallel like
+    // `docker push`; descriptors are reassembled in manifest order afterwards.
+    let jobs: Vec<(usize, LayerRef)> = effective_refs.iter().cloned().enumerate().collect();
+    let uploads = futures_util::stream::iter(jobs.into_iter().map(|(idx, layer_ref)| {
+        let mut layer_client = client.fork();
+        let data_dir = data_dir.to_path_buf();
+        let nai_cfg = nai_cfg.clone();
+        let img = img.clone();
+        let blobs_dir = blobs_dir.clone();
+        let username = args.username.clone();
+        let password = args.password.clone();
+        let progress = progress.clone();
+        let wants_startup_remap = args.startup_manifest_path.is_some();
+        async move {
+            let (desc, name, rewrite) = match layer_ref {
+                LayerRef::Local {
+                    path,
+                    digest: original,
+                    ..
+                } => {
+                    let staged = encoding::prepare_upload(&path, &data_dir).await?;
+                    let upload_path = staged.as_ref().map_or(path.as_path(), |f| f.path());
+                    let codec = LayerEncoding::detect(upload_path)?;
+                    let label = format!("layer-{idx}.{}.obd", codec.name());
+                    let (digest, size) = layer_client
+                        .upload_file_chunked(upload_path, &label, idx, progress.as_ref())
+                        .await?;
+                    let short = digest
+                        .trim_start_matches("sha256:")
+                        .chars()
+                        .take(12)
+                        .collect::<String>();
+                    let fname = format!("{idx:02}-{short}.{}.obd", codec.name());
+                    let rewrite = if staged.is_some() && wants_startup_remap {
+                        let old = match original {
+                            Some(d) => d,
+                            None => sha256_file(&path).await?.0,
+                        };
+                        Some((old, digest.clone()))
+                    } else {
+                        None
                     };
-                    rewritten.insert(old, digest.clone());
+                    let mut ann = BTreeMap::new();
+                    ann.insert("org.opencontainers.image.title".to_string(), fname.clone());
+                    ann.insert("io.nai.layer.role".to_string(), "overlaybd".to_string());
+                    (
+                        OciDescriptor {
+                            media_type: codec.media_type().to_string(),
+                            digest,
+                            size,
+                            annotations: Some(ann),
+                        },
+                        fname,
+                        rewrite,
+                    )
                 }
-                let mut ann = BTreeMap::new();
-                ann.insert("org.opencontainers.image.title".to_string(), fname.clone());
-                ann.insert("io.nai.layer.role".to_string(), "overlaybd".to_string());
-                layer_descs.push(OciDescriptor {
-                    media_type: codec.media_type().to_string(),
+                LayerRef::External {
+                    oci_ref,
                     digest,
-                    size,
-                    annotations: Some(ann),
-                });
-                layer_names.push(fname);
-            }
-            LayerRef::External {
-                oci_ref,
-                digest,
-                size_bytes,
-                media_type,
-                title,
-            } => {
-                let label = title.clone().unwrap_or_else(|| {
-                    let codec = LayerEncoding::from_media(media_type.as_deref().unwrap_or(NAI_LAYER_MEDIA_TYPE));
-                    format!("layer-{idx}.{}.obd", codec.name())
-                });
-                let mtype = media_type
-                    .clone()
-                    .unwrap_or_else(|| NAI_LAYER_MEDIA_TYPE.to_string());
-                let (final_digest, final_size) = if client.blob_exists(digest).await? {
-                    eprintln!(
-                        "[push] {label}: already exists in target repo ({:.1} MiB, {}, skipped)",
-                        *size_bytes as f64 / 1048576.0,
-                        &digest[..digest.len().min(19)]
-                    );
-                    (digest.clone(), *size_bytes)
-                } else {
-                    let src_raw = strip_oci_scheme(oci_ref);
-                    let src_img = ImageRef::parse_with_config(src_raw, &nai_cfg)?;
-                    let mounted = if src_img.host == img.host && src_img.repo != img.repo {
-                        match client.mount_blob(digest, &src_img.repo).await {
-                            Ok(true) => {
-                                eprintln!(
-                                    "[push] {label}: cross-repo mounted from {} ({:.1} MiB, {}, zero-copy)",
-                                    src_img.repo,
-                                    *size_bytes as f64 / 1048576.0,
-                                    &digest[..digest.len().min(19)]
-                                );
-                                true
-                            }
-                            Ok(false) | Err(_) => false,
+                    size_bytes,
+                    media_type,
+                    title,
+                } => {
+                    let label = title.clone().unwrap_or_else(|| {
+                        let codec = LayerEncoding::from_media(
+                            media_type.as_deref().unwrap_or(NAI_LAYER_MEDIA_TYPE),
+                        );
+                        format!("layer-{idx}.{}.obd", codec.name())
+                    });
+                    let mtype = media_type
+                        .clone()
+                        .unwrap_or_else(|| NAI_LAYER_MEDIA_TYPE.to_string());
+                    let (final_digest, final_size) = if layer_client.blob_exists(&digest).await? {
+                        emit_layer(
+                            progress.as_ref(),
+                            idx,
+                            &label,
+                            Some(&digest),
+                            LayerPhase::Cached,
+                            size_bytes,
+                            size_bytes,
+                        );
+                        if progress.is_none() {
+                            eprintln!(
+                                "[push] {label}: already exists in target repo ({:.1} MiB, {}, skipped)",
+                                size_bytes as f64 / 1048576.0,
+                                &digest[..digest.len().min(19)]
+                            );
                         }
+                        (digest.clone(), size_bytes)
                     } else {
-                        false
+                        let src_raw = strip_oci_scheme(&oci_ref);
+                        let src_img = ImageRef::parse_with_config(src_raw, &nai_cfg)?;
+                        let mounted = if src_img.host == img.host && src_img.repo != img.repo {
+                            match layer_client.mount_blob(&digest, &src_img.repo).await {
+                                Ok(true) => {
+                                    if progress.is_none() {
+                                        eprintln!(
+                                            "[push] {label}: cross-repo mounted from {} ({:.1} MiB, {}, zero-copy)",
+                                            src_img.repo,
+                                            size_bytes as f64 / 1048576.0,
+                                            &digest[..digest.len().min(19)]
+                                        );
+                                    }
+                                    true
+                                }
+                                Ok(false) | Err(_) => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if mounted {
+                            emit_layer(
+                                progress.as_ref(),
+                                idx,
+                                &label,
+                                Some(&digest),
+                                LayerPhase::Cached,
+                                size_bytes,
+                                size_bytes,
+                            );
+                            (digest.clone(), size_bytes)
+                        } else {
+                            if progress.is_none() {
+                                eprintln!(
+                                    "[push] {label}: copying external layer from {} -> {}",
+                                    src_img.host, img.host
+                                );
+                            }
+                            let src_auth = resolve_auth(
+                                &src_img.host,
+                                &nai_cfg,
+                                username.clone(),
+                                password.clone(),
+                            );
+                            let mut src_client = OciClient::new(src_img, src_auth, "pull")?;
+                            let local_blob = src_client
+                                .download_blob_to_store(
+                                    &blobs_dir,
+                                    &digest,
+                                    size_bytes,
+                                    &label,
+                                    idx,
+                                    progress.as_ref(),
+                                )
+                                .await?;
+                            layer_client
+                                .upload_file_chunked(&local_blob, &label, idx, progress.as_ref())
+                                .await?
+                        }
                     };
-                    if mounted {
-                        (digest.clone(), *size_bytes)
-                    } else {
-                        eprintln!(
-                            "[push] {label}: copying external layer from {} -> {}",
-                            src_img.host, img.host
-                        );
-                        let src_auth = resolve_auth(
-                            &src_img.host,
-                            &nai_cfg,
-                            args.username.clone(),
-                            args.password.clone(),
-                        );
-                        let mut src_client = OciClient::new(src_img, src_auth, "pull")?;
-                        let local_blob = src_client
-                            .download_blob_to_store(&blobs_dir, digest, *size_bytes, &label)
-                            .await?;
-                        client.upload_file_chunked(&local_blob, &label).await?
-                    }
-                };
-                let mut ann = BTreeMap::new();
-                ann.insert("org.opencontainers.image.title".to_string(), label.clone());
-                ann.insert("io.nai.layer.role".to_string(), "overlaybd".to_string());
-                layer_descs.push(OciDescriptor {
-                    media_type: mtype,
-                    digest: final_digest,
-                    size: final_size,
-                    annotations: Some(ann),
-                });
-                layer_names.push(label);
-            }
+                    let mut ann = BTreeMap::new();
+                    ann.insert("org.opencontainers.image.title".to_string(), label.clone());
+                    ann.insert("io.nai.layer.role".to_string(), "overlaybd".to_string());
+                    (
+                        OciDescriptor {
+                            media_type: mtype,
+                            digest: final_digest,
+                            size: final_size,
+                            annotations: Some(ann),
+                        },
+                        label,
+                        None,
+                    )
+                }
+            };
+            Ok::<_, anyhow::Error>((idx, desc, name, rewrite))
+        }
+    }))
+    .buffer_unordered(PUSH_CONCURRENCY)
+    .collect::<Vec<_>>()
+    .await;
+
+    let mut collected = Vec::with_capacity(effective_refs.len());
+    for res in uploads {
+        collected.push(res?);
+    }
+    collected.sort_by_key(|(idx, ..)| *idx);
+    for (_, desc, name, rewrite) in collected {
+        layer_descs.push(desc);
+        layer_names.push(name);
+        if let Some((old, new)) = rewrite {
+            rewritten.insert(old, new);
         }
     }
 
     if let Some(ref aux_path) = args.aux_disk {
-        let (digest, size) = client.upload_file_chunked(aux_path, "aux.img").await?;
+        let aux_idx = effective_refs.len();
+        let (digest, size) = client
+            .upload_file_chunked(aux_path, "aux.img", aux_idx, progress.as_ref())
+            .await?;
         let mut ann = BTreeMap::new();
         ann.insert(
             "org.opencontainers.image.title".to_string(),
@@ -1336,8 +1596,9 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
 
     let mut uploaded_kernel_digest: Option<String> = None;
     if let Some(ref kernel_path) = args.kernel_path {
+        let kernel_idx = effective_refs.len() + usize::from(args.aux_disk.is_some());
         let (digest, size) = client
-            .upload_file_chunked(kernel_path, "kernelcache.im4p")
+            .upload_file_chunked(kernel_path, "kernelcache.im4p", kernel_idx, progress.as_ref())
             .await?;
         let mut ann = BTreeMap::new();
         ann.insert(
@@ -1400,11 +1661,13 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
         let sm_digest = sha256_bytes(&sm_bytes);
         let sm_size = sm_bytes.len() as u64;
         if client.blob_exists(&sm_digest).await? {
-            eprintln!(
-                "[push] startup-manifest.json: already exists in registry ({:.1} KiB, {}, skipped)",
-                sm_size as f64 / 1024.0,
-                &sm_digest[..sm_digest.len().min(19)]
-            );
+            if progress.is_none() {
+                eprintln!(
+                    "[push] startup-manifest.json: already exists in registry ({:.1} KiB, {}, skipped)",
+                    sm_size as f64 / 1024.0,
+                    &sm_digest[..sm_digest.len().min(19)]
+                );
+            }
         } else {
             let (_d, _s) = client
                 .upload_small_blob(&sm_bytes, "startup-manifest.json")
@@ -1491,7 +1754,9 @@ pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
             first_digest = digest.clone();
         }
         let full = img.display_with_tag(tag);
-        eprintln!("[push] published {full} ({digest})");
+        if progress.is_none() {
+            eprintln!("[push] published {full} ({digest})");
+        }
         published.push(json!({ "reference": full, "digest": digest }));
     }
 
@@ -1511,6 +1776,14 @@ pub struct PullArgs {
 }
 
 pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageRecord> {
+    pull_oci_image_with_progress(data_dir, args, None).await
+}
+
+pub async fn pull_oci_image_with_progress(
+    data_dir: &Path,
+    args: PullArgs,
+    progress: Option<ProgressSink>,
+) -> Result<ImageRecord> {
     let nai_cfg = load_nai_config(data_dir);
     let img = ImageRef::parse_with_config(&args.reference, &nai_cfg)?;
     let auth = resolve_auth(&img.host, &nai_cfg, args.username, args.password);
@@ -1656,6 +1929,22 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
     let mut startup_manifest_path: Option<PathBuf> = None;
     let mut startup_manifest_digest: Option<String> = None;
     let mut total_size: u64 = 0;
+
+    // Classify layers first so every bar can be shown up-front (`waiting` / `lazy`), exactly like
+    // Docker's per-layer pull view, then download the pending blobs concurrently.
+    #[derive(Clone)]
+    struct LayerPlan {
+        index: usize,
+        title: String,
+        digest: String,
+        size: u64,
+        media_type: String,
+        is_startup_manifest: bool,
+        is_aux: bool,
+        is_kernel: bool,
+    }
+
+    let mut plans: Vec<LayerPlan> = Vec::with_capacity(manifest.layers.len());
     for (idx, layer) in manifest.layers.iter().enumerate() {
         let role = layer
             .annotations
@@ -1686,11 +1975,22 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
         // `startup-manifest.json`) even in `--lazy` mode so boot injection and derived `FROM`
         // builds inherit them locally without extra fetches.
         if args.lazy && !is_aux && !is_kernel && !is_startup_manifest {
-            eprintln!(
-                "[pull] {title}: lazy (on-demand via RegistryFsV2, {:.1} MiB, {})",
-                layer.size as f64 / (1024.0 * 1024.0),
-                &layer.digest[..layer.digest.len().min(19)]
+            emit_layer(
+                progress.as_ref(),
+                idx,
+                &title,
+                Some(&layer.digest),
+                LayerPhase::Lazy,
+                layer.size,
+                layer.size,
             );
+            if progress.is_none() {
+                eprintln!(
+                    "[pull] {title}: lazy (on-demand via RegistryFsV2, {:.1} MiB, {})",
+                    layer.size as f64 / (1024.0 * 1024.0),
+                    &layer.digest[..layer.digest.len().min(19)]
+                );
+            }
             layer_refs.push(LayerRef::External {
                 oci_ref: oci_uri.clone(),
                 digest: layer.digest.clone(),
@@ -1701,10 +2001,80 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
             total_size = total_size.saturating_add(layer.size);
             continue;
         }
-        let blob_path = client
-            .download_blob_to_store(&blobs_dir, &layer.digest, layer.size, &title)
-            .await?;
-        let link_path = img_dir.join(&title);
+        emit_layer(
+            progress.as_ref(),
+            idx,
+            &title,
+            Some(&layer.digest),
+            LayerPhase::Waiting,
+            0,
+            layer.size,
+        );
+        plans.push(LayerPlan {
+            index: idx,
+            title,
+            digest: layer.digest.clone(),
+            size: layer.size,
+            media_type: layer.media_type.clone(),
+            is_startup_manifest,
+            is_aux,
+            is_kernel,
+        });
+    }
+
+    let mut blobs: HashMap<usize, PathBuf> = HashMap::with_capacity(plans.len());
+    let mut first_err: Option<anyhow::Error> = None;
+    let downloads = futures_util::stream::iter(plans.iter().cloned().map(|plan| {
+        let mut worker = client.fork();
+        let blobs_dir = blobs_dir.clone();
+        let progress = progress.clone();
+        async move {
+            let res = worker
+                .download_blob_to_store(
+                    &blobs_dir,
+                    &plan.digest,
+                    plan.size,
+                    &plan.title,
+                    plan.index,
+                    progress.as_ref(),
+                )
+                .await;
+            (plan, res)
+        }
+    }))
+    .buffer_unordered(PULL_CONCURRENCY)
+    .collect::<Vec<_>>()
+    .await;
+    for (plan, res) in downloads {
+        match res {
+            Ok(path) => {
+                blobs.insert(plan.index, path);
+            }
+            Err(e) => {
+                emit_layer(
+                    progress.as_ref(),
+                    plan.index,
+                    &plan.title,
+                    Some(&plan.digest),
+                    LayerPhase::Failed,
+                    0,
+                    plan.size,
+                );
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+
+    for plan in &plans {
+        let blob_path = blobs
+            .remove(&plan.index)
+            .ok_or_else(|| anyhow!("layer {} was not materialized", plan.title))?;
+        let link_path = img_dir.join(&plan.title);
         if link_path.exists() || link_path.symlink_metadata().is_ok() {
             let _ = tokio::fs::remove_file(&link_path).await;
         }
@@ -1718,29 +2088,30 @@ pub async fn pull_oci_image(data_dir: &Path, args: PullArgs) -> Result<ImageReco
                     blob_path.display()
                 )
             })?;
-        if is_startup_manifest {
+        if plan.is_startup_manifest {
             startup_manifest_path = Some(link_path);
-            startup_manifest_digest = Some(layer.digest.clone());
-        } else if is_aux {
+            startup_manifest_digest = Some(plan.digest.clone());
+        } else if plan.is_aux {
             aux_path = Some(link_path);
-            aux_digest = Some(layer.digest.clone());
-        } else if is_kernel {
+            aux_digest = Some(plan.digest.clone());
+        } else if plan.is_kernel {
             kernel_path = Some(link_path);
-            lineage.kernel_digest = Some(layer.digest.clone());
+            lineage.kernel_digest = Some(plan.digest.clone());
             if lineage.kernel_type.is_none() {
                 lineage.kernel_type = Some("naios-xnu".to_string());
             }
         } else {
             layer_refs.push(LayerRef::Local {
                 path: link_path.clone(),
-                digest: Some(layer.digest.clone()),
-                size_bytes: Some(layer.size),
+                digest: Some(plan.digest.clone()),
+                size_bytes: Some(plan.size),
             });
             materialized_layers.push(link_path);
         }
-        if !is_startup_manifest && !is_kernel {
-            total_size = total_size.saturating_add(layer.size);
+        if !plan.is_startup_manifest && !plan.is_kernel {
+            total_size = total_size.saturating_add(plan.size);
         }
+        let _ = &plan.media_type;
     }
 
     // Fallback: if the manifest annotated `org.naios.storage.startup-manifest.digest` without a
@@ -2206,7 +2577,12 @@ mod tests {
         std::fs::write(&kc_path, kc_bytes).unwrap();
         let expected_kc_digest = sha256_bytes(kc_bytes);
 
-        let push_res = push_oci_image(
+        let push_events: Arc<Mutex<Vec<LayerProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let push_sink_events = Arc::clone(&push_events);
+        let push_sink: ProgressSink = Arc::new(move |lp: LayerProgress| {
+            push_sink_events.lock().unwrap().push(lp);
+        });
+        let push_res = push_oci_image_with_progress(
             tmp.path(),
             PushArgs {
                 reference: format!("http://{addr}/org/app:v1"),
@@ -2249,9 +2625,30 @@ mod tests {
                 username: None,
                 password: None,
             },
+            Some(push_sink),
         )
         .await
         .unwrap();
+
+        // Per-layer push progress: every layer bar must reach a terminal state with byte totals.
+        {
+            let events = push_events.lock().unwrap();
+            assert!(!events.is_empty(), "push must emit per-layer progress events");
+            assert!(
+                events.iter().any(|e| e.phase == LayerPhase::Hashing),
+                "push must report hashing progress"
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e.phase, LayerPhase::Uploading | LayerPhase::Cached)),
+                "push must report upload/cached progress"
+            );
+            assert!(
+                events.iter().any(|e| e.phase == LayerPhase::Done),
+                "push must report a completed layer"
+            );
+        }
         assert_eq!(push_res["layers"].as_array().map(|a| a.len()), Some(4));
         assert_eq!(push_res["layers"][0]["mediaType"], NAI_LAYER_MEDIA_TYPE);
         assert_eq!(push_res["layers"][1]["mediaType"], NAI_LZ4_LAYER_MEDIA_TYPE);
@@ -2317,5 +2714,138 @@ mod tests {
             pulled.lineage.kernel_digest.as_deref(),
             Some(expected_kc_digest.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn pull_with_progress_emits_per_layer_events() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let layer_a = vec![1u8; 4096];
+        let layer_b = vec![2u8; 8192];
+        let cfg = br#"{"architecture":"arm64","os":"macos"}"#.to_vec();
+        let da = sha256_bytes(&layer_a);
+        let db = sha256_bytes(&layer_b);
+        let dc = sha256_bytes(&cfg);
+        let manifest = json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST_MEDIA_TYPE,
+            "config": {"mediaType": NAI_CONFIG_MEDIA_TYPE, "digest": dc, "size": cfg.len()},
+            "layers": [
+                {"mediaType": NAI_LAYER_MEDIA_TYPE, "digest": da, "size": layer_a.len(),
+                 "annotations": {"org.opencontainers.image.title": "base.obd", "io.nai.layer.role": "overlaybd"}},
+                {"mediaType": NAI_LAYER_MEDIA_TYPE, "digest": db, "size": layer_b.len(),
+                 "annotations": {"org.opencontainers.image.title": "top.obd", "io.nai.layer.role": "overlaybd"}}
+            ]
+        })
+        .to_string()
+        .into_bytes();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let blobs = vec![
+            (format!("/v2/org/app/blobs/{dc}"), cfg.clone()),
+            (format!("/v2/org/app/blobs/{da}"), layer_a.clone()),
+            (format!("/v2/org/app/blobs/{db}"), layer_b.clone()),
+        ];
+        let manifest_srv = manifest.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let manifest = manifest_srv.clone();
+                let blobs = blobs.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let first = String::from_utf8_lossy(&buf)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let mut parts = first.split_whitespace();
+                    let _method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("/");
+                    let (path, _query) = target.split_once('?').unwrap_or((target, ""));
+                    let body: Vec<u8> = if path.contains("/manifests/") {
+                        manifest.clone()
+                    } else if let Some((_, data)) = blobs.iter().find(|(p, _)| p == path) {
+                        data.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let head = if body.is_empty() {
+                        "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string()
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        )
+                    };
+                    let mut out = head.into_bytes();
+                    out.extend_from_slice(&body);
+                    let _ = sock.write_all(&out).await;
+                });
+            }
+        });
+
+        let events: Arc<Mutex<Vec<LayerProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let sink: ProgressSink = Arc::new(move |lp: LayerProgress| {
+            sink_events.lock().unwrap().push(lp);
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = pull_oci_image_with_progress(
+            tmp.path(),
+            PullArgs {
+                reference: format!("http://{addr}/org/app:v1"),
+                local_name: None,
+                username: None,
+                password: None,
+                lazy: false,
+            },
+            Some(sink),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec.layers.len(), 2);
+
+        let events = events.lock().unwrap();
+        for (idx, size) in [(0usize, layer_a.len() as u64), (1usize, layer_b.len() as u64)] {
+            let for_layer: Vec<_> = events.iter().filter(|e| e.index == idx).collect();
+            assert!(
+                for_layer.iter().any(|e| e.phase == LayerPhase::Waiting),
+                "missing Waiting event for layer {idx}"
+            );
+            assert!(
+                for_layer.iter().any(|e| e.phase == LayerPhase::Downloading),
+                "missing Downloading event for layer {idx}"
+            );
+            let done = for_layer
+                .iter()
+                .rev()
+                .find(|e| e.phase == LayerPhase::Done)
+                .expect("missing Done event");
+            assert_eq!(done.bytes_done, size);
+            assert_eq!(done.bytes_total, size);
+            let mut last = 0;
+            for e in for_layer.iter().filter(|e| e.phase == LayerPhase::Downloading) {
+                assert!(e.bytes_done >= last, "progress must be monotonic");
+                last = e.bytes_done;
+            }
+        }
     }
 }

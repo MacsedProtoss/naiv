@@ -346,6 +346,15 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
     let build_id = resp_headers.get("x-nai-build-id").cloned();
 
     let json_events = out.is_json() || args.progress == BuildProgress::Json;
+    // `tty` renders a BuildKit-style live view; `plain`/non-TTY keeps line-based output.
+    let tty_view = !json_events
+        && match args.progress {
+            BuildProgress::Tty => true,
+            BuildProgress::Plain => false,
+            BuildProgress::Auto => crate::progress::progress_enabled(&out),
+            BuildProgress::Json => false,
+        };
+    let view = tty_view.then(crate::progress::BuildView::new);
     let mut final_summary = None;
 
     loop {
@@ -374,7 +383,10 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
                 println!("{}", serde_json::to_string(&ev)?);
             }
         } else if !out.quiet {
-            render_build_event(&ev);
+            match view.as_ref() {
+                Some(view) => view.on_event(&ev),
+                None => render_build_event(&ev),
+            }
         }
 
         match ev {
@@ -389,6 +401,9 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
                 ..
             } => {
                 let code = exit_code.unwrap_or(1);
+                if let Some(view) = view.as_ref() {
+                    view.finish();
+                }
                 let mut err = ExitCodeError::new(code, message);
                 if let Some(vm) = kept_vm_id {
                     err = err.with_hint(format!(
@@ -404,6 +419,20 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
     let Some(summary) = final_summary else {
         bail!("build SSE stream terminated unexpectedly before completion");
     };
+
+    if let Some(view) = view.as_ref() {
+        view.finish();
+        if !out.quiet {
+            eprintln!(
+                "==> Built {} ({} layer(s), {} cached, {} executed, {:.2}s)",
+                summary.image_names.join(", "),
+                summary.layer_count,
+                summary.cache_hits,
+                summary.steps_executed,
+                summary.total_duration_ms as f64 / 1000.0
+            );
+        }
+    }
 
     if out.quiet {
         for tag in &summary.image_names {
@@ -492,6 +521,25 @@ fn render_build_event(ev: &BuildEvent) {
                 .map(|d| format!(" ({})", &d[..d.len().min(19)]))
                 .unwrap_or_default();
             eprintln!("  --> CACHED [step {}]{dig}", step_index + 1);
+        }
+        BuildEvent::StepProgress {
+            phase,
+            message,
+            bytes_done,
+            bytes_total,
+            done,
+            ..
+        } => {
+            let bytes = match (bytes_done, bytes_total) {
+                (Some(d), Some(t)) if *t > 0 => {
+                    format!(" [{}/{}, {:.0}%]", format_bytes(*d), format_bytes(*t), 100.0 * *d as f64 / *t as f64)
+                }
+                _ => String::new(),
+            };
+            eprintln!(
+                "  --> [{phase}] {message}{bytes}{}",
+                if *done { " (done)" } else { "" }
+            );
         }
         BuildEvent::StepLog { stream, data, .. } => {
             if stream == "stderr" {

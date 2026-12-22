@@ -205,7 +205,10 @@ pub async fn handle_images(client: &NaiClient, out: OutputCtx) -> Result<()> {
 
 pub async fn handle_pull(client: &NaiClient, args: PullCmdArgs, out: OutputCtx) -> Result<()> {
     if args.no_register {
-        let rec = oci::pull_oci_image(
+        let animate = crate::progress::progress_enabled(&out);
+        let bars = std::sync::Arc::new(crate::progress::LayerBars::new(false));
+        let sink = animate.then(|| crate::progress::layer_sink(std::sync::Arc::clone(&bars)));
+        let rec = oci::pull_oci_image_with_progress(
             client.data_dir(),
             PullArgs {
                 reference: args.reference,
@@ -214,8 +217,12 @@ pub async fn handle_pull(client: &NaiClient, args: PullCmdArgs, out: OutputCtx) 
                 password: args.password,
                 lazy: args.lazy,
             },
+            sink,
         )
         .await?;
+        if animate {
+            bars.clear();
+        }
         if out.quiet || !out.is_json() {
             out.print_id(&rec.name);
         } else {
@@ -235,7 +242,7 @@ pub async fn handle_pull(client: &NaiClient, args: PullCmdArgs, out: OutputCtx) 
         .post_typed("/v1/images/pull", &serde_json::to_value(&req)?)
         .await?;
     let task = client
-        .wait_for_task(&accepted.task_id, !out.is_json())
+        .wait_for_task(&accepted.task_id, crate::progress::progress_enabled(&out))
         .await?;
     let name = task
         .result
@@ -412,7 +419,10 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
         kernel_digest: inherited_lineage.kernel_digest,
     };
 
-    let res = oci::push_oci_image(
+    let animate = crate::progress::progress_enabled(&out);
+    let bars = std::sync::Arc::new(crate::progress::LayerBars::new(true));
+    let sink = animate.then(|| crate::progress::layer_sink(std::sync::Arc::clone(&bars)));
+    let res = oci::push_oci_image_with_progress(
         client.data_dir(),
         PushArgs {
             reference: push_ref,
@@ -435,8 +445,12 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             username: args.username,
             password: args.password,
         },
+        sink,
     )
     .await?;
+    if animate {
+        bars.clear();
+    }
 
     if out.quiet {
         if let Some(d) = res["manifest_digest"].as_str() {
@@ -514,7 +528,7 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
             let url = format!("/v1/images/{}/materialize", percent_encode(&image));
             let accepted: TaskAccepted = client.post_typed(&url, &json!({})).await?;
             let task = client
-                .wait_for_task(&accepted.task_id, !out.is_json())
+                .wait_for_task(&accepted.task_id, crate::progress::progress_enabled(&out))
                 .await?;
             if out.quiet || !out.is_json() {
                 out.print_id(&image);
@@ -610,7 +624,7 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
                     )
                     .await?;
                 let task = client
-                    .wait_for_task(&accepted.task_id, !out.is_json())
+                    .wait_for_task(&accepted.task_id, crate::progress::progress_enabled(&out))
                     .await?;
                 if out.quiet || !out.is_json() {
                     out.print_id(&image_id);

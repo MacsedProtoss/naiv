@@ -4,17 +4,38 @@
 use crate::state::{dir_size_recursive, ManagerState};
 use crate::{now_unix_ms, send_uds_rpc};
 use anyhow::{bail, Context, Result};
-use nai_oci::{pull_oci_image, PullArgs};
+use nai_oci::{
+    pull_oci_image_with_progress, LayerProgress, ProgressSink, PullArgs,
+};
 use nai_protocol::{
     BootMode, DiskBackendKind, DoctorCheck, DoctorReport, ImageDetail, ImageLayerSummary,
     ImagePullRequest, ImageRecord, LayerBitmapSummary, MachineProfile, NetworkMode, PortEndpoint,
     SnapshotSummary, SnapshotTree, SnapshotTreeVmNode, SystemInfo, TaskAccepted, TaskKind,
-    VmConfig, VmRecord, VmState, APPLE_SILICON_PAGE_SIZE,
+    TaskLayerProgress, VmConfig, VmRecord, VmState, APPLE_SILICON_PAGE_SIZE,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+/// Bridge `nai-oci` per-layer transfer events into `TaskManager` so the CLI can render
+/// Docker-style multi-line progress bars over SSE.
+fn task_layer_progress_sink(state: &Arc<ManagerState>, task_id: String) -> ProgressSink {
+    let st = Arc::clone(state);
+    Arc::new(move |lp: LayerProgress| {
+        st.tasks.update_layer_progress(
+            &task_id,
+            TaskLayerProgress {
+                label: lp.label,
+                digest: lp.digest,
+                index: lp.index,
+                bytes_done: lp.bytes_done,
+                bytes_total: lp.bytes_total,
+                state: lp.phase.as_str().to_string(),
+            },
+        );
+    })
+}
 
 impl ManagerState {
     pub(crate) fn api_sock_path(&self) -> PathBuf {
@@ -427,11 +448,12 @@ impl ManagerState {
         );
         let task_id = task.task_id.clone();
         let tid = task_id.clone();
+        let sink = task_layer_progress_sink(self, task_id.clone());
         let st = Arc::clone(self);
         tokio::spawn(async move {
             st.tasks
                 .update_progress(&tid, 0.05, None, None, Some(format!("Resolving manifest for {}", req.reference)));
-            let pull_fut = pull_oci_image(
+            let pull_fut = pull_oci_image_with_progress(
                 &st.data_dir,
                 PullArgs {
                     reference: req.reference.clone(),
@@ -440,6 +462,7 @@ impl ManagerState {
                     password: req.password.clone(),
                     lazy: req.lazy,
                 },
+                Some(sink),
             );
             let res = tokio::select! {
                 _ = cancel_rx.changed() => {
@@ -490,6 +513,7 @@ impl ManagerState {
         );
         let task_id = task.task_id.clone();
         let tid = task_id.clone();
+        let sink = task_layer_progress_sink(self, task_id.clone());
         let st = Arc::clone(self);
 
         tokio::spawn(async move {
@@ -516,7 +540,7 @@ impl ManagerState {
                 None,
                 Some(format!("Downloading full layers for {oci_ref}")),
             );
-            let fut = pull_oci_image(
+            let fut = pull_oci_image_with_progress(
                 &st.data_dir,
                 PullArgs {
                     reference: oci_ref,
@@ -525,6 +549,7 @@ impl ManagerState {
                     password: None,
                     lazy: false,
                 },
+                Some(sink),
             );
             let res = tokio::select! {
                 _ = cancel_rx.changed() => return,

@@ -1118,6 +1118,7 @@ impl futures_util::Stream for CancelOnDropStream {
                     BuildEvent::StepCached { .. } => "step_cached",
                     BuildEvent::StepLog { .. } => "step_log",
                     BuildEvent::StepSeal { .. } => "step_seal",
+                    BuildEvent::StepProgress { .. } => "step_progress",
                     BuildEvent::StepDone { .. } => "step_done",
                     BuildEvent::Warning { .. } => "warning",
                     BuildEvent::Done { .. } => "done",
@@ -1268,6 +1269,14 @@ pub(crate) async fn build_start(
                 if should_warm && !registered.is_empty() && registered[0].warm_snapshot_id.is_none()
                 {
                     let target_name = registered[0].name.clone();
+                    let _ = tx.send(BuildEvent::StepProgress {
+                        step_index: summary.as_ref().map(|s| s.steps_executed).unwrap_or(0),
+                        phase: "snapshot".to_string(),
+                        message: format!("Capturing warm snapshot for {target_name}"),
+                        bytes_done: None,
+                        bytes_total: None,
+                        done: false,
+                    });
                     let _ = tx.send(BuildEvent::StepLog {
                         step_index: summary.as_ref().map(|s| s.steps_executed).unwrap_or(0),
                         stream: "stdout".to_string(),
@@ -1324,6 +1333,14 @@ pub(crate) async fn build_start(
                         post_step_failed = true;
                     } else {
                         for rec in &registered {
+                            let _ = tx.send(BuildEvent::StepProgress {
+                                step_index: summary.as_ref().map(|s| s.steps_executed).unwrap_or(0),
+                                phase: "push".to_string(),
+                                message: format!("Pushing {} to OCI registry", rec.name),
+                                bytes_done: None,
+                                bytes_total: None,
+                                done: false,
+                            });
                             let _ = tx.send(BuildEvent::StepLog {
                                 step_index: summary
                                     .as_ref()

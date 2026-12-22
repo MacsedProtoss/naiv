@@ -428,6 +428,7 @@ async fn stage1_vm_session_creates_missing_workdir_and_cleans_up_cache_symlink()
                 cache_mount_ids: vec!["mycache".to_string()],
                 bind_mounts: Vec::new(),
                 disk_mounts: Vec::new(),
+                observer: None,
             },
             CancellationToken::new(),
         )

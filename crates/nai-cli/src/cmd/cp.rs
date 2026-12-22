@@ -67,6 +67,7 @@ pub fn parse_cp_endpoint(raw: &str) -> Result<CpEndpoint> {
 pub async fn handle_cp(client: &NaiClient, args: CpArgs, out: OutputCtx) -> Result<()> {
     let src = parse_cp_endpoint(&args.src)?;
     let dst = parse_cp_endpoint(&args.dst)?;
+    let animate = crate::progress::progress_enabled(&out);
 
     match (src, dst) {
         (CpEndpoint::Host(host_src), CpEndpoint::Vm { vm_id, path: guest_dst }) => {
@@ -79,6 +80,7 @@ pub async fn handle_cp(client: &NaiClient, args: CpArgs, out: OutputCtx) -> Resu
                 args.archive,
                 args.follow_link,
                 args.user.as_deref(),
+                animate,
             )
             .await?;
             if out.is_json() {
@@ -102,6 +104,7 @@ pub async fn handle_cp(client: &NaiClient, args: CpArgs, out: OutputCtx) -> Resu
                 args.archive,
                 args.follow_link,
                 args.user.as_deref(),
+                animate,
             )
             .await?;
             if out.is_json() {
@@ -168,6 +171,7 @@ fn split_guest_parent_and_name(path: &str) -> Result<(String, String)> {
     Ok((parent, name))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_to_vm(
     client: &NaiClient,
     vm_id: &str,
@@ -176,6 +180,7 @@ async fn upload_to_vm(
     archive: bool,
     follow_link: bool,
     user: Option<&str>,
+    animate: bool,
 ) -> Result<()> {
     let src_raw_str = host_src.to_string_lossy();
     let copy_contents_only = src_raw_str.ends_with("/.") || src_raw_str == ".";
@@ -234,9 +239,15 @@ async fn upload_to_vm(
             put_url.push_str("&user=");
             put_url.push_str(&percent_encode(u));
         }
+        let bar = std::sync::Arc::new(crate::progress::TransferBar::new(
+            animate,
+            "Uploading",
+            Some(file_size),
+        ));
         client
-            .upload_file_fast(&put_url, file, file_size)
+            .upload_file_fast_with_progress(&put_url, file, file_size, Some(bar.sink()))
             .await?;
+        bar.finish_and_clear();
         return Ok(());
     }
 
@@ -364,6 +375,8 @@ async fn upload_to_vm(
         put_url.push_str(&percent_encode(u));
     }
 
+    let archive_bar = crate::progress::TransferBar::new(animate, "Uploading", None);
+    archive_bar.set_message("sending archive");
     let upload_res = client
         .upload_stream(&put_url, "application/x-tar", tar_reader)
         .await;
@@ -375,6 +388,7 @@ async fn upload_to_vm(
                 .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::BrokenPipe)
         })
     });
+    archive_bar.finish_and_clear();
     match (upload_res, pack_res) {
         // When the server closed early with an HTTP error (401/404/500), surface that server
         // error rather than the downstream BrokenPipe from the local tar packer.
@@ -385,6 +399,7 @@ async fn upload_to_vm(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_from_vm(
     client: &NaiClient,
     vm_id: &str,
@@ -393,6 +408,7 @@ async fn download_from_vm(
     archive: bool,
     follow_link: bool,
     user: Option<&str>,
+    animate: bool,
 ) -> Result<()> {
     let copy_contents_only = guest_src.ends_with("/.");
     let effective_guest_src = if copy_contents_only {
@@ -458,7 +474,18 @@ async fn download_from_vm(
             host_dst.to_path_buf()
         };
         let mode = (src_stat.mode != 0).then_some(src_stat.mode & 0o7777);
-        body_reader.copy_to_file_pipelined(&final_path, mode).await?;
+        let total = headers
+            .get("content-length")
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let bar = std::sync::Arc::new(crate::progress::TransferBar::new(
+            animate,
+            "Downloading",
+            total,
+        ));
+        body_reader
+            .copy_to_file_pipelined_with_progress(&final_path, mode, Some(bar.sink()))
+            .await?;
+        bar.finish_and_clear();
         return Ok(());
     }
 
@@ -534,7 +561,9 @@ async fn download_from_vm(
         }
     };
 
-    match plan {
+    let archive_bar = crate::progress::TransferBar::new(animate, "Downloading", None);
+    archive_bar.set_message("receiving archive");
+    let extract_res = match plan {
         ExtractPlan::Direct { dir, strip_one } => {
             extract_tar_stream(body_reader, &dir, archive, strip_one).await
         }
@@ -564,7 +593,9 @@ async fn download_from_vm(
             })?;
             Ok(())
         }
-    }
+    };
+    archive_bar.finish_and_clear();
+    extract_res
 }
 
 const TAR_STREAM_CHUNK_BYTES: usize = 64 * 1024;

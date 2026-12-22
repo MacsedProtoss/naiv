@@ -285,27 +285,27 @@ async fn download_ipsw_resumable(url: &str, dest: &Path) -> Result<()> {
     };
 
     let mut downloaded = if resuming { existing_len } else { 0 };
-    let mut last_pct = 999u64;
+    let enabled = std::io::stderr().is_terminal()
+        && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
+    let bar = crate::progress::TransferBar::new(enabled, "IPSW", total);
+    bar.set_message(if resuming { "resuming download" } else { "downloading" });
+    bar.set_bytes(downloaded);
+    let mut last_report = std::time::Instant::now();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
         file.write_all(&bytes)?;
         downloaded += bytes.len() as u64;
-        if let Some(tot) = total.filter(|&t| t > 0) {
-            let pct = (downloaded * 100) / tot;
-            if pct != last_pct {
-                last_pct = pct;
-                eprint!(
-                    "\r[init] downloading IPSW: {:>3}% ({:.2} / {:.2} GiB)",
-                    pct,
-                    downloaded as f64 / (1024.0 * 1024.0 * 1024.0),
-                    tot as f64 / (1024.0 * 1024.0 * 1024.0),
-                );
-                let _ = std::io::stderr().flush();
-            }
+        if last_report.elapsed() >= std::time::Duration::from_millis(100) {
+            bar.set_bytes(downloaded);
+            last_report = std::time::Instant::now();
         }
     }
-    eprintln!();
+    bar.set_bytes(downloaded);
+    if enabled {
+        bar.set_message("downloaded");
+    }
+    bar.finish_and_clear();
     file.sync_all()?;
     drop(file);
     fs::rename(&part, dest)?;
@@ -336,17 +336,20 @@ fn run_ipsw_install(
 
     let stderr = child.stderr.take().unwrap();
     let reader = BufReader::new(stderr);
+    let enabled = std::io::stderr().is_terminal()
+        && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
+    let bar = crate::progress::TransferBar::new(enabled, "Installing macOS", None);
+    bar.set_message("Virtualization.framework install");
     for line in reader.lines().map_while(Result::ok) {
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
             if let Some(pct) = v.get("percent").and_then(|p| p.as_u64()) {
-                eprint!("\r[init] installing macOS: {:>3}%", pct);
-                let _ = std::io::stderr().flush();
+                bar.set_message(&format!("installing ({pct}%)"));
                 continue;
             }
         }
         eprintln!("{line}");
     }
-    eprintln!();
+    bar.finish_and_clear();
 
     let output = child.wait_with_output()?;
     if !output.status.success() {

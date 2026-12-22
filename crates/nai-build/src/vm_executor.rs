@@ -102,6 +102,62 @@ fn effective_dir_mode(mode: &str) -> String {
     trimmed.to_string()
 }
 
+/// Total byte size of every regular file under `dir` (used as the `COPY` progress denominator).
+fn dir_total_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            total = total.saturating_add(dir_total_bytes(&entry.path()));
+        } else if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Copy `reader` into `writer` in 256 KiB chunks, reporting `(done, total)` roughly every 100ms.
+/// Mirrors `tokio::io::copy_buf` semantics for the staging upload fast path.
+async fn copy_stream_with_progress<R, W>(
+    reader: &mut tokio::io::BufReader<R>,
+    writer: &mut W,
+    total: u64,
+    progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+) -> std::io::Result<u64>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done: u64 = 0;
+    let mut last_emit = std::time::Instant::now();
+    if let Some(report) = progress {
+        report(0, total);
+    }
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).await?;
+        done = done.saturating_add(n as u64);
+        if let Some(report) = progress {
+            if last_emit.elapsed() >= std::time::Duration::from_millis(100) {
+                report(done, total);
+                last_emit = std::time::Instant::now();
+            }
+        }
+    }
+    writer.flush().await?;
+    if let Some(report) = progress {
+        report(done, total);
+    }
+    Ok(done)
+}
+
 /// Walk `staged_host_dir` and return `(files, dirs, all)` as exact guest destination paths.
 /// Never includes `dest_dir` itself so pre-existing siblings inside `dest_dir` (e.g. `/usr/local/bin`
 /// or `/`) are NEVER modified by `--chown` / `--chmod` / quarantine stripping.
@@ -455,6 +511,31 @@ impl AgentV2Client {
         chmod: Option<&str>,
         strip_quarantine: bool,
     ) -> Result<()> {
+        self.upload_staged_dir_with_progress(
+            staged_host_dir,
+            dest_dir,
+            unpack_single_archive,
+            chown,
+            chmod,
+            strip_quarantine,
+            None,
+        )
+        .await
+    }
+
+    /// Same as [`Self::upload_staged_dir`] but reports `(bytes_done, bytes_total)` for the tar
+    /// payload stream, so the builder can surface `COPY` progress.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_staged_dir_with_progress(
+        &self,
+        staged_host_dir: &Path,
+        dest_dir: &str,
+        unpack_single_archive: Option<&Path>,
+        chown: Option<&str>,
+        chmod: Option<&str>,
+        strip_quarantine: bool,
+        progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    ) -> Result<()> {
         // Collect exact destination paths BEFORE extraction so we never touch pre-existing files
         // inside `dest_dir` (e.g. `/usr/local/bin` or `/`).
         let (target_files, target_dirs, target_all) = if let Some(archive_path) = unpack_single_archive {
@@ -517,8 +598,9 @@ impl AgentV2Client {
             let file = tokio::fs::File::open(archive_path)
                 .await
                 .with_context(|| format!("open archive '{}'", archive_path.display()))?;
+            let total = file.metadata().await.map(|m| m.len()).unwrap_or(0);
             let mut file_buf = tokio::io::BufReader::with_capacity(256 * 1024, file);
-            tokio::io::copy_buf(&mut file_buf, br.get_mut()).await?;
+            copy_stream_with_progress(&mut file_buf, br.get_mut(), total, progress).await?;
         } else if let Some(entries) = staged_entries {
             let mut tar_cmd = tokio::process::Command::new("/usr/bin/tar");
             tar_cmd
@@ -542,8 +624,13 @@ impl AgentV2Client {
                 let _ = tar_stderr.read_to_end(&mut buf).await;
                 String::from_utf8_lossy(&buf).trim().to_string()
             });
+            let total = dir_total_bytes(staged_host_dir);
+            if let Some(report) = progress {
+                report(0, total);
+            }
             let mut tar_buf = tokio::io::BufReader::with_capacity(256 * 1024, tar_stdout);
-            let copy_res = tokio::io::copy_buf(&mut tar_buf, br.get_mut()).await;
+            let copy_res =
+                copy_stream_with_progress(&mut tar_buf, br.get_mut(), total, progress).await;
             drop(tar_buf);
             let status = child.wait().await?;
             let stderr_text = err_task.await.unwrap_or_default();
@@ -963,8 +1050,32 @@ impl BuildExecutor for Stage1VmExecutor {
         req: SessionStartReq,
         cancel: CancellationToken,
     ) -> Result<Box<dyn BuildSession>> {
+        let progress = |message: &str, done: bool| {
+            if let Some(observer) = req.observer.as_ref() {
+                observer.on_event(BuildEvent::StepProgress {
+                    step_index: 0,
+                    phase: "vm".to_string(),
+                    message: message.to_string(),
+                    bytes_done: None,
+                    bytes_total: None,
+                    done,
+                });
+            }
+        };
+        progress(
+            &if req.warm_snapshot_id.is_some() {
+                format!("Forking builder VM from warm snapshot ({})", req.stage_name)
+            } else {
+                format!("Starting builder VM ({})", req.stage_name)
+            },
+            false,
+        );
         let vm = self.provider.start_build_vm(&req).await?;
         let agent = AgentV2Client::new(vm.agent_endpoint.clone());
+        progress(
+            &format!("Waiting for nai-agent in builder VM {}", vm.vm_id),
+            false,
+        );
         if let Err(e) = agent.wait_ready(self.agent_ready_timeout, &cancel).await {
             let _ = self.provider.destroy_build_vm(&vm.vm_id, false).await;
             return Err(e);
@@ -990,6 +1101,7 @@ impl BuildExecutor for Stage1VmExecutor {
                 return Err(e.context("sync cache/bind/disk volume mounts in build VM"));
             }
         }
+        progress(&format!("Builder VM {} ready", vm.vm_id), true);
         let vmm = VmmControlClient::new(vm.control_sock.clone());
         Ok(Box::new(Stage1VmSession {
             provider: Arc::clone(&self.provider),
@@ -1000,6 +1112,8 @@ impl BuildExecutor for Stage1VmExecutor {
             powered_off: false,
             step_counter: 0,
             ensured_workdirs: HashSet::new(),
+            dns_ready: false,
+            observer: req.observer.clone(),
         }))
     }
 }
@@ -1013,6 +1127,9 @@ struct Stage1VmSession {
     powered_off: bool,
     step_counter: usize,
     ensured_workdirs: HashSet<(String, Option<String>)>,
+    dns_ready: bool,
+    /// Emits `StepProgress` for slow session-level work (VM boot, `COPY` upload).
+    observer: Option<Arc<dyn BuildObserver>>,
 }
 
 impl Stage1VmSession {
@@ -1349,7 +1466,7 @@ impl BuildSession for Stage1VmSession {
         &mut self,
         op: &CopyOp,
         staged_host_dir: &Path,
-        _ctx: &StepExecCtx,
+        ctx: &StepExecCtx,
     ) -> Result<()> {
         // Reserved node-local zero-copy COPY fast path via `virtio-fs` hot-rebind (`nai-build-design.md` §6.1).
         // Kept commented out until `nai-vmm/src/control_rpc.rs` implements `virtiofs_rebind` / `virtiofs_unbind`;
@@ -1414,16 +1531,50 @@ impl BuildSession for Stage1VmSession {
             }
         };
 
-        self.agent
-            .upload_staged_dir(
+        let total_bytes = match unpack_archive_file.as_deref() {
+            Some(a) => std::fs::metadata(a).map(|m| m.len()).unwrap_or(0),
+            None => dir_total_bytes(staged_host_dir),
+        };
+        let report = |done: u64, total: u64| {
+            if let Some(observer) = self.observer.as_ref() {
+                observer.on_event(BuildEvent::StepProgress {
+                    step_index: ctx.step_index,
+                    phase: "copy".to_string(),
+                    message: format!("COPY -> {dest_dir}"),
+                    bytes_done: Some(done),
+                    bytes_total: Some(total),
+                    done: false,
+                });
+            }
+        };
+        let res = self
+            .agent
+            .upload_staged_dir_with_progress(
                 staged_host_dir,
                 if dest_dir.is_empty() { "/" } else { &dest_dir },
                 unpack_archive_file.as_deref(),
                 op.chown.as_deref(),
                 op.chmod.as_deref(),
                 op.strip_quarantine,
+                Some(&report),
             )
-            .await
+            .await;
+        if res.is_ok() {
+            if let Some(observer) = self.observer.as_ref() {
+                observer.on_event(BuildEvent::StepProgress {
+                    step_index: ctx.step_index,
+                    phase: "copy".to_string(),
+                    message: format!(
+                        "COPY -> {dest_dir} ({:.1} MiB)",
+                        total_bytes as f64 / 1048576.0
+                    ),
+                    bytes_done: Some(total_bytes),
+                    bytes_total: Some(total_bytes),
+                    done: true,
+                });
+            }
+        }
+        res
     }
 
     async fn apply_run(

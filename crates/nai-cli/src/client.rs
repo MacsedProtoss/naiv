@@ -428,10 +428,13 @@ impl HttpBodyReader {
 
     /// Stream the entire body directly into a regular file on disk via a pipelined blocking writer
     /// (8-slot channel overlapping network reads and APFS disk writes with zero `tar`/pipe overhead).
-    pub async fn copy_to_file_pipelined(
+    /// Stream this body to `target_path`, reporting cumulative bytes received
+    /// (`on_bytes`) throttled to ~10 Hz so the caller can render a transfer bar.
+    pub async fn copy_to_file_pipelined_with_progress(
         mut self,
         target_path: &Path,
         mode: Option<u32>,
+        on_bytes: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
     ) -> Result<u64> {
         use std::io::Write as _;
         use std::os::unix::fs::PermissionsExt as _;
@@ -459,9 +462,21 @@ impl HttpBodyReader {
         });
 
         let mut read_err = None;
+        let mut received: u64 = 0;
+        let mut last_report = std::time::Instant::now();
+        if let Some(report) = on_bytes.as_ref() {
+            report(0);
+        }
         loop {
             match self.next_chunk().await {
                 Ok(Some(chunk)) => {
+                    received = received.saturating_add(chunk.len() as u64);
+                    if let Some(report) = on_bytes.as_ref() {
+                        if last_report.elapsed() >= std::time::Duration::from_millis(100) {
+                            report(received);
+                            last_report = std::time::Instant::now();
+                        }
+                    }
                     if tx.send(chunk).await.is_err() {
                         read_err = Some(anyhow!("host file writer stopped early"));
                         break;
@@ -482,6 +497,9 @@ impl HttpBodyReader {
             .with_context(|| format!("write host file '{}'", target.display()));
         if let Some(err) = read_err {
             return Err(err);
+        }
+        if let Some(report) = on_bytes.as_ref() {
+            report(received);
         }
         write_res
     }
@@ -878,11 +896,14 @@ impl NaiClient {
 
     /// Stream a regular host file via HTTP/1.1 `PUT` with fixed `Content-Length` (zero chunked
     /// encoding) using a pipelined 256 KiB blocking reader overlapping APFS reads & UDS writes.
-    pub async fn upload_file_fast(
+    /// Stream a host file to the guest, reporting cumulative uploaded bytes through
+    /// `on_bytes` (throttled to ~10 Hz) so `nai cp` can render a transfer bar.
+    pub async fn upload_file_fast_with_progress(
         &self,
         path_and_query: &str,
         file: std::fs::File,
         content_length: u64,
+        on_bytes: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
     ) -> Result<Value> {
         use std::io::Read as _;
 
@@ -891,12 +912,21 @@ impl NaiClient {
         let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Frame<Bytes>>>(8);
         tokio::task::spawn_blocking(move || {
             let mut f = file;
+            let mut sent: u64 = 0;
+            let mut last_report = std::time::Instant::now();
             loop {
                 let mut buf = vec![0u8; 256 * 1024];
                 match f.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
                         buf.truncate(n);
+                        sent = sent.saturating_add(n as u64);
+                        if let Some(report) = on_bytes.as_ref() {
+                            if last_report.elapsed() >= std::time::Duration::from_millis(100) {
+                                report(sent);
+                                last_report = std::time::Instant::now();
+                            }
+                        }
                         if tx.blocking_send(Ok(Frame::data(Bytes::from(buf)))).is_err() {
                             break;
                         }
@@ -906,6 +936,9 @@ impl NaiClient {
                         break;
                     }
                 }
+            }
+            if let Some(report) = on_bytes.as_ref() {
+                report(sent);
             }
         });
         let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -1078,10 +1111,14 @@ impl NaiClient {
     }
 
     /// Subscribe to `GET /v1/tasks/{task_id}/events` until the task reaches a terminal state.
+    ///
+    /// When `show_progress` is set and stderr is a TTY, per-layer transfers render as a
+    /// Docker-style multi-line progress view driven by `TaskInfo.layers`.
     pub async fn wait_for_task(&self, task_id: &str, show_progress: bool) -> Result<TaskInfo> {
         let path = format!("/v1/tasks/{}/events", percent_encode(task_id));
         let mut sse = self.open_sse(&path).await?;
         let mut last_info: Option<TaskInfo> = None;
+        let mut progress = crate::progress::TaskProgress::new(show_progress);
 
         while let Some(ev) = sse.next_event().await? {
             if ev.event != "task" {
@@ -1089,11 +1126,7 @@ impl NaiClient {
             }
             let info: TaskInfo = serde_json::from_str(&ev.data)
                 .with_context(|| format!("parse task SSE event: {}", ev.data))?;
-            if show_progress {
-                if let Some(msg) = &info.message {
-                    eprintln!("[{}] {:.0}% {}", info.task_id, info.progress * 100.0, msg);
-                }
-            }
+            progress.update(&info);
             let terminal = info.status.is_terminal();
             last_info = Some(info);
             if terminal {
@@ -1108,6 +1141,9 @@ impl NaiClient {
                     .await?
             }
         };
+
+        progress.finish(info.message.as_deref());
+        drop(progress);
 
         match info.status {
             TaskStatus::Completed => Ok(info),
