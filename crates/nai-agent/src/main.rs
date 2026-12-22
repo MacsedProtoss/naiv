@@ -193,8 +193,22 @@ pub(crate) async fn send_json_line(stream: &mut TcpStream, resp: &AgentResp) -> 
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .and_then(|a| a.into_string().ok())
+        .as_deref()
+        == Some(exec::INTERNAL_DROP_PRIVS_FLAG)
+    {
+        exec::run_internal_drop_privs_and_exit();
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
     let listener = TcpListener::bind(args.listen).await?;
