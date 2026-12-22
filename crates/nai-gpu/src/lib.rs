@@ -1068,7 +1068,9 @@ mod tests {
             Some(&saved),
         )
         .expect("restore 3x foldable PGDevice");
-        let rinfo = gpu_restored.display_info().expect("restored 3x display_info");
+        let rinfo = gpu_restored
+            .display_info()
+            .expect("restored 3x display_info");
         assert_eq!(rinfo.width, 1398);
         assert_eq!(rinfo.height, 2034);
         assert_eq!(rinfo.scale_factor, 3);

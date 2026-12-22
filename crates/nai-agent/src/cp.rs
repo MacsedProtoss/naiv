@@ -46,10 +46,7 @@ pub(crate) fn stat_guest_path(path: &str, follow_link: bool) -> AgentPathStat {
     } else {
         std::fs::symlink_metadata(p)
     };
-    let basename = p
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(str::to_string);
+    let basename = p.file_name().and_then(|s| s.to_str()).map(str::to_string);
     let (parent_exists, parent_is_dir) = match p.parent() {
         Some(par) if !par.as_os_str().is_empty() => match std::fs::metadata(par) {
             Ok(pm) => (Some(true), Some(pm.is_dir())),
@@ -183,7 +180,10 @@ pub(crate) async fn handle_cp_put_file(
     if target.is_dir() {
         let _ = send_json_line(
             &mut client,
-            &AgentResp::err(format!("destination path '{}' is a directory", target.display())),
+            &AgentResp::err(format!(
+                "destination path '{}' is a directory",
+                target.display()
+            )),
         )
         .await;
         return;
@@ -609,9 +609,12 @@ fn list_archive_dest_paths(
             continue;
         }
         let p = Path::new(rel);
-        if p.components()
-            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
-        {
+        if p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::RootDir
+            )
+        }) {
             continue;
         }
         let dst_p = dst_root.join(rel.trim_end_matches('/'));
@@ -684,7 +687,9 @@ pub(crate) fn copy_from_path(params: &AgentCopyFromPathParams) -> Result<String>
                 .arg(&src_dot)
                 .arg(dst)
                 .output()
-                .with_context(|| format!("spawn cp -pPR '{}' -> '{}'", src.display(), dst.display()))?;
+                .with_context(|| {
+                    format!("spawn cp -pPR '{}' -> '{}'", src.display(), dst.display())
+                })?;
             if !out.status.success() {
                 bail!(
                     "cp -pPR '{}' -> '{}' failed: {}",
@@ -722,7 +727,13 @@ pub(crate) fn copy_from_path(params: &AgentCopyFromPathParams) -> Result<String>
             .arg(src)
             .arg(&final_dst)
             .output()
-            .with_context(|| format!("spawn cp -pPR '{}' -> '{}'", src.display(), final_dst.display()))?;
+            .with_context(|| {
+                format!(
+                    "spawn cp -pPR '{}' -> '{}'",
+                    src.display(),
+                    final_dst.display()
+                )
+            })?;
         if !out.status.success() {
             bail!(
                 "cp -pPR '{}' -> '{}' failed: {}",

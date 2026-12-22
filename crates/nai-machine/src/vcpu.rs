@@ -317,7 +317,11 @@ impl VmMachine {
                             PsciAction::AffinityInfo { target_mpidr } => {
                                 let target_idx = (target_mpidr & 0xff) as usize;
                                 let nr_cpus = self.config.cpus.max(1) as usize;
-                                let ret = if target_idx < nr_cpus { 0u64 } else { (-2i64) as u64 };
+                                let ret = if target_idx < nr_cpus {
+                                    0u64
+                                } else {
+                                    (-2i64) as u64
+                                };
                                 vcpu.set_x(0, ret)?;
                                 if ec == 0x17 {
                                     vcpu.advance_pc(4)?;
@@ -561,11 +565,12 @@ impl VmMachine {
                 let bitmap_bytes = x2 >> 32;
                 let first_pnum = x2 & 0xffff_ffff;
                 if x1 != 0 && bitmap_bytes > 0 {
-                    self.memory.set_guest_free_bitmap(nai_snapshot::GuestFreeBitmap {
-                        bitmap_gpa: x1,
-                        bitmap_bytes,
-                        first_pnum,
-                    });
+                    self.memory
+                        .set_guest_free_bitmap(nai_snapshot::GuestFreeBitmap {
+                            bitmap_gpa: x1,
+                            bitmap_bytes,
+                            first_pnum,
+                        });
                     return 0;
                 }
                 return u64::MAX;
@@ -579,7 +584,10 @@ impl VmMachine {
 
         match op {
             NAIOS_HVC_FREE_RANGE => {
-                let reclaimed = self.memory.discard_guest_range(&self.vm, x1, x2).unwrap_or(0);
+                let reclaimed = self
+                    .memory
+                    .discard_guest_range(&self.vm, x1, x2)
+                    .unwrap_or(0);
                 self.reclaim.record_hvc_reclaim(reclaimed);
                 reclaimed
             }

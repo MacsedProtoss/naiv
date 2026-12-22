@@ -210,7 +210,9 @@ fn build_ambrosia_bundle_cpio(
     override_local_policy: Option<&[u8]>,
     override_sfr_apticket: Option<&[u8]>,
 ) -> Vec<u8> {
-    let unsealed_ssv = boot_args.split_whitespace().any(|t| t == "naios.unsealed_ssv=1");
+    let unsealed_ssv = boot_args
+        .split_whitespace()
+        .any(|t| t == "naios.unsealed_ssv=1");
     // Preserve `naios.unsealed_ssv=1` in kernel boot-args so custom naiOS XNU handles
     // csr_check/csrctl/rootvp natively from source without brittle byte patches;
     // stock XNU ignores unknown boot-args and continues to use the stock Ambrosia patches below.
@@ -472,10 +474,14 @@ mod tests {
         let mut entries = Vec::new();
         while buf.len() >= 110 {
             assert_eq!(&buf[0..6], b"070701");
-            let filesize = usize::from_str_radix(std::str::from_utf8(&buf[54..62]).unwrap(), 16).unwrap();
-            let namesize = usize::from_str_radix(std::str::from_utf8(&buf[94..102]).unwrap(), 16).unwrap();
+            let filesize =
+                usize::from_str_radix(std::str::from_utf8(&buf[54..62]).unwrap(), 16).unwrap();
+            let namesize =
+                usize::from_str_radix(std::str::from_utf8(&buf[94..102]).unwrap(), 16).unwrap();
             let name_end = 110 + namesize;
-            let name = std::str::from_utf8(&buf[110..name_end - 1]).unwrap().to_string();
+            let name = std::str::from_utf8(&buf[110..name_end - 1])
+                .unwrap()
+                .to_string();
             let data_start = name_end.next_multiple_of(4);
             let data_end = data_start + filesize;
             let data = buf[data_start..data_end].to_vec();

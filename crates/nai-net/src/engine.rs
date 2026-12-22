@@ -171,8 +171,14 @@ impl TxToken for NicTxToken {
 }
 
 impl Device for SmolNic {
-    type RxToken<'a> = NicRxToken where Self: 'a;
-    type TxToken<'a> = NicTxToken where Self: 'a;
+    type RxToken<'a>
+        = NicRxToken
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = NicTxToken
+    where
+        Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let frame = self.rx_for_smol.pop_front()?;
@@ -632,8 +638,14 @@ mod tests {
         }
     }
     impl Device for LoopbackGuestNic {
-        type RxToken<'a> = LRx where Self: 'a;
-        type TxToken<'a> = LTx<'a> where Self: 'a;
+        type RxToken<'a>
+            = LRx
+        where
+            Self: 'a;
+        type TxToken<'a>
+            = LTx<'a>
+        where
+            Self: 'a;
         fn receive(&mut self, _: Instant) -> Option<(LRx, LTx<'_>)> {
             let f = self.rx.pop_front()?;
             Some((LRx(f), LTx(&mut self.tx)))
@@ -716,8 +728,15 @@ mod tests {
             engine.poll_and_pump(&mut tmp);
             while let Some((hdr, mut frame)) = to_guest.lock().pop_front() {
                 if hdr[1] == VIRTIO_NET_HDR_GSO_TCPV4 {
-                    assert_eq!(hdr[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_F_NEEDS_CSUM);
-                    assert!(frame.len() > 1514, "TSO4 super-frame should exceed 1514B, got {}", frame.len());
+                    assert_eq!(
+                        hdr[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                        VIRTIO_NET_HDR_F_NEEDS_CSUM
+                    );
+                    assert!(
+                        frame.len() > 1514,
+                        "TSO4 super-frame should exceed 1514B, got {}",
+                        frame.len()
+                    );
                     saw_tso_hdr = true;
                     // For loopback guest smoltcp (which expects normal frames), verify header is
                     // valid then stop once we proved TSO4 emission!
@@ -740,7 +759,10 @@ mod tests {
         }
         writer.abort();
 
-        assert!(saw_non_tso_csum_hdr, "SYN/control frames must carry VirtIO CSUM hdr");
+        assert!(
+            saw_non_tso_csum_hdr,
+            "SYN/control frames must carry VirtIO CSUM hdr"
+        );
         assert!(
             saw_tso_hdr,
             "smoltcp 0.14 MUST emit real TSO4 super-frames after set_offload_caps rebuilds Interface"

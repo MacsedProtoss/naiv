@@ -56,7 +56,9 @@ pub fn normalize_compression(value: &str) -> Result<&'static str> {
         "zstd" | "compressed" => Ok("zstd"),
         "lz4" => Ok("lz4"),
         "raw" | "none" => Ok("raw"),
-        _ => bail!("invalid build compression '{value}' (expected zstd, compressed, lz4, raw or none)"),
+        _ => bail!(
+            "invalid build compression '{value}' (expected zstd, compressed, lz4, raw or none)"
+        ),
     }
 }
 
@@ -67,8 +69,12 @@ fn compression_directive(input: &str) -> Result<Option<String>> {
         if line.is_empty() {
             continue;
         }
-        let Some(comment) = line.strip_prefix('#') else { break };
-        let Some((key, value)) = comment.split_once('=') else { continue };
+        let Some(comment) = line.strip_prefix('#') else {
+            break;
+        };
+        let Some((key, value)) = comment.split_once('=') else {
+            continue;
+        };
         if key.trim().eq_ignore_ascii_case("nai-compression") {
             if codec.is_some() {
                 bail!("line {}: duplicate # nai-compression directive", n + 1);
@@ -185,8 +191,8 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
     } else {
         input
     };
-    let ast = parse_dockerfile::parse(parse_src)
-        .map_err(|e| anyhow!("Dockerfile syntax error: {e}"))?;
+    let ast =
+        parse_dockerfile::parse(parse_src).map_err(|e| anyhow!("Dockerfile syntax error: {e}"))?;
 
     // 1. Evaluate global ARGs declared before the first `FROM`.
     let mut global_args: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -219,11 +225,7 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
         for flag in &from.options {
             let name = flag.name.value.as_ref();
             if name == "platform" {
-                let raw = flag
-                    .value
-                    .as_ref()
-                    .map(|v| v.value.as_ref())
-                    .unwrap_or("");
+                let raw = flag.value.as_ref().map(|v| v.value.as_ref()).unwrap_or("");
                 base_platform = Some(expand_vars(raw, &global_values));
             } else {
                 bail!("Dockerfile line {from_line}: unsupported FROM flag '--{name}'");
@@ -288,7 +290,8 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
                 Instruction::Env(env_inst) => {
                     let line_no = line_of_offset(input, env_inst.env.span.start);
                     let scope = merged_vars(&stage_args, &stage_env);
-                    let pairs = parse_env_pairs(env_inst.arguments.value.as_ref(), &scope, line_no)?;
+                    let pairs =
+                        parse_env_pairs(env_inst.arguments.value.as_ref(), &scope, line_no)?;
                     for (k, v) in &pairs {
                         stage_env.insert(k.clone(), v.clone());
                     }
@@ -319,7 +322,8 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
                 Instruction::Label(l_inst) => {
                     let line_no = line_of_offset(parse_src, l_inst.label.span.start);
                     let raw_args = l_inst.arguments.value.as_ref().trim();
-                    if nai_syntax_v1 && raw_args.starts_with(&format!("{NAI_IMPORT_SENTINEL_KEY}=")) {
+                    if nai_syntax_v1 && raw_args.starts_with(&format!("{NAI_IMPORT_SENTINEL_KEY}="))
+                    {
                         let json_part = raw_args
                             .strip_prefix(&format!("{NAI_IMPORT_SENTINEL_KEY}="))
                             .unwrap_or("");
@@ -368,11 +372,13 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
                     steps.push(BuildStep::Meta(MetaOp::Shell { argv }));
                 }
                 Instruction::Cmd(cmd_inst) => {
-                    let (argv, shell_form) = lower_cmd_or_entrypoint(&cmd_inst.arguments, &cur_shell);
+                    let (argv, shell_form) =
+                        lower_cmd_or_entrypoint(&cmd_inst.arguments, &cur_shell);
                     steps.push(BuildStep::Meta(MetaOp::Cmd { argv, shell_form }));
                 }
                 Instruction::Entrypoint(ep_inst) => {
-                    let (argv, shell_form) = lower_cmd_or_entrypoint(&ep_inst.arguments, &cur_shell);
+                    let (argv, shell_form) =
+                        lower_cmd_or_entrypoint(&ep_inst.arguments, &cur_shell);
                     steps.push(BuildStep::Meta(MetaOp::Entrypoint { argv, shell_form }));
                 }
                 Instruction::Copy(cp_inst) => {
@@ -615,7 +621,9 @@ fn lower_copy_or_add(
         match s {
             AstSource::Path(p) => srcs.push(expand_vars(p.value.as_ref(), scope)),
             AstSource::HereDoc(_) => {
-                bail!("Dockerfile line {line_no}: multiple heredoc sources in {kw} are not supported");
+                bail!(
+                    "Dockerfile line {line_no}: multiple heredoc sources in {kw} are not supported"
+                );
             }
             _ => bail!("Dockerfile line {line_no}: unsupported {kw} source"),
         }
@@ -712,7 +720,9 @@ fn lower_run(
                 network = match val.as_str() {
                     "default" => RunNetworkMode::Default,
                     "none" => RunNetworkMode::None,
-                    other => bail!("Dockerfile line {line_no}: unsupported RUN --network='{other}'"),
+                    other => {
+                        bail!("Dockerfile line {line_no}: unsupported RUN --network='{other}'")
+                    }
                 };
             }
             "timeout" => {
@@ -854,9 +864,7 @@ fn parse_run_mount(
                 .or_else(|| kv.get("destination"))
                 .cloned()
                 .ok_or_else(|| {
-                    anyhow!(
-                        "Dockerfile line {line_no}: --mount=type=bind requires target=<path>"
-                    )
+                    anyhow!("Dockerfile line {line_no}: --mount=type=bind requires target=<path>")
                 })?;
             let from = match kv.get("from").map(|s| s.trim()).filter(|s| !s.is_empty()) {
                 None => BindSource::Context,
@@ -887,11 +895,15 @@ fn parse_run_mount(
                     BindSource::Stage { .. } | BindSource::Image { .. } => "/".to_string(),
                 });
             let explicit_rw = matches!(
-                kv.get("rw").or_else(|| kv.get("readwrite")).map(String::as_str),
+                kv.get("rw")
+                    .or_else(|| kv.get("readwrite"))
+                    .map(String::as_str),
                 Some("true" | "1")
             );
             let explicit_ro = matches!(
-                kv.get("ro").or_else(|| kv.get("readonly")).map(String::as_str),
+                kv.get("ro")
+                    .or_else(|| kv.get("readonly"))
+                    .map(String::as_str),
                 Some("true" | "1")
             );
             let readonly = !explicit_rw || explicit_ro;
@@ -914,19 +926,21 @@ fn parse_run_mount(
                 .or_else(|| kv.get("destination"))
                 .cloned()
                 .ok_or_else(|| {
-                    anyhow!(
-                        "Dockerfile line {line_no}: --mount=type=cache requires target=<path>"
-                    )
+                    anyhow!("Dockerfile line {line_no}: --mount=type=cache requires target=<path>")
                 })?;
             let id = kv.get("id").cloned().unwrap_or_else(|| target.clone());
             let sharing = match kv.get("sharing").map(String::as_str) {
                 None | Some("shared") => CacheSharing::Shared,
                 Some("private") => CacheSharing::Private,
                 Some("locked") => CacheSharing::Locked,
-                Some(other) => bail!("Dockerfile line {line_no}: invalid cache mount sharing '{other}'"),
+                Some(other) => {
+                    bail!("Dockerfile line {line_no}: invalid cache mount sharing '{other}'")
+                }
             };
             let readonly = matches!(
-                kv.get("ro").or_else(|| kv.get("readonly")).map(String::as_str),
+                kv.get("ro")
+                    .or_else(|| kv.get("readonly"))
+                    .map(String::as_str),
                 Some("true" | "1")
             );
             Ok(RunMount::Cache {
@@ -946,7 +960,10 @@ fn parse_run_mount(
                 .or_else(|| kv.get("destination"))
                 .cloned()
                 .unwrap_or_else(|| format!("/run/secrets/{id}"));
-            let mode = kv.get("mode").cloned().unwrap_or_else(|| "0400".to_string());
+            let mode = kv
+                .get("mode")
+                .cloned()
+                .unwrap_or_else(|| "0400".to_string());
             let required = matches!(kv.get("required").map(String::as_str), Some("true" | "1"));
             Ok(RunMount::Secret {
                 id,
@@ -983,11 +1000,20 @@ fn parse_disk_size_bytes(raw: &str, line_no: usize) -> Result<u64> {
         bail!("Dockerfile line {line_no}: empty disk size");
     }
     let upper = s.to_ascii_uppercase();
-    let (num_str, mult): (&str, u64) = if let Some(n) = upper.strip_suffix("GIB").or_else(|| upper.strip_suffix('G')) {
+    let (num_str, mult): (&str, u64) = if let Some(n) = upper
+        .strip_suffix("GIB")
+        .or_else(|| upper.strip_suffix('G'))
+    {
         (n, 1024 * 1024 * 1024)
-    } else if let Some(n) = upper.strip_suffix("MIB").or_else(|| upper.strip_suffix('M')) {
+    } else if let Some(n) = upper
+        .strip_suffix("MIB")
+        .or_else(|| upper.strip_suffix('M'))
+    {
         (n, 1024 * 1024)
-    } else if let Some(n) = upper.strip_suffix("KIB").or_else(|| upper.strip_suffix('K')) {
+    } else if let Some(n) = upper
+        .strip_suffix("KIB")
+        .or_else(|| upper.strip_suffix('K'))
+    {
         (n, 1024)
     } else if let Some(n) = upper.strip_suffix('B') {
         (n, 1)
@@ -1082,7 +1108,11 @@ fn parse_import_op(
 
     if !is_scratch {
         // In non-scratch stages, IMPORT is restricted to detached non-disk kernel/aux attachment.
-        if disk.is_some() || diff_base.is_some() || kind.is_some() || (kernel.is_none() && aux.is_none()) {
+        if disk.is_some()
+            || diff_base.is_some()
+            || kind.is_some()
+            || (kernel.is_none() && aux.is_none())
+        {
             bail!(
                 "Dockerfile line {line_no}: IMPORT in non-scratch stages only supports `kernel=` or `aux=` attachment (use `FROM scratch` for full disk/image assembly)"
             );
@@ -1512,7 +1542,8 @@ IMPORT --from=builder disk=out kind=data-disk
 
     #[test]
     fn checked_in_m3_nai_syntax_dockerfiles_parse_all_targets_and_dags() {
-        let images_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images/macos");
+        let images_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images/macos");
 
         // 1. layered.Dockerfile: verify all 4 targets select exact minimal topological stage subsets!
         let layered_raw = std::fs::read_to_string(images_dir.join("layered.Dockerfile")).unwrap();
@@ -1543,7 +1574,9 @@ IMPORT --from=builder disk=out kind=data-disk
                     ..Default::default()
                 },
             )
-            .unwrap_or_else(|e| panic!("failed to parse layered.Dockerfile target '{target}': {e}"));
+            .unwrap_or_else(|e| {
+                panic!("failed to parse layered.Dockerfile target '{target}': {e}")
+            });
             let names: Vec<&str> = plan
                 .required_stages()
                 .into_iter()
@@ -1593,7 +1626,10 @@ IMPORT --from=builder disk=out kind=data-disk
                 ))
             )
         });
-        assert!(has_kdk_bind, "expected developer-supplied KDK.dmg read-only context bind mount");
+        assert!(
+            has_kdk_bind,
+            "expected developer-supplied KDK.dmg read-only context bind mount"
+        );
 
         // 5. dev.Dockerfile (CLT via softwareupdate + deduplicated Homebrew stage via `FROM clt-${VARIANT}`)
         let dev_raw = std::fs::read_to_string(images_dir.join("dev.Dockerfile")).unwrap();
@@ -1635,8 +1671,17 @@ fn compression_is_a_leading_directive_only() {
     let parse = |text: &str| parse_dockerfile(text, &ParseOptions::default());
     let df = "# syntax=ghcr.io/nai-vm/syntax:1\n# nai-compression = LZ4\nFROM base\n";
     assert_eq!(parse(df).unwrap().compression.as_deref(), Some("lz4"));
-    assert_eq!(parse("FROM base\n# nai-compression=raw\n").unwrap().compression, None);
-    for bad in ["# nai-compression=zstd4", "# nai-compression=", "# nai-compression=raw\n# nai-compression=lz4"] {
+    assert_eq!(
+        parse("FROM base\n# nai-compression=raw\n")
+            .unwrap()
+            .compression,
+        None
+    );
+    for bad in [
+        "# nai-compression=zstd4",
+        "# nai-compression=",
+        "# nai-compression=raw\n# nai-compression=lz4",
+    ] {
         assert!(parse(&format!("{bad}\nFROM base\n")).is_err());
     }
 }

@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tls_parser::{
-    parse_tls_extensions, parse_tls_handshake_msg_client_hello, parse_tls_raw_record,
-    TlsExtension, TlsExtensionType, TlsMessageHandshake, TlsRecordType,
+    parse_tls_extensions, parse_tls_handshake_msg_client_hello, parse_tls_raw_record, TlsExtension,
+    TlsExtensionType, TlsMessageHandshake, TlsRecordType,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -58,9 +58,8 @@ pub fn host_has_ipv6() -> bool {
             _ => {}
         }
     }
-    let cache = IPV6_PROBE_CACHE.get_or_init(|| {
-        parking_lot::Mutex::new((Instant::now() - Duration::from_secs(60), false))
-    });
+    let cache = IPV6_PROBE_CACHE
+        .get_or_init(|| parking_lot::Mutex::new((Instant::now() - Duration::from_secs(60), false)));
     let mut guard = cache.lock();
     if guard.0.elapsed() < Duration::from_secs(30) {
         return guard.1;
@@ -743,7 +742,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streaming_happy_eyeballs_accepts_late_aaaa_after_fast_v4_failure_and_never_stalls_on_hung_sibling() {
+    async fn streaming_happy_eyeballs_accepts_late_aaaa_after_fast_v4_failure_and_never_stalls_on_hung_sibling(
+    ) {
         let dead_v4 = {
             let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
             l.local_addr().unwrap()

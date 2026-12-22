@@ -298,7 +298,10 @@ impl VideoRecorder {
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
                 .to_string_lossy()
                 .into_owned();
-            bail!("failed to finalize recording {}: {msg}", self.output_path.display());
+            bail!(
+                "failed to finalize recording {}: {msg}",
+                self.output_path.display()
+            );
         }
         Ok(stats)
     }
@@ -415,7 +418,10 @@ fn connect_ctrl_sock_with_retry(
                 );
                 if !retryable || start.elapsed() >= timeout || should_stop(external_stop, None) {
                     return Err(e).with_context(|| {
-                        format!("failed to connect to VM control socket {}", ctrl_sock.display())
+                        format!(
+                            "failed to connect to VM control socket {}",
+                            ctrl_sock.display()
+                        )
                     });
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -665,11 +671,8 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     fn temp_mp4(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "nai-gpu-rec-test-{}-{}",
-            std::process::id(),
-            name
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nai-gpu-rec-test-{}-{}", std::process::id(), name));
         let _ = std::fs::create_dir_all(&dir);
         dir.join("out.mp4")
     }
@@ -706,8 +709,16 @@ mod tests {
         assert!(probe.decoded_frames >= 30, "probe={probe:?}");
         assert!(probe.duration_ms >= 900, "probe={probe:?}");
         // Verify first frame is strongly blue and last frame is strongly red.
-        assert!(probe.first_frame_rgb[2] > 170 && probe.first_frame_rgb[0] < 80, "first={:?}", probe.first_frame_rgb);
-        assert!(probe.last_frame_rgb[0] > 170 && probe.last_frame_rgb[2] < 80, "last={:?}", probe.last_frame_rgb);
+        assert!(
+            probe.first_frame_rgb[2] > 170 && probe.first_frame_rgb[0] < 80,
+            "first={:?}",
+            probe.first_frame_rgb
+        );
+        assert!(
+            probe.last_frame_rgb[0] > 170 && probe.last_frame_rgb[2] < 80,
+            "last={:?}",
+            probe.last_frame_rgb
+        );
 
         let _ = std::fs::remove_dir_all(out.parent().unwrap());
     }
@@ -736,7 +747,8 @@ mod tests {
             let slot = (i % 3) as usize;
             ring2.fill(slot, [210, 180, 20], (i * 20) as u32, 40);
             let info = ring2.frame_info(2, i + 1, slot as u32, base_ns + i * 33_333_333);
-            rec.submit_frame(&info).expect("submit epoch 2 resized frame");
+            rec.submit_frame(&info)
+                .expect("submit epoch 2 resized frame");
         }
         let stats = rec.finish().expect("finish H264 resize recording");
         assert!(stats.hardware_accelerated, "expected hardware H264 encoder");
@@ -770,10 +782,17 @@ mod tests {
         // Screen stays completely idle for 400ms before stop.
         std::thread::sleep(Duration::from_millis(400));
         let stats = rec.finish().expect("finish static screen recording");
-        assert!(stats.frames_encoded >= 2, "expected final hold-frame, stats={stats:?}");
+        assert!(
+            stats.frames_encoded >= 2,
+            "expected final hold-frame, stats={stats:?}"
+        );
 
         let probe = probe_video_file(&out).expect("probe static MP4");
-        assert!(probe.duration_ms >= 350, "expected >= 350ms duration, got {:?}", probe);
+        assert!(
+            probe.duration_ms >= 350,
+            "expected >= 350ms duration, got {:?}",
+            probe
+        );
 
         let _ = std::fs::remove_dir_all(out.parent().unwrap());
     }
@@ -850,7 +869,10 @@ mod tests {
                     rec.submit_frame(&info).expect("submit concurrent frame");
                 }
                 let stats = rec.finish().expect("finish concurrent recorder");
-                assert!(stats.hardware_accelerated, "session {idx} not HW accelerated");
+                assert!(
+                    stats.hardware_accelerated,
+                    "session {idx} not HW accelerated"
+                );
                 assert!(stats.frames_encoded >= 24, "session {idx} stats={stats:?}");
                 let probe = probe_video_file(&out).expect("probe concurrent MP4");
                 assert!(probe.decoded_frames >= 24, "session {idx} probe={probe:?}");

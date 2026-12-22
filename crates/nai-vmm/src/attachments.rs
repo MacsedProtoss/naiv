@@ -31,10 +31,7 @@ pub(crate) fn build_machine_attachments(
             match slot.kind {
                 MountSlotKind::VirtioFs => {
                     if slot.tag_or_id == NAI_TOOLS_VIRTIOFS_TAG {
-                        let host_path = config
-                            .tools_dir
-                            .clone()
-                            .or_else(|| slot.host_path.clone());
+                        let host_path = config.tools_dir.clone().or_else(|| slot.host_path.clone());
                         slots.push(MountSlotAttach::VirtioFs {
                             tag: NAI_TOOLS_VIRTIOFS_TAG.to_string(),
                             guest_path: Some(PathBuf::from(NAI_TOOLS_GUEST_MOUNT_PATH)),

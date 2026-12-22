@@ -58,7 +58,10 @@ pub const MIN_COW_OVERWRITE_BYTES: u64 = COW_CHUNK_BYTES;
 pub fn coalesce_guest_ranges(ranges: &mut Vec<(u64, u64)>) {
     let page_mask = PAGE_SIZE - 1;
     ranges.retain(|&(gpa, len)| {
-        len > 0 && (gpa & page_mask) == 0 && (len & page_mask) == 0 && gpa.checked_add(len).is_some()
+        len > 0
+            && (gpa & page_mask) == 0
+            && (len & page_mask) == 0
+            && gpa.checked_add(len).is_some()
     });
     if ranges.len() <= 1 {
         return;
@@ -456,12 +459,7 @@ impl LiveControl {
     }
 
     fn kick_all(&self) {
-        let hs: Vec<hv_vcpu_t> = self
-            .vcpu_handles
-            .lock()
-            .iter()
-            .filter_map(|&h| h)
-            .collect();
+        let hs: Vec<hv_vcpu_t> = self.vcpu_handles.lock().iter().filter_map(|&h| h).collect();
         let _ = HvfVm::kick_vcpus(&hs);
     }
 
@@ -554,13 +552,7 @@ mod tests {
             (u64::MAX - p + 1, p),  // overflow -> dropped
         ];
         coalesce_guest_ranges(&mut ranges);
-        assert_eq!(
-            ranges,
-            vec![
-                (base + p, 3 * p),
-                (base + 10 * p, 8 * p),
-            ]
-        );
+        assert_eq!(ranges, vec![(base + p, 3 * p), (base + 10 * p, 8 * p),]);
         assert!(ranges[0].1 < MIN_COW_OVERWRITE_BYTES);
         assert!(ranges[1].1 >= MIN_COW_OVERWRITE_BYTES);
     }

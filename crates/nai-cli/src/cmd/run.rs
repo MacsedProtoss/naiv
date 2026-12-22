@@ -197,7 +197,11 @@ pub struct RunArgs {
     pub camera_label: Option<String>,
 
     /// Storage backend: `overlaybd` (default) or `raw`.
-    #[arg(long, default_value = "overlaybd", help_heading = "Advanced Boot Options")]
+    #[arg(
+        long,
+        default_value = "overlaybd",
+        help_heading = "Advanced Boot Options"
+    )]
     pub disk_backend: String,
     /// Path to Ambrosia firmware binary.
     #[arg(long, help_heading = "Advanced Boot Options")]
@@ -282,7 +286,11 @@ pub struct CreateArgs {
     pub camera_label: Option<String>,
 
     /// Storage backend: `overlaybd` (default) or `raw`.
-    #[arg(long, default_value = "overlaybd", help_heading = "Advanced Boot Options")]
+    #[arg(
+        long,
+        default_value = "overlaybd",
+        help_heading = "Advanced Boot Options"
+    )]
     pub disk_backend: String,
     /// Path to Ambrosia firmware binary.
     #[arg(long, help_heading = "Advanced Boot Options")]
@@ -427,8 +435,8 @@ fn build_memory_reclaim_config(
     mode_str: &str,
     memory_min: Option<&str>,
 ) -> Result<nai_protocol::MemoryReclaimConfig> {
-    let mode = nai_protocol::MemoryReclaimMode::parse_str(mode_str)
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let mode =
+        nai_protocol::MemoryReclaimMode::parse_str(mode_str).map_err(|e| anyhow::anyhow!(e))?;
     let min_memory_mib = memory_min.map(parse_memory_mib).transpose()?;
     Ok(nai_protocol::MemoryReclaimConfig {
         mode,
@@ -468,7 +476,9 @@ pub fn validate_remote_mounts(is_remote: bool, mounts: &[MountSpec]) -> Result<(
                     || src.starts_with("../")
                     || src.starts_with('~')
                     || d.source_path.is_file();
-                if looks_like_local_path || d.backend != Some(nai_protocol::DiskBackendKind::OverlayBd) {
+                if looks_like_local_path
+                    || d.backend != Some(nai_protocol::DiskBackendKind::OverlayBd)
+                {
                     bail!(
                         "local disk mount '{}' is not supported in remote cluster mode (`--endpoint`); \
                          use `--image-mount <guest_path>=<oci|s3|http-uri>` or `--mount type=image,src=<uri>,dst=<guest_path>` instead",
@@ -723,11 +733,12 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
     let resolved_env = resolve_env_vars(&args.env_file, &args.env)?;
     let snap_ids = list_snapshot_ids(client).await?;
 
-    let img_details: Vec<ImageDetail> = match client.get_typed::<Vec<ImageDetail>>("/v1/images").await {
-        Ok(imgs) => imgs,
-        Err(_) if client.is_remote() => Vec::new(),
-        Err(e) => return Err(e),
-    };
+    let img_details: Vec<ImageDetail> =
+        match client.get_typed::<Vec<ImageDetail>>("/v1/images").await {
+            Ok(imgs) => imgs,
+            Err(_) if client.is_remote() => Vec::new(),
+            Err(e) => return Err(e),
+        };
     let mut img_names: Vec<String> = img_details.iter().map(|i| i.image_id.clone()).collect();
     if client.is_remote()
         && !args.from_snapshot
@@ -737,24 +748,23 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
         img_names.push(args.target.clone());
     }
 
-    let resolved = if client.is_remote()
-        && !args.from_snapshot
-        && !snap_ids.iter().any(|s| s == &args.target)
-    {
-        // In remote cluster mode, always delegate OCI pull policy (`missing` / `always` / `never`)
-        // to the scheduled Mac node via `POST /v1/vms` so only the selected node performs an
-        // on-demand `--lazy` pull instead of hitting a non-existent `/v1/images/pull` gateway route.
-        ResolvedTarget::LocalImage(args.target.clone())
-    } else {
-        resolve_run_target(
-            &args.target,
-            args.from_snapshot,
-            args.from_image || args.cold,
-            args.pull,
-            &snap_ids,
-            &img_names,
-        )?
-    };
+    let resolved =
+        if client.is_remote() && !args.from_snapshot && !snap_ids.iter().any(|s| s == &args.target)
+        {
+            // In remote cluster mode, always delegate OCI pull policy (`missing` / `always` / `never`)
+            // to the scheduled Mac node via `POST /v1/vms` so only the selected node performs an
+            // on-demand `--lazy` pull instead of hitting a non-existent `/v1/images/pull` gateway route.
+            ResolvedTarget::LocalImage(args.target.clone())
+        } else {
+            resolve_run_target(
+                &args.target,
+                args.from_snapshot,
+                args.from_image || args.cold,
+                args.pull,
+                &snap_ids,
+                &img_names,
+            )?
+        };
 
     let rec: VmRecord = match resolved {
         ResolvedTarget::Snapshot(snapshot_id) => {
@@ -766,11 +776,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
             )?;
             validate_remote_mounts(client.is_remote(), &parsed_mounts)?;
             let parsed_ports = parse_cli_ports(&args.ports)?;
-            let memory_mib = args
-                .memory
-                .as_deref()
-                .map(parse_memory_mib)
-                .transpose()?;
+            let memory_mib = args.memory.as_deref().map(parse_memory_mib).transpose()?;
             let vm_id = args.name.unwrap_or_else(|| generate_id("fork"));
             let (networks, network_policy, network_airgapped) = args.network.build()?;
             let url = format!("/v1/snapshots/{}/fork", percent_encode(&snapshot_id));
@@ -937,11 +943,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
 
 /// Poll `POST /v1/vms/{id}/mounts/sync` until `nai-agent` is up and reports all configured mounts
 /// reconciled (`ok == true`), eliminating the cold-boot race for non-interactive `nai run -v ... -- <cmd>`.
-async fn wait_and_sync_mounts(
-    client: &NaiClient,
-    vm_id: &str,
-    timeout: Duration,
-) -> Result<()> {
+async fn wait_and_sync_mounts(client: &NaiClient, vm_id: &str, timeout: Duration) -> Result<()> {
     let url = format!("/v1/vms/{}/mounts/sync", percent_encode(vm_id));
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last_err: Option<String> = None;
@@ -1038,7 +1040,11 @@ async fn create_and_start_from_image(
     }
 }
 
-pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> Result<Vec<VmRecord>> {
+pub async fn handle_fork(
+    client: &NaiClient,
+    args: ForkArgs,
+    out: OutputCtx,
+) -> Result<Vec<VmRecord>> {
     if args.count == 0 {
         bail!("--count must be >= 1");
     }
@@ -1053,11 +1059,7 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
     )?;
     validate_remote_mounts(client.is_remote(), &parsed_mounts)?;
     let parsed_ports = parse_cli_ports(&args.ports)?;
-    let memory_mib = args
-        .memory
-        .as_deref()
-        .map(parse_memory_mib)
-        .transpose()?;
+    let memory_mib = args.memory.as_deref().map(parse_memory_mib).transpose()?;
 
     // Support forking either from a published snapshot ID or directly from a running VM ID.
     // In remote cluster mode, a snapshot created < 5s ago may already be in Gateway Redis
@@ -1095,14 +1097,15 @@ pub async fn handle_fork(client: &NaiClient, args: ForkArgs, out: OutputCtx) -> 
             "network_airgapped": network_airgapped,
         });
         let hdr_owned = args.placement.apply(client, &mut body);
-        let hdr_refs: Vec<(&str, &str)> =
-            hdr_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let hdr_refs: Vec<(&str, &str)> = hdr_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let url = if is_snapshot {
             format!("/v1/snapshots/{}/fork", percent_encode(&args.snapshot))
         } else {
             format!("/v1/vms/{}/fork", percent_encode(&args.snapshot))
         };
-        let fork_val = client.post_json_with_headers(&url, &body, &hdr_refs).await?;
+        let fork_val = client
+            .post_json_with_headers(&url, &body, &hdr_refs)
+            .await?;
         let rec = decode_fork_vm_record(fork_val)?;
         started.push(rec);
     }
@@ -1162,8 +1165,15 @@ mod tests {
 
         // Snapshot takes precedence over image of same name in auto mode
         assert_eq!(
-            resolve_run_target("warm-base", false, false, PullPolicy::Missing, &snaps, &imgs)
-                .unwrap(),
+            resolve_run_target(
+                "warm-base",
+                false,
+                false,
+                PullPolicy::Missing,
+                &snaps,
+                &imgs
+            )
+            .unwrap(),
             ResolvedTarget::Snapshot("warm-base".to_string())
         );
         // Explicit --from-image disambiguates
@@ -1279,7 +1289,10 @@ mod tests {
 
         // Remote OCI/S3 image mounts & anonymous/named volumes are allowed in remote mode
         let ok_mounts = parse_cli_mounts_all(
-            &["/Volumes/scratch".to_string(), "myvol:/Volumes/v".to_string()],
+            &[
+                "/Volumes/scratch".to_string(),
+                "myvol:/Volumes/v".to_string(),
+            ],
             &["type=image,src=s3://bucket/data.zstd.obd,dst=/Volumes/s3".to_string()],
             &["/Volumes/repo=hub.internal/org/repo:v1".to_string()],
             &[],
@@ -1323,7 +1336,8 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                err.to_string().contains("not supported in remote cluster mode"),
+                err.to_string()
+                    .contains("not supported in remote cluster mode"),
                 "unexpected error: {err:#}"
             );
         }

@@ -65,8 +65,8 @@ async fn request_agent_quiesce_trim_ubc(dial_sock: &std::path::Path) {
     {
         let mut line = String::new();
         let mut reader = BufReader::new(stream);
-        let _ = tokio::time::timeout(Duration::from_millis(5000), reader.read_line(&mut line))
-            .await;
+        let _ =
+            tokio::time::timeout(Duration::from_millis(5000), reader.read_line(&mut line)).await;
     }
 }
 
@@ -154,7 +154,8 @@ pub(crate) async fn serve_control_sock(
                             if initial_cursor.has_glyph {
                                 last_sent_glyph_hash = initial_cursor.glyph_hash;
                             }
-                            let msg = serde_json::json!({ "event": "cursor", "cursor": initial_cursor });
+                            let msg =
+                                serde_json::json!({ "event": "cursor", "cursor": initial_cursor });
                             if wr.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
                                 break;
                             }
@@ -224,22 +225,20 @@ fn parse_mouse_button(val: Option<&serde_json::Value>) -> MouseButton {
             4 => MouseButton::Extra,
             _ => MouseButton::Left,
         },
-        Some(v) if v.is_string() => match v.as_str().unwrap_or("left").to_ascii_lowercase().as_str()
-        {
-            "right" | "r" | "secondary" | "2" => MouseButton::Right,
-            "middle" | "m" | "3" => MouseButton::Middle,
-            "side" | "back" | "4" => MouseButton::Side,
-            "extra" | "forward" | "5" => MouseButton::Extra,
-            _ => MouseButton::Left,
-        },
+        Some(v) if v.is_string() => {
+            match v.as_str().unwrap_or("left").to_ascii_lowercase().as_str() {
+                "right" | "r" | "secondary" | "2" => MouseButton::Right,
+                "middle" | "m" | "3" => MouseButton::Middle,
+                "side" | "back" | "4" => MouseButton::Side,
+                "extra" | "forward" | "5" => MouseButton::Extra,
+                _ => MouseButton::Left,
+            }
+        }
         _ => MouseButton::Left,
     }
 }
 
-fn resolve_abs_coords(
-    params: &serde_json::Value,
-    machine: &VmMachine,
-) -> Option<(u32, u32)> {
+fn resolve_abs_coords(params: &serde_json::Value, machine: &VmMachine) -> Option<(u32, u32)> {
     if let (Some(xn), Some(yn)) = (
         params.get("x_norm").and_then(|v| v.as_u64()),
         params.get("y_norm").and_then(|v| v.as_u64()),
@@ -355,8 +354,7 @@ async fn handle_control_rpc(
                 },
             };
             let explicit_scale = scale_opt.or_else(|| hidpi_opt.map(|h| if h { 2 } else { 1 }));
-            if (req_w.is_some() != req_h.is_some())
-                || (req_w.is_none() && explicit_scale.is_none())
+            if (req_w.is_some() != req_h.is_some()) || (req_w.is_none() && explicit_scale.is_none())
             {
                 return RpcResponse::err(
                     req.id,
@@ -403,9 +401,7 @@ async fn handle_control_rpc(
                         "refresh_hz": refresh_hz,
                     }),
                 ),
-                Err(e) => {
-                    RpcResponse::err(req.id, -32000, format!("display_resize failed: {e:#}"))
-                }
+                Err(e) => RpcResponse::err(req.id, -32000, format!("display_resize failed: {e:#}")),
             }
         }
         "input_key" => {
@@ -577,18 +573,13 @@ async fn handle_control_rpc(
             let Some(ref ptr) = machine.input_ptr else {
                 return RpcResponse::err(req.id, -32000, "virtio-input pointer not attached");
             };
-            let dx = req
-                .params
-                .get("dx")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0) as i32;
-            let dy = req
-                .params
-                .get("dy")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0) as i32;
+            let dx = req.params.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let dy = req.params.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             ptr.send_mouse_scroll(dx, dy);
-            RpcResponse::ok(req.id, serde_json::json!({ "ok": true, "dx": dx, "dy": dy }))
+            RpcResponse::ok(
+                req.id,
+                serde_json::json!({ "ok": true, "dx": dx, "dy": dy }),
+            )
         }
         "input_scroll_precise" => {
             let Some(tp) = machine.input_trackpad() else {
@@ -654,15 +645,43 @@ async fn handle_control_rpc(
                 let sx_ln = dx_lines / (steps as f64);
                 let sy_ln = dy_lines / (steps as f64);
                 let _ = tokio::task::spawn_blocking(move || {
-                    tp.send_scroll_precise(0.0, 0.0, 0.0, 0.0, GesturePhase::MayBegin, ScrollMomentum::None);
+                    tp.send_scroll_precise(
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        GesturePhase::MayBegin,
+                        ScrollMomentum::None,
+                    );
                     std::thread::sleep(Duration::from_millis(8));
-                    tp.send_scroll_precise(sx_ln, sy_ln, sx_px, sy_px, GesturePhase::Began, ScrollMomentum::None);
+                    tp.send_scroll_precise(
+                        sx_ln,
+                        sy_ln,
+                        sx_px,
+                        sy_px,
+                        GesturePhase::Began,
+                        ScrollMomentum::None,
+                    );
                     for _ in 1..steps {
                         std::thread::sleep(Duration::from_millis(12));
-                        tp.send_scroll_precise(sx_ln, sy_ln, sx_px, sy_px, GesturePhase::Changed, ScrollMomentum::None);
+                        tp.send_scroll_precise(
+                            sx_ln,
+                            sy_ln,
+                            sx_px,
+                            sy_px,
+                            GesturePhase::Changed,
+                            ScrollMomentum::None,
+                        );
                     }
                     std::thread::sleep(Duration::from_millis(8));
-                    tp.send_scroll_precise(0.0, 0.0, 0.0, 0.0, GesturePhase::Ended, ScrollMomentum::None);
+                    tp.send_scroll_precise(
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        GesturePhase::Ended,
+                        ScrollMomentum::None,
+                    );
                 })
                 .await;
                 RpcResponse::ok(
@@ -701,7 +720,10 @@ async fn handle_control_rpc(
                     tp.send_magnify(0.0, GesturePhase::Ended);
                 })
                 .await;
-                RpcResponse::ok(req.id, serde_json::json!({ "ok": true, "magnification": mag }))
+                RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({ "ok": true, "magnification": mag }),
+                )
             }
         }
         "input_rotate" => {
@@ -820,16 +842,18 @@ async fn handle_control_rpc(
                 .unwrap_or_else(|| run_dir.join("screenshot.png"));
             let m = Arc::clone(machine);
             let out_for_task = out_path.clone();
-            let res = tokio::task::spawn_blocking(move || -> Result<(u32, u32, u64, Option<nai_gpu::GpuDisplayStats>)> {
-                if let Some(parent) = out_for_task.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
+            let res = tokio::task::spawn_blocking(
+                move || -> Result<(u32, u32, u64, Option<nai_gpu::GpuDisplayStats>)> {
+                    if let Some(parent) = out_for_task.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
                     }
-                }
-                let (w, h) = m.capture_screenshot_png(&out_for_task)?;
-                let bytes = std::fs::metadata(&out_for_task)?.len();
-                Ok((w, h, bytes, m.gpu_stats()))
-            })
+                    let (w, h) = m.capture_screenshot_png(&out_for_task)?;
+                    let bytes = std::fs::metadata(&out_for_task)?.len();
+                    Ok((w, h, bytes, m.gpu_stats()))
+                },
+            )
             .await;
             match res {
                 Ok(Ok((w, h, bytes, stats))) => RpcResponse::ok(
@@ -932,7 +956,9 @@ async fn handle_control_rpc(
             })
             .await;
             match res {
-                Ok(Ok(manifest)) => RpcResponse::ok(req.id, serde_json::to_value(manifest).unwrap()),
+                Ok(Ok(manifest)) => {
+                    RpcResponse::ok(req.id, serde_json::to_value(manifest).unwrap())
+                }
                 Ok(Err(e)) => RpcResponse::err(req.id, -32000, format!("snapshot failed: {e:#}")),
                 Err(e) => RpcResponse::err(req.id, -32000, format!("snapshot join failed: {e}")),
             }
@@ -1249,7 +1275,9 @@ async fn handle_control_rpc(
             let sup = Arc::clone(recorder);
             match tokio::task::spawn_blocking(move || sup.start(params)).await {
                 Ok(Ok(val)) => RpcResponse::ok(req.id, val),
-                Ok(Err(e)) => RpcResponse::err(req.id, -32000, format!("record_start failed: {e:#}")),
+                Ok(Err(e)) => {
+                    RpcResponse::err(req.id, -32000, format!("record_start failed: {e:#}"))
+                }
                 Err(e) => RpcResponse::err(req.id, -32000, format!("record_start join error: {e}")),
             }
         }
@@ -1265,7 +1293,9 @@ async fn handle_control_rpc(
                 .await
             {
                 Ok(Ok(val)) => RpcResponse::ok(req.id, val),
-                Ok(Err(e)) => RpcResponse::err(req.id, -32000, format!("record_stop failed: {e:#}")),
+                Ok(Err(e)) => {
+                    RpcResponse::err(req.id, -32000, format!("record_stop failed: {e:#}"))
+                }
                 Err(e) => RpcResponse::err(req.id, -32000, format!("record_stop join error: {e}")),
             }
         }
@@ -1318,7 +1348,9 @@ async fn handle_control_rpc(
                         "memory_reclaim": machine.reclaim.summary(),
                     }),
                 ),
-                Err(e) => RpcResponse::err(req.id, -32000, format!("balloon_set_target failed: {e:#}")),
+                Err(e) => {
+                    RpcResponse::err(req.id, -32000, format!("balloon_set_target failed: {e:#}"))
+                }
             }
         }
         "reclaim_set_host_pressure" => {
@@ -1353,10 +1385,12 @@ async fn handle_control_rpc(
             let ranges = manifest.ranges.len();
             let covered_bytes = manifest.total_covered_bytes();
             let tmp_path = out_path.with_extension("json.tmp");
-            match manifest.write_to_file(&tmp_path).and_then(|(digest, bytes)| {
-                std::fs::rename(&tmp_path, &out_path)?;
-                Ok((digest, bytes))
-            }) {
+            match manifest
+                .write_to_file(&tmp_path)
+                .and_then(|(digest, bytes)| {
+                    std::fs::rename(&tmp_path, &out_path)?;
+                    Ok((digest, bytes))
+                }) {
                 Ok((digest, bytes)) => RpcResponse::ok(
                     req.id,
                     serde_json::json!({
@@ -1375,17 +1409,17 @@ async fn handle_control_rpc(
                 ),
             }
         }
-        "network_sync" => {
-            match serde_json::from_value::<VmNetworkRoutingSnapshot>(req.params) {
-                Ok(snapshot) => match nat.sync_routing(snapshot) {
-                    Ok(()) => RpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
-                    Err(e) => {
-                        RpcResponse::err(req.id, -32602, format!("invalid network_sync snapshot: {e:#}"))
-                    }
-                },
-                Err(e) => RpcResponse::err(req.id, -32602, format!("parse network_sync params: {e}")),
-            }
-        }
+        "network_sync" => match serde_json::from_value::<VmNetworkRoutingSnapshot>(req.params) {
+            Ok(snapshot) => match nat.sync_routing(snapshot) {
+                Ok(()) => RpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
+                Err(e) => RpcResponse::err(
+                    req.id,
+                    -32602,
+                    format!("invalid network_sync snapshot: {e:#}"),
+                ),
+            },
+            Err(e) => RpcResponse::err(req.id, -32602, format!("parse network_sync params: {e}")),
+        },
         "network_update_policy" => {
             let policy: VmNetworkPolicy = match req.params.get("policy") {
                 Some(v) => match serde_json::from_value(v.clone()) {
@@ -1419,11 +1453,9 @@ async fn handle_control_rpc(
                         "policy": snap.policy,
                     }),
                 ),
-                Err(e) => RpcResponse::err(
-                    req.id,
-                    -32602,
-                    format!("invalid network policy: {e:#}"),
-                ),
+                Err(e) => {
+                    RpcResponse::err(req.id, -32602, format!("invalid network policy: {e:#}"))
+                }
             }
         }
         "network_stats" => {

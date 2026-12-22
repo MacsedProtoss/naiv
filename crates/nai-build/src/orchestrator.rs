@@ -8,7 +8,9 @@ use crate::cache::{
     BuildLease, CacheEntry, CacheKeyInput,
 };
 use crate::dockerfile::{parse_dockerfile, ParseOptions};
-use crate::dockerignore::{collect_context_entries, stage_entries_to_dir, ContextEntry, DockerIgnore};
+use crate::dockerignore::{
+    collect_context_entries, stage_entries_to_dir, ContextEntry, DockerIgnore,
+};
 use crate::executor::{
     BaseImageResolver, BuildExecutor, BuildObserver, CommitLayerOpts, ResolvedBaseImage,
     SessionBindBacking, SessionBindMount, SessionDiskMount, SessionStartReq, StepExecCtx,
@@ -106,13 +108,8 @@ fn cow_clone_raw_disk(src: &Path, dst: &Path) -> Result<()> {
             }
         }
     }
-    std::fs::copy(src, dst).with_context(|| {
-        format!(
-            "copy raw disk '{}' -> '{}'",
-            src.display(),
-            dst.display()
-        )
-    })?;
+    std::fs::copy(src, dst)
+        .with_context(|| format!("copy raw disk '{}' -> '{}'", src.display(), dst.display()))?;
     Ok(())
 }
 
@@ -206,13 +203,20 @@ fn resolve_and_validate_kernel_spec(
         }
         bail!(
             "kernel '{spec}' not found for macOS Build '{tb}' (expected '{}')",
-            kernels_root.join(tb).join(spec).join("kernelcache.im4p").display()
+            kernels_root
+                .join(tb)
+                .join(spec)
+                .join("kernelcache.im4p")
+                .display()
         );
     }
     if let Some((path, b)) = single_hit {
         return Ok((path, Some(b)));
     }
-    bail!("kernel '{spec}' not found as file or under '{}'", kernels_root.display())
+    bail!(
+        "kernel '{spec}' not found as file or under '{}'",
+        kernels_root.display()
+    )
 }
 
 fn validate_kernel_os_build(
@@ -330,7 +334,10 @@ impl BuildOrchestrator {
             let mut has_scratch_copy_source = false;
             for step in &plan.stages[s_idx].steps {
                 if let BuildStep::Copy(cp) = step {
-                    if let CopySource::Stage { stage_idx: src_s, .. } = &cp.source {
+                    if let CopySource::Stage {
+                        stage_idx: src_s, ..
+                    } = &cp.source
+                    {
                         if matches!(plan.stages[*src_s].base, BaseSource::Scratch) {
                             has_scratch_copy_source = true;
                         } else {
@@ -361,7 +368,11 @@ impl BuildOrchestrator {
                         }
                     }
                     BuildStep::Copy(cp) => {
-                        if let CopySource::Stage { stage_idx: src_s, paths } = &cp.source {
+                        if let CopySource::Stage {
+                            stage_idx: src_s,
+                            paths,
+                        } = &cp.source
+                        {
                             if bind_copy_for_stage {
                                 stage_root_disk_consumed.insert(*src_s);
                             } else {
@@ -380,10 +391,7 @@ impl BuildOrchestrator {
                                 stage_root_disk_consumed.insert(stage_idx);
                             }
                             let slot = stage_export_paths.entry(stage_idx).or_default();
-                            for p in [&imp.lineage, &imp.aux, &imp.kernel]
-                                .into_iter()
-                                .flatten()
-                            {
+                            for p in [&imp.lineage, &imp.aux, &imp.kernel].into_iter().flatten() {
                                 if !slot.contains(p) {
                                     slot.push(p.clone());
                                 }
@@ -418,8 +426,12 @@ impl BuildOrchestrator {
         let mut executed_steps = 0usize;
         let host_abi = self.executor.host_abi();
         let compression = crate::dockerfile::normalize_compression(
-            req.compression.as_deref().or(plan.compression.as_deref()).unwrap_or("zstd"),
-        )?.to_owned();
+            req.compression
+                .as_deref()
+                .or(plan.compression.as_deref())
+                .unwrap_or("zstd"),
+        )?
+        .to_owned();
 
         // 3. Execute required stages in topological order
         for &stage_idx in &required_stages {
@@ -570,14 +582,16 @@ impl BuildOrchestrator {
                                     paths
                                 )
                             })?;
-                            copy_entries =
-                                collect_context_entries(ctx_dir, &docker_ignore, paths)?;
+                            copy_entries = collect_context_entries(ctx_dir, &docker_ignore, paths)?;
                             Some(compute_copy_content_hash(&copy_entries)?)
                         }
                         CopySource::Inline { filename, content } => {
                             Some(compute_inline_content_hash(filename, content))
                         }
-                        CopySource::Stage { stage_idx: src_s, paths } => {
+                        CopySource::Stage {
+                            stage_idx: src_s,
+                            paths,
+                        } => {
                             let dep = stage_results.get(src_s).ok_or_else(|| {
                                 anyhow!("COPY --from stage {src_s} has not been built")
                             })?;
@@ -586,11 +600,11 @@ impl BuildOrchestrator {
                                 // directly from the source stage's sealed `.obd` layer digests + paths.
                                 Some(compute_stage_bind_copy_hash(&dep.layer_refs, paths))
                             } else {
-                                let _export_root = dep
-                                    .exported_stage_dir
-                                    .as_ref()
-                                    .ok_or_else(|| {
-                                        anyhow!("COPY --from stage {src_s} had no exported artifacts")
+                                let _export_root =
+                                    dep.exported_stage_dir.as_ref().ok_or_else(|| {
+                                        anyhow!(
+                                            "COPY --from stage {src_s} had no exported artifacts"
+                                        )
                                     })?;
                                 // Each exported guest path lives in its own isolated slot directory (`p{idx}`)
                                 // so distinct paths sharing a basename (e.g. `/a/foo` and `/b/foo`) never collide!
@@ -631,9 +645,8 @@ impl BuildOrchestrator {
                             match m {
                                 RunMount::Disk { id, source, mode } => match source {
                                     DiskMountSource::NewSparse { size_bytes } => {
-                                        bind_digest_parts.push(format!(
-                                            "disk:new:{id}:{size_bytes}:{mode:?}"
-                                        ));
+                                        bind_digest_parts
+                                            .push(format!("disk:new:{id}:{size_bytes}:{mode:?}"));
                                     }
                                     DiskMountSource::FromStage {
                                         stage_idx: src_s,
@@ -743,7 +756,10 @@ impl BuildOrchestrator {
 
                 if let BuildStep::Meta(meta) = step {
                     match meta {
-                        MetaOp::Arg { name, value: Some(v) } => {
+                        MetaOp::Arg {
+                            name,
+                            value: Some(v),
+                        } => {
                             active_args.insert(name.clone(), v.clone());
                         }
                         MetaOp::Env { pairs } => {
@@ -821,7 +837,8 @@ impl BuildOrchestrator {
                                             }
                                         }
                                         if let Some(ref sid) = entry.builder_snapshot_id {
-                                            if entry.host_abi.as_deref() == Some(host_abi.as_str()) {
+                                            if entry.host_abi.as_deref() == Some(host_abi.as_str())
+                                            {
                                                 lease.pin_snapshot(sid)?;
                                                 warm_snapshot_candidate = Some(sid.clone());
                                             }
@@ -993,20 +1010,14 @@ impl BuildOrchestrator {
                     } else if !stage_root_disk_consumed.contains(&stage_idx) {
                         // Stage skipped sealing its disposable root disk; regenerate exports cleanly.
                         first_miss_idx = 0;
-                        remaining_has_disk_mutation =
-                            stage.steps.iter().any(|s| s.mutates_disk());
+                        remaining_has_disk_mutation = stage.steps.iter().any(|s| s.mutates_disk());
                     }
                 }
             }
 
             if !remaining_has_disk_mutation && !needs_export {
                 // ZERO-VM FAST PATH: only MetaOps/Imports remain (or 100% cache hit)!
-                for (step, prep) in stage
-                    .steps
-                    .iter()
-                    .zip(prepared.iter())
-                    .skip(first_miss_idx)
-                {
+                for (step, prep) in stage.steps.iter().zip(prepared.iter()).skip(first_miss_idx) {
                     observer.on_event(BuildEvent::StepStart {
                         stage: stage_label.clone(),
                         step_index: prep.global_idx,
@@ -1100,9 +1111,10 @@ impl BuildOrchestrator {
                                             stage_idx: src_s,
                                             disk_id: src_id,
                                         } => {
-                                            let dep = stage_results.get(src_s).ok_or_else(|| {
-                                                anyhow!("disk source stage {src_s} missing")
-                                            })?;
+                                            let dep =
+                                                stage_results.get(src_s).ok_or_else(|| {
+                                                    anyhow!("disk source stage {src_s} missing")
+                                                })?;
                                             let (src_path, src_sz) =
                                                 dep.exported_disks.get(src_id).ok_or_else(|| {
                                                     anyhow!(
@@ -1113,7 +1125,8 @@ impl BuildOrchestrator {
                                                 DiskMountAccess::ReadOnly => {
                                                     (src_path.clone(), *src_sz, true)
                                                 }
-                                                DiskMountAccess::Cow | DiskMountAccess::ReadWrite => {
+                                                DiskMountAccess::Cow
+                                                | DiskMountAccess::ReadWrite => {
                                                     cow_clone_raw_disk(src_path, &tmp_path)?;
                                                     pending_disk_commits.push((
                                                         id.clone(),
@@ -1178,7 +1191,10 @@ impl BuildOrchestrator {
                         }
                     } else if let BuildStep::Copy(cp) = step {
                         if stage_uses_bind_copy.contains(&stage_idx) {
-                            if let CopySource::Stage { stage_idx: src_s, .. } = &cp.source {
+                            if let CopySource::Stage {
+                                stage_idx: src_s, ..
+                            } = &cp.source
+                            {
                                 let slot_id = BindSource::Stage { stage_idx: *src_s }.slot_id(true);
                                 if seen_bind_ids.insert(slot_id.clone()) {
                                     let dep = stage_results.get(src_s).ok_or_else(|| {
@@ -1336,8 +1352,10 @@ impl BuildOrchestrator {
                             }
                             BuildStep::Copy(cp) => {
                                 if stage_uses_bind_copy.contains(&stage_idx) {
-                                    if let CopySource::Stage { stage_idx: src_s, paths } =
-                                        &cp.source
+                                    if let CopySource::Stage {
+                                        stage_idx: src_s,
+                                        paths,
+                                    } = &cp.source
                                     {
                                         let slot_id =
                                             BindSource::Stage { stage_idx: *src_s }.slot_id(true);
@@ -1449,17 +1467,12 @@ impl BuildOrchestrator {
                         // Materialize any trailing `WORKDIR` steps declared AFTER `last_disk_idx`
                         // before final clean Poweroff so they exist on disk in the sealed image!
                         if is_last_disk {
-                            for (step, prep) in stage
-                                .steps
-                                .iter()
-                                .zip(prepared.iter())
-                                .skip(i + 1)
+                            for (step, prep) in stage.steps.iter().zip(prepared.iter()).skip(i + 1)
                             {
                                 if let BuildStep::Meta(MetaOp::Workdir { path }) = step {
                                     if path != "/" {
-                                        if let Err(e) = session
-                                            .ensure_workdir(path, prep.user.as_deref())
-                                            .await
+                                        if let Err(e) =
+                                            session.ensure_workdir(path, prep.user.as_deref()).await
                                         {
                                             step_failure = Some((prep.global_idx, None, e));
                                             break;
@@ -1476,16 +1489,17 @@ impl BuildOrchestrator {
                         if is_last_disk && needs_export {
                             if let Some(paths) = stage_export_paths.get(&stage_idx) {
                                 let export_tmp = tempfile::tempdir()?;
-                                if let Err(e) = session
-                                    .export_stage_files(paths, export_tmp.path())
-                                    .await
+                                if let Err(e) =
+                                    session.export_stage_files(paths, export_tmp.path()).await
                                 {
                                     step_failure = Some((prep.global_idx, None, e));
                                     break;
                                 }
                                 for (pidx, gp) in paths.iter().enumerate() {
-                                    exported_stage_slots
-                                        .insert(gp.clone(), export_tmp.path().join(format!("p{pidx}")));
+                                    exported_stage_slots.insert(
+                                        gp.clone(),
+                                        export_tmp.path().join(format!("p{pidx}")),
+                                    );
                                 }
                                 exported_stage_dir = Some(export_tmp);
                             }
@@ -1744,7 +1758,8 @@ impl BuildOrchestrator {
                 kspec,
                 target_res.lineage.os_build.as_deref(),
             )?;
-            let (kdigest, _ksz, kblob) = cache.blob_store().ingest_copy_or_existing(&kpath, None)?;
+            let (kdigest, _ksz, kblob) =
+                cache.blob_store().ingest_copy_or_existing(&kpath, None)?;
             lease.pin_blob(&kdigest)?;
             if target_res.lineage.kernel_digest.as_deref() != Some(kdigest.as_str()) {
                 // Kernel digest changed -> invalidate any inherited warm snapshot from prior kernel!
@@ -1756,7 +1771,10 @@ impl BuildOrchestrator {
         }
 
         let tags: Vec<String> = if req.tags.is_empty() {
-            vec![format!("build-{}", &job.build_id[..job.build_id.len().min(12)])]
+            vec![format!(
+                "build-{}",
+                &job.build_id[..job.build_id.len().min(12)]
+            )]
         } else {
             req.tags.clone()
         };
@@ -1974,9 +1992,7 @@ impl BuildOrchestrator {
                             .ok_or_else(|| anyhow!("IMPORT source stage {src_s} missing"))?;
                         let (target_raw, target_sz) =
                             dep.exported_disks.get(disk_id).ok_or_else(|| {
-                                anyhow!(
-                                    "IMPORT: stage {src_s} did not produce disk '{disk_id}'"
-                                )
+                                anyhow!("IMPORT: stage {src_s} did not produce disk '{disk_id}'")
                             })?;
                         if virtual_size == 0 {
                             virtual_size = *target_sz;
@@ -2002,8 +2018,9 @@ impl BuildOrchestrator {
                             inherited_builder_meta = true;
                         }
 
-                        let tmp_obd =
-                            scratch_tmp.path().join(format!("import-{local_idx}-{disk_id}.obd"));
+                        let tmp_obd = scratch_tmp
+                            .path()
+                            .join(format!("import-{local_idx}-{disk_id}.obd"));
                         // For macOS bootable images (`kind != DataDisk`), ensure GPT `p1` is
                         // restored from `BASIC_DATA` (masked during Builder VM runs) back to
                         // `Apple_APFS_ISC` on a <1ms APFS CoW temp clone before OverlayBD sealing!
@@ -2011,7 +2028,9 @@ impl BuildOrchestrator {
                             if image_kind == ImageKind::DataDisk {
                                 return Ok(raw.to_path_buf());
                             }
-                            let c = scratch_tmp.path().join(format!("isc-restored-{local_idx}-{tag}.raw"));
+                            let c = scratch_tmp
+                                .path()
+                                .join(format!("isc-restored-{local_idx}-{tag}.raw"));
                             cow_clone_raw_disk(raw, &c)?;
                             let _ = restore_gpt_p1_apple_apfs_isc(&c);
                             Ok(c)
@@ -2039,10 +2058,14 @@ impl BuildOrchestrator {
                                 format!("host import_raw_diff_to_layer for disk '{disk_id}'")
                             })?;
                         } else {
-                            nai_storage::import_raw_to_layer(&eff_target_raw, &tmp_obd, compression)
-                                .with_context(|| {
-                                    format!("host import_raw_to_layer for disk '{disk_id}'")
-                                })?;
+                            nai_storage::import_raw_to_layer(
+                                &eff_target_raw,
+                                &tmp_obd,
+                                compression,
+                            )
+                            .with_context(|| {
+                                format!("host import_raw_to_layer for disk '{disk_id}'")
+                            })?;
                         }
                         let (digest, size_bytes, blob_path) =
                             blob_store.ingest_file(&tmp_obd, None)?;
@@ -2056,7 +2079,8 @@ impl BuildOrchestrator {
 
                     // 3. Lineage JSON import (`IMPORT --from=<stage> lineage=/out/lineage.json`)
                     if let Some(ref lin_path) = imp.lineage {
-                        let host_lin = resolve_import_file_path(&imp.from, lin_path, job, stage_results)?;
+                        let host_lin =
+                            resolve_import_file_path(&imp.from, lin_path, job, stage_results)?;
                         let bytes = std::fs::read(&host_lin).with_context(|| {
                             format!("read IMPORT lineage JSON '{}'", host_lin.display())
                         })?;
@@ -2076,7 +2100,8 @@ impl BuildOrchestrator {
                     // 4. Optional NVRAM `aux.img` import
                     if let Some(ref ap) = imp.aux {
                         let host_aux = resolve_import_file_path(&imp.from, ap, job, stage_results)?;
-                        let (ad, _asz, ablob) = blob_store.ingest_copy_or_existing(&host_aux, None)?;
+                        let (ad, _asz, ablob) =
+                            blob_store.ingest_copy_or_existing(&host_aux, None)?;
                         lease.pin_blob(&ad)?;
                         aux_path = Some(ablob);
                         aux_digest = Some(ad);
@@ -2091,7 +2116,8 @@ impl BuildOrchestrator {
                             kbuild.as_deref(),
                             lineage.os_build.as_deref(),
                         )?;
-                        let (kd, _ksz, kblob) = blob_store.ingest_copy_or_existing(&host_k, None)?;
+                        let (kd, _ksz, kblob) =
+                            blob_store.ingest_copy_or_existing(&host_k, None)?;
                         lease.pin_blob(&kd)?;
                         kernel_path = Some(kblob);
                         lineage.kernel_digest = Some(kd);
@@ -2196,9 +2222,12 @@ fn resolve_import_file_path(
             let dep = stage_results
                 .get(src_s)
                 .ok_or_else(|| anyhow!("IMPORT source stage {src_s} missing"))?;
-            let slot = dep.exported_stage_slots.get(rel_or_guest_path).ok_or_else(|| {
-                anyhow!("IMPORT: stage {src_s} did not export '{rel_or_guest_path}'")
-            })?;
+            let slot = dep
+                .exported_stage_slots
+                .get(rel_or_guest_path)
+                .ok_or_else(|| {
+                    anyhow!("IMPORT: stage {src_s} did not export '{rel_or_guest_path}'")
+                })?;
             exported_file_in_slot(slot, rel_or_guest_path)
         }
         ImportSource::Context => {
@@ -2211,10 +2240,7 @@ fn resolve_import_file_path(
             })?;
             let p = ctx.join(rel_or_guest_path.trim_start_matches("./"));
             if !p.is_file() {
-                bail!(
-                    "IMPORT context file '{}' not found",
-                    p.display()
-                );
+                bail!("IMPORT context file '{}' not found", p.display());
             }
             Ok(p)
         }

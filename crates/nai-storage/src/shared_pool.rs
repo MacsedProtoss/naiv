@@ -28,9 +28,7 @@ use ::overlaybd::{
         switch::SwitchFile,
     },
     download_gate::notify_sandbox_ready,
-    index_file::{
-        open_files_ro_with_premerged_cache, LSMTReadOnlyFile, PremergedIndexCachePolicy,
-    },
+    index_file::{open_files_ro_with_premerged_cache, LSMTReadOnlyFile, PremergedIndexCachePolicy},
     virtual_file::VirtualFile,
     zfile::{is_zfile, zfile_open_ro_vfile},
 };
@@ -459,7 +457,10 @@ impl SharedRemotePool {
         }))
     }
 
-    async fn pool_for_block_size(&self, block_size: u64) -> Result<(PathBuf, Arc<FileCacheBackend>)> {
+    async fn pool_for_block_size(
+        &self,
+        block_size: u64,
+    ) -> Result<(PathBuf, Arc<FileCacheBackend>)> {
         if block_size == self.config.block_size {
             return Ok((self.config.cache_dir.clone(), Arc::clone(&self.cache_pool)));
         }
@@ -591,7 +592,10 @@ impl SharedRemotePool {
         block_size_override: Option<u64>,
         startup_manifest_override: Option<&str>,
     ) -> Result<(Arc<SharedRoStack>, bool)> {
-        ensure!(!layers.is_empty(), "acquire_stack requires at least one layer");
+        ensure!(
+            !layers.is_empty(),
+            "acquire_stack requires at least one layer"
+        );
         let normalized: Vec<String> = layers.iter().map(|s| s.trim().to_string()).collect();
         let base_key = Self::canonical_stack_key(&normalized);
         let stack_key = match block_size_override {
@@ -1116,9 +1120,12 @@ impl SharedRemotePool {
         for spec in layers {
             let opened: Option<Vec<OpenedRemoteLayer>> = if is_oci_uri(spec) {
                 let oci_cfg = LazyOciConfig::new(spec.clone(), pool_cache_dir.clone());
-                let (oci_layers, oci_hints, oci_auth) =
-                    open_lazy_oci_layers_with_pool_and_hints(oci_cfg, Some(pool.as_ref()), device_key)
-                        .await?;
+                let (oci_layers, oci_hints, oci_auth) = open_lazy_oci_layers_with_pool_and_hints(
+                    oci_cfg,
+                    Some(pool.as_ref()),
+                    device_key,
+                )
+                .await?;
                 if discovered_startup_manifest.is_none()
                     && oci_hints.prefetch.as_deref() != Some("on-demand")
                 {
@@ -1185,10 +1192,10 @@ impl SharedRemotePool {
                     "local OverlayBD layer does not exist: `{}`",
                     path.display()
                 );
-                let lf: Arc<dyn VirtualFile> =
-                    Arc::new(LocalFile::open_ro(&path).with_context(|| {
-                        format!("open local layer `{}`", path.display())
-                    })?);
+                let lf: Arc<dyn VirtualFile> = Arc::new(
+                    LocalFile::open_ro(&path)
+                        .with_context(|| format!("open local layer `{}`", path.display()))?,
+                );
                 let vf: Arc<dyn VirtualFile> = if is_zfile(Arc::clone(&lf)).await? == 1 {
                     zfile_open_ro_vfile(lf, false).await?
                 } else {

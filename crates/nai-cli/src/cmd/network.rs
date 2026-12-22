@@ -23,13 +23,22 @@ pub struct NetworkCliArgs {
     #[arg(long = "deny-out", help_heading = "Network & Security Options")]
     pub deny_out: Vec<String>,
     /// Allow unauthenticated Mode A proxy ingress (`true` by default; `false` requires `e2b-traffic-access-token`).
-    #[arg(long = "allow-public-traffic", help_heading = "Network & Security Options")]
+    #[arg(
+        long = "allow-public-traffic",
+        help_heading = "Network & Security Options"
+    )]
     pub allow_public_traffic: Option<bool>,
     /// Allow guest traffic to `10.0.2.2` / `host.nai.internal` forwarded to host loopback (`false` by default).
-    #[arg(long = "allow-host-access", help_heading = "Network & Security Options")]
+    #[arg(
+        long = "allow-host-access",
+        help_heading = "Network & Security Options"
+    )]
     pub allow_host_access: Option<bool>,
     /// Restrict host-loopback access to specific TCP/UDP port(s) when `--allow-host-access` is set (repeatable).
-    #[arg(long = "allowed-host-port", help_heading = "Network & Security Options")]
+    #[arg(
+        long = "allowed-host-port",
+        help_heading = "Network & Security Options"
+    )]
     pub allowed_host_ports: Vec<u16>,
     /// Add a custom static DNS mapping (`<hostname>:<ipv4|host-gateway>`, repeatable).
     #[arg(long = "add-host", help_heading = "Network & Security Options")]
@@ -59,7 +68,8 @@ impl NetworkCliArgs {
 
         let mut extra_hosts = Vec::with_capacity(self.add_hosts.len());
         for spec in &self.add_hosts {
-            extra_hosts.push(ExtraHostEntry::parse_docker_spec(spec).map_err(|e| anyhow::anyhow!(e))?);
+            extra_hosts
+                .push(ExtraHostEntry::parse_docker_spec(spec).map_err(|e| anyhow::anyhow!(e))?);
         }
 
         let policy = VmNetworkPolicy {
@@ -181,7 +191,9 @@ pub async fn handle(client: &NaiClient, sub: NetworkCmd, out: OutputCtx) -> Resu
                     terminate_existing,
                 };
                 let url = format!("/v1/vms/{}/network", percent_encode(&vm));
-                let resp = client.put_json(&url, &serde_json::to_value(&update)?).await?;
+                let resp = client
+                    .put_json(&url, &serde_json::to_value(&update)?)
+                    .await?;
                 let info: VmNetworkInfo = serde_json::from_value(resp)?;
                 if out.is_json() {
                     out.print_json(&info)?;
@@ -197,12 +209,18 @@ pub async fn handle(client: &NaiClient, sub: NetworkCmd, out: OutputCtx) -> Resu
 fn render_vm_network_info(info: &VmNetworkInfo) {
     println!("VM:                   {}", info.vm_id);
     println!("Airgapped (--none):   {}", info.airgapped);
-    println!("Allow Internet:       {}", info.policy.allow_internet_access);
+    println!(
+        "Allow Internet:       {}",
+        info.policy.allow_internet_access
+    );
     println!("Allow Public Traffic: {}", info.policy.allow_public_traffic);
     if let Some(ref tok) = info.traffic_access_token {
         println!("Traffic Access Token: {tok}");
     }
-    println!("Allow Host Access:    {}", info.policy.effective_allow_host_access());
+    println!(
+        "Allow Host Access:    {}",
+        info.policy.effective_allow_host_access()
+    );
     if !info.policy.allow_out.is_empty() {
         println!("Allow Out:            {}", info.policy.allow_out.join(", "));
     }

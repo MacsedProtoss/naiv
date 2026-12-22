@@ -23,9 +23,9 @@ use nai_build::{
 };
 use nai_oci::{pull_oci_image, push_oci_image, PullArgs, PushArgs};
 use nai_protocol::{
-    BindMountSpec, BootMode, BuildContextUploadResp, BuildEvent, BuildRequest,
-    BuilderPruneRequest, DiskBackendKind, DiskMountMode, DiskMountSpec, MountSpec, NetworkMode,
-    VmConfig, NAI_AGENT_GUEST_PORT,
+    BindMountSpec, BootMode, BuildContextUploadResp, BuildEvent, BuildRequest, BuilderPruneRequest,
+    DiskBackendKind, DiskMountMode, DiskMountSpec, MountSpec, NetworkMode, VmConfig,
+    NAI_AGENT_GUEST_PORT,
 };
 use nai_storage::BlockBackend;
 use serde_json::json;
@@ -173,7 +173,12 @@ fn image_record_to_resolved_base(rec: nai_protocol::ImageRecord) -> ResolvedBase
         .lineage
         .os_version
         .clone()
-        .or_else(|| rec.runtime_config.labels.get("org.naios.os.version").cloned())
+        .or_else(|| {
+            rec.runtime_config
+                .labels
+                .get("org.naios.os.version")
+                .cloned()
+        })
         .or_else(|| Some("26.5".to_string()));
 
     ResolvedBaseImage {
@@ -212,7 +217,11 @@ pub(crate) struct ManagerVmProvider {
     attached_caches: parking_lot::Mutex<HashMap<String, Vec<(String, PathBuf)>>>,
 }
 
-type CacheDiskMounts = (Vec<MountSpec>, HashMap<String, String>, Vec<(String, PathBuf)>);
+type CacheDiskMounts = (
+    Vec<MountSpec>,
+    HashMap<String, String>,
+    Vec<(String, PathBuf)>,
+);
 
 impl ManagerVmProvider {
     pub(crate) fn new(
@@ -297,15 +306,15 @@ impl ManagerVmProvider {
             .collect();
         layers.sort();
         if layers.is_empty() {
-            bail!("cache volume directory '{}' contains no layers", vol_dir.display());
+            bail!(
+                "cache volume directory '{}' contains no layers",
+                vol_dir.display()
+            );
         }
         Ok((vol_dir, layers))
     }
 
-    fn build_cache_disk_mounts(
-        &self,
-        cache_mount_ids: &[String],
-    ) -> Result<CacheDiskMounts> {
+    fn build_cache_disk_mounts(&self, cache_mount_ids: &[String]) -> Result<CacheDiskMounts> {
         let mut mounts: Vec<MountSpec> = Vec::new();
         let mut cache_mounts_map: HashMap<String, String> = HashMap::new();
         let mut cache_records: Vec<(String, PathBuf)> = Vec::new();
@@ -635,10 +644,7 @@ impl VmRuntimeProvider for ManagerVmProvider {
     }
 
     async fn start_build_vm(&self, req: &SessionStartReq) -> Result<LiveBuildVm> {
-        let vm_id = format!(
-            "build-{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..12]
-        );
+        let vm_id = format!("build-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let run_dir = self.state.data_dir.join("run").join(&vm_id);
         std::fs::create_dir_all(&run_dir)?;
         let scratch_dir = run_dir.join("build-scratch");
@@ -949,7 +955,12 @@ impl VmRuntimeProvider for ManagerVmProvider {
                     );
                     let _ = std::fs::remove_file(&src_path);
                 } else {
-                    Self::compact_cache_volume_if_needed(&vol_dir, &cache_id, cache_volume_compact_threshold()).await;
+                    Self::compact_cache_volume_if_needed(
+                        &vol_dir,
+                        &cache_id,
+                        cache_volume_compact_threshold(),
+                    )
+                    .await;
                 }
             } else {
                 let _ = std::fs::remove_file(&tmp_out);
@@ -1328,8 +1339,9 @@ pub(crate) async fn build_start(
                 if !post_step_failed && should_push {
                     if registered.is_empty() {
                         let _ = tx.send(BuildEvent::Error {
-                            message: "--push requires at least one `-t <registry/repo:tag>` output tag"
-                                .to_string(),
+                            message:
+                                "--push requires at least one `-t <registry/repo:tag>` output tag"
+                                    .to_string(),
                             step_index: None,
                             exit_code: None,
                             kept_vm_id: None,
@@ -1346,12 +1358,12 @@ pub(crate) async fn build_start(
                                 done: false,
                             });
                             let _ = tx.send(BuildEvent::StepLog {
-                                step_index: summary
-                                    .as_ref()
-                                    .map(|s| s.steps_executed)
-                                    .unwrap_or(0),
+                                step_index: summary.as_ref().map(|s| s.steps_executed).unwrap_or(0),
                                 stream: "stdout".to_string(),
-                                data: format!("Pushing {} from builder node to OCI registry...\n", rec.name),
+                                data: format!(
+                                    "Pushing {} from builder node to OCI registry...\n",
+                                    rec.name
+                                ),
                             });
                             match push_built_image_record(
                                 &state_bg.data_dir,
@@ -1436,10 +1448,8 @@ pub(crate) async fn build_start(
         )
         .into_response();
     if let Ok(hv) = axum::http::HeaderValue::from_str(&build_id) {
-        resp.headers_mut().insert(
-            axum::http::HeaderName::from_static("x-nai-build-id"),
-            hv,
-        );
+        resp.headers_mut()
+            .insert(axum::http::HeaderName::from_static("x-nai-build-id"), hv);
     }
     resp
 }
@@ -1601,25 +1611,30 @@ async fn run_post_build_auto_lru(state: &Arc<ManagerState>) {
     };
     let data_dir = state.data_dir.clone();
     let (protected_blobs, protected_snaps, registered_vm_ids) = collect_protected_artifacts(state);
-    let res = tokio::task::spawn_blocking(move || -> Result<Option<(nai_protocol::BuilderPruneReport, Vec<String>)>> {
-        let cache = BuildCache::open(&data_dir)?;
-        let current =
-            cache.estimate_managed_cache_bytes(&data_dir, &protected_blobs, &protected_snaps)?;
-        if !limits.should_evict(current) {
-            return Ok(None);
-        }
-        let req = BuilderPruneRequest {
-            all: false,
-            keep_storage_bytes: Some(limits.low_watermark_bytes),
-            dry_run: false,
-        };
-        let (mut report, snaps_to_delete) =
-            cache.prune(&data_dir, &req, &protected_blobs, &protected_snaps)?;
-        let (_removed_runs, run_bytes) =
-            nai_build::prune_unregistered_build_runs(&data_dir, &registered_vm_ids, false);
-        report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(run_bytes);
-        Ok(Some((report, snaps_to_delete)))
-    })
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<Option<(nai_protocol::BuilderPruneReport, Vec<String>)>> {
+            let cache = BuildCache::open(&data_dir)?;
+            let current = cache.estimate_managed_cache_bytes(
+                &data_dir,
+                &protected_blobs,
+                &protected_snaps,
+            )?;
+            if !limits.should_evict(current) {
+                return Ok(None);
+            }
+            let req = BuilderPruneRequest {
+                all: false,
+                keep_storage_bytes: Some(limits.low_watermark_bytes),
+                dry_run: false,
+            };
+            let (mut report, snaps_to_delete) =
+                cache.prune(&data_dir, &req, &protected_blobs, &protected_snaps)?;
+            let (_removed_runs, run_bytes) =
+                nai_build::prune_unregistered_build_runs(&data_dir, &registered_vm_ids, false);
+            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(run_bytes);
+            Ok(Some((report, snaps_to_delete)))
+        },
+    )
     .await;
 
     if let Ok(Ok(Some((report, snaps_to_delete)))) = res {
@@ -1736,28 +1751,26 @@ mod tests {
             .join("cache-0")
             .join("data-cache-0-upper");
         {
-            let b = OverlayBdBackend::create_and_open(
-                &disk_upper,
-                &layers1,
-                cap,
-                512,
-                "none",
-                None,
-            )
-            .unwrap();
+            let b =
+                OverlayBdBackend::create_and_open(&disk_upper, &layers1, cap, 512, "none", None)
+                    .unwrap();
             b.write_at(4096, &vec![0x22u8; 4096]).unwrap();
             b.flush().unwrap();
         }
 
-        provider
-            .attached_caches
-            .lock()
-            .insert(vm_id.to_string(), vec![("brew".to_string(), vol_dir.clone())]);
+        provider.attached_caches.lock().insert(
+            vm_id.to_string(),
+            vec![("brew".to_string(), vol_dir.clone())],
+        );
         provider.commit_cache_volumes(vm_id).await.unwrap();
 
         // Next build MUST automatically load `[0000-base.zstd.obd, 0001-delta.zstd.obd]` with both writes intact!
         let (_dir2, layers2) = provider.ensure_cache_volume_layers("brew").unwrap();
-        assert_eq!(layers2.len(), 2, "expected base + committed delta: {layers2:?}");
+        assert_eq!(
+            layers2.len(),
+            2,
+            "expected base + committed delta: {layers2:?}"
+        );
         assert_eq!(layers2[0], base_path);
         assert!(layers2[1].ends_with("0001-delta.zstd.obd"));
 
@@ -1776,15 +1789,9 @@ mod tests {
             .join("cache-0")
             .join("data-cache-0-upper");
         {
-            let b = OverlayBdBackend::create_and_open(
-                &disk_upper2,
-                &layers2,
-                cap,
-                512,
-                "none",
-                None,
-            )
-            .unwrap();
+            let b =
+                OverlayBdBackend::create_and_open(&disk_upper2, &layers2, cap, 512, "none", None)
+                    .unwrap();
             b.write_at(8192, &vec![0x33u8; 4096]).unwrap();
             b.flush().unwrap();
         }
@@ -1796,7 +1803,11 @@ mod tests {
         ManagerVmProvider::compact_cache_volume_if_needed(&vol_dir, "brew", 2).await;
 
         let (_dir3, layers3) = provider.ensure_cache_volume_layers("brew").unwrap();
-        assert_eq!(layers3.len(), 1, "expected compacted single base layer: {layers3:?}");
+        assert_eq!(
+            layers3.len(),
+            1,
+            "expected compacted single base layer: {layers3:?}"
+        );
         assert_eq!(layers3[0], base_path);
         let ro_flat = OverlayBdBackend::open_read_only(&layers3, 512, None).unwrap();
         let mut flat_buf = vec![0u8; 12288];
@@ -1875,18 +1886,23 @@ mod tests {
         std::fs::write(&raw_path, &disk).unwrap();
         nai_storage::import_raw_to_layer(&raw_path, &base_obd, "zstd").unwrap();
 
-        let created = maybe_create_isc_mask_delta(std::slice::from_ref(&base_obd), vsize, &mask_obd)
-            .unwrap()
-            .expect("expected ISC mask delta to be generated");
+        let created =
+            maybe_create_isc_mask_delta(std::slice::from_ref(&base_obd), vsize, &mask_obd)
+                .unwrap()
+                .expect("expected ISC mask delta to be generated");
         assert!(created.is_file());
 
         // Stacked read-only view must show GPT_GUID_BASIC_DATA + valid CRC32s in both primary & backup GPT!
-        let stacked = OverlayBdBackend::open_read_only(&[base_obd.clone(), created], 512, None).unwrap();
+        let stacked =
+            OverlayBdBackend::open_read_only(&[base_obd.clone(), created], 512, None).unwrap();
         let mut pri = vec![0u8; 33 * 512];
         stacked.read_at(512, &mut pri).unwrap();
         assert_eq!(&pri[512..528], &GPT_GUID_BASIC_DATA);
         let want_ecrc = gpt_crc32(&pri[512..512 + 128 * 128]);
-        assert_eq!(u32::from_le_bytes(pri[88..92].try_into().unwrap()), want_ecrc);
+        assert_eq!(
+            u32::from_le_bytes(pri[88..92].try_into().unwrap()),
+            want_ecrc
+        );
         let saved_hcrc = u32::from_le_bytes(pri[16..20].try_into().unwrap());
         pri[16..20].fill(0);
         assert_eq!(gpt_crc32(&pri[0..92]), saved_hcrc);

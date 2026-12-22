@@ -41,11 +41,7 @@ pub struct Pl011Uart {
 }
 
 impl Pl011Uart {
-    pub fn new(
-        irq: Arc<dyn IrqSink>,
-        spi_intid: u32,
-        sink: Option<Box<dyn Write + Send>>,
-    ) -> Self {
+    pub fn new(irq: Arc<dyn IrqSink>, spi_intid: u32, sink: Option<Box<dyn Write + Send>>) -> Self {
         Self {
             inner: Mutex::new(Pl011Inner {
                 imsc: 0,
@@ -523,7 +519,10 @@ impl MmioDevice for DmaConfigDoorbell {
     }
 
     fn write(&self, _offset: u64, _size: u8, value: u64) {
-        tracing::debug!(value = format_args!("0x{value:016x}"), "Ambrosia DMA config doorbell write");
+        tracing::debug!(
+            value = format_args!("0x{value:016x}"),
+            "Ambrosia DMA config doorbell write"
+        );
         self.last_value.store(value, Ordering::Relaxed);
     }
 }

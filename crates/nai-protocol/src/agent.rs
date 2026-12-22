@@ -52,14 +52,19 @@ impl AgentStreamTag {
     }
 }
 
-pub fn encode_agent_frame_header(tag: AgentStreamTag, payload_len: usize) -> [u8; AGENT_FRAME_HEADER_LEN] {
+pub fn encode_agent_frame_header(
+    tag: AgentStreamTag,
+    payload_len: usize,
+) -> [u8; AGENT_FRAME_HEADER_LEN] {
     let mut hdr = [0u8; AGENT_FRAME_HEADER_LEN];
     hdr[0] = tag as u8;
     hdr[1..5].copy_from_slice(&(payload_len as u32).to_be_bytes());
     hdr
 }
 
-pub fn decode_agent_frame_header(hdr: [u8; AGENT_FRAME_HEADER_LEN]) -> Option<(AgentStreamTag, usize)> {
+pub fn decode_agent_frame_header(
+    hdr: [u8; AGENT_FRAME_HEADER_LEN],
+) -> Option<(AgentStreamTag, usize)> {
     let tag = AgentStreamTag::from_u8(hdr[0])?;
     let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
     if len > AGENT_FRAME_MAX_LEN {

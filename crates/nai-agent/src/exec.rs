@@ -462,8 +462,7 @@ pub(crate) async fn handle_exec_stream(
     if params.detach {
         match spawn_detached(&params, resolved_user.as_ref()) {
             Ok(pid) => {
-                let _ =
-                    send_json_line(&mut client, &AgentResp::ok_msg(format!("pid={pid}"))).await;
+                let _ = send_json_line(&mut client, &AgentResp::ok_msg(format!("pid={pid}"))).await;
             }
             Err(e) => {
                 let _ = send_json_line(&mut client, &AgentResp::err(format!("{e:#}"))).await;
@@ -661,7 +660,10 @@ async fn run_piped_stream(
 
     let (code, sig) = exit_status_pair(status);
     let _ = tx
-        .send((AgentStreamTag::Exit, encode_exit_payload(code, sig).to_vec()))
+        .send((
+            AgentStreamTag::Exit,
+            encode_exit_payload(code, sig).to_vec(),
+        ))
         .await;
     drop(tx);
     let _ = writer_task.await;
@@ -678,7 +680,9 @@ async fn wait_with_timeout_or_disconnect(
     cancel_on_disconnect: bool,
     disconnect_notify: Arc<tokio::sync::Notify>,
 ) -> Result<std::process::ExitStatus> {
-    let terminate = async |child: &mut tokio::process::Child, pgrp: Option<Pid>| -> Result<std::process::ExitStatus> {
+    let terminate = async |child: &mut tokio::process::Child,
+                           pgrp: Option<Pid>|
+           -> Result<std::process::ExitStatus> {
         if let Some(pg) = pgrp {
             let _ = kill(pg, Signal::SIGTERM);
         }
@@ -904,7 +908,10 @@ async fn run_pty_stream(
 
     let (code, sig) = exit_status_pair(status);
     let _ = tx
-        .send((AgentStreamTag::Exit, encode_exit_payload(code, sig).to_vec()))
+        .send((
+            AgentStreamTag::Exit,
+            encode_exit_payload(code, sig).to_vec(),
+        ))
         .await;
     drop(tx);
     let _ = writer_task.await;

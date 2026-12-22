@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const XHCI_BAR0_SIZE: u64 = 0x1_0000; // 64 KiB
-// macOS AppleUSBXHCI::start requires >= 3 interrupters; expose 4.
+                                          // macOS AppleUSBXHCI::start requires >= 3 interrupters; expose 4.
 const XHCI_MSIX_VECTORS: usize = 4;
 const XHCI_MAX_SLOTS: usize = 8;
 const XHCI_MAX_DCI: usize = 32;
@@ -344,7 +344,11 @@ impl XhciInner {
 
     fn sync_portsc_attached(&mut self, mark_change: bool) {
         if self.camera.is_attached() {
-            let mut v = PORTSC_PP | PORTSC_CCS | PORTSC_PED | PORTSC_SPEED_SS | (PLS_U0 << PORTSC_PLS_SHIFT);
+            let mut v = PORTSC_PP
+                | PORTSC_CCS
+                | PORTSC_PED
+                | PORTSC_SPEED_SS
+                | (PLS_U0 << PORTSC_PLS_SHIFT);
             if mark_change {
                 v |= PORTSC_CSC;
             }
@@ -404,7 +408,11 @@ impl XhciPciDevice {
 
     /// Dynamically attach (or hot-swap) a virtual camera source and optional bitmap label.
     /// Emits a USB 3.0 Root Hub `Port Status Change Event` if the controller is running.
-    pub fn attach_camera(&self, spec: CameraSourceSpec, label: Option<&str>) -> Result<CameraStatus> {
+    pub fn attach_camera(
+        &self,
+        spec: CameraSourceSpec,
+        label: Option<&str>,
+    ) -> Result<CameraStatus> {
         let mut st = self.inner.lock();
         let was_attached = st.camera.is_attached();
         if was_attached {
@@ -573,7 +581,10 @@ impl XhciPciDevice {
     }
 
     fn push_event_to_locked(&self, st: &mut XhciInner, intr_idx: usize, mut evt: Trb) {
-        let idx = if intr_idx < XHCI_MSIX_VECTORS && st.intrs[intr_idx].erstba != 0 && st.intrs[intr_idx].erstsz != 0 {
+        let idx = if intr_idx < XHCI_MSIX_VECTORS
+            && st.intrs[intr_idx].erstba != 0
+            && st.intrs[intr_idx].erstsz != 0
+        {
             intr_idx
         } else {
             0
@@ -610,13 +621,7 @@ impl XhciPciDevice {
         self.fire_interrupt_locked(st, idx);
     }
 
-    fn push_cmd_completion_locked(
-        &self,
-        st: &mut XhciInner,
-        cmd_gpa: u64,
-        cc: u8,
-        slot_id: u8,
-    ) {
+    fn push_cmd_completion_locked(&self, st: &mut XhciInner, cmd_gpa: u64, cc: u8, slot_id: u8) {
         let evt = Trb {
             param: cmd_gpa,
             status: (cc as u32) << 24,
@@ -719,12 +724,7 @@ impl XhciPciDevice {
                 }
                 TRB_CMD_RESET_EP | TRB_CMD_STOP_EP => {
                     let dci = ((trb.control >> 16) & 0x1F) as usize;
-                    let cc = self.handle_ep_state_cmd_locked(
-                        st,
-                        slot_id,
-                        dci,
-                        EP_STATE_STOPPED,
-                    );
+                    let cc = self.handle_ep_state_cmd_locked(st, slot_id, dci, EP_STATE_STOPPED);
                     if dci == UVC_BULK_IN_DCI as usize {
                         // Do not drop configuration, just pause if stopped
                     }
@@ -1470,13 +1470,11 @@ impl PciDevice for XhciPciDevice {
             }
             r if r == (PCI_CAP_MSIX_OFF as u64) + 2 => {
                 let ctrl = value as u16;
-                st.msix_ctrl =
-                    (st.msix_ctrl & 0x07FF) | (ctrl & 0xC000);
+                st.msix_ctrl = (st.msix_ctrl & 0x07FF) | (ctrl & 0xC000);
             }
             r if r == (PCI_CAP_MSIX_OFF as u64) && size == 4 => {
                 let ctrl = (value >> 16) as u16;
-                st.msix_ctrl =
-                    (st.msix_ctrl & 0x07FF) | (ctrl & 0xC000);
+                st.msix_ctrl = (st.msix_ctrl & 0x07FF) | (ctrl & 0xC000);
             }
             _ => {}
         }
@@ -1510,9 +1508,9 @@ impl MmioDevice for XhciPciDevice {
                 0x08 => 4u32 << 4, // HCSPARAMS2: ERST Max = 4 (16 entries), Scratchpads = 0
                 0x0C => 0,         // HCSPARAMS3
                 0x10 => ((XECP_BASE as u32 / 4) << 16) | 0x0001, // HCCPARAMS1: AC64=1, xECP
-                0x14 => DB_BASE as u32,  // DBOFF
+                0x14 => DB_BASE as u32, // DBOFF
                 0x18 => RTS_BASE as u32, // RTSOFF
-                0x1C => 0,               // HCCPARAMS2
+                0x1C => 0,         // HCCPARAMS2
                 _ => 0,
             };
             let shift = ((offset & 3) * 8) as u32;
@@ -1641,7 +1639,8 @@ impl MmioDevice for XhciPciDevice {
                 }
                 0x04 => {
                     // RW1C status bits
-                    let rw1c = (value as u32) & (USBSTS_HSE | USBSTS_EINT | USBSTS_PCD | USBSTS_SRE);
+                    let rw1c =
+                        (value as u32) & (USBSTS_HSE | USBSTS_EINT | USBSTS_PCD | USBSTS_SRE);
                     st.usbsts &= !rw1c;
                 }
                 0x14 => st.dnctrl = value as u32,
@@ -1697,11 +1696,7 @@ impl MmioDevice for XhciPciDevice {
                                 | PORTSC_SPEED_SS
                                 | (PLS_U0 << PORTSC_PLS_SHIFT)
                                 | PORTSC_PRC
-                                | if (v & PORTSC_WPR) != 0 {
-                                    PORTSC_WRC
-                                } else {
-                                    0
-                                };
+                                | if (v & PORTSC_WPR) != 0 { PORTSC_WRC } else { 0 };
                         } else {
                             st.portsc = (st.portsc & !(PORTSC_PLS_MASK | PORTSC_PR | PORTSC_WPR))
                                 | PORTSC_PP
@@ -1816,8 +1811,7 @@ fn write_interrupter(intr: &mut InterrupterState, off: u64, size: u8, value: u64
             }
         }
         0x14 => {
-            intr.erstba =
-                (intr.erstba & 0x0000_0000_FFFF_FFFF) | ((value & 0xFFFF_FFFF) << 32);
+            intr.erstba = (intr.erstba & 0x0000_0000_FFFF_FFFF) | ((value & 0xFFFF_FFFF) << 32);
             intr.seg_index = 0;
             intr.trb_index = 0;
             intr.pcs = true;

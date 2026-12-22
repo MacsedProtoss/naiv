@@ -266,8 +266,9 @@ pub async fn exec_stream_via_api(
                 let _ = e;
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            Err(ExecAttemptError::TransientBeforeOutput(e))
-            | Err(ExecAttemptError::Fatal(e)) => return Err(e),
+            Err(ExecAttemptError::TransientBeforeOutput(e)) | Err(ExecAttemptError::Fatal(e)) => {
+                return Err(e)
+            }
         }
     }
 }
@@ -289,8 +290,7 @@ async fn run_ws_exec_once(
         .await
         .map_err(ExecAttemptError::TransientBeforeOutput)?;
 
-    let init_json = serde_json::to_string(params)
-        .map_err(|e| ExecAttemptError::Fatal(e.into()))?;
+    let init_json = serde_json::to_string(params).map_err(|e| ExecAttemptError::Fatal(e.into()))?;
     ws.send(WsMessage::Text(init_json.into()))
         .await
         .map_err(|e| ExecAttemptError::TransientBeforeOutput(e.into()))?;
@@ -664,7 +664,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file1 = tmp.path().join("first.env");
         let file2 = tmp.path().join("second.env");
-        std::fs::write(&file1, "A=from_f1\nB=from_f1\nA=from_f1_override\nC=from_f1\n").unwrap();
+        std::fs::write(
+            &file1,
+            "A=from_f1\nB=from_f1\nA=from_f1_override\nC=from_f1\n",
+        )
+        .unwrap();
         std::fs::write(&file2, "B=from_f2\nD=from_f2\n").unwrap();
 
         let resolved = resolve_env_vars(

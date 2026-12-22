@@ -632,25 +632,29 @@ pub(crate) async fn query_storaged_inventory(
     if !sock_path.exists() {
         return (Vec::new(), None);
     }
-    let Ok(Ok(client)) =
-        tokio::time::timeout(Duration::from_secs(2), StorageDaemonClient::connect(sock_path)).await
+    let Ok(Ok(client)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        StorageDaemonClient::connect(sock_path),
+    )
+    .await
     else {
         return (Vec::new(), None);
     };
 
-    let cached_layers = match tokio::time::timeout(Duration::from_secs(2), client.list_cached()).await {
-        Ok(Ok(entries)) => entries
-            .into_iter()
-            .map(|e| CachedLayerWire {
-                key: e.key,
-                digest: e.digest.unwrap_or_default(),
-                bytes_used: e.bytes_used,
-                total_bytes: e.total_bytes,
-                complete: e.complete,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
+    let cached_layers =
+        match tokio::time::timeout(Duration::from_secs(2), client.list_cached()).await {
+            Ok(Ok(entries)) => entries
+                .into_iter()
+                .map(|e| CachedLayerWire {
+                    key: e.key,
+                    digest: e.digest.unwrap_or_default(),
+                    bytes_used: e.bytes_used,
+                    total_bytes: e.total_bytes,
+                    complete: e.complete,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
 
     let stats_tuple = match tokio::time::timeout(Duration::from_secs(2), client.stats()).await {
         Ok(Ok(st)) => {
@@ -724,11 +728,13 @@ pub(crate) async fn evict_storaged_cache(sock_path: &Path, max_bytes: u64) -> Op
     if !sock_path.exists() {
         return None;
     }
-    let client =
-        tokio::time::timeout(Duration::from_secs(2), StorageDaemonClient::connect(sock_path))
-            .await
-            .ok()?
-            .ok()?;
+    let client = tokio::time::timeout(
+        Duration::from_secs(2),
+        StorageDaemonClient::connect(sock_path),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let before = tokio::time::timeout(Duration::from_secs(2), client.stats())
         .await
         .ok()?
@@ -755,8 +761,11 @@ pub(crate) async fn notify_storaged_vm_ready(sock_path: &Path, device_key: &str)
     if !sock_path.exists() {
         return;
     }
-    if let Ok(Ok(client)) =
-        tokio::time::timeout(Duration::from_secs(2), StorageDaemonClient::connect(sock_path)).await
+    if let Ok(Ok(client)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        StorageDaemonClient::connect(sock_path),
+    )
+    .await
     {
         if let Err(e) = client.notify_vm_ready(device_key).await {
             tracing::debug!(
@@ -1003,27 +1012,28 @@ async fn run_cluster_agent_loop(
     loop {
         let endpoint = resolve_advertise_endpoint(&cfg, &gw_url);
         let relay_ep = revdial.active_relay_endpoint().unwrap_or_default();
-        let reg = match register_once(&http_client, &state, &cfg, &gw_url, &endpoint, &relay_ep).await {
-            Ok(resp) => {
-                backoff_secs = 1;
-                resp
-            }
-            Err(e) => {
-                tracing::warn!(
-                    gateway = %cfg.gateway_url,
-                    node_id = %cfg.node_id,
-                    retry_in_secs = backoff_secs,
-                    error = %e,
-                    "cluster node registration failed; retrying"
-                );
-                tokio::select! {
-                    _ = state.shutdown.notified() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+        let reg =
+            match register_once(&http_client, &state, &cfg, &gw_url, &endpoint, &relay_ep).await {
+                Ok(resp) => {
+                    backoff_secs = 1;
+                    resp
                 }
-                backoff_secs = (backoff_secs * 2).min(15);
-                continue;
-            }
-        };
+                Err(e) => {
+                    tracing::warn!(
+                        gateway = %cfg.gateway_url,
+                        node_id = %cfg.node_id,
+                        retry_in_secs = backoff_secs,
+                        error = %e,
+                        "cluster node registration failed; retrying"
+                    );
+                    tokio::select! {
+                        _ = state.shutdown.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    }
+                    backoff_secs = (backoff_secs * 2).min(15);
+                    continue;
+                }
+            };
 
         let mut last_reported_ep = endpoint.clone();
         apply_connectivity_directive(&cfg, &mut revdial, &reg.connectivity, &reg.relay_urls);
@@ -1228,7 +1238,10 @@ mod tests {
         assert_eq!(u.host, "127.0.0.1");
         assert_eq!(u.port, 8080);
         assert_eq!(u.host_header, "127.0.0.1:8080");
-        assert_eq!(u.url("/v1/nodes/register"), "http://127.0.0.1:8080/v1/nodes/register");
+        assert_eq!(
+            u.url("/v1/nodes/register"),
+            "http://127.0.0.1:8080/v1/nodes/register"
+        );
 
         let u2 = ParsedGatewayUrl::parse("https://gw.example.com/api").unwrap();
         assert_eq!(u2.scheme, "https");
@@ -1243,7 +1256,10 @@ mod tests {
         let u3 = ParsedGatewayUrl::parse("http://[::1]:9090").unwrap();
         assert_eq!(u3.host, "::1");
         assert_eq!(u3.port, 9090);
-        assert_eq!(u3.url("/v1/nodes/heartbeat"), "http://[::1]:9090/v1/nodes/heartbeat");
+        assert_eq!(
+            u3.url("/v1/nodes/heartbeat"),
+            "http://[::1]:9090/v1/nodes/heartbeat"
+        );
 
         assert!(ParsedGatewayUrl::parse("ftp://gw.example.com").is_err());
     }

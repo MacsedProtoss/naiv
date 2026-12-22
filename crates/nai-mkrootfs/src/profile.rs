@@ -234,13 +234,7 @@ pub fn resolve_feature_dag(
     let mut stack = Vec::new();
     for i in 0..packs.len() {
         dfs(
-            i,
-            packs,
-            &by_name,
-            &base_set,
-            &mut state,
-            &mut order,
-            &mut stack,
+            i, packs, &by_name, &base_set, &mut state, &mut order, &mut stack,
         )?;
     }
 
@@ -432,24 +426,28 @@ impl ResolvedProfile {
         for drop in &profile.drop_features {
             match drop.trim().to_ascii_lowercase().as_str() {
                 "terminal" => {
-                    out.system_apps
-                        .retain(|a| !a.ends_with("Terminal.app"));
-                    out.dock_apps
-                        .retain(|a| !a.ends_with("Terminal.app"));
+                    out.system_apps.retain(|a| !a.ends_with("Terminal.app"));
+                    out.dock_apps.retain(|a| !a.ends_with("Terminal.app"));
                 }
                 "dock" => {
                     push_unique(&mut out.gui_coreservices_excludes, "Dock.app".to_string());
                     out.dock_apps.clear();
-                    out.launchd_disable.insert("com.apple.Dock.agent".to_string());
+                    out.launchd_disable
+                        .insert("com.apple.Dock.agent".to_string());
                 }
                 "finder" => {
                     push_unique(&mut out.gui_coreservices_excludes, "Finder.app".to_string());
                     out.launchd_disable.insert("com.apple.Finder".to_string());
                 }
                 "spotlight" => {
-                    push_unique(&mut out.gui_coreservices_excludes, "Spotlight.app".to_string());
-                    out.launchd_disable.insert("com.apple.Spotlight".to_string());
-                    out.launchd_disable.insert("com.apple.metadata.mds".to_string());
+                    push_unique(
+                        &mut out.gui_coreservices_excludes,
+                        "Spotlight.app".to_string(),
+                    );
+                    out.launchd_disable
+                        .insert("com.apple.Spotlight".to_string());
+                    out.launchd_disable
+                        .insert("com.apple.metadata.mds".to_string());
                 }
                 "audio" => {
                     out.launchd_disable
@@ -552,11 +550,7 @@ impl ResolvedProfile {
     }
 }
 
-fn resolve_feature_path(
-    spec: &str,
-    profile_dir: &Path,
-    extra_dirs: &[PathBuf],
-) -> Result<PathBuf> {
+fn resolve_feature_path(spec: &str, profile_dir: &Path, extra_dirs: &[PathBuf]) -> Result<PathBuf> {
     let direct = Path::new(spec);
     if direct.is_absolute() && direct.exists() {
         return Ok(direct.to_path_buf());
@@ -653,8 +647,12 @@ binaries = ["usr/bin/tar"]
         )
         .unwrap();
 
-        let pack_b = FeaturePack::load(&f_b).unwrap().with_macos_major_overlay(Some("27.1"));
-        let pack_a = FeaturePack::load(&f_a).unwrap().with_macos_major_overlay(Some("27.1"));
+        let pack_b = FeaturePack::load(&f_b)
+            .unwrap()
+            .with_macos_major_overlay(Some("27.1"));
+        let pack_a = FeaturePack::load(&f_a)
+            .unwrap()
+            .with_macos_major_overlay(Some("27.1"));
         assert!(pack_a
             .files
             .frameworks
@@ -718,7 +716,9 @@ dock_apps = []
         assert!(!resolved
             .gui_frameworks_excludes
             .contains(&"Vision.framework".to_string()));
-        assert!(resolved.launchd_disable.contains("com.apple.audio.coreaudiod"));
+        assert!(resolved
+            .launchd_disable
+            .contains("com.apple.audio.coreaudiod"));
         assert!(resolved.launchd_enable.contains("com.apple.CoreML"));
         assert_eq!(resolved.user.as_deref(), Some("nai"));
     }
@@ -730,26 +730,74 @@ dock_apps = []
         let features_dir = repo_images.join("features");
 
         let core_prof = MkrootfsProfile::load(&profiles_dir.join("core.toml")).unwrap();
-        let core_res = ResolvedProfile::from_profile(&core_prof, Some("26.5"), std::slice::from_ref(&features_dir), true).unwrap();
+        let core_res = ResolvedProfile::from_profile(
+            &core_prof,
+            Some("26.5"),
+            std::slice::from_ref(&features_dir),
+            true,
+        )
+        .unwrap();
         assert_eq!(core_res.base, ProfileBase::BuiltinCore);
         assert!(core_res.system_apps.is_empty());
 
         let gui_base = MkrootfsProfile::load(&profiles_dir.join("gui-base.toml")).unwrap();
-        let gui_res = ResolvedProfile::from_profile(&gui_base, Some("26.5"), std::slice::from_ref(&features_dir), true).unwrap();
+        let gui_res = ResolvedProfile::from_profile(
+            &gui_base,
+            Some("26.5"),
+            std::slice::from_ref(&features_dir),
+            true,
+        )
+        .unwrap();
         assert_eq!(gui_res.base, ProfileBase::BuiltinGui);
-        assert!(gui_res.system_apps.is_empty(), "gui-base must not ship opinionated system apps");
-        assert!(gui_res.dock_apps.is_empty(), "gui-base must keep an empty Dock");
-        assert!(gui_res.gui_coreservices_excludes.iter().any(|e| e == "Finder.app"));
-        assert!(!gui_res.gui_coreservices_excludes.iter().any(|e| e == "Dock.app"));
-        assert!(gui_res.launchd_disable.contains("com.apple.wallpaper.agent"));
-        assert!(gui_res.extra_exclude_globs.iter().any(|g| g.contains("AGXMetal")));
+        assert!(
+            gui_res.system_apps.is_empty(),
+            "gui-base must not ship opinionated system apps"
+        );
+        assert!(
+            gui_res.dock_apps.is_empty(),
+            "gui-base must keep an empty Dock"
+        );
+        assert!(gui_res
+            .gui_coreservices_excludes
+            .iter()
+            .any(|e| e == "Finder.app"));
+        assert!(!gui_res
+            .gui_coreservices_excludes
+            .iter()
+            .any(|e| e == "Dock.app"));
+        assert!(gui_res
+            .launchd_disable
+            .contains("com.apple.wallpaper.agent"));
+        assert!(gui_res
+            .extra_exclude_globs
+            .iter()
+            .any(|g| g.contains("AGXMetal")));
 
-        let desktop_min = MkrootfsProfile::load(&profiles_dir.join("desktop-minimal.toml")).unwrap();
-        let desktop_res = ResolvedProfile::from_profile(&desktop_min, Some("26.5"), std::slice::from_ref(&features_dir), true).unwrap();
-        assert!(!desktop_res.gui_coreservices_excludes.iter().any(|e| e == "Finder.app"));
-        assert!(!desktop_res.gui_coreservices_excludes.iter().any(|e| e == "Dock.app"));
-        assert_eq!(desktop_res.system_apps, vec!["System/Applications/Utilities/Terminal.app"]);
-        assert_eq!(desktop_res.dock_apps, vec!["/System/Applications/Utilities/Terminal.app"]);
+        let desktop_min =
+            MkrootfsProfile::load(&profiles_dir.join("desktop-minimal.toml")).unwrap();
+        let desktop_res = ResolvedProfile::from_profile(
+            &desktop_min,
+            Some("26.5"),
+            std::slice::from_ref(&features_dir),
+            true,
+        )
+        .unwrap();
+        assert!(!desktop_res
+            .gui_coreservices_excludes
+            .iter()
+            .any(|e| e == "Finder.app"));
+        assert!(!desktop_res
+            .gui_coreservices_excludes
+            .iter()
+            .any(|e| e == "Dock.app"));
+        assert_eq!(
+            desktop_res.system_apps,
+            vec!["System/Applications/Utilities/Terminal.app"]
+        );
+        assert_eq!(
+            desktop_res.dock_apps,
+            vec!["/System/Applications/Utilities/Terminal.app"]
+        );
 
         for (fname, expected_base) in [
             ("apfs-tools", "core"),

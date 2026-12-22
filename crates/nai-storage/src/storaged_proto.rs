@@ -14,9 +14,7 @@
 
 use crate::shared_pool::{CachedKeyInfo, SharedPoolStats, SharedRemotePool, SharedRoStack};
 use ::overlaybd::{
-    index_file::{
-        open_files_ro_with_premerged_cache, LSMTReadOnlyFile, PremergedIndexCachePolicy,
-    },
+    index_file::{open_files_ro_with_premerged_cache, LSMTReadOnlyFile, PremergedIndexCachePolicy},
     virtual_file::{BlockingRead, VirtualFile},
     zfile::{is_zfile, zfile_open_ro_vfile},
 };
@@ -352,7 +350,10 @@ fn encode_handshake(slot_count: u16, slot_bytes: u32) -> [u8; HANDSHAKE_LEN] {
 }
 
 fn decode_handshake(buf: &[u8; HANDSHAKE_LEN]) -> Result<(u16, u32)> {
-    ensure!(buf[0..4] == HELLO_MAGIC, "invalid nai-storaged handshake magic");
+    ensure!(
+        buf[0..4] == HELLO_MAGIC,
+        "invalid nai-storaged handshake magic"
+    );
     let ver = u16::from_le_bytes([buf[4], buf[5]]);
     ensure!(
         ver == PROTO_VERSION,
@@ -371,7 +372,11 @@ fn decode_handshake(buf: &[u8; HANDSHAKE_LEN]) -> Result<(u16, u32)> {
     Ok((slot_count, slot_bytes))
 }
 
-fn send_handshake_with_fd(sock: &StdUnixStream, payload: &[u8; HANDSHAKE_LEN], fd: RawFd) -> Result<()> {
+fn send_handshake_with_fd(
+    sock: &StdUnixStream,
+    payload: &[u8; HANDSHAKE_LEN],
+    fd: RawFd,
+) -> Result<()> {
     let mut iov = libc::iovec {
         iov_base: payload.as_ptr() as *mut libc::c_void,
         iov_len: payload.len(),
@@ -626,9 +631,7 @@ fn recv_promote_fds_reply(sock: &StdUnixStream) -> Result<(PromoteFdsReply, Vec<
                 let data_bytes = cmsg_len.saturating_sub(header_len);
                 let n_fds = data_bytes / std::mem::size_of::<RawFd>();
                 for i in 0..n_fds {
-                    let raw_fd = std::ptr::read_unaligned(
-                        (data_ptr as *const RawFd).add(i),
-                    );
+                    let raw_fd = std::ptr::read_unaligned((data_ptr as *const RawFd).add(i));
                     if raw_fd >= 0 {
                         owned_fds.push(OwnedFd::from_raw_fd(raw_fd));
                     }
@@ -716,10 +719,7 @@ struct OwnedFdVirtualFile {
 
 impl OwnedFdVirtualFile {
     fn from_file(file: std::fs::File) -> Result<Self> {
-        let size = file
-            .metadata()
-            .context("fstat promoted layer FD")?
-            .len();
+        let size = file.metadata().context("fstat promoted layer FD")?.len();
         Ok(Self {
             file: Arc::new(file),
             size,
@@ -1052,7 +1052,11 @@ impl StorageDaemonClient {
 
     pub async fn stats(&self) -> Result<SharedPoolStats> {
         let resp = self.call_raw(OP_STATS, &[]).await?;
-        ensure!(resp.op == OP_JSON_OK, "unexpected stats reply op {}", resp.op);
+        ensure!(
+            resp.op == OP_JSON_OK,
+            "unexpected stats reply op {}",
+            resp.op
+        );
         Ok(serde_json::from_slice(&resp.payload)?)
     }
 
@@ -1069,7 +1073,11 @@ impl StorageDaemonClient {
     pub async fn evict(&self, target_bytes: u64) -> Result<u64> {
         let req = serde_json::to_vec(&EvictReq { target_bytes })?;
         let resp = self.call_raw(OP_EVICT, &req).await?;
-        ensure!(resp.op == OP_JSON_OK, "unexpected evict reply op {}", resp.op);
+        ensure!(
+            resp.op == OP_JSON_OK,
+            "unexpected evict reply op {}",
+            resp.op
+        );
         let parsed: EvictResp = serde_json::from_slice(&resp.payload)?;
         Ok(parsed.evicted_bytes)
     }
@@ -1193,7 +1201,11 @@ impl StorageDaemonClient {
     async fn close_ro_stack(&self, stack_id: u32) -> Result<()> {
         let req = serde_json::to_vec(&CloseStackReq { stack_id })?;
         let resp = self.call_raw(OP_CLOSE_STACK, &req).await?;
-        ensure!(resp.op == OP_OK, "unexpected close_stack reply op {}", resp.op);
+        ensure!(
+            resp.op == OP_OK,
+            "unexpected close_stack reply op {}",
+            resp.op
+        );
         Ok(())
     }
 
@@ -1416,7 +1428,11 @@ impl StorageDaemonRoStack {
             self.ipc_reads.fetch_add(1, Ordering::Relaxed);
             let n = self
                 .client
-                .read_chunk_into(self.stack_id, offset + done as u64, &mut dst[done..done + chunk])
+                .read_chunk_into(
+                    self.stack_id,
+                    offset + done as u64,
+                    &mut dst[done..done + chunk],
+                )
                 .await?;
             done += n;
             if n < chunk {
@@ -1670,9 +1686,7 @@ pub async fn serve_storaged_connection(
                             .lock()
                             .insert(stack_id, ConnStackEntry { stack });
                         let body = serde_json::to_vec(&resp)?;
-                        let _ = tx
-                            .send(encode_frame(OP_OPEN_STACK_OK, req_id, &body))
-                            .await;
+                        let _ = tx.send(encode_frame(OP_OPEN_STACK_OK, req_id, &body)).await;
                     }
                     Err(e) => {
                         let _ = tx
@@ -2166,7 +2180,10 @@ mod tests {
         let st_clean = pool.stats();
         assert_eq!(st_clean.active_stacks, 0);
         assert_eq!(st_clean.total_stack_refs, 0);
-        assert!(st_clean.bytes_used > 0, "warm cache blocks must persist after VM exit");
+        assert!(
+            st_clean.bytes_used > 0,
+            "warm cache blocks must persist after VM exit"
+        );
     }
 
     #[test]
@@ -2364,7 +2381,11 @@ mod tests {
             let cached = client.list_cached().await.unwrap();
             assert_eq!(cached.len(), 2);
             for c in &cached {
-                assert!(c.total_bytes > 0, "expected nonzero total_bytes for {}", c.key);
+                assert!(
+                    c.total_bytes > 0,
+                    "expected nonzero total_bytes for {}",
+                    c.key
+                );
                 assert!(
                     c.complete,
                     "expected layer {} to be complete ({}/{})",
@@ -2374,7 +2395,10 @@ mod tests {
 
             // Promote stack to Phase 2 zero-IPC local reads (APFS sealed clone + SCM_RIGHTS FDs).
             let promoted = stack.try_promote_local().await.unwrap();
-            assert!(promoted, "expected fully cached stack to promote to Phase 2");
+            assert!(
+                promoted,
+                "expected fully cached stack to promote to Phase 2"
+            );
             assert!(stack.is_local_promoted());
             assert!(
                 stack.is_promoted_via_scm_rights(),
@@ -2475,7 +2499,10 @@ mod tests {
                 .flatten()
                 .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("layer"))
                 .count();
-            assert_eq!(sealed_count_before, 2, "expected 2 APFS sealed layer clones");
+            assert_eq!(
+                sealed_count_before, 2,
+                "expected 2 APFS sealed layer clones"
+            );
 
             // Simulate upstream FileCacheBackend idle open-entry hole-punching by zeroing every
             // `<cache_dir>/<sha256>/data` file directly!
@@ -2488,7 +2515,10 @@ mod tests {
                     zeroed_data_files += 1;
                 }
             }
-            assert_eq!(zeroed_data_files, 2, "expected to zero both FileCacheBackend data files");
+            assert_eq!(
+                zeroed_data_files, 2,
+                "expected to zero both FileCacheBackend data files"
+            );
 
             // Eviction while stack is active + holding flock(LOCK_SH) FDs must NOT remove sealed files!
             let _ = pool.evict_bytes(u64::MAX).await.unwrap();
@@ -2528,7 +2558,10 @@ mod tests {
             // Release stack + close SCM_RIGHTS FDs; now evict_bytes MUST reclaim the idle sealed files!
             stack.close().await.unwrap();
             let evicted = pool.evict_bytes(u64::MAX).await.unwrap();
-            assert!(evicted > 0, "expected idle unleased sealed files to be evicted");
+            assert!(
+                evicted > 0,
+                "expected idle unleased sealed files to be evicted"
+            );
             let sealed_after_close = std::fs::read_dir(pool.sealed_dir())
                 .unwrap()
                 .flatten()
@@ -2623,7 +2656,10 @@ mod tests {
 
             // Probe promotion: layer 0 is incomplete, yet layer 1 MUST promote immediately!
             let resp = client.promote_local(stack.stack_id()).await.unwrap();
-            assert!(!resp.ready, "full stack cannot promote while base layer is partial");
+            assert!(
+                !resp.ready,
+                "full stack cannot promote while base layer is partial"
+            );
             assert_eq!(resp.total_layers, 2);
             assert_eq!(
                 resp.promoted_layers, 1,

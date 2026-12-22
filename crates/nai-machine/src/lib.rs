@@ -162,9 +162,8 @@ impl VmMachine {
         } else {
             config.memory_reclaim.mode.attaches_balloon_on_cold_boot()
         };
-        let restored_hvc_observed = restored_devices.is_some_and(|d| {
-            d.hvc_observed || d.balloon.as_ref().is_some_and(|b| b.hvc_observed)
-        });
+        let restored_hvc_observed = restored_devices
+            .is_some_and(|d| d.hvc_observed || d.balloon.as_ref().is_some_and(|b| b.hvc_observed));
         let mut hvf_vm = HvfVm::create().context("hv_vm_create")?;
         hvf_vm
             .init_gic(GicConfig {
@@ -267,8 +266,7 @@ impl VmMachine {
                     let hidpi = config.display_hidpi;
                     let logical_w = config.display_width.unwrap_or(1280);
                     let logical_h = config.display_height.unwrap_or(800);
-                    let (pw, ph) =
-                        nai_gpu::logical_to_physical_dims(logical_w, logical_h, hidpi);
+                    let (pw, ph) = nai_gpu::logical_to_physical_dims(logical_w, logical_h, hidpi);
                     (pw, ph, hidpi)
                 }
             };
@@ -314,23 +312,24 @@ impl VmMachine {
         let mut next_bar = PCIE_MMIO_BASE;
         let mut next_dev: u8 = 1;
 
-        let mut add_virtio = |backend: Arc<dyn nai_devices::VirtioBackend>| -> Arc<VirtioPciDevice> {
-            // `pcie,vmapple1` maps legacy INTx for PCI slot N directly to `interrupt-base (0x40) + N`
-            // across the 16 non-overlapping legacy PCIe SPIs `0x40..0x4f` (before MSI base `0x50`).
-            let spi = SPI_PCIE_BASE + ((next_dev as u32) & 0x0f);
-            let dev = Arc::new(VirtioPciDevice::new(
-                next_dev,
-                next_bar,
-                backend,
-                memory.clone(),
-                Arc::clone(&irq),
-                spi,
-            ));
-            pci_devices.push(dev.clone());
-            next_bar += VirtioPciDevice::BAR0_SIZE;
-            next_dev += 1;
-            dev
-        };
+        let mut add_virtio =
+            |backend: Arc<dyn nai_devices::VirtioBackend>| -> Arc<VirtioPciDevice> {
+                // `pcie,vmapple1` maps legacy INTx for PCI slot N directly to `interrupt-base (0x40) + N`
+                // across the 16 non-overlapping legacy PCIe SPIs `0x40..0x4f` (before MSI base `0x50`).
+                let spi = SPI_PCIE_BASE + ((next_dev as u32) & 0x0f);
+                let dev = Arc::new(VirtioPciDevice::new(
+                    next_dev,
+                    next_bar,
+                    backend,
+                    memory.clone(),
+                    Arc::clone(&irq),
+                    spi,
+                ));
+                pci_devices.push(dev.clone());
+                next_bar += VirtioPciDevice::BAR0_SIZE;
+                next_dev += 1;
+                dev
+            };
 
         // 1. Optional Aux virtio-blk (variant=aux -> apple_type=2)
         if let Some(aux) = aux_disk {

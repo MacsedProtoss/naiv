@@ -103,7 +103,10 @@ mod tests {
         let mut prev = 0u64;
         let mut count = 0;
         while ptr != 0 {
-            assert!(ptr > prev, "PCI cap pointer must strictly ascend: {ptr} <= {prev}");
+            assert!(
+                ptr > prev,
+                "PCI cap pointer must strictly ascend: {ptr} <= {prev}"
+            );
             prev = ptr;
             ptr = dev.config_read(ptr + 1, 1);
             count += 1;

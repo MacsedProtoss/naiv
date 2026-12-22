@@ -131,8 +131,13 @@ impl BalloonPageTracker {
     /// of its 16 KiB host page transition to `0xF`.
     pub fn inflate_pfn(&mut self, pfn: u32) -> Result<Option<u64>, BalloonPfnError> {
         let gpa = (pfn as u64) << 12;
-        let off = gpa.checked_sub(self.ram_base).ok_or(BalloonPfnError::OutOfRange)?;
-        if off.checked_add(BALLOON_PAGE_SIZE).is_none_or(|e| e > self.ram_size) {
+        let off = gpa
+            .checked_sub(self.ram_base)
+            .ok_or(BalloonPfnError::OutOfRange)?;
+        if off
+            .checked_add(BALLOON_PAGE_SIZE)
+            .is_none_or(|e| e > self.ram_size)
+        {
             return Err(BalloonPfnError::OutOfRange);
         }
         let host_pg = (off / HOST_PAGE_SIZE) as usize;
@@ -155,8 +160,13 @@ impl BalloonPageTracker {
     /// transitions out of full `0xF` (triggering `MADV_FREE_REUSE`).
     pub fn deflate_pfn(&mut self, pfn: u32) -> Result<Option<u64>, BalloonPfnError> {
         let gpa = (pfn as u64) << 12;
-        let off = gpa.checked_sub(self.ram_base).ok_or(BalloonPfnError::OutOfRange)?;
-        if off.checked_add(BALLOON_PAGE_SIZE).is_none_or(|e| e > self.ram_size) {
+        let off = gpa
+            .checked_sub(self.ram_base)
+            .ok_or(BalloonPfnError::OutOfRange)?;
+        if off
+            .checked_add(BALLOON_PAGE_SIZE)
+            .is_none_or(|e| e > self.ram_size)
+        {
             return Err(BalloonPfnError::OutOfRange);
         }
         let host_pg = (off / HOST_PAGE_SIZE) as usize;
@@ -592,7 +602,10 @@ mod tests {
 
         // Out-of-bounds PFN is rejected cleanly
         assert_eq!(t.inflate_pfn(0), Err(BalloonPfnError::OutOfRange));
-        assert_eq!(t.inflate_pfn(((base + size) >> 12) as u32), Err(BalloonPfnError::OutOfRange));
+        assert_eq!(
+            t.inflate_pfn(((base + size) >> 12) as u32),
+            Err(BalloonPfnError::OutOfRange)
+        );
 
         // RLE + Base64 roundtrip preserves exact counts and bits
         let enc = t.encode_rle_b64();

@@ -47,106 +47,109 @@ pub async fn handle(client: &NaiClient, sub: DaemonCmd, out: OutputCtx) -> Resul
     }
     #[cfg(target_os = "macos")]
     {
-    let plist = launch_agent_plist_path();
-    match sub {
-        DaemonCmd::Start => {
-            client.ensure_manager_running().await?;
-            let ping = client.ping_direct().await.ok();
-            if out.is_json() {
-                return out.print_value(&json!({
-                    "running": true,
-                    "sock": client.api_sock(),
-                    "manager": ping,
-                }));
-            }
-            println!("nai-manager is running at {}", client.api_sock().display());
-            Ok(())
-        }
-        DaemonCmd::Stop => {
-            let Ok(ping) = client.ping_direct().await else {
+        let plist = launch_agent_plist_path();
+        match sub {
+            DaemonCmd::Start => {
+                client.ensure_manager_running().await?;
+                let ping = client.ping_direct().await.ok();
                 if out.is_json() {
-                    return out.print_value(&json!({ "stopped": true, "was_running": false }));
+                    return out.print_value(&json!({
+                        "running": true,
+                        "sock": client.api_sock(),
+                        "manager": ping,
+                    }));
                 }
-                println!("nai-manager is not running.");
-                return Ok(());
-            };
-            let pid = ping["pid"].as_u64();
-            // Request graceful shutdown via HTTP API first, falling back to SIGTERM if needed.
-            if client
-                .post_json("/v1/daemon/shutdown", &json!({}))
-                .await
-                .is_err()
-            {
-                let Some(pid) = pid else {
-                    bail!("running nai-manager did not report a PID; stop it manually");
+                println!("nai-manager is running at {}", client.api_sock().display());
+                Ok(())
+            }
+            DaemonCmd::Stop => {
+                let Ok(ping) = client.ping_direct().await else {
+                    if out.is_json() {
+                        return out.print_value(&json!({ "stopped": true, "was_running": false }));
+                    }
+                    println!("nai-manager is not running.");
+                    return Ok(());
                 };
-                let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-                if rc != 0 {
-                    bail!(
-                        "failed to send SIGTERM to nai-manager (pid {pid}): {}",
-                        std::io::Error::last_os_error()
-                    );
+                let pid = ping["pid"].as_u64();
+                // Request graceful shutdown via HTTP API first, falling back to SIGTERM if needed.
+                if client
+                    .post_json("/v1/daemon/shutdown", &json!({}))
+                    .await
+                    .is_err()
+                {
+                    let Some(pid) = pid else {
+                        bail!("running nai-manager did not report a PID; stop it manually");
+                    };
+                    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+                    if rc != 0 {
+                        bail!(
+                            "failed to send SIGTERM to nai-manager (pid {pid}): {}",
+                            std::io::Error::last_os_error()
+                        );
+                    }
                 }
-            }
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < deadline {
-                if client.ping_direct().await.is_err() {
-                    break;
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    if client.ping_direct().await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            if out.is_json() {
-                return out.print_value(&json!({ "stopped": true, "pid": pid }));
-            }
-            if let Some(pid) = pid {
-                println!("Stopped nai-manager (pid {pid}).");
-            } else {
-                println!("Stopped nai-manager.");
-            }
-            Ok(())
-        }
-        DaemonCmd::Status => {
-            let running = client.ping_direct().await.ok();
-            if out.is_json() {
-                return out.print_value(&json!({
-                    "running": running.is_some(),
-                    "sock": client.api_sock(),
-                    "manager": running,
-                    "launch_agent_installed": plist.exists(),
-                    "launch_agent_path": plist,
-                }));
-            }
-            match running {
-                Some(res) => println!(
-                    "nai-manager : RUNNING (v{}, pid={}, proxy={}, sock={})",
-                    res["version"].as_str().unwrap_or("?"),
-                    res["pid"].as_u64().unwrap_or(0),
-                    res["proxy_addr"].as_str().unwrap_or("?"),
-                    client.api_sock().display()
-                ),
-                None => println!("nai-manager : STOPPED (sock={})", client.api_sock().display()),
-            }
-            println!(
-                "LaunchAgent : {} ({})",
-                if plist.exists() {
-                    "INSTALLED"
+                if out.is_json() {
+                    return out.print_value(&json!({ "stopped": true, "pid": pid }));
+                }
+                if let Some(pid) = pid {
+                    println!("Stopped nai-manager (pid {pid}).");
                 } else {
-                    "NOT INSTALLED"
-                },
-                plist.display()
-            );
-            Ok(())
-        }
-        DaemonCmd::Install => {
-            let manager_bin = find_internal_bin("nai-manager");
-            let manager_bin = std::fs::canonicalize(&manager_bin).unwrap_or(manager_bin);
-            std::fs::create_dir_all(client.data_dir())?;
-            if let Some(parent) = plist.parent() {
-                std::fs::create_dir_all(parent)?;
+                    println!("Stopped nai-manager.");
+                }
+                Ok(())
             }
-            let log_path = client.data_dir().join("manager.log");
-            let content = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
+            DaemonCmd::Status => {
+                let running = client.ping_direct().await.ok();
+                if out.is_json() {
+                    return out.print_value(&json!({
+                        "running": running.is_some(),
+                        "sock": client.api_sock(),
+                        "manager": running,
+                        "launch_agent_installed": plist.exists(),
+                        "launch_agent_path": plist,
+                    }));
+                }
+                match running {
+                    Some(res) => println!(
+                        "nai-manager : RUNNING (v{}, pid={}, proxy={}, sock={})",
+                        res["version"].as_str().unwrap_or("?"),
+                        res["pid"].as_u64().unwrap_or(0),
+                        res["proxy_addr"].as_str().unwrap_or("?"),
+                        client.api_sock().display()
+                    ),
+                    None => println!(
+                        "nai-manager : STOPPED (sock={})",
+                        client.api_sock().display()
+                    ),
+                }
+                println!(
+                    "LaunchAgent : {} ({})",
+                    if plist.exists() {
+                        "INSTALLED"
+                    } else {
+                        "NOT INSTALLED"
+                    },
+                    plist.display()
+                );
+                Ok(())
+            }
+            DaemonCmd::Install => {
+                let manager_bin = find_internal_bin("nai-manager");
+                let manager_bin = std::fs::canonicalize(&manager_bin).unwrap_or(manager_bin);
+                std::fs::create_dir_all(client.data_dir())?;
+                if let Some(parent) = plist.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let log_path = client.data_dir().join("manager.log");
+                let content = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -169,53 +172,53 @@ pub async fn handle(client: &NaiClient, sub: DaemonCmd, out: OutputCtx) -> Resul
 </dict>
 </plist>
 "#,
-                bin = manager_bin.display(),
-                data_dir = client.data_dir().display(),
-                log = log_path.display(),
-            );
-            std::fs::write(&plist, content)
-                .with_context(|| format!("write {}", plist.display()))?;
-            let _ = Command::new("launchctl")
-                .args(["unload", "-w"])
-                .arg(&plist)
-                .output();
-            let output = Command::new("launchctl")
-                .args(["load", "-w"])
-                .arg(&plist)
-                .output()
-                .context("run launchctl load")?;
-            if !output.status.success() {
-                bail!(
-                    "launchctl load failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
+                    bin = manager_bin.display(),
+                    data_dir = client.data_dir().display(),
+                    log = log_path.display(),
                 );
-            }
-            if out.is_json() {
-                return out.print_value(&json!({ "installed": true, "plist": plist }));
-            }
-            println!("Installed and started LaunchAgent at {}", plist.display());
-            Ok(())
-        }
-        DaemonCmd::Uninstall => {
-            if plist.exists() {
+                std::fs::write(&plist, content)
+                    .with_context(|| format!("write {}", plist.display()))?;
                 let _ = Command::new("launchctl")
                     .args(["unload", "-w"])
                     .arg(&plist)
                     .output();
-                std::fs::remove_file(&plist)
-                    .with_context(|| format!("remove {}", plist.display()))?;
-                if out.is_json() {
-                    return out.print_value(&json!({ "uninstalled": true, "plist": plist }));
+                let output = Command::new("launchctl")
+                    .args(["load", "-w"])
+                    .arg(&plist)
+                    .output()
+                    .context("run launchctl load")?;
+                if !output.status.success() {
+                    bail!(
+                        "launchctl load failed: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    );
                 }
-                println!("Unloaded and removed LaunchAgent at {}", plist.display());
-            } else {
                 if out.is_json() {
-                    return out.print_value(&json!({ "uninstalled": false, "plist": plist }));
+                    return out.print_value(&json!({ "installed": true, "plist": plist }));
                 }
-                println!("LaunchAgent not installed ({})", plist.display());
+                println!("Installed and started LaunchAgent at {}", plist.display());
+                Ok(())
             }
-            Ok(())
+            DaemonCmd::Uninstall => {
+                if plist.exists() {
+                    let _ = Command::new("launchctl")
+                        .args(["unload", "-w"])
+                        .arg(&plist)
+                        .output();
+                    std::fs::remove_file(&plist)
+                        .with_context(|| format!("remove {}", plist.display()))?;
+                    if out.is_json() {
+                        return out.print_value(&json!({ "uninstalled": true, "plist": plist }));
+                    }
+                    println!("Unloaded and removed LaunchAgent at {}", plist.display());
+                } else {
+                    if out.is_json() {
+                        return out.print_value(&json!({ "uninstalled": false, "plist": plist }));
+                    }
+                    println!("LaunchAgent not installed ({})", plist.display());
+                }
+                Ok(())
+            }
         }
-    }
     }
 }

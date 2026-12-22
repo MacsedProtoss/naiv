@@ -221,8 +221,7 @@ pub fn parse_macho_deps(path: &Path) -> Result<Option<MachoDeps>> {
         return Ok(None);
     }
     // SAFETY: read-only static inspection of immutable build/rootfs files.
-    let mmap = unsafe { Mmap::map(&file) }
-        .with_context(|| format!("mmap '{}'", path.display()))?;
+    let mmap = unsafe { Mmap::map(&file) }.with_context(|| format!("mmap '{}'", path.display()))?;
     parse_macho_deps_bytes(&mmap[..])
 }
 
@@ -1020,7 +1019,9 @@ impl<'a> GraphChecker<'a> {
                 DepResolution::InSharedCache(opt_idx) => {
                     if self.cache_mode == CacheCheckMode::Recursive {
                         if let Some(img_idx) = opt_idx {
-                            if let Some(child_deps) = self.cache_index.image_deps.get(&img_idx).cloned() {
+                            if let Some(child_deps) =
+                                self.cache_index.image_deps.get(&img_idx).cloned()
+                            {
                                 let child_virt = self
                                     .cache_index
                                     .canonical_paths
@@ -1372,7 +1373,10 @@ mod tests {
             "/System/Library/PrivateFrameworks/MissingPriv.framework/MissingPriv"
         );
         assert_eq!(report.missing_weak.len(), 1);
-        assert_eq!(report.missing_weak[0].dylib, "/usr/lib/libOptionalWeak.dylib");
+        assert_eq!(
+            report.missing_weak[0].dylib,
+            "/usr/lib/libOptionalWeak.dylib"
+        );
     }
 
     #[test]
@@ -1381,7 +1385,9 @@ mod tests {
         let root = tmp.path().join("sysroot");
         fs::create_dir_all(root.join("Applications/Demo.app/Contents/MacOS")).unwrap();
         fs::create_dir_all(
-            root.join("Applications/Demo.app/Contents/Frameworks/LibB.framework/Versions/A/Private"),
+            root.join(
+                "Applications/Demo.app/Contents/Frameworks/LibB.framework/Versions/A/Private",
+            ),
         )
         .unwrap();
         fs::create_dir_all(root.join("Applications/Demo.app/Contents/Helpers")).unwrap();
@@ -1498,7 +1504,10 @@ mod tests {
 
         let (virt, host) = resolve_in_root(&root, "/usr/local/lib/libfoo.dylib").unwrap();
         assert_eq!(virt, "/opt/vendor/lib/libfoo.dylib");
-        assert!(host.starts_with(&root), "resolved path escaped rootfs: {host:?}");
+        assert!(
+            host.starts_with(&root),
+            "resolved path escaped rootfs: {host:?}"
+        );
     }
 
     #[test]
@@ -1539,7 +1548,10 @@ mod tests {
 
         assert!(!rep.ok);
         assert_eq!(rep.missing_required.len(), 1);
-        assert_eq!(rep.missing_required[0].dylib, "/usr/lib/libReexportStrong.dylib");
+        assert_eq!(
+            rep.missing_required[0].dylib,
+            "/usr/lib/libReexportStrong.dylib"
+        );
         assert_eq!(rep.missing_weak.len(), 1);
         assert_eq!(rep.missing_weak[0].dylib, "/usr/lib/libWeakExtended.dylib");
         assert_eq!(rep.missing_dylinkers.len(), 1);
@@ -1713,6 +1725,9 @@ mod tests {
         fs::write(&p, &fat).unwrap();
         let parsed = parse_macho_deps(&p).unwrap().unwrap();
         assert_eq!(parsed.cpusubtype, CPU_SUBTYPE_ARM64E.0);
-        assert_eq!(parsed.dependencies[0].install_name, "/usr/lib/libarm64e.dylib");
+        assert_eq!(
+            parsed.dependencies[0].install_name,
+            "/usr/lib/libarm64e.dylib"
+        );
     }
 }

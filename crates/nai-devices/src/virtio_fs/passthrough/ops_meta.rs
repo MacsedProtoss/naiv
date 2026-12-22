@@ -17,14 +17,22 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::Ordering;
 
 impl PassthroughFs {
-    pub(super) fn op_lookup(&self, parent: u64, payload: &[u8]) -> std::result::Result<Vec<u8>, i32> {
+    pub(super) fn op_lookup(
+        &self,
+        parent: u64,
+        payload: &[u8],
+    ) -> std::result::Result<Vec<u8>, i32> {
         self.require_bound_ro_check(false)?;
         let name = extract_cstr(payload)?;
         let entry = self.lookup_or_insert_child(parent, &name)?;
         Ok(struct_as_bytes(&entry).to_vec())
     }
 
-    pub(super) fn op_getattr(&self, nodeid: u64, payload: &[u8]) -> std::result::Result<Vec<u8>, i32> {
+    pub(super) fn op_getattr(
+        &self,
+        nodeid: u64,
+        payload: &[u8],
+    ) -> std::result::Result<Vec<u8>, i32> {
         self.require_bound_ro_check(false)?;
         let arg = read_struct::<FuseGetattrIn>(payload);
         let (fd, cache_mode) = {
@@ -54,7 +62,11 @@ impl PassthroughFs {
         Ok(struct_as_bytes(&out).to_vec())
     }
 
-    pub(super) fn op_setattr(&self, nodeid: u64, payload: &[u8]) -> std::result::Result<Vec<u8>, i32> {
+    pub(super) fn op_setattr(
+        &self,
+        nodeid: u64,
+        payload: &[u8],
+    ) -> std::result::Result<Vec<u8>, i32> {
         self.require_bound_ro_check(true)?;
         let arg = read_struct::<FuseSetattrIn>(payload).ok_or(-LINUX_EINVAL)?;
 
@@ -100,7 +112,12 @@ impl PassthroughFs {
             if res != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF) {
                 if let Ok((pfd, leaf)) = open_parent_and_leaf(root_fd.as_raw_fd(), &rel_path) {
                     res = unsafe {
-                        libc::fchmodat(pfd.as_raw_fd(), leaf.as_ptr(), mode, libc::AT_SYMLINK_NOFOLLOW)
+                        libc::fchmodat(
+                            pfd.as_raw_fd(),
+                            leaf.as_ptr(),
+                            mode,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
                     };
                 }
             }
@@ -220,7 +237,11 @@ impl PassthroughFs {
         Ok(buf)
     }
 
-    pub(super) fn op_symlink(&self, parent: u64, payload: &[u8]) -> std::result::Result<Vec<u8>, i32> {
+    pub(super) fn op_symlink(
+        &self,
+        parent: u64,
+        payload: &[u8],
+    ) -> std::result::Result<Vec<u8>, i32> {
         self.require_bound_ro_check(true)?;
         let (name, target) = extract_two_cstrs(payload)?;
         validate_single_component(name.to_bytes())?;
@@ -233,7 +254,11 @@ impl PassthroughFs {
         Ok(struct_as_bytes(&entry).to_vec())
     }
 
-    pub(super) fn op_mknod(&self, parent: u64, payload: &[u8]) -> std::result::Result<Vec<u8>, i32> {
+    pub(super) fn op_mknod(
+        &self,
+        parent: u64,
+        payload: &[u8],
+    ) -> std::result::Result<Vec<u8>, i32> {
         self.require_bound_ro_check(true)?;
         let arg = read_struct::<FuseMknodIn>(payload).ok_or(-LINUX_EINVAL)?;
         let name = extract_cstr(&payload[std::mem::size_of::<FuseMknodIn>()..])?;
@@ -246,7 +271,11 @@ impl PassthroughFs {
                 libc::openat(
                     parent_fd.as_raw_fd(),
                     name.as_ptr(),
-                    libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_WRONLY
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
                     perm as libc::c_uint,
                 )
             };
@@ -261,7 +290,11 @@ impl PassthroughFs {
         }
     }
 
-    pub(super) fn op_mkdir(&self, parent: u64, payload: &[u8]) -> std::result::Result<Vec<u8>, i32> {
+    pub(super) fn op_mkdir(
+        &self,
+        parent: u64,
+        payload: &[u8],
+    ) -> std::result::Result<Vec<u8>, i32> {
         self.require_bound_ro_check(true)?;
         let arg = read_struct::<FuseMkdirIn>(payload).ok_or(-LINUX_EINVAL)?;
         let name = extract_cstr(&payload[std::mem::size_of::<FuseMkdirIn>()..])?;
@@ -303,10 +336,18 @@ impl PassthroughFs {
         self.require_bound_ro_check(true)?;
         let (newdir, flags, rest) = if v2 {
             let arg = read_struct::<FuseRename2In>(payload).ok_or(-LINUX_EINVAL)?;
-            (arg.newdir, arg.flags, &payload[std::mem::size_of::<FuseRename2In>()..])
+            (
+                arg.newdir,
+                arg.flags,
+                &payload[std::mem::size_of::<FuseRename2In>()..],
+            )
         } else {
             let arg = read_struct::<FuseRenameIn>(payload).ok_or(-LINUX_EINVAL)?;
-            (arg.newdir, 0, &payload[std::mem::size_of::<FuseRenameIn>()..])
+            (
+                arg.newdir,
+                0,
+                &payload[std::mem::size_of::<FuseRenameIn>()..],
+            )
         };
         let (oldname, newname) = extract_two_cstrs(rest)?;
         validate_single_component(oldname.to_bytes())?;
@@ -319,7 +360,12 @@ impl PassthroughFs {
             if !o.is_dir || !n.is_dir {
                 return Err(-LINUX_ENOTDIR);
             }
-            (o.fd.clone(), o.rel_path.clone(), n.fd.clone(), n.rel_path.clone())
+            (
+                o.fd.clone(),
+                o.rel_path.clone(),
+                n.fd.clone(),
+                n.rel_path.clone(),
+            )
         };
 
         let moved_key = fstatat_nofollow(old_fd.as_raw_fd(), &oldname)
@@ -391,7 +437,11 @@ impl PassthroughFs {
         Ok(Vec::new())
     }
 
-    pub(super) fn op_link(&self, newparent: u64, payload: &[u8]) -> std::result::Result<Vec<u8>, i32> {
+    pub(super) fn op_link(
+        &self,
+        newparent: u64,
+        payload: &[u8],
+    ) -> std::result::Result<Vec<u8>, i32> {
         self.require_bound_ro_check(true)?;
         let arg = read_struct::<FuseLinkIn>(payload).ok_or(-LINUX_EINVAL)?;
         let newname = extract_cstr(&payload[std::mem::size_of::<FuseLinkIn>()..])?;
@@ -437,10 +487,13 @@ impl PassthroughFs {
 
         let entries = read_all_dir_entries(dir_fd.as_raw_fd())?;
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        self.state
-            .write()
-            .dir_handles
-            .insert(fh, DirHandle { inode: nodeid, entries });
+        self.state.write().dir_handles.insert(
+            fh,
+            DirHandle {
+                inode: nodeid,
+                entries,
+            },
+        );
 
         let open_flags = match cache_mode {
             FsCacheMode::Always => FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR,
@@ -454,7 +507,11 @@ impl PassthroughFs {
         Ok(struct_as_bytes(&out).to_vec())
     }
 
-    pub(super) fn op_readdir(&self, payload: &[u8], plus: bool) -> std::result::Result<Vec<u8>, i32> {
+    pub(super) fn op_readdir(
+        &self,
+        payload: &[u8],
+        plus: bool,
+    ) -> std::result::Result<Vec<u8>, i32> {
         self.require_bound_ro_check(false)?;
         let arg = read_struct::<FuseReadIn>(payload).ok_or(-LINUX_EINVAL)?;
 
@@ -462,9 +519,9 @@ impl PassthroughFs {
         if arg.offset == 0 {
             let dir_info = {
                 let g = self.state.read();
-                g.dir_handles.get(&arg.fh).and_then(|dh| {
-                    g.inodes.get(&dh.inode).map(|i| (dh.inode, i.fd.clone()))
-                })
+                g.dir_handles
+                    .get(&arg.fh)
+                    .and_then(|dh| g.inodes.get(&dh.inode).map(|i| (dh.inode, i.fd.clone())))
             };
             if let Some((_, dir_fd)) = dir_info {
                 if let Ok(fresh) = read_all_dir_entries(dir_fd.as_raw_fd()) {
@@ -500,7 +557,8 @@ impl PassthroughFs {
                         Err(_) => continue,
                     }
                 };
-                let rec_len = fuse_dirent_align(std::mem::size_of::<FuseDirentplus>() + ent.name.len());
+                let rec_len =
+                    fuse_dirent_align(std::mem::size_of::<FuseDirentplus>() + ent.name.len());
                 if out.len() + rec_len > max_bytes {
                     if !is_dot && entry_out.nodeid != 0 {
                         self.do_forget(entry_out.nodeid, 1);
@@ -555,7 +613,11 @@ impl PassthroughFs {
         Ok(Vec::new())
     }
 
-    pub(super) fn op_access(&self, nodeid: u64, payload: &[u8]) -> std::result::Result<Vec<u8>, i32> {
+    pub(super) fn op_access(
+        &self,
+        nodeid: u64,
+        payload: &[u8],
+    ) -> std::result::Result<Vec<u8>, i32> {
         let arg = read_struct::<FuseAccessIn>(payload).ok_or(-LINUX_EINVAL)?;
         let wants_write = (arg.mask & (libc::W_OK as u32)) != 0;
         self.require_bound_ro_check(wants_write)?;
@@ -565,7 +627,11 @@ impl PassthroughFs {
         Ok(Vec::new())
     }
 
-    pub(super) fn op_getxattr(&self, nodeid: u64, payload: &[u8]) -> std::result::Result<Vec<u8>, i32> {
+    pub(super) fn op_getxattr(
+        &self,
+        nodeid: u64,
+        payload: &[u8],
+    ) -> std::result::Result<Vec<u8>, i32> {
         self.require_bound_ro_check(false)?;
         let arg = read_struct::<FuseGetxattrIn>(payload).ok_or(-LINUX_EINVAL)?;
         let name = extract_cstr(&payload[std::mem::size_of::<FuseGetxattrIn>()..])?;
@@ -682,7 +748,11 @@ impl PassthroughFs {
         }
     }
 
-    pub(super) fn op_setxattr(&self, nodeid: u64, payload: &[u8]) -> std::result::Result<Vec<u8>, i32> {
+    pub(super) fn op_setxattr(
+        &self,
+        nodeid: u64,
+        payload: &[u8],
+    ) -> std::result::Result<Vec<u8>, i32> {
         self.require_bound_ro_check(true)?;
         let arg = read_struct::<FuseSetxattrIn>(payload).ok_or(-LINUX_EINVAL)?;
         let rest = &payload[std::mem::size_of::<FuseSetxattrIn>()..];

@@ -1,9 +1,7 @@
 use anyhow::Result;
 use clap::ValueEnum;
 use nai_protocol::api::{ImageDetail, SnapshotSummary, SnapshotTree, TaskInfo, TaskStatus};
-use nai_protocol::{
-    GcReport, MachineProfile, PortMapping, SnapshotCommitMode, VmRecord, VmState,
-};
+use nai_protocol::{GcReport, MachineProfile, PortMapping, SnapshotCommitMode, VmRecord, VmState};
 use serde::Serialize;
 use serde_json::Value;
 use std::io::IsTerminal;
@@ -155,10 +153,7 @@ pub fn render_images(out: OutputCtx, images: &[ImageDetail]) -> Result<()> {
                 layers: layer_count,
                 cached: format_bytes(img.local_cached_bytes),
                 virtual_size: format_bytes(img.virtual_size_bytes),
-                oci_ref: img
-                    .oci_reference
-                    .clone()
-                    .unwrap_or_else(|| "-".to_string()),
+                oci_ref: img.oci_reference.clone().unwrap_or_else(|| "-".to_string()),
                 created: format_age_ms(img.created_at_unix_ms),
             }
         })
@@ -237,10 +232,7 @@ pub fn render_snapshot_tree(out: OutputCtx, tree: &SnapshotTree) -> Result<()> {
         .collect();
     let mut children: HashMap<Option<&str>, Vec<&SnapshotSummary>> = HashMap::new();
     for s in &tree.snapshots {
-        let key = s
-            .parent_id
-            .as_deref()
-            .filter(|p| snap_ids.contains(p));
+        let key = s.parent_id.as_deref().filter(|p| snap_ids.contains(p));
         children.entry(key).or_default().push(s);
     }
     let mut vms_by_snap: HashMap<&str, Vec<&nai_protocol::api::SnapshotTreeVmNode>> =

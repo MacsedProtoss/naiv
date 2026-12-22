@@ -118,16 +118,28 @@ impl CameraSourceSpec {
         }
         if let Some(rest) = s.strip_prefix("test-pattern:") {
             let (dims, fps) = match rest.split_once('@') {
-                Some((d, f)) => (d, f.parse::<u32>().map_err(|e| anyhow::anyhow!("invalid fps '{f}': {e}"))?),
+                Some((d, f)) => (
+                    d,
+                    f.parse::<u32>()
+                        .map_err(|e| anyhow::anyhow!("invalid fps '{f}': {e}"))?,
+                ),
                 None => (rest, default_fps()),
             };
             let (w_s, h_s) = dims
                 .split_once('x')
                 .ok_or_else(|| anyhow::anyhow!("expected WxH in '{raw}'"))?;
-            let width = w_s.parse::<u32>().map_err(|e| anyhow::anyhow!("invalid width '{w_s}': {e}"))?;
-            let height = h_s.parse::<u32>().map_err(|e| anyhow::anyhow!("invalid height '{h_s}': {e}"))?;
+            let width = w_s
+                .parse::<u32>()
+                .map_err(|e| anyhow::anyhow!("invalid width '{w_s}': {e}"))?;
+            let height = h_s
+                .parse::<u32>()
+                .map_err(|e| anyhow::anyhow!("invalid height '{h_s}': {e}"))?;
             anyhow::ensure!(
-                width >= 16 && height >= 16 && width % 2 == 0 && height % 2 == 0 && (1..=120).contains(&fps),
+                width >= 16
+                    && height >= 16
+                    && width % 2 == 0
+                    && height % 2 == 0
+                    && (1..=120).contains(&fps),
                 "invalid test-pattern geometry {}x{}@{} (must be even >=16, fps 1..=120)",
                 width,
                 height,
@@ -458,7 +470,11 @@ impl UvcCamera {
         }
     }
 
-    fn handle_uvc_class_request(&mut self, setup: UsbSetupPacket, data_out: &[u8]) -> ControlResult {
+    fn handle_uvc_class_request(
+        &mut self,
+        setup: UsbSetupPacket,
+        data_out: &[u8],
+    ) -> ControlResult {
         let iface = (setup.w_index & 0xFF) as u8;
         let cs = (setup.w_value >> 8) as u8;
 
@@ -696,36 +712,54 @@ impl UvcCamera {
 
     fn device_descriptor(&self) -> Vec<u8> {
         vec![
-            18,             // bLength
-            USB_DT_DEVICE,  // bDescriptorType
-            0x00, 0x03,     // bcdUSB = 3.00
-            0xEF,           // bDeviceClass = Miscellaneous
-            0x02,           // bDeviceSubClass = Common Class
-            0x01,           // bDeviceProtocol = Interface Association Descriptor
-            9,              // bMaxPacketSize0 = 2^9 = 512 (SuperSpeed mandatory)
-            0x36, 0x1B,     // idVendor = 0x1B36 (RedHat/QEMU generic)
-            0x10, 0x00,     // idProduct = 0x0010 (nai Virtual UVC Camera)
-            0x00, 0x01,     // bcdDevice = 1.00
-            1,              // iManufacturer
-            2,              // iProduct
-            3,              // iSerialNumber
-            1,              // bNumConfigurations
+            18,            // bLength
+            USB_DT_DEVICE, // bDescriptorType
+            0x00,
+            0x03, // bcdUSB = 3.00
+            0xEF, // bDeviceClass = Miscellaneous
+            0x02, // bDeviceSubClass = Common Class
+            0x01, // bDeviceProtocol = Interface Association Descriptor
+            9,    // bMaxPacketSize0 = 2^9 = 512 (SuperSpeed mandatory)
+            0x36,
+            0x1B, // idVendor = 0x1B36 (RedHat/QEMU generic)
+            0x10,
+            0x00, // idProduct = 0x0010 (nai Virtual UVC Camera)
+            0x00,
+            0x01, // bcdDevice = 1.00
+            1,    // iManufacturer
+            2,    // iProduct
+            3,    // iSerialNumber
+            1,    // bNumConfigurations
         ]
     }
 
     fn bos_descriptor(&self) -> Vec<u8> {
         vec![
             // BOS Header (5 bytes)
-            5, USB_DT_BOS, 22, 0, 2,
+            5,
+            USB_DT_BOS,
+            22,
+            0,
+            2,
             // USB 2.0 Extension Capability (7 bytes)
-            7, USB_DT_DEVICE_CAPABILITY, 0x02, 0x02, 0x00, 0x00, 0x00,
+            7,
+            USB_DT_DEVICE_CAPABILITY,
+            0x02,
+            0x02,
+            0x00,
+            0x00,
+            0x00,
             // SuperSpeed USB Device Capability (10 bytes)
-            10, USB_DT_DEVICE_CAPABILITY, 0x03,
-            0x00,       // bmAttributes
-            0x0E, 0x00, // wSpeedsSupported (Full | High | Super)
-            0x03,       // bFunctionalitySupport (SuperSpeed)
-            0x0A,       // bU1DevExitLat (10 us)
-            0xFF, 0x07, // wU2DevExitLat (2047 us)
+            10,
+            USB_DT_DEVICE_CAPABILITY,
+            0x03,
+            0x00, // bmAttributes
+            0x0E,
+            0x00, // wSpeedsSupported (Full | High | Super)
+            0x03, // bFunctionalitySupport (SuperSpeed)
+            0x0A, // bU1DevExitLat (10 us)
+            0xFF,
+            0x07, // wU2DevExitLat (2047 us)
         ]
     }
 
@@ -741,44 +775,66 @@ impl UvcCamera {
         let mut vc = Vec::new();
         // VC Header (13 bytes, placeholder wTotalLength at bytes 5..7)
         vc.extend_from_slice(&[
-            13, USB_DT_CS_INTERFACE, 0x01,
-            0x10, 0x01, // bcdUVC = 1.10
-            0x00, 0x00, // wTotalLength (patched below)
-            0xC0, 0xE1, 0xE4, 0x00, // dwClockFrequency = 15,000,000 Hz
-            1,          // bInCollection = 1
-            1,          // baInterfaceNr(1) = 1
+            13,
+            USB_DT_CS_INTERFACE,
+            0x01,
+            0x10,
+            0x01, // bcdUVC = 1.10
+            0x00,
+            0x00, // wTotalLength (patched below)
+            0xC0,
+            0xE1,
+            0xE4,
+            0x00, // dwClockFrequency = 15,000,000 Hz
+            1,    // bInCollection = 1
+            1,    // baInterfaceNr(1) = 1
         ]);
         // Camera Input Terminal (18 bytes)
         vc.extend_from_slice(&[
-            18, USB_DT_CS_INTERFACE, 0x02,
-            1,          // bTerminalID = 1
-            0x01, 0x02, // wTerminalType = ITT_CAMERA (0x0201)
-            0,          // bAssocTerminal = 0
-            0,          // iTerminal = 0
-            0, 0,       // wObjectiveFocalLengthMin
-            0, 0,       // wObjectiveFocalLengthMax
-            0, 0,       // wOcularFocalLength
-            3,          // bControlSize = 3
-            0, 0, 0,    // bmControls
+            18,
+            USB_DT_CS_INTERFACE,
+            0x02,
+            1, // bTerminalID = 1
+            0x01,
+            0x02, // wTerminalType = ITT_CAMERA (0x0201)
+            0,    // bAssocTerminal = 0
+            0,    // iTerminal = 0
+            0,
+            0, // wObjectiveFocalLengthMin
+            0,
+            0, // wObjectiveFocalLengthMax
+            0,
+            0, // wOcularFocalLength
+            3, // bControlSize = 3
+            0,
+            0,
+            0, // bmControls
         ]);
         // Processing Unit (11 bytes, UVC 1.1)
         vc.extend_from_slice(&[
-            11, USB_DT_CS_INTERFACE, 0x05,
-            2,          // bUnitID = 2
-            1,          // bSourceID = 1 (Camera Terminal)
-            0, 0,       // wMaxMultiplier
-            2,          // bControlSize = 2
-            0, 0,       // bmControls
-            0,          // iProcessing
+            11,
+            USB_DT_CS_INTERFACE,
+            0x05,
+            2, // bUnitID = 2
+            1, // bSourceID = 1 (Camera Terminal)
+            0,
+            0, // wMaxMultiplier
+            2, // bControlSize = 2
+            0,
+            0, // bmControls
+            0, // iProcessing
         ]);
         // Streaming Output Terminal (9 bytes)
         vc.extend_from_slice(&[
-            9, USB_DT_CS_INTERFACE, 0x03,
-            3,          // bTerminalID = 3
-            0x01, 0x01, // wTerminalType = TT_STREAMING (0x0101)
-            0,          // bAssocTerminal = 0
-            2,          // bSourceID = 2 (Processing Unit)
-            0,          // iTerminal = 0
+            9,
+            USB_DT_CS_INTERFACE,
+            0x03,
+            3, // bTerminalID = 3
+            0x01,
+            0x01, // wTerminalType = TT_STREAMING (0x0101)
+            0,    // bAssocTerminal = 0
+            2,    // bSourceID = 2 (Processing Unit)
+            0,    // iTerminal = 0
         ]);
         let vc_len = (vc.len() as u16).to_le_bytes();
         vc[5..7].copy_from_slice(&vc_len);
@@ -787,9 +843,12 @@ impl UvcCamera {
         let mut vs = Vec::new();
         // VS Input Header (14 bytes, placeholder wTotalLength at bytes 4..6)
         vs.extend_from_slice(&[
-            14, USB_DT_CS_INTERFACE, 0x01,
-            1,              // bNumFormats = 1
-            0x00, 0x00,     // wTotalLength (patched below)
+            14,
+            USB_DT_CS_INTERFACE,
+            0x01,
+            1, // bNumFormats = 1
+            0x00,
+            0x00,           // wTotalLength (patched below)
             UVC_BULK_IN_EP, // bEndpointAddress = 0x81
             0x00,           // bmInfo
             3,              // bTerminalLink = 3 (Output Terminal)
@@ -801,7 +860,9 @@ impl UvcCamera {
         ]);
         // VS Format Uncompressed (27 bytes)
         vs.extend_from_slice(&[
-            27, USB_DT_CS_INTERFACE, 0x04,
+            27,
+            USB_DT_CS_INTERFACE,
+            0x04,
             1, // bFormatIndex = 1
             1, // bNumFrameDescriptors = 1
         ]);
@@ -816,7 +877,9 @@ impl UvcCamera {
         ]);
         // VS Frame Uncompressed (30 bytes, 1 discrete frame interval)
         vs.extend_from_slice(&[
-            30, USB_DT_CS_INTERFACE, 0x05,
+            30,
+            USB_DT_CS_INTERFACE,
+            0x05,
             1,    // bFrameIndex = 1
             0x00, // bmCapabilities
         ]);
@@ -837,18 +900,19 @@ impl UvcCamera {
         let mut cfg = Vec::new();
         // Config Header (9 bytes, placeholder wTotalLength at bytes 2..4)
         cfg.extend_from_slice(&[
-            9, USB_DT_CONFIG,
-            0x00, 0x00, // wTotalLength (patched below)
-            2,          // bNumInterfaces = 2
-            1,          // bConfigurationValue = 1
-            0,          // iConfiguration
-            0x80,       // bmAttributes (Bus powered)
-            50,         // bMaxPower (400mA in SuperSpeed 8mA units)
+            9,
+            USB_DT_CONFIG,
+            0x00,
+            0x00, // wTotalLength (patched below)
+            2,    // bNumInterfaces = 2
+            1,    // bConfigurationValue = 1
+            0,    // iConfiguration
+            0x80, // bmAttributes (Bus powered)
+            50,   // bMaxPower (400mA in SuperSpeed 8mA units)
         ]);
         // Interface Association Descriptor (8 bytes)
         cfg.extend_from_slice(&[
-            8, USB_DT_IAD,
-            0,    // bFirstInterface = 0
+            8, USB_DT_IAD, 0,    // bFirstInterface = 0
             2,    // bInterfaceCount = 2
             0x0E, // bFunctionClass = CC_VIDEO
             0x03, // bFunctionSubClass = SC_VIDEO_INTERFACE_COLLECTION
@@ -857,7 +921,8 @@ impl UvcCamera {
         ]);
         // Interface 0: VideoControl (9 bytes)
         cfg.extend_from_slice(&[
-            9, USB_DT_INTERFACE,
+            9,
+            USB_DT_INTERFACE,
             0,    // bInterfaceNumber = 0
             0,    // bAlternateSetting = 0
             0,    // bNumEndpoints = 0
@@ -870,7 +935,8 @@ impl UvcCamera {
 
         // Interface 1: VideoStreaming Bulk IN (9 bytes)
         cfg.extend_from_slice(&[
-            9, USB_DT_INTERFACE,
+            9,
+            USB_DT_INTERFACE,
             1,    // bInterfaceNumber = 1
             0,    // bAlternateSetting = 0
             1,    // bNumEndpoints = 1
@@ -883,18 +949,22 @@ impl UvcCamera {
 
         // Bulk IN Endpoint Descriptor (7 bytes)
         cfg.extend_from_slice(&[
-            7, USB_DT_ENDPOINT,
+            7,
+            USB_DT_ENDPOINT,
             UVC_BULK_IN_EP, // bEndpointAddress = 0x81 (EP 1 IN)
             0x02,           // bmAttributes = Bulk
-            0x00, 0x04,     // wMaxPacketSize = 1024 (SuperSpeed Bulk)
-            0x00,           // bInterval = 0
+            0x00,
+            0x04, // wMaxPacketSize = 1024 (SuperSpeed Bulk)
+            0x00, // bInterval = 0
         ]);
         // SuperSpeed Endpoint Companion Descriptor (6 bytes)
         cfg.extend_from_slice(&[
-            6, USB_DT_SS_ENDPOINT_COMP,
-            15,         // bMaxBurst = 15 (16 packets/burst)
-            0x00,       // bmAttributes = 0 (no streams)
-            0x00, 0x00, // wBytesPerInterval = 0 (Bulk)
+            6,
+            USB_DT_SS_ENDPOINT_COMP,
+            15,   // bMaxBurst = 15 (16 packets/burst)
+            0x00, // bmAttributes = 0 (no streams)
+            0x00,
+            0x00, // wBytesPerInterval = 0 (Bulk)
         ]);
 
         let total_len = (cfg.len() as u16).to_le_bytes();

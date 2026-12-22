@@ -52,8 +52,7 @@ impl RawApfsBackend {
                         path.display()
                     );
                 }
-                return Err(err)
-                    .with_context(|| format!("flock({}) failed", path.display()));
+                return Err(err).with_context(|| format!("flock({}) failed", path.display()));
             }
         }
         let capacity = file.metadata()?.len();

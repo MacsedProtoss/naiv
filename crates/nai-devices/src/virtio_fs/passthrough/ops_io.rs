@@ -43,7 +43,11 @@ impl PassthroughFs {
         Ok(struct_as_bytes(&out).to_vec())
     }
 
-    pub(super) fn op_create(&self, parent: u64, payload: &[u8]) -> std::result::Result<Vec<u8>, i32> {
+    pub(super) fn op_create(
+        &self,
+        parent: u64,
+        payload: &[u8],
+    ) -> std::result::Result<Vec<u8>, i32> {
         self.require_bound_ro_check(true)?;
         let arg = read_struct::<FuseCreateIn>(payload).ok_or(-LINUX_EINVAL)?;
         let name = extract_cstr(&payload[std::mem::size_of::<FuseCreateIn>()..])?;
@@ -118,7 +122,13 @@ impl PassthroughFs {
         let Some(arg) = reader.read_struct::<FuseReadIn>() else {
             return write_fuse_reply(writer, in_hdr.unique, -LINUX_EINVAL, &[]);
         };
-        let Some(fd) = self.state.read().file_handles.get(&arg.fh).map(|h| h.fd.clone()) else {
+        let Some(fd) = self
+            .state
+            .read()
+            .file_handles
+            .get(&arg.fh)
+            .map(|h| h.fd.clone())
+        else {
             return write_fuse_reply(writer, in_hdr.unique, -LINUX_EBADF, &[]);
         };
 
@@ -161,11 +171,18 @@ impl PassthroughFs {
         let Some(arg) = reader.read_struct::<FuseWriteIn>() else {
             return write_fuse_reply(writer, in_hdr.unique, -LINUX_EINVAL, &[]);
         };
-        let Some(fd) = self.state.read().file_handles.get(&arg.fh).map(|h| h.fd.clone()) else {
+        let Some(fd) = self
+            .state
+            .read()
+            .file_handles
+            .get(&arg.fh)
+            .map(|h| h.fd.clone())
+        else {
             return write_fuse_reply(writer, in_hdr.unique, -LINUX_EBADF, &[]);
         };
 
-        match reader.read_into_pwrite(fd.as_raw_fd(), arg.offset as libc::off_t, arg.size as usize) {
+        match reader.read_into_pwrite(fd.as_raw_fd(), arg.offset as libc::off_t, arg.size as usize)
+        {
             Ok(written) => {
                 let out = FuseWriteOut {
                     size: written as u32,
@@ -257,12 +274,7 @@ impl PassthroughFs {
     }
 
     pub(super) fn op_syncfs(&self) -> std::result::Result<Vec<u8>, i32> {
-        let root_fd = self
-            .state
-            .read()
-            .root_fd
-            .clone()
-            .ok_or(-LINUX_ENODEV)?;
+        let root_fd = self.state.read().root_fd.clone().ok_or(-LINUX_ENODEV)?;
         let _ = unsafe { libc::fsync(root_fd.as_raw_fd()) };
         Ok(Vec::new())
     }

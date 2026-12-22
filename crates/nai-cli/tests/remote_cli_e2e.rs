@@ -42,7 +42,9 @@ fn run_nai_remote(endpoint: &str, token: &str, args: &[&str]) -> Output {
 
 async fn start_mock_gateway(expected_token: String) -> (String, Arc<Mutex<MockState>>) {
     let state = Arc::new(Mutex::new(MockState::default()));
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock gateway");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock gateway");
     let addr = listener.local_addr().unwrap();
     let endpoint = format!("http://{addr}");
 
@@ -235,7 +237,10 @@ async fn handle_mock_request(
         ("POST", "/v1/vms/vm-remote-1/snapshots") => {
             let parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or(json!({}));
             let snap_id = parsed["snapshot_id"].as_str().unwrap_or("snap-1");
-            json_resp(StatusCode::CREATED, json!({ "snapshot_id": snap_id, "ok": true }))
+            json_resp(
+                StatusCode::CREATED,
+                json!({ "snapshot_id": snap_id, "ok": true }),
+            )
         }
         ("GET", "/v1/vms/vm-remote-1") => json_resp(
             StatusCode::OK,
@@ -249,10 +254,9 @@ async fn handle_mock_request(
                 "reserved_fs_slots": 0
             }),
         ),
-        ("POST", "/v1/vms/vm-remote-1/mounts/sync") => json_resp(
-            StatusCode::OK,
-            json!({ "ok": true, "mounted": [] }),
-        ),
+        ("POST", "/v1/vms/vm-remote-1/mounts/sync") => {
+            json_resp(StatusCode::OK, json!({ "ok": true, "mounted": [] }))
+        }
         ("GET", "/v1/vms/vm-remote-1/cp/stat") => {
             let is_parent = query.contains("path=%2Ftmp&");
             let exists = is_parent;
@@ -348,14 +352,22 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
 
     // 1. `system info` & `node ls`
     let out = run_nai_remote(&endpoint, &token, &["-o", "json", "system", "info"]);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let info: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(info["mode"], "cluster");
     assert_eq!(info["manager"]["nodes_ready"], 2);
     assert!(info["page_size"].as_u64().unwrap() >= 4096);
 
     let out = run_nai_remote(&endpoint, &token, &["-o", "json", "node", "ls"]);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let nodes: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(nodes[0]["node_id"], "mac-studio-01");
 
@@ -377,7 +389,11 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
             "macos:26.5-headless",
         ],
     );
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "vm-remote-1");
     let create_body = state
         .lock()
@@ -390,7 +406,9 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
     assert!(create_body["config"].get("dial_sock").is_none());
     assert!(create_body["config"]["serial_log"].is_null());
     assert!(create_body["config"]["overlaybd_upper_dir"].is_null());
-    assert!(create_body["config"]["boot_mode"].get("firmware_path").is_none());
+    assert!(create_body["config"]["boot_mode"]
+        .get("firmware_path")
+        .is_none());
     assert_eq!(create_body["pull_policy"], "missing");
     assert_eq!(create_body["lazy"], true);
     let remote_mounts = create_body["config"]["mounts"].as_array().unwrap();
@@ -419,7 +437,11 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
             "oci+http://10.0.0.1:15000/nai/macos:26.5-gui",
         ],
     );
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let pull_body = state
         .lock()
         .unwrap()
@@ -462,8 +484,15 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
         &token,
         &["-q", "snapshot", "create", "vm-remote-1", "snap-created-1"],
     );
-    assert!(out.status.success(), "snapshot create stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "snap-created-1");
+    assert!(
+        out.status.success(),
+        "snapshot create stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "snap-created-1"
+    );
     assert!(state
         .lock()
         .unwrap()
@@ -476,7 +505,11 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
         &token,
         &["-q", "fork", "snap-gw-1", "--name", "forked-1", "-d"],
     );
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "forked-1");
     assert!(state
         .lock()
@@ -487,11 +520,23 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
 
     // 5b. `nai snapshot inspect`, `nai snapshot rm`, and `nai snapshot prune --dry-run`
     let out = run_nai_remote(&endpoint, &token, &["snapshot", "inspect", "snap-gw-1"]);
-    assert!(out.status.success(), "snap inspect stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "snap inspect stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let out = run_nai_remote(&endpoint, &token, &["snapshot", "rm", "snap-gw-1"]);
-    assert!(out.status.success(), "snap rm stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "snap rm stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let out = run_nai_remote(&endpoint, &token, &["snapshot", "prune", "--dry-run"]);
-    assert!(out.status.success(), "snap prune stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "snap prune stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // 6. `nai cp` directory upload (with rename!) and download round-trip via pure-Rust tar
     let tmp = tempfile::tempdir().unwrap();
@@ -508,7 +553,11 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
             "vm-remote-1:/tmp/dest_proj",
         ],
     );
-    assert!(out.status.success(), "cp upload stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "cp upload stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Verify the uploaded tar actually renamed top-level `local_proj` -> `dest_proj`
     let tar_bytes = state
@@ -520,7 +569,14 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
     let mut arch = tar::Archive::new(std::io::Cursor::new(&tar_bytes));
     let mut names = Vec::new();
     for entry in arch.entries().unwrap() {
-        names.push(entry.unwrap().path().unwrap().to_string_lossy().into_owned());
+        names.push(
+            entry
+                .unwrap()
+                .path()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
     }
     assert!(
         names.iter().any(|n| n == "dest_proj/nested/hello.txt"),
@@ -537,7 +593,11 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
             dst_dir.to_str().unwrap(),
         ],
     );
-    assert!(out.status.success(), "cp download stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "cp download stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         std::fs::read(dst_dir.join("nested/hello.txt")).unwrap(),
         b"hello-from-remote-cli"
@@ -545,9 +605,17 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
 
     // 7. `nai mount ls` & `nai mount sync`
     let out = run_nai_remote(&endpoint, &token, &["mount", "ls", "vm-remote-1"]);
-    assert!(out.status.success(), "mount ls stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "mount ls stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let out = run_nai_remote(&endpoint, &token, &["mount", "sync", "vm-remote-1"]);
-    assert!(out.status.success(), "mount sync stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "mount sync stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // 8. `nai build` remote context tar upload (respecting `.dockerignore`) + SSE stream
     let ctx_dir = tmp.path().join("build_ctx");
@@ -564,9 +632,19 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
     let out = run_nai_remote(
         &endpoint,
         &token,
-        &["build", "--push", "-t", "registry.example.com/nai/app:v1", ctx_dir.to_str().unwrap()],
+        &[
+            "build",
+            "--push",
+            "-t",
+            "registry.example.com/nai/app:v1",
+            ctx_dir.to_str().unwrap(),
+        ],
     );
-    assert!(out.status.success(), "build --push stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "build --push stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let build_body = state
         .lock()
         .unwrap()
@@ -589,7 +667,10 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
         std::io::Read::read_to_end(&mut e, &mut data).unwrap();
         b_entries.insert(p, data);
     }
-    assert_eq!(b_entries.get("app.txt").map(Vec::as_slice), Some(&b"ok"[..]));
+    assert_eq!(
+        b_entries.get("app.txt").map(Vec::as_slice),
+        Some(&b"ok"[..])
+    );
     assert!(!b_entries.contains_key("ignored.log"));
     assert!(b_entries.contains_key(".dockerignore"));
 }
@@ -621,22 +702,22 @@ async fn remote_context_persistence_placement_headers_and_plugin_forwarding() {
 
     // 1. Save a cluster context with default region & dc (auto-activates as first context).
     let out = run_with_data_dir(&[
-        "context",
-        "set",
-        "lab-one",
-        &endpoint,
-        "--token",
-        &token,
-        "--region",
-        "sg",
-        "--dc",
+        "context", "set", "lab-one", &endpoint, "--token", &token, "--region", "sg", "--dc",
         "office",
     ]);
-    assert!(out.status.success(), "context set stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "context set stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // 2. `context ls` and `context show` report active cluster without exposing raw token.
     let out = run_with_data_dir(&["-o", "json", "context", "show"]);
-    assert!(out.status.success(), "context show stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "context show stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(shown["context"], "lab-one");
     assert_eq!(shown["endpoint"], endpoint);
@@ -646,7 +727,11 @@ async fn remote_context_persistence_placement_headers_and_plugin_forwarding() {
 
     // 3. Running `nai system info` with NO `--endpoint`/`--token` flags uses saved context!
     let out = run_with_data_dir(&["-o", "json", "system", "info"]);
-    assert!(out.status.success(), "system info stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "system info stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let info: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(info["mode"], "cluster");
     assert_eq!(info["manager"]["nodes_ready"], 2);
@@ -663,7 +748,11 @@ async fn remote_context_persistence_placement_headers_and_plugin_forwarding() {
         "mac-studio-01",
         "macos:26.5-headless",
     ]);
-    assert!(out.status.success(), "run stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "run stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "vm-placed-1");
 
     let (body, hdrs) = {
@@ -673,8 +762,14 @@ async fn remote_context_persistence_placement_headers_and_plugin_forwarding() {
             st.last_create_vm_headers.clone(),
         )
     };
-    assert_eq!(hdrs.get("x-nai-prefer-region").map(String::as_str), Some("sg"));
-    assert_eq!(hdrs.get("x-nai-prefer-dc").map(String::as_str), Some("office"));
+    assert_eq!(
+        hdrs.get("x-nai-prefer-region").map(String::as_str),
+        Some("sg")
+    );
+    assert_eq!(
+        hdrs.get("x-nai-prefer-dc").map(String::as_str),
+        Some("office")
+    );
     assert_eq!(
         hdrs.get("x-nai-prefer-node").map(String::as_str),
         Some("mac-studio-01")
@@ -712,7 +807,11 @@ async fn remote_context_persistence_placement_headers_and_plugin_forwarding() {
         .arg("dummy")
         .output()
         .expect("spawn external plugin via nai");
-    assert!(out.status.success(), "plugin stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "plugin stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         format!("{endpoint}|{token}|lab-one")
@@ -730,7 +829,11 @@ async fn remote_context_persistence_placement_headers_and_plugin_forwarding() {
         .args(["--context", "local", "dummy"])
         .output()
         .expect("spawn external plugin under --context local");
-    assert!(out.status.success(), "local plugin stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "local plugin stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "||");
 }
 
@@ -758,9 +861,7 @@ async fn cp_upload_preserves_server_error_over_packer_broken_pipe() {
                         return;
                     }
                     n_total += n;
-                    if buf[..n_total].windows(4).any(|w| w == b"\r\n\r\n")
-                        || n_total == buf.len()
-                    {
+                    if buf[..n_total].windows(4).any(|w| w == b"\r\n\r\n") || n_total == buf.len() {
                         break;
                     }
                 }
@@ -921,14 +1022,14 @@ async fn https_and_wss_tls_gateway_with_ca_cert_insecure_and_fail_closed() {
     let provider = rustls::crypto::ring::default_provider();
     let _ = provider.clone().install_default();
     let mut server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![CertificateDer::from(cert_bytes)],
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes)),
-    )
-    .unwrap();
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert_bytes)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes)),
+        )
+        .unwrap();
     server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
 
@@ -987,8 +1088,9 @@ async fn https_and_wss_tls_gateway_with_ca_cert_insecure_and_fail_closed() {
                                 .then(|| v.trim().to_string())
                         })
                         .unwrap_or_default();
-                    let accept =
-                        tokio_tungstenite::tungstenite::handshake::derive_accept_key(sec_key.as_bytes());
+                    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                        sec_key.as_bytes(),
+                    );
                     let resp = format!(
                         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
                     );
@@ -1048,7 +1150,10 @@ async fn https_and_wss_tls_gateway_with_ca_cert_insecure_and_fail_closed() {
         .args(["-o", "json", "node", "ls"])
         .output()
         .unwrap();
-    assert!(!out.status.success(), "expected TLS verification failure for untrusted self-signed cert");
+    assert!(
+        !out.status.success(),
+        "expected TLS verification failure for untrusted self-signed cert"
+    );
 
     // 2. Verified HTTPS + WSS with `--ca-cert <cert.pem>`: both REST and WebSocket `nai exec` succeed!
     let out = Command::new(nai_bin())
@@ -1088,7 +1193,11 @@ async fn https_and_wss_tls_gateway_with_ca_cert_insecure_and_fail_closed() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "context set tls stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "context set tls stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let out = Command::new(nai_bin())
         .env_remove("NAI_ENDPOINT")

@@ -190,9 +190,7 @@ impl TaskManager {
                 .info
                 .layers
                 .iter()
-                .filter(|l| {
-                    matches!(l.state.as_str(), "done" | "failed" | "lazy" | "cached")
-                })
+                .filter(|l| matches!(l.state.as_str(), "done" | "failed" | "lazy" | "cached"))
                 .count();
             let count = task.info.layers.len();
             task.info.message = Some(format!(
@@ -295,12 +293,7 @@ impl TaskManager {
     }
 
     pub(crate) fn list_tasks(&self) -> Vec<TaskInfo> {
-        let mut list: Vec<TaskInfo> = self
-            .tasks
-            .lock()
-            .values()
-            .map(|t| t.info.clone())
-            .collect();
+        let mut list: Vec<TaskInfo> = self.tasks.lock().values().map(|t| t.info.clone()).collect();
         list.sort_by_key(|a| std::cmp::Reverse(a.created_at_unix_ms));
         list
     }
@@ -332,14 +325,23 @@ mod tests {
         let (snap, mut rx) = tm.subscribe(&info.task_id).unwrap();
         assert_eq!(snap.status, TaskStatus::Running);
 
-        tm.update_progress(&info.task_id, 0.5, Some(50), Some(100), Some("hashing".into()));
+        tm.update_progress(
+            &info.task_id,
+            0.5,
+            Some(50),
+            Some(100),
+            Some("hashing".into()),
+        );
         let u1 = rx.recv().await.unwrap();
         assert!((u1.progress - 0.5).abs() < 0.01);
 
         tm.complete_task(&info.task_id, json!({"ok": true}), Some("done".into()));
         let u2 = rx.recv().await.unwrap();
         assert_eq!(u2.status, TaskStatus::Completed);
-        assert_eq!(tm.get_task(&info.task_id).unwrap().status, TaskStatus::Completed);
+        assert_eq!(
+            tm.get_task(&info.task_id).unwrap().status,
+            TaskStatus::Completed
+        );
     }
 
     #[test]
@@ -368,7 +370,11 @@ mod tests {
         tm.update_layer_progress(tid, layer(0, 500, 1000, "downloading"));
         let snap = tm.get_task(tid).unwrap();
         assert_eq!(snap.bytes_done, Some(500));
-        assert!((snap.progress - 0.2375).abs() < 0.01, "got {}", snap.progress);
+        assert!(
+            (snap.progress - 0.2375).abs() < 0.01,
+            "got {}",
+            snap.progress
+        );
 
         // Terminal layer states replace the previous entry rather than appending.
         tm.update_layer_progress(tid, layer(0, 1000, 1000, "done"));

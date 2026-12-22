@@ -51,7 +51,10 @@ impl VmStateBlob {
 
     pub fn read_from_file(path: &Path) -> Result<Self> {
         let bytes = fs::read(path).with_context(|| format!("read vmstate {}", path.display()))?;
-        ensure!(bytes.len() >= 16 && &bytes[0..8] == VMSTATE_MAGIC, "invalid vmstate.bin magic");
+        ensure!(
+            bytes.len() >= 16 && &bytes[0..8] == VMSTATE_MAGIC,
+            "invalid vmstate.bin magic"
+        );
         let len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
         ensure!(bytes.len() >= 16 + len, "truncated vmstate.bin");
         let blob: Self = serde_json::from_slice(&bytes[16..16 + len])?;
@@ -191,9 +194,15 @@ impl SnapshotStore {
     }
 
     /// Acquire shared `flock` leases across the entire ancestor chain of `target_id`.
-    pub fn acquire_chain_leases(&self, target_id: &str) -> Result<(Vec<SnapshotManifest>, SnapshotLeaseSet)> {
+    pub fn acquire_chain_leases(
+        &self,
+        target_id: &str,
+    ) -> Result<(Vec<SnapshotManifest>, SnapshotLeaseSet)> {
         let chain = self.resolve_ancestor_chain(target_id)?;
-        let dirs: Vec<PathBuf> = chain.iter().map(|m| self.snapshot_dir(&m.snapshot_id)).collect();
+        let dirs: Vec<PathBuf> = chain
+            .iter()
+            .map(|m| self.snapshot_dir(&m.snapshot_id))
+            .collect();
         let leases = SnapshotLeaseSet::acquire_shared(&dirs)?;
         Ok((chain, leases))
     }
@@ -276,7 +285,11 @@ impl SnapshotStore {
             let fname = entry.file_name().to_string_lossy().to_string();
             if matches!(
                 fname.as_str(),
-                "manifest.json" | "manifest.json.tmp" | "state.json" | "state.json.tmp" | "lease.lock"
+                "manifest.json"
+                    | "manifest.json.tmp"
+                    | "state.json"
+                    | "state.json.tmp"
+                    | "lease.lock"
             ) {
                 continue;
             }
@@ -501,7 +514,10 @@ mod tests {
         let store = SnapshotStore::new(tmp.path()).unwrap();
 
         store
-            .publish_snapshot(&sample_manifest("snap-base", None), SnapshotCommitMode::Sealed)
+            .publish_snapshot(
+                &sample_manifest("snap-base", None),
+                SnapshotCommitMode::Sealed,
+            )
             .unwrap();
         store
             .publish_snapshot(

@@ -141,7 +141,10 @@ pub(crate) fn materialize_tools_dir(
     // 1. Optional tools directory (`--tools-dir` or sibling `tools/`)
     if let Some(ref td) = source.tools_dir {
         if !td.is_dir() {
-            anyhow::bail!("configured --tools-dir '{}' is not a directory", td.display());
+            anyhow::bail!(
+                "configured --tools-dir '{}' is not a directory",
+                td.display()
+            );
         }
         collect_dir_files(td, "", &mut files)?;
     } else if let Some(td) = default_sibling_tools_dir() {
@@ -268,7 +271,13 @@ mod tests {
         let third = materialize_tools_dir(&data_dir, &source).unwrap().unwrap();
         assert_ne!(first.digest, third.digest);
         assert_ne!(first.dir, third.dir);
-        assert_eq!(fs::read(first.dir.join("bin/nai-agent")).unwrap(), b"agent-v1");
-        assert_eq!(fs::read(third.dir.join("bin/nai-agent")).unwrap(), b"agent-v2");
+        assert_eq!(
+            fs::read(first.dir.join("bin/nai-agent")).unwrap(),
+            b"agent-v1"
+        );
+        assert_eq!(
+            fs::read(third.dir.join("bin/nai-agent")).unwrap(),
+            b"agent-v2"
+        );
     }
 }

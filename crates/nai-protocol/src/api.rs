@@ -393,7 +393,6 @@ pub struct BuildRequest {
     pub push_password: Option<String>,
 }
 
-
 /// Summary emitted in the terminal `BuildEvent::Done` SSE frame.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildSummary {

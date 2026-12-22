@@ -281,14 +281,14 @@ impl<'a> DescWriter<'a> {
             } else {
                 scratch.resize(take, 0);
                 let r = unsafe {
-                    libc::pread(fd, scratch.as_mut_ptr() as *mut libc::c_void, take, file_off)
+                    libc::pread(
+                        fd,
+                        scratch.as_mut_ptr() as *mut libc::c_void,
+                        take,
+                        file_off,
+                    )
                 };
-                if r > 0
-                    && self
-                        .mem
-                        .write_bytes(gpa, &scratch[..r as usize])
-                        .is_err()
-                {
+                if r > 0 && self.mem.write_bytes(gpa, &scratch[..r as usize]).is_err() {
                     return Err(-LINUX_EFAULT);
                 }
                 r

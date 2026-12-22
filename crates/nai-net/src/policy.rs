@@ -531,7 +531,9 @@ fn normalize_domain_pattern(raw: &str) -> Result<String> {
     }
     if let Some(rest) = lower.strip_prefix("*.") {
         if rest.is_empty() || rest.contains('*') || !is_valid_dns_name(rest) {
-            bail!("invalid wildcard domain pattern {raw:?} (only leading '*.' prefix is supported)");
+            bail!(
+                "invalid wildcard domain pattern {raw:?} (only leading '*.' prefix is supported)"
+            );
         }
         return Ok(format!("*.{rest}"));
     }
@@ -640,10 +642,7 @@ mod tests {
             pol.decide_udp(other_v6, 443),
             EgressDecision::Deny(DenyReason::ExplicitDenyCidr)
         );
-        assert_eq!(
-            pol.decide_icmp(other_v6),
-            Err(DenyReason::ExplicitDenyCidr)
-        );
+        assert_eq!(pol.decide_icmp(other_v6), Err(DenyReason::ExplicitDenyCidr));
     }
 
     #[test]
@@ -688,8 +687,14 @@ mod tests {
             },
             vec![],
         );
-        assert!(star.is_domain_allowed("anything.example.org", Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))));
-        assert!(!star.is_domain_allowed("anything.example.org", Some(IpAddr::V6(Ipv6Addr::LOCALHOST))));
+        assert!(star.is_domain_allowed(
+            "anything.example.org",
+            Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
+        ));
+        assert!(!star.is_domain_allowed(
+            "anything.example.org",
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        ));
     }
 
     #[test]

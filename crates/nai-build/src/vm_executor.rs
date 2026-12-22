@@ -176,8 +176,8 @@ fn collect_staged_guest_targets(
         dirs: &mut Vec<String>,
         all: &mut Vec<String>,
     ) -> Result<()> {
-        let mut entries: Vec<_> = std::fs::read_dir(cur_dir)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut entries: Vec<_> =
+            std::fs::read_dir(cur_dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -201,7 +201,14 @@ fn collect_staged_guest_targets(
         }
         Ok(())
     }
-    walk(staged_host_dir, "", dest_dir, &mut files, &mut dirs, &mut all)?;
+    walk(
+        staged_host_dir,
+        "",
+        dest_dir,
+        &mut files,
+        &mut dirs,
+        &mut all,
+    )?;
     Ok((files, dirs, all))
 }
 
@@ -237,10 +244,12 @@ fn list_archive_guest_targets(
         if rel.is_empty() || rel == "." || rel.starts_with('/') {
             continue;
         }
-        if Path::new(rel)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-        {
+        if Path::new(rel).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
             continue;
         }
         let guest_p = join_guest_path(dest_dir, rel);
@@ -538,11 +547,12 @@ impl AgentV2Client {
     ) -> Result<()> {
         // Collect exact destination paths BEFORE extraction so we never touch pre-existing files
         // inside `dest_dir` (e.g. `/usr/local/bin` or `/`).
-        let (target_files, target_dirs, target_all) = if let Some(archive_path) = unpack_single_archive {
-            list_archive_guest_targets(archive_path, dest_dir)?
-        } else {
-            collect_staged_guest_targets(staged_host_dir, dest_dir)?
-        };
+        let (target_files, target_dirs, target_all) =
+            if let Some(archive_path) = unpack_single_archive {
+                list_archive_guest_targets(archive_path, dest_dir)?
+            } else {
+                collect_staged_guest_targets(staged_host_dir, dest_dir)?
+            };
 
         // Ensure destination directory exists in guest.
         let mkdir_resp = self
@@ -667,7 +677,10 @@ impl AgentV2Client {
                     }))
                     .await?;
                 if !r.ok {
-                    bail!("guest chown '{owner}' on copied paths failed: {:?}", r.error);
+                    bail!(
+                        "guest chown '{owner}' on copied paths failed: {:?}",
+                        r.error
+                    );
                 }
             }
         }
@@ -702,7 +715,10 @@ impl AgentV2Client {
                     }))
                     .await?;
                 if !r.ok {
-                    bail!("guest chmod '{dir_mode}' on copied dirs failed: {:?}", r.error);
+                    bail!(
+                        "guest chmod '{dir_mode}' on copied dirs failed: {:?}",
+                        r.error
+                    );
                 }
             }
         }
@@ -744,11 +760,7 @@ impl AgentV2Client {
         br.read_line(&mut hdr_line).await?;
         let hdr: AgentRespLine = serde_json::from_str(hdr_line.trim())?;
         if !hdr.ok {
-            bail!(
-                "cp_download '{}' failed: {:?}",
-                guest_path,
-                hdr.error
-            );
+            bail!("cp_download '{}' failed: {:?}", guest_path, hdr.error);
         }
         // Stream tar bytes straight from `cp_download` into host `tar -xpf -` (constant RAM).
         let mut child = tokio::process::Command::new("/usr/bin/tar")
@@ -807,11 +819,7 @@ impl VmmControlClient {
         Self { control_sock }
     }
 
-    pub async fn call(
-        &self,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value> {
+    pub async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
         let mut stream = UnixStream::connect(&self.control_sock)
             .await
             .with_context(|| format!("connect control_sock '{}'", self.control_sock.display()))?;
@@ -836,7 +844,10 @@ impl VmmControlClient {
         if let Some(err) = resp.get("error").filter(|v| !v.is_null()) {
             bail!("nai-vmm RPC '{method}' failed: {err}");
         }
-        Ok(resp.get("result").cloned().unwrap_or(serde_json::Value::Null))
+        Ok(resp
+            .get("result")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null))
     }
 
     pub async fn seal_layer(
@@ -1632,9 +1643,7 @@ impl BuildSession for Stage1VmSession {
             op.dest.trim_end_matches('/').to_string()
         } else {
             // Check whether staged_host_dir holds a single file copied to a file target (e.g. `COPY a.txt /app/b.txt`)
-            let files: Vec<_> = std::fs::read_dir(staged_host_dir)?
-                .flatten()
-                .collect();
+            let files: Vec<_> = std::fs::read_dir(staged_host_dir)?.flatten().collect();
             if files.len() == 1 && files[0].path().is_file() {
                 let staged_name = files[0].file_name().to_string_lossy().into_owned();
                 let target_p = Path::new(&op.dest);
@@ -1796,10 +1805,7 @@ impl BuildSession for Stage1VmSession {
             // Fast & O_NOFOLLOW-safe path: if every secret lives directly under `/run/secrets/<name>`
             // and `/run/secrets` doesn't already exist on rootfs, mount RAM tmpfs right at `/run/secrets`.
             let all_direct_run_secrets = resolved_secrets.iter().all(|(target, _, _)| {
-                Path::new(target)
-                    .parent()
-                    .and_then(|p| p.to_str())
-                    == Some(DEFAULT_SECRETS_DIR)
+                Path::new(target).parent().and_then(|p| p.to_str()) == Some(DEFAULT_SECRETS_DIR)
             });
             let run_secrets_absent = if all_direct_run_secrets {
                 let st = self
@@ -1946,7 +1952,9 @@ impl BuildSession for Stage1VmSession {
                     let q_vol = shell_single_quote(guest_vol_mount);
                     let q_stash = shell_single_quote(&stash);
                     let chown_vol = match ctx.user.as_deref() {
-                        Some(u) => format!(" && /usr/sbin/chown -- {} {q_vol}", shell_single_quote(u)),
+                        Some(u) => {
+                            format!(" && /usr/sbin/chown -- {} {q_vol}", shell_single_quote(u))
+                        }
                         None => String::new(),
                     };
                     let script = format!(
@@ -2114,9 +2122,11 @@ impl BuildSession for Stage1VmSession {
         let mut disk_env_vars: Vec<(String, String)> = Vec::new();
         for mount in &op.mounts {
             if let RunMount::Disk { id, .. } = mount {
-                let serial = self.vm.disk_mounts.get(id).ok_or_else(|| {
-                    anyhow!("disk mount '{id}' was not attached to build VM")
-                })?;
+                let serial = self
+                    .vm
+                    .disk_mounts
+                    .get(id)
+                    .ok_or_else(|| anyhow!("disk mount '{id}' was not attached to build VM"))?;
                 let q_serial = shell_single_quote(serial);
                 let probe_script = format!(
                     r#"ID={q_serial}; IN_DEV=0
@@ -2178,14 +2188,20 @@ done"#
                 (exe, argv)
             }
             RunCommand::Exec { argv } => {
-                let exe = argv.first().cloned().unwrap_or_else(|| "/bin/sh".to_string());
+                let exe = argv
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "/bin/sh".to_string());
                 let rest = argv.iter().skip(1).cloned().collect();
                 (exe, rest)
             }
         };
 
-        let mut env_vec: Vec<(String, String)> =
-            ctx.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut env_vec: Vec<(String, String)> = ctx
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         env_vec.extend(disk_env_vars);
         let params = AgentExecStreamParams {
             cmd,
@@ -2382,11 +2398,7 @@ exit 0"#;
                     host_abi: Some(self.provider.host_abi()),
                     captured_aux,
                 }),
-                SealResult::Sealed {
-                    path,
-                    sha256,
-                    ..
-                } => {
+                SealResult::Sealed { path, sha256, .. } => {
                     let (digest, size_bytes, blob_path) =
                         blob_store.ingest_file(&path, Some(&sha256))?;
                     Ok(CommittedLayer {
@@ -2426,7 +2438,11 @@ exit 0"#;
         }
         let (digest, size_bytes, blob_path) =
             blob_store.ingest_file(&scratch_layer, rpc_resp.sha256.as_deref())?;
-        if let Err(e) = self.vmm.repoint_lower_layer(&scratch_layer, &blob_path).await {
+        if let Err(e) = self
+            .vmm
+            .repoint_lower_layer(&scratch_layer, &blob_path)
+            .await
+        {
             tracing::warn!(
                 vm_id = %self.vm.vm_id,
                 old = %scratch_layer.display(),

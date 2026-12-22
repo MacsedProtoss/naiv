@@ -119,7 +119,13 @@ pub(super) fn open_inode_at(
         }
         #[cfg(not(target_os = "macos"))]
         {
-            unsafe { libc::openat(dirfd, name.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) }
+            unsafe {
+                libc::openat(
+                    dirfd,
+                    name.as_ptr(),
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            }
         }
     } else if ftype == libc::S_IFREG {
         let fd = unsafe {
@@ -160,7 +166,13 @@ pub(super) fn open_inode_at(
         }
         #[cfg(not(target_os = "macos"))]
         {
-            unsafe { libc::openat(dirfd, name.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) }
+            unsafe {
+                libc::openat(
+                    dirfd,
+                    name.as_ptr(),
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            }
         }
     };
     if raw < 0 {

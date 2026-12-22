@@ -69,29 +69,23 @@ impl HvfVm {
             ));
         }
         let res = (|| {
-            check_hv(
-                "hv_gic_config_set_distributor_base",
-                unsafe { hv_gic_config_set_distributor_base(gic_cfg, cfg.distributor_base) },
-            )?;
-            check_hv(
-                "hv_gic_config_set_redistributor_base",
-                unsafe { hv_gic_config_set_redistributor_base(gic_cfg, cfg.redistributor_base) },
-            )?;
+            check_hv("hv_gic_config_set_distributor_base", unsafe {
+                hv_gic_config_set_distributor_base(gic_cfg, cfg.distributor_base)
+            })?;
+            check_hv("hv_gic_config_set_redistributor_base", unsafe {
+                hv_gic_config_set_redistributor_base(gic_cfg, cfg.redistributor_base)
+            })?;
             if let Some(msi_base) = cfg.msi_region_base {
-                check_hv(
-                    "hv_gic_config_set_msi_region_base",
-                    unsafe { hv_gic_config_set_msi_region_base(gic_cfg, msi_base) },
-                )?;
-                check_hv(
-                    "hv_gic_config_set_msi_interrupt_range",
-                    unsafe {
-                        hv_gic_config_set_msi_interrupt_range(
-                            gic_cfg,
-                            cfg.msi_intid_base,
-                            cfg.msi_intid_count,
-                        )
-                    },
-                )?;
+                check_hv("hv_gic_config_set_msi_region_base", unsafe {
+                    hv_gic_config_set_msi_region_base(gic_cfg, msi_base)
+                })?;
+                check_hv("hv_gic_config_set_msi_interrupt_range", unsafe {
+                    hv_gic_config_set_msi_interrupt_range(
+                        gic_cfg,
+                        cfg.msi_intid_base,
+                        cfg.msi_intid_count,
+                    )
+                })?;
             }
             check_hv("hv_gic_create", unsafe { hv_gic_create(gic_cfg) })?;
             Ok(())

@@ -147,7 +147,13 @@ mod tests {
     #[test]
     fn psci_cpu_on_propagates_pac_keys() {
         let pac = PacKeys([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        let act = handle_psci(psci::PSCI_CPU_ON_64 as u64, 1, 0x1_0000_4000, 0xdeadbeef, pac);
+        let act = handle_psci(
+            psci::PSCI_CPU_ON_64 as u64,
+            1,
+            0x1_0000_4000,
+            0xdeadbeef,
+            pac,
+        );
         assert_eq!(
             act,
             PsciAction::CpuOn {

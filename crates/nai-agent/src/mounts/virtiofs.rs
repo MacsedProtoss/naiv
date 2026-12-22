@@ -134,7 +134,11 @@ pub(super) fn mount_virtiofs(
                 let _ = std::fs::remove_dir_all(&link_path);
             }
             std::os::unix::fs::symlink(&target_path, &link_path).with_context(|| {
-                format!("symlink {} -> {}", link_path.display(), target_path.display())
+                format!(
+                    "symlink {} -> {}",
+                    link_path.display(),
+                    target_path.display()
+                )
             })?;
         }
         let registered = maybe_register_app_bundle(guest_path);

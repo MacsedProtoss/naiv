@@ -277,9 +277,7 @@ impl StartupTraceRecorder {
         if !self.active.load(Ordering::Relaxed) || len == 0 {
             return;
         }
-        let end = offset
-            .saturating_add(len as u64)
-            .min(self.virtual_size);
+        let end = offset.saturating_add(len as u64).min(self.virtual_size);
         if end <= offset {
             return;
         }
@@ -475,7 +473,10 @@ mod tests {
             hints.startup_manifest_url.as_deref(),
             Some("http://127.0.0.1:5000/v2/nai/app/blobs/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
-        assert_eq!(resolve_effective_block_size(hints.block_size, 262_144), 1024 * 1024);
+        assert_eq!(
+            resolve_effective_block_size(hints.block_size, 262_144),
+            1024 * 1024
+        );
         assert_eq!(resolve_effective_block_size(None, 262_144), 262_144);
         assert!(parse_block_size_str("300k").is_err()); // not power of two
     }
@@ -493,7 +494,10 @@ mod tests {
         rec.record_read(4 * 1024 * 1024, 32 * 1024); // disjoint -> second range
         let manifest = rec.stop();
         assert!(!rec.is_active());
-        assert_eq!(manifest.ranges, vec![[0, 32 * 1024], [4 * 1024 * 1024, 32 * 1024]]);
+        assert_eq!(
+            manifest.ranges,
+            vec![[0, 32 * 1024], [4 * 1024 * 1024, 32 * 1024]]
+        );
         assert_eq!(manifest.total_covered_bytes(), 64 * 1024);
 
         let tmp = tempfile::tempdir().unwrap();
@@ -503,6 +507,10 @@ mod tests {
         let decoded = StartupManifestV1::from_verified_bytes(&raw, Some(&digest)).unwrap();
         assert_eq!(decoded, manifest);
         // Digest mismatch rejected!
-        assert!(StartupManifestV1::from_verified_bytes(&raw, Some("sha256:0000000000000000000000000000000000000000000000000000000000000000")).is_err());
+        assert!(StartupManifestV1::from_verified_bytes(
+            &raw,
+            Some("sha256:0000000000000000000000000000000000000000000000000000000000000000")
+        )
+        .is_err());
     }
 }

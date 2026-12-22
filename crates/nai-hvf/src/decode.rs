@@ -273,10 +273,10 @@ pub fn decode_arm64_mmio(insn: u32, pc: u64) -> HvfResult<DecodedMmioInsn> {
         let (is_write, size, sign_extend, sign_extend_64) = if !is_simd {
             let bytes = 1u8 << size_field;
             match (size_field, opc) {
-                (_, 0b00) => (true, bytes, false, false),       // STR/STRB/STRH
-                (_, 0b01) => (false, bytes, false, false),      // LDR/LDRB/LDRH
-                (0..=2, 0b10) => (false, bytes, true, true),    // LDRSB/LDRSH/LDRSW -> X
-                (0..=1, 0b11) => (false, bytes, true, false),   // LDRSB/LDRSH -> W
+                (_, 0b00) => (true, bytes, false, false),  // STR/STRB/STRH
+                (_, 0b01) => (false, bytes, false, false), // LDR/LDRB/LDRH
+                (0..=2, 0b10) => (false, bytes, true, true), // LDRSB/LDRSH/LDRSW -> X
+                (0..=1, 0b11) => (false, bytes, true, false), // LDRSB/LDRSH -> W
                 _ => return Err(HvfError::UnsupportedMmioInsn { insn, pc }),
             }
         } else {

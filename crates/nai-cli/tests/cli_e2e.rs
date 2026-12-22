@@ -93,7 +93,11 @@ fn spawn_manager(data_dir: &Path, fake_vmm: &Path) -> ManagerGuard {
         }
         std::thread::sleep(Duration::from_millis(30));
     }
-    assert!(sock.exists(), "manager.sock never appeared at {}", sock.display());
+    assert!(
+        sock.exists(),
+        "manager.sock never appeared at {}",
+        sock.display()
+    );
     ManagerGuard { child }
 }
 
@@ -195,8 +199,14 @@ CMD ["/bin/sh", "-c", "echo ready"]
         String::from_utf8_lossy(&built.stderr)
     );
     let build_stdout = String::from_utf8_lossy(&built.stdout);
-    assert!(build_stdout.contains("\"type\":\"started\""), "stdout: {build_stdout}");
-    assert!(build_stdout.contains("\"type\":\"done\""), "stdout: {build_stdout}");
+    assert!(
+        build_stdout.contains("\"type\":\"started\""),
+        "stdout: {build_stdout}"
+    );
+    assert!(
+        build_stdout.contains("\"type\":\"done\""),
+        "stdout: {build_stdout}"
+    );
 
     // 3. Inspect registered image -> verify `runtime_config`, `layer_refs`, and `manifest.json`!
     let insp = run_nai(&data_dir, &["image", "inspect", "myapp:e2e", "-o", "json"]);
@@ -347,7 +357,9 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     //    - `nai volume create blk-data --size 512M` (no --format, explicit --size) -> infers `raw` block disk!
     let vc_blk = run_nai(
         &data_dir,
-        &["volume", "create", "blk-data", "--size", "512M", "-o", "json"],
+        &[
+            "volume", "create", "blk-data", "--size", "512M", "-o", "json",
+        ],
     );
     assert!(
         vc_blk.status.success(),
@@ -362,7 +374,9 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     //    - `--format dir --size 1G` must fail explicitly!
     let vc_bad = run_nai(
         &data_dir,
-        &["volume", "create", "bad-dir", "--format", "dir", "--size", "1G"],
+        &[
+            "volume", "create", "bad-dir", "--format", "dir", "--size", "1G",
+        ],
     );
     assert!(!vc_bad.status.success());
 
@@ -448,13 +462,19 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     assert!(!cr_bad.status.success());
 
     // 3. `nai volume ls --filter` works for `format=`, `label=`, and `dangling=`!
-    let flt_raw = run_nai(&data_dir, &["volume", "ls", "--filter", "format=raw", "-o", "json"]);
+    let flt_raw = run_nai(
+        &data_dir,
+        &["volume", "ls", "--filter", "format=raw", "-o", "json"],
+    );
     assert!(flt_raw.status.success());
     let raw_vols: Vec<Value> = serde_json::from_slice(&flt_raw.stdout).unwrap();
     assert_eq!(raw_vols.len(), 1);
     assert_eq!(raw_vols[0]["name"], "blk-data");
 
-    let flt_lbl = run_nai(&data_dir, &["volume", "ls", "--filter", "label=env=dev", "-o", "json"]);
+    let flt_lbl = run_nai(
+        &data_dir,
+        &["volume", "ls", "--filter", "label=env=dev", "-o", "json"],
+    );
     assert!(flt_lbl.status.success());
     let lbl_vols: Vec<Value> = serde_json::from_slice(&flt_lbl.stdout).unwrap();
     assert_eq!(lbl_vols.len(), 1);
@@ -486,7 +506,9 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     assert_eq!(dang_vols.len(), 2, "dangling: {dang_vols:?}");
 
     // Remove vm-vol-2, then `nai volume prune --all` cleans up all 3 remaining named volumes!
-    assert!(run_nai(&data_dir, &["rm", "-f", "vm-vol-2"]).status.success());
+    assert!(run_nai(&data_dir, &["rm", "-f", "vm-vol-2"])
+        .status
+        .success());
     let prune_all = run_nai(&data_dir, &["volume", "prune", "--all", "-o", "json"]);
     assert!(prune_all.status.success());
     let rep2: Value = serde_json::from_slice(&prune_all.stdout).unwrap();
@@ -603,10 +625,19 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     assert_eq!(rem_mounts.len(), 6, "mounts: {rem_mounts:?}");
     assert_eq!(rem_mounts[0]["type"], "disk");
     assert_eq!(rem_mounts[0]["mode"], "cow");
-    assert_eq!(rem_mounts[0]["overlaybd_lower_layers"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        rem_mounts[0]["overlaybd_lower_layers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert!(rem_mounts[0]["fs_type"].is_null());
     // `--mount type=image,...,rw=true,uid=501,gid=20` -> Cow + uid/gid
-    assert_eq!(rem_mounts[2]["source_path"], "s3://bucket/repos/base.zstd.obd");
+    assert_eq!(
+        rem_mounts[2]["source_path"],
+        "s3://bucket/repos/base.zstd.obd"
+    );
     assert_eq!(rem_mounts[2]["mode"], "cow");
     assert_eq!(rem_mounts[2]["uid"], 501);
     assert_eq!(rem_mounts[2]["gid"], 20);
@@ -633,8 +664,14 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     assert_eq!(rem_mounts[5]["mode"], "read-only");
 
     // Cleanup VM and remote volume
-    assert!(run_nai(&data_dir, &["rm", "-f", "vm-remote-vol"]).status.success());
-    assert!(run_nai(&data_dir, &["volume", "rm", "remote-repo", "local-obd"]).status.success());
+    assert!(run_nai(&data_dir, &["rm", "-f", "vm-remote-vol"])
+        .status
+        .success());
+    assert!(
+        run_nai(&data_dir, &["volume", "rm", "remote-repo", "local-obd"])
+            .status
+            .success()
+    );
 }
 
 #[test]
@@ -798,7 +835,9 @@ fn full_milestone1_lifecycle_e2e() {
     let ps_table = run_nai(&data_dir, &["ps", "-o", "table"]);
     assert!(ps_table.status.success());
     let ps_str = String::from_utf8_lossy(&ps_table.stdout);
-    assert!(ps_str.contains("dev1") && ps_str.contains("running") && ps_str.contains("18080->8080"));
+    assert!(
+        ps_str.contains("dev1") && ps_str.contains("running") && ps_str.contains("18080->8080")
+    );
 
     let ps_q = run_nai(&data_dir, &["ps", "-q"]);
     assert_eq!(String::from_utf8_lossy(&ps_q.stdout).trim(), "dev1");
@@ -851,7 +890,9 @@ fn full_milestone1_lifecycle_e2e() {
     // 10. `nai rm dev1`, `nai rmi demo:v1`, `nai volume rm cache-vol`
     assert!(run_nai(&data_dir, &["rm", "dev1"]).status.success());
     assert!(run_nai(&data_dir, &["rmi", "demo:v1"]).status.success());
-    assert!(run_nai(&data_dir, &["volume", "rm", "cache-vol"]).status.success());
+    assert!(run_nai(&data_dir, &["volume", "rm", "cache-vol"])
+        .status
+        .success());
 
     // 11. `nai system df` & `nai snapshot prune --dry-run`
     let df_out = run_nai(&data_dir, &["system", "df", "-o", "json"]);
@@ -908,7 +949,10 @@ fn register_mock_image(sock: &Path, name: &str, root_path: &Path) {
 fn agent_bin() -> PathBuf {
     let nai = nai_bin();
     let dir = nai.parent().expect("nai bin dir");
-    for cand in [dir.join("nai-agent"), dir.parent().unwrap().join("nai-agent")] {
+    for cand in [
+        dir.join("nai-agent"),
+        dir.parent().unwrap().join("nai-agent"),
+    ] {
         if cand.is_file() {
             return cand;
         }
@@ -1127,7 +1171,12 @@ fn milestone2_login_logout_and_image_tag_e2e() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    bad_child.stdin.take().unwrap().write_all(b"wrong\n").unwrap();
+    bad_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"wrong\n")
+        .unwrap();
     let bad_out = bad_child.wait_with_output().unwrap();
     assert!(!bad_out.status.success());
 
@@ -1136,13 +1185,26 @@ fn milestone2_login_logout_and_image_tag_e2e() {
         .env("NAI_NO_AUTOSTART", "1")
         .arg("--data-dir")
         .arg(&data_dir)
-        .args(["login", &reg_url, "-u", "alice", "--password-stdin", "-o", "json"])
+        .args([
+            "login",
+            &reg_url,
+            "-u",
+            "alice",
+            "--password-stdin",
+            "-o",
+            "json",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    ok_child.stdin.take().unwrap().write_all(b"pw123\n").unwrap();
+    ok_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"pw123\n")
+        .unwrap();
     let ok_out = ok_child.wait_with_output().unwrap();
     assert!(
         ok_out.status.success(),
@@ -1210,13 +1272,21 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
 
     // 3. `nai tag` & `nai image tag`
     let tag1 = run_nai(&data_dir, &["tag", "demo:v1", "registry.example.com/nai/demo:v1"]);
-    assert!(tag1.status.success(), "tag stderr: {}", String::from_utf8_lossy(&tag1.stderr));
+    assert!(
+        tag1.status.success(),
+        "tag stderr: {}",
+        String::from_utf8_lossy(&tag1.stderr)
+    );
     let tag2 = run_nai(&data_dir, &["image", "tag", "demo:v1", "alias-v1"]);
     assert!(tag2.status.success());
 
     // 4. Start detached VM `dev1`
     let run_out = run_nai(&data_dir, &["run", "-d", "--name", "dev1", "demo:v1"]);
-    assert!(run_out.status.success(), "run stderr: {}", String::from_utf8_lossy(&run_out.stderr));
+    assert!(
+        run_out.status.success(),
+        "run stderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
 
     // Wait for dial + ctrl sockets to bind
     let dial_sock = data_dir.join("run/dev1/vm-dev1.dial.sock");
@@ -1233,8 +1303,16 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
         .arg("--data-dir")
         .arg(&data_dir)
         .args([
-            "exec", "-i", "-e", "MY_VAR=hello42", "-w", tmp.path().to_str().unwrap(),
-            "dev1", "--", "/bin/sh", "-c",
+            "exec",
+            "-i",
+            "-e",
+            "MY_VAR=hello42",
+            "-w",
+            tmp.path().to_str().unwrap(),
+            "dev1",
+            "--",
+            "/bin/sh",
+            "-c",
             "read inp; echo \"out:$MY_VAR:$inp:$(pwd)\"; echo \"err:$inp\" >&2; exit 42",
         ])
         .stdin(Stdio::piped())
@@ -1242,19 +1320,40 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    exec_child.stdin.take().unwrap().write_all(b"ping\n").unwrap();
+    exec_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"ping\n")
+        .unwrap();
     let exec_out = exec_child.wait_with_output().unwrap();
     assert_eq!(exec_out.status.code(), Some(42));
     let stdout_str = String::from_utf8_lossy(&exec_out.stdout);
     let stderr_str = String::from_utf8_lossy(&exec_out.stderr);
-    assert!(stdout_str.contains("out:hello42:ping:"), "stdout: {stdout_str}");
-    assert_eq!(stderr_str, "err:ping\n", "stderr should have zero extra CLI noise");
+    assert!(
+        stdout_str.contains("out:hello42:ping:"),
+        "stdout: {stdout_str}"
+    );
+    assert_eq!(
+        stderr_str, "err:ping\n",
+        "stderr should have zero extra CLI noise"
+    );
 
     // 6. `nai exec -t` allocates a real PTY inside guest
-    let pty_out = run_nai(&data_dir, &["exec", "-t", "dev1", "--", "/bin/sh", "-c", "tty"]);
-    assert!(pty_out.status.success(), "pty stderr: {}", String::from_utf8_lossy(&pty_out.stderr));
+    let pty_out = run_nai(
+        &data_dir,
+        &["exec", "-t", "dev1", "--", "/bin/sh", "-c", "tty"],
+    );
+    assert!(
+        pty_out.status.success(),
+        "pty stderr: {}",
+        String::from_utf8_lossy(&pty_out.stderr)
+    );
     let pty_str = String::from_utf8_lossy(&pty_out.stdout);
-    assert!(pty_str.contains("/dev/ttys") || pty_str.contains("/dev/pts"), "pty: {pty_str}");
+    assert!(
+        pty_str.contains("/dev/ttys") || pty_str.contains("/dev/pts"),
+        "pty: {pty_str}"
+    );
 
     // 7. `nai cp` upload file (rename + into dir) & directory, then download file & directory!
     let host_src = tmp.path().join("host-src");
@@ -1275,8 +1374,15 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
             &format!("dev1:{}/renamed.txt", guest_root.display()),
         ],
     );
-    assert!(up1.status.success(), "cp up file stderr: {}", String::from_utf8_lossy(&up1.stderr));
-    assert_eq!(std::fs::read(guest_root.join("renamed.txt")).unwrap(), b"hello-upload");
+    assert!(
+        up1.status.success(),
+        "cp up file stderr: {}",
+        String::from_utf8_lossy(&up1.stderr)
+    );
+    assert_eq!(
+        std::fs::read(guest_root.join("renamed.txt")).unwrap(),
+        b"hello-upload"
+    );
 
     // Upload directory into non-existent destination name (rename dir)
     let up2 = run_nai(
@@ -1287,8 +1393,15 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
             &format!("dev1:{}/renamed-dir", guest_root.display()),
         ],
     );
-    assert!(up2.status.success(), "cp up dir stderr: {}", String::from_utf8_lossy(&up2.stderr));
-    assert_eq!(std::fs::read(guest_root.join("renamed-dir/nested.txt")).unwrap(), b"nested-data");
+    assert!(
+        up2.status.success(),
+        "cp up dir stderr: {}",
+        String::from_utf8_lossy(&up2.stderr)
+    );
+    assert_eq!(
+        std::fs::read(guest_root.join("renamed-dir/nested.txt")).unwrap(),
+        b"nested-data"
+    );
 
     // Download file with rename
     let dl1 = run_nai(
@@ -1299,8 +1412,15 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
             host_dl.join("pulled.txt").to_str().unwrap(),
         ],
     );
-    assert!(dl1.status.success(), "cp dl file stderr: {}", String::from_utf8_lossy(&dl1.stderr));
-    assert_eq!(std::fs::read(host_dl.join("pulled.txt")).unwrap(), b"hello-upload");
+    assert!(
+        dl1.status.success(),
+        "cp dl file stderr: {}",
+        String::from_utf8_lossy(&dl1.stderr)
+    );
+    assert_eq!(
+        std::fs::read(host_dl.join("pulled.txt")).unwrap(),
+        b"hello-upload"
+    );
 
     // Download directory into new host directory name
     let dl2 = run_nai(
@@ -1311,17 +1431,32 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
             host_dl.join("pulled-dir").to_str().unwrap(),
         ],
     );
-    assert!(dl2.status.success(), "cp dl dir stderr: {}", String::from_utf8_lossy(&dl2.stderr));
-    assert_eq!(std::fs::read(host_dl.join("pulled-dir/nested.txt")).unwrap(), b"nested-data");
+    assert!(
+        dl2.status.success(),
+        "cp dl dir stderr: {}",
+        String::from_utf8_lossy(&dl2.stderr)
+    );
+    assert_eq!(
+        std::fs::read(host_dl.join("pulled-dir/nested.txt")).unwrap(),
+        b"nested-data"
+    );
 
     // 8. `nai pause dev1` -> `ps` shows paused -> `nai resume dev1` -> `ps` shows running
     let pause = run_nai(&data_dir, &["pause", "dev1", "-o", "json"]);
-    assert!(pause.status.success(), "pause stderr: {}", String::from_utf8_lossy(&pause.stderr));
+    assert!(
+        pause.status.success(),
+        "pause stderr: {}",
+        String::from_utf8_lossy(&pause.stderr)
+    );
     let pause_json: Value = serde_json::from_slice(&pause.stdout).unwrap();
     assert_eq!(pause_json["state"], "paused");
 
     let resume = run_nai(&data_dir, &["resume", "dev1", "-o", "json"]);
-    assert!(resume.status.success(), "resume stderr: {}", String::from_utf8_lossy(&resume.stderr));
+    assert!(
+        resume.status.success(),
+        "resume stderr: {}",
+        String::from_utf8_lossy(&resume.stderr)
+    );
     let resume_json: Value = serde_json::from_slice(&resume.stdout).unwrap();
     assert_eq!(resume_json["state"], "running");
 
@@ -1329,7 +1464,14 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
     let eph = run_nai(
         &data_dir,
         &[
-            "run", "--rm", "--name", "eph1", "demo:v1", "--", "/bin/sh", "-c",
+            "run",
+            "--rm",
+            "--name",
+            "eph1",
+            "demo:v1",
+            "--",
+            "/bin/sh",
+            "-c",
             "echo ephemeral; exit 7",
         ],
     );
@@ -1338,14 +1480,22 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
     let ps_after = run_nai(&data_dir, &["ps", "-a", "-o", "json"]);
     let ps_val: Value = serde_json::from_slice(&ps_after.stdout).unwrap();
     assert!(
-        !ps_val.as_array().unwrap().iter().any(|v| v["vm_id"] == "eph1"),
+        !ps_val
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["vm_id"] == "eph1"),
         "--rm must remove VM after command finishes: {ps_val}"
     );
 
     // 10. Graceful `nai stop dev1` triggers `nai-agent` `poweroff` (writes poweroff.marker -> exits fake VMM cleanly!)
     assert!(!poweroff_marker.exists());
     let stop = run_nai(&data_dir, &["stop", "dev1", "-t", "5", "-o", "json"]);
-    assert!(stop.status.success(), "stop stderr: {}", String::from_utf8_lossy(&stop.stderr));
+    assert!(
+        stop.status.success(),
+        "stop stderr: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
     let stop_json: Value = serde_json::from_slice(&stop.stdout).unwrap();
     assert_eq!(stop_json["state"], "stopped");
     assert!(
@@ -1634,12 +1784,18 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         .unwrap();
 
     // 3. System endpoints via HTTP/1.1 & CLI (`--socket` flag tested too!).
-    let (status, info_body) = rt.block_on(http_request_uds(&api_sock, "GET", "/v1/system/info", None));
+    let (status, info_body) =
+        rt.block_on(http_request_uds(&api_sock, "GET", "/v1/system/info", None));
     assert_eq!(status, 200);
     let info_json: Value = serde_json::from_str(&info_body).unwrap();
     assert!(info_json["pid"].as_u64().unwrap() > 0);
 
-    let (status, doc_body) = rt.block_on(http_request_uds(&api_sock, "GET", "/v1/system/doctor", None));
+    let (status, doc_body) = rt.block_on(http_request_uds(
+        &api_sock,
+        "GET",
+        "/v1/system/doctor",
+        None,
+    ));
     assert_eq!(status, 200);
     let doc_json: Value = serde_json::from_str(&doc_body).unwrap();
     assert!(doc_json["checks"].as_array().unwrap().len() >= 2);
@@ -1751,9 +1907,21 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         "/v1/images/register",
         Some(&reg_body),
     ));
-    assert!(status == 200 || status == 201, "register status={status} body={reg_resp}");
+    assert!(
+        status == 200 || status == 201,
+        "register status={status} body={reg_resp}"
+    );
 
-    let img_insp = run_nai(&data_dir, &["image", "inspect", "registry.example.com/nai/demo:v1", "-o", "json"]);
+    let img_insp = run_nai(
+        &data_dir,
+        &[
+            "image",
+            "inspect",
+            "registry.example.com/nai/demo:v1",
+            "-o",
+            "json",
+        ],
+    );
     assert!(
         img_insp.status.success(),
         "image inspect stderr: {}",
@@ -1785,7 +1953,10 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
     assert!(tasks_out.status.success());
     let tasks_json: Value = serde_json::from_slice(&tasks_out.stdout).unwrap();
     let arr = tasks_json.as_array().unwrap();
-    assert!(!arr.is_empty(), "expected at least one completed task in `nai task ls`");
+    assert!(
+        !arr.is_empty(),
+        "expected at least one completed task in `nai task ls`"
+    );
     let task_id = arr[0]["task_id"].as_str().unwrap().to_string();
     assert_eq!(arr[0]["status"], "completed");
 
@@ -1802,9 +1973,21 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
     //    (e) WS `/v1/vms/dev3a/tunnel?port=<echo_port>`
     let run_out = run_nai(
         &data_dir,
-        &["run", "-d", "--name", "dev3a", "registry.example.com/nai/demo:v1", "-o", "json"],
+        &[
+            "run",
+            "-d",
+            "--name",
+            "dev3a",
+            "registry.example.com/nai/demo:v1",
+            "-o",
+            "json",
+        ],
     );
-    assert!(run_out.status.success(), "run stderr: {}", String::from_utf8_lossy(&run_out.stderr));
+    assert!(
+        run_out.status.success(),
+        "run stderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
 
     // Wait for fake VMM sockets to be ready
     let ctrl_sock = data_dir.join("run/dev3a/vm-dev3a.ctrl.sock");
@@ -1821,15 +2004,25 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
 
     // (a) GUI proxy routes via CLI
     let disp = run_nai(&data_dir, &["gui", "display", "dev3a", "-o", "json"]);
-    assert!(disp.status.success(), "display stderr: {}", String::from_utf8_lossy(&disp.stderr));
+    assert!(
+        disp.status.success(),
+        "display stderr: {}",
+        String::from_utf8_lossy(&disp.stderr)
+    );
     let disp_json: Value = serde_json::from_slice(&disp.stdout).unwrap();
     assert_eq!(disp_json["width"], 1920);
 
     let resz = run_nai(
         &data_dir,
-        &["gui", "resize", "dev3a", "--width", "1280", "--height", "720", "-o", "json"],
+        &[
+            "gui", "resize", "dev3a", "--width", "1280", "--height", "720", "-o", "json",
+        ],
     );
-    assert!(resz.status.success(), "resize stderr: {}", String::from_utf8_lossy(&resz.stderr));
+    assert!(
+        resz.status.success(),
+        "resize stderr: {}",
+        String::from_utf8_lossy(&resz.stderr)
+    );
     let resz_json: Value = serde_json::from_slice(&resz.stdout).unwrap();
     assert_eq!(resz_json["width"], 1280);
     assert_eq!(resz_json["height"], 720);
@@ -1839,20 +2032,56 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         &data_dir,
         &["gui", "screenshot", "dev3a", shot_path.to_str().unwrap()],
     );
-    assert!(shot.status.success(), "screenshot stderr: {}", String::from_utf8_lossy(&shot.stderr));
+    assert!(
+        shot.status.success(),
+        "screenshot stderr: {}",
+        String::from_utf8_lossy(&shot.stderr)
+    );
     let shot_bytes = std::fs::read(&shot_path).unwrap();
-    assert!(shot_bytes.starts_with(b"\x89PNG"), "expected PNG header, got {:?}", &shot_bytes[..shot_bytes.len().min(8)]);
+    assert!(
+        shot_bytes.starts_with(b"\x89PNG"),
+        "expected PNG header, got {:?}",
+        &shot_bytes[..shot_bytes.len().min(8)]
+    );
 
-    let inp = run_nai(&data_dir, &["gui", "input", "dev3a", "text", "hello-gui", "-o", "json"]);
-    assert!(inp.status.success(), "input stderr: {}", String::from_utf8_lossy(&inp.stderr));
+    let inp = run_nai(
+        &data_dir,
+        &["gui", "input", "dev3a", "text", "hello-gui", "-o", "json"],
+    );
+    assert!(
+        inp.status.success(),
+        "input stderr: {}",
+        String::from_utf8_lossy(&inp.stderr)
+    );
 
-    let cam_set = run_nai(&data_dir, &["gui", "camera", "dev3a", "attach", "test-pattern", "-o", "json"]);
-    assert!(cam_set.status.success(), "camera attach stderr: {}", String::from_utf8_lossy(&cam_set.stderr));
-    let cam_st = run_nai(&data_dir, &["gui", "camera", "dev3a", "status", "-o", "json"]);
+    let cam_set = run_nai(
+        &data_dir,
+        &[
+            "gui",
+            "camera",
+            "dev3a",
+            "attach",
+            "test-pattern",
+            "-o",
+            "json",
+        ],
+    );
+    assert!(
+        cam_set.status.success(),
+        "camera attach stderr: {}",
+        String::from_utf8_lossy(&cam_set.stderr)
+    );
+    let cam_st = run_nai(
+        &data_dir,
+        &["gui", "camera", "dev3a", "status", "-o", "json"],
+    );
     assert!(cam_st.status.success());
     let cam_st_json: Value = serde_json::from_slice(&cam_st.stdout).unwrap();
     assert_eq!(cam_st_json["active"], true);
-    let cam_clr = run_nai(&data_dir, &["gui", "camera", "dev3a", "detach", "-o", "json"]);
+    let cam_clr = run_nai(
+        &data_dir,
+        &["gui", "camera", "dev3a", "detach", "-o", "json"],
+    );
     assert!(cam_clr.status.success());
 
     let rec_path = tmp.path().join("rec.mp4");
@@ -1860,8 +2089,15 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         &data_dir,
         &["gui", "record", "dev3a", rec_path.to_str().unwrap(), "-d"],
     );
-    assert!(rec_start.status.success(), "record start stderr: {}", String::from_utf8_lossy(&rec_start.stderr));
-    let rec_st = run_nai(&data_dir, &["gui", "record", "status", "dev3a", "-o", "json"]);
+    assert!(
+        rec_start.status.success(),
+        "record start stderr: {}",
+        String::from_utf8_lossy(&rec_start.stderr)
+    );
+    let rec_st = run_nai(
+        &data_dir,
+        &["gui", "record", "status", "dev3a", "-o", "json"],
+    );
     assert!(rec_st.status.success());
     let rec_st_json: Value = serde_json::from_slice(&rec_st.stdout).unwrap();
     assert_eq!(rec_st_json["recording"], true);
@@ -1887,7 +2123,10 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         }
         // Append a new live line to serial.log
         {
-            let mut f = std::fs::OpenOptions::new().append(true).open(&serial_log).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&serial_log)
+                .unwrap();
             writeln!(f, "live-sse-line-3a").unwrap();
         }
         let mut saw_live_log = false;
@@ -1942,7 +2181,10 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
                 }
             }
         }
-        assert!(saw_stats, "expected VmMetricsSample from GET /v1/vms/dev3a/stats");
+        assert!(
+            saw_stats,
+            "expected VmMetricsSample from GET /v1/vms/dev3a/stats"
+        );
 
         // (d) WebSocket `/v1/vms/dev3a/console`
         use futures_util::{SinkExt, StreamExt};
@@ -1950,7 +2192,10 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
 
         let mut ws_console = open_ws_uds(&api_sock, "/v1/vms/dev3a/console").await;
         {
-            let mut f = std::fs::OpenOptions::new().append(true).open(&serial_log).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&serial_log)
+                .unwrap();
             writeln!(f, "ws-console-marker").unwrap();
         }
         let mut collected = String::new();
@@ -1972,11 +2217,8 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         );
 
         // (e) WebSocket `/v1/vms/dev3a/tunnel?port=<echo_port>`
-        let mut ws_tunnel = open_ws_uds(
-            &api_sock,
-            &format!("/v1/vms/dev3a/tunnel?port={echo_port}"),
-        )
-        .await;
+        let mut ws_tunnel =
+            open_ws_uds(&api_sock, &format!("/v1/vms/dev3a/tunnel?port={echo_port}")).await;
         ws_tunnel
             .send(WsMessage::Binary(b"ping-tunnel-3a".to_vec().into()))
             .await
@@ -1986,10 +2228,7 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
             .expect("WS tunnel reply timeout")
             .expect("WS tunnel closed early")
             .unwrap();
-        assert_eq!(
-            reply,
-            WsMessage::Binary(b"ping-tunnel-3a".to_vec().into())
-        );
+        assert_eq!(reply, WsMessage::Binary(b"ping-tunnel-3a".to_vec().into()));
     });
 
     // 8. Snapshot DAG (`nai snapshot ls`, `nai snapshot tree`) & async promote (`Sealed` -> `Committed`).
@@ -2049,7 +2288,11 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
     .unwrap();
 
     let snap_ls = run_nai(&data_dir, &["snapshot", "ls", "-o", "json"]);
-    assert!(snap_ls.status.success(), "snapshot ls stderr: {}", String::from_utf8_lossy(&snap_ls.stderr));
+    assert!(
+        snap_ls.status.success(),
+        "snapshot ls stderr: {}",
+        String::from_utf8_lossy(&snap_ls.stderr)
+    );
     let snap_ls_json: Value = serde_json::from_slice(&snap_ls.stdout).unwrap();
     assert_eq!(snap_ls_json[0]["snapshot_id"], "snap-3a");
     assert_eq!(snap_ls_json[0]["commit_state"], "sealed");
@@ -2061,7 +2304,11 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
     assert_eq!(snap_tree_json["snapshots"].as_array().unwrap().len(), 1);
 
     let snap_prom = run_nai(&data_dir, &["snapshot", "promote", "snap-3a", "-o", "json"]);
-    assert!(snap_prom.status.success(), "snapshot promote stderr: {}", String::from_utf8_lossy(&snap_prom.stderr));
+    assert!(
+        snap_prom.status.success(),
+        "snapshot promote stderr: {}",
+        String::from_utf8_lossy(&snap_prom.stderr)
+    );
 
     let snap_ls2 = run_nai(&data_dir, &["snapshot", "ls", "-o", "json"]);
     assert!(snap_ls2.status.success());
@@ -2127,7 +2374,15 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
 
     let run_warm = run_nai(
         &data_dir,
-        &["run", "-d", "--name", "vm-warm-auto", "warm-tpl:v1", "-o", "json"],
+        &[
+            "run",
+            "-d",
+            "--name",
+            "vm-warm-auto",
+            "warm-tpl:v1",
+            "-o",
+            "json",
+        ],
     );
     assert!(
         run_warm.status.success(),
@@ -2166,7 +2421,11 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
 
     // 9. Graceful daemon shutdown via `POST /v1/daemon/shutdown` over `nai.sock` (still without `manager.sock`!).
     let d_stop = run_nai(&data_dir, &["daemon", "stop", "-o", "json"]);
-    assert!(d_stop.status.success(), "daemon stop stderr: {}", String::from_utf8_lossy(&d_stop.stderr));
+    assert!(
+        d_stop.status.success(),
+        "daemon stop stderr: {}",
+        String::from_utf8_lossy(&d_stop.stderr)
+    );
     let d_stop_json: Value = serde_json::from_slice(&d_stop.stdout).unwrap();
     assert_eq!(d_stop_json["stopped"], true);
 }

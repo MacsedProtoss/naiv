@@ -252,9 +252,7 @@ pub(super) fn mount_virtioblk(
     let table = current_mount_table();
     if let Some((existing_src, existing_opts)) = find_mount_entry(&table, target) {
         if (existing_src.starts_with(&whole_dev)
-            || apfs_vol_dev
-                .as_deref()
-                .is_some_and(|v| existing_src == v))
+            || apfs_vol_dev.as_deref().is_some_and(|v| existing_src == v))
             && mount_opts_satisfy_owner(&existing_opts, read_only, owner)
         {
             return Ok(format!("already mounted ({existing_src})"));
@@ -570,7 +568,14 @@ mod tests {
         };
         assert_eq!(
             build_mount_apfs_args("/dev/disk2s1", target, false, both),
-            vec!["-o", "noowners", "-u", "501", "/dev/disk2s1", "/Volumes/repo"]
+            vec![
+                "-o",
+                "noowners",
+                "-u",
+                "501",
+                "/dev/disk2s1",
+                "/Volumes/repo"
+            ]
         );
     }
 

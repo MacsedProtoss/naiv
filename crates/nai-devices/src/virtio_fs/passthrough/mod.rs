@@ -203,8 +203,8 @@ impl PassthroughFs {
             Some(ref p) => {
                 let canon = std::fs::canonicalize(p)
                     .with_context(|| format!("canonicalize virtio-fs host path {}", p.display()))?;
-                let cpath = CString::new(canon.as_os_str().as_bytes())
-                    .context("host path contains NUL")?;
+                let cpath =
+                    CString::new(canon.as_os_str().as_bytes()).context("host path contains NUL")?;
                 let raw = unsafe {
                     libc::open(
                         cpath.as_ptr(),
@@ -306,10 +306,7 @@ impl PassthroughFs {
         let mut dir_handles: Vec<SnapshotDirHandle> = g
             .dir_handles
             .iter()
-            .map(|(&fh, d)| SnapshotDirHandle {
-                fh,
-                inode: d.inode,
-            })
+            .map(|(&fh, d)| SnapshotDirHandle { fh, inode: d.inode })
             .collect();
         dir_handles.sort_by_key(|d| d.fh);
         VirtioFsSnapshot {
@@ -664,12 +661,7 @@ impl PassthroughFs {
     }
 
     fn op_statfs(&self) -> std::result::Result<Vec<u8>, i32> {
-        let root_fd = self
-            .state
-            .read()
-            .root_fd
-            .clone()
-            .ok_or(-LINUX_ENODEV)?;
+        let root_fd = self.state.read().root_fd.clone().ok_or(-LINUX_ENODEV)?;
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
         let ret = unsafe { libc::fstatfs(root_fd.as_raw_fd(), &mut st) };
         if ret != 0 {

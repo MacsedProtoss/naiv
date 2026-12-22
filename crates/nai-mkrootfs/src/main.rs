@@ -485,7 +485,9 @@ fn main() -> Result<()> {
             let dst_data = target_data.unwrap_or_else(|| target_sys.clone());
             let mut packs = Vec::with_capacity(features.len());
             for fp in &features {
-                packs.push(FeaturePack::load(fp)?.with_macos_major_overlay(macos_version.as_deref()));
+                packs.push(
+                    FeaturePack::load(fp)?.with_macos_major_overlay(macos_version.as_deref()),
+                );
             }
             let ordered = resolve_feature_dag(&packs, &["core", "headless", "gui", "gui-base"])?;
             let mut reports = Vec::with_capacity(ordered.len());

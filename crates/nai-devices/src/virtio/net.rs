@@ -31,9 +31,12 @@ impl VirtioNetOffloadConfig {
     /// `NAI_NET_TSO4`). Defaults to checksum offload enabled with 1500 MTU (override with
     /// `NAI_NET_MTU=16384` and `NAI_NET_TSO4=1` for jumbo/TSO benchmarking).
     pub fn from_env() -> Self {
-        let offload_disabled = std::env::var("NAI_NET_OFFLOAD")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"));
+        let offload_disabled = std::env::var("NAI_NET_OFFLOAD").ok().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            )
+        });
         if offload_disabled {
             return Self {
                 enable_csum: false,
@@ -222,10 +225,8 @@ impl VirtioBackend for VirtioNetBackend {
                     let frame_off = pos - NET_HDR_LEN;
                     let frame_rem = frame.len() - frame_off;
                     let n = frame_rem.min(d_len - d_off);
-                    let _ = mem.write_bytes(
-                        d.addr + d_off as u64,
-                        &frame[frame_off..frame_off + n],
-                    );
+                    let _ =
+                        mem.write_bytes(d.addr + d_off as u64, &frame[frame_off..frame_off + n]);
                     pos += n;
                 }
             }

@@ -62,8 +62,7 @@ pub fn symlink_force(target: &str, dst: &Path) -> Result<()> {
             let _ = fs::remove_file(dst);
         }
     }
-    symlink(target, dst)
-        .with_context(|| format!("symlink '{}' -> '{target}'", dst.display()))?;
+    symlink(target, dst).with_context(|| format!("symlink '{}' -> '{target}'", dst.display()))?;
     Ok(())
 }
 
@@ -119,7 +118,13 @@ impl ExcludeMatcher {
     }
 }
 
-fn apply_meta(path: &Path, st: &fs::Metadata, is_root: bool, is_link: bool, force_root_owner: bool) {
+fn apply_meta(
+    path: &Path,
+    st: &fs::Metadata,
+    is_root: bool,
+    is_link: bool,
+    force_root_owner: bool,
+) {
     if is_root {
         let uid = if force_root_owner { 0 } else { st.uid() };
         let gid = if force_root_owner { 0 } else { st.gid() };
@@ -247,7 +252,8 @@ pub fn copy_tree(src: &Path, dst: &Path, opts: &CopyOpts<'_>) -> Result<usize> {
     let mut links: Vec<(PathBuf, PathBuf, fs::Metadata)> = Vec::new();
 
     // Iterative DFS directory walk to collect work items, then execute file copies in parallel.
-    let mut stack: Vec<(PathBuf, PathBuf, String)> = vec![(src.to_path_buf(), dst.to_path_buf(), String::new())];
+    let mut stack: Vec<(PathBuf, PathBuf, String)> =
+        vec![(src.to_path_buf(), dst.to_path_buf(), String::new())];
     dirs.push((src.to_path_buf(), dst.to_path_buf(), st));
 
     while let Some((cur_src, cur_dst, cur_rel)) = stack.pop() {
@@ -292,8 +298,7 @@ pub fn copy_tree(src: &Path, dst: &Path, opts: &CopyOpts<'_>) -> Result<usize> {
 
     // Create directories top-down first so parallel file workers never race on `mkdir`.
     for (_, d_path, _) in &dirs {
-        fs::create_dir_all(d_path)
-            .with_context(|| format!("create dir '{}'", d_path.display()))?;
+        fs::create_dir_all(d_path).with_context(|| format!("create dir '{}'", d_path.display()))?;
     }
 
     // Symlinks are tiny and fast.

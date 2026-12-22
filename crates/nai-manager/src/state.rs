@@ -178,7 +178,11 @@ impl ManagerState {
         }))
     }
 
-    pub(crate) fn traffic_token_for(&self, vm_id: &str, policy: &VmNetworkPolicy) -> Option<String> {
+    pub(crate) fn traffic_token_for(
+        &self,
+        vm_id: &str,
+        policy: &VmNetworkPolicy,
+    ) -> Option<String> {
         if policy.allow_public_traffic {
             None
         } else {
@@ -242,8 +246,7 @@ impl ManagerState {
             None
         };
         let applied_generation = stats.as_ref().map(|s| s.applied_generation).unwrap_or(0);
-        let traffic_access_token =
-            self.traffic_token_for(vm_id, &persisted.config.network_policy);
+        let traffic_access_token = self.traffic_token_for(vm_id, &persisted.config.network_policy);
         let mut networks = persisted.config.networks;
         let mut airgapped = persisted.config.network_airgapped;
         let _ = normalize_and_validate_networks(&mut networks, &mut airgapped);
@@ -282,8 +285,7 @@ impl ManagerState {
         };
         let next_policy = update.apply_to(&current_policy);
         let next_airgapped = update.airgapped.unwrap_or(current_airgapped);
-        CompiledNetworkPolicy::validate_policy(&next_policy)
-            .context("invalid network policy")?;
+        CompiledNetworkPolicy::validate_policy(&next_policy).context("invalid network policy")?;
 
         let mut applied_generation = 0u64;
         if matches!(state, VmState::Running | VmState::Paused) {
@@ -407,7 +409,11 @@ impl ManagerState {
     /// Anchor node-owned per-VM runtime paths under this node's `run_dir` and resolve an omitted
     /// Ambrosia firmware path to this node's own `default_firmware_path()`, preventing remote
     /// (e.g. Linux) client paths from leaking into `nai-vmm` on a macOS cluster node.
-    pub(crate) fn normalize_vm_runtime_paths(&self, config: &mut VmConfig, run_dir: &std::path::Path) {
+    pub(crate) fn normalize_vm_runtime_paths(
+        &self,
+        config: &mut VmConfig,
+        run_dir: &std::path::Path,
+    ) {
         config.dial_sock = default_dial_sock_path(run_dir, &config.vm_id);
         config.control_sock = run_dir.join(format!("vm-{}.ctrl.sock", config.vm_id));
         config.serial_log = Some(run_dir.join("serial.log"));
@@ -522,7 +528,8 @@ impl ManagerState {
                     "image_id": image_id,
                     "deleted": true,
                 });
-                self.events.emit("image.deleted", "image", image_id, out.clone());
+                self.events
+                    .emit("image.deleted", "image", image_id, out.clone());
                 Ok(out)
             }
             "tag_image" => {
@@ -546,10 +553,13 @@ impl ManagerState {
                     cloned.oci_reference = Some(target.to_string());
                 }
                 cloned.created_at_unix_ms = now_unix_ms();
-                self.images.lock().insert(target.to_string(), cloned.clone());
+                self.images
+                    .lock()
+                    .insert(target.to_string(), cloned.clone());
                 self.persist_images()?;
                 let val = serde_json::to_value(&cloned)?;
-                self.events.emit("image.updated", "image", target, val.clone());
+                self.events
+                    .emit("image.updated", "image", target, val.clone());
                 Ok(val)
             }
             "import_raw_image" => {
@@ -598,7 +608,8 @@ impl ManagerState {
                 self.images.lock().insert(image_id.to_string(), rec.clone());
                 self.persist_images()?;
                 let val = serde_json::to_value(&rec)?;
-                self.events.emit("image.updated", "image", image_id, val.clone());
+                self.events
+                    .emit("image.updated", "image", image_id, val.clone());
                 Ok(val)
             }
             "register_image" => {
@@ -609,7 +620,8 @@ impl ManagerState {
                 self.images.lock().insert(name.clone(), rec.clone());
                 self.persist_images()?;
                 let val = serde_json::to_value(&rec)?;
-                self.events.emit("image.updated", "image", &name, val.clone());
+                self.events
+                    .emit("image.updated", "image", &name, val.clone());
                 Ok(val)
             }
             "list_vms" => {
@@ -761,10 +773,7 @@ impl ManagerState {
                 )
                 .map_err(|e| anyhow::anyhow!(e))?;
                 self.merge_node_always_denied(&mut config.always_denied_cidrs);
-                self.resolve_and_attach_volumes(
-                    &mut config.mounts,
-                    config.image_id.as_deref(),
-                )?;
+                self.resolve_and_attach_volumes(&mut config.mounts, config.image_id.as_deref())?;
                 nai_protocol::validate_mount_specs(
                     config.profile,
                     config.aux_disk.is_some(),
@@ -909,9 +918,7 @@ impl ManagerState {
                     .get("vm_id")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
-                    .unwrap_or_else(|| {
-                        format!("fork-{}", &uuid::Uuid::new_v4().to_string()[..8])
-                    });
+                    .unwrap_or_else(|| format!("fork-{}", &uuid::Uuid::new_v4().to_string()[..8]));
                 if safe_child_path(&self.data_dir.join("run"), &new_vm_id).is_none() {
                     bail!("invalid vm_id '{new_vm_id}'");
                 }
@@ -1096,8 +1103,7 @@ impl ManagerState {
                         .context("parse fork `labels`")?
                         .unwrap_or_default(),
                 };
-                let fork_traffic_token =
-                    self.traffic_token_for(&new_vm_id, &cfg.network_policy);
+                let fork_traffic_token = self.traffic_token_for(&new_vm_id, &cfg.network_policy);
                 let rec = VmRecord {
                     vm_id: new_vm_id.clone(),
                     name: new_vm_id.clone(),
@@ -1203,9 +1209,7 @@ impl ManagerState {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let protected = self.protected_snapshot_ids();
-                let report = self
-                    .snapshots
-                    .run_gc_with_options(&protected, dry_run)?;
+                let report = self.snapshots.run_gc_with_options(&protected, dry_run)?;
                 let val = serde_json::to_value(&report)?;
                 if !dry_run && !report.reclaimed.is_empty() {
                     self.events
@@ -1304,17 +1308,25 @@ impl ManagerState {
                     if !matches!(mode.as_str(), "cow" | "ro") {
                         bail!("invalid remote volume mode '{mode}' (expected cow or ro)");
                     }
-                    ("obd".to_string(), mode, 0u64, PathBuf::from(&remote_layers[0]))
+                    (
+                        "obd".to_string(),
+                        mode,
+                        0u64,
+                        PathBuf::from(&remote_layers[0]),
+                    )
                 } else if let Some(ref src_dir) = from_dir {
                     if !src_dir.is_dir() {
-                        bail!("--from-dir '{}' is not an existing directory", src_dir.display());
+                        bail!(
+                            "--from-dir '{}' is not an existing directory",
+                            src_dir.display()
+                        );
                     }
                     let ext = match format_raw.as_str() {
                         "obd" | "overlaybd" => "obd",
                         "raw" | "img" => "raw",
-                        other => bail!(
-                            "--from-dir requires block format 'obd' or 'raw' (got '{other}')"
-                        ),
+                        other => {
+                            bail!("--from-dir requires block format 'obd' or 'raw' (got '{other}')")
+                        }
                     };
                     let mode = params
                         .get("mode")
@@ -1325,7 +1337,9 @@ impl ManagerState {
                         .get("path")
                         .and_then(|v| v.as_str())
                         .map(PathBuf::from)
-                        .unwrap_or_else(|| self.data_dir.join("volumes").join(format!("{name}.{ext}")));
+                        .unwrap_or_else(|| {
+                            self.data_dir.join("volumes").join(format!("{name}.{ext}"))
+                        });
                     let virtual_size =
                         package_dir_to_apfs_volume(src_dir, &dst_path, ext, name, explicit_size)?;
                     (ext.to_string(), mode, virtual_size, dst_path)
@@ -1369,7 +1383,9 @@ impl ManagerState {
                                 .unwrap_or("exclusive")
                                 .to_string();
                             if !matches!(mode.as_str(), "exclusive" | "ro") {
-                                bail!("invalid block volume mode '{mode}' (expected exclusive or ro)");
+                                bail!(
+                                    "invalid block volume mode '{mode}' (expected exclusive or ro)"
+                                );
                             }
                             let path = params
                                 .get("path")
@@ -1401,7 +1417,8 @@ impl ManagerState {
                 self.volumes.lock().insert(name.to_string(), rec.clone());
                 self.persist_volumes()?;
                 let val = serde_json::to_value(&rec)?;
-                self.events.emit("volume.created", "volume", name, val.clone());
+                self.events
+                    .emit("volume.created", "volume", name, val.clone());
                 Ok(val)
             }
             "delete_volume" => {
@@ -1448,7 +1465,8 @@ impl ManagerState {
                     "name": name,
                     "deleted": true,
                 });
-                self.events.emit("volume.deleted", "volume", name, out.clone());
+                self.events
+                    .emit("volume.deleted", "volume", name, out.clone());
                 Ok(out)
             }
             "prune_volumes" => {
@@ -1461,7 +1479,8 @@ impl ManagerState {
                 let report = self.prune_volumes_inner(all, dry_run)?;
                 let val = serde_json::to_value(&report)?;
                 if !dry_run && !report.volumes_removed.is_empty() {
-                    self.events.emit("volume.pruned", "volume", "*", val.clone());
+                    self.events
+                        .emit("volume.pruned", "volume", "*", val.clone());
                 }
                 Ok(val)
             }
@@ -1470,7 +1489,11 @@ impl ManagerState {
                 let images_count = self.images.lock().len();
                 let vms_count = self.vms.lock().len();
                 let volumes_count = self.volumes.lock().len();
-                let snapshots_count = self.snapshots.list_published().map(|s| s.len()).unwrap_or(0);
+                let snapshots_count = self
+                    .snapshots
+                    .list_published()
+                    .map(|s| s.len())
+                    .unwrap_or(0);
                 let images_bytes = dir_size_recursive(&self.data_dir.join("images"));
                 let lazy_cache_bytes = dir_size_recursive(&self.data_dir.join("registryfs-cache"));
                 let snapshots_bytes = dir_size_recursive(&self.data_dir.join("snapshots"));
@@ -2123,10 +2146,7 @@ impl ManagerState {
                 }
                 n.to_string()
             }
-            _ => format!(
-                "anon-{}",
-                &uuid::Uuid::new_v4().simple().to_string()[..12]
-            ),
+            _ => format!("anon-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
         };
 
         let rec = if default_format == "dir" {
@@ -2144,7 +2164,11 @@ impl ManagerState {
                 remote_layers: Vec::new(),
             }
         } else {
-            let ext = if default_format == "obd" { "obd" } else { "raw" };
+            let ext = if default_format == "obd" {
+                "obd"
+            } else {
+                "raw"
+            };
             let path = self.data_dir.join("volumes").join(format!("{name}.{ext}"));
             create_host_data_disk(&path, DEFAULT_VOLUME_SIZE_BYTES, ext)?;
             VolumeRecord {
@@ -2169,7 +2193,10 @@ impl ManagerState {
 
     fn referenced_volume_names_and_paths(
         &self,
-    ) -> (std::collections::HashSet<String>, std::collections::HashSet<PathBuf>) {
+    ) -> (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<PathBuf>,
+    ) {
         let mut names = std::collections::HashSet::new();
         let mut paths = std::collections::HashSet::new();
         for v in self.vms.lock().values() {
@@ -2224,7 +2251,9 @@ impl ManagerState {
                                     images.get(&src_str).cloned().or_else(|| {
                                         images
                                             .values()
-                                            .find(|r| r.oci_reference.as_deref() == Some(src_str.as_str()))
+                                            .find(|r| {
+                                                r.oci_reference.as_deref() == Some(src_str.as_str())
+                                            })
                                             .cloned()
                                     })
                                 };
@@ -2241,7 +2270,10 @@ impl ManagerState {
                                         d.source_path = layers[0].clone();
                                         d.overlaybd_lower_layers = layers;
                                     }
-                                } else if src_str.contains('/') && !src_str.starts_with('/') && !src_str.starts_with('.') {
+                                } else if src_str.contains('/')
+                                    && !src_str.starts_with('/')
+                                    && !src_str.starts_with('.')
+                                {
                                     let oci_uri = format!("oci://{src_str}");
                                     d.source_path = PathBuf::from(&oci_uri);
                                     d.overlaybd_lower_layers = vec![PathBuf::from(oci_uri)];
@@ -2268,7 +2300,11 @@ impl ManagerState {
                         "raw"
                     };
                     let rec = self.ensure_managed_volume(
-                        if is_anon { None } else { Some(raw_vol.as_str()) },
+                        if is_anon {
+                            None
+                        } else {
+                            Some(raw_vol.as_str())
+                        },
                         is_anon,
                         default_fmt,
                     )?;
@@ -2286,8 +2322,8 @@ impl ManagerState {
                                 rec.name
                             )
                         })?;
-                        let read_only = d.mode == nai_protocol::DiskMountMode::ReadOnly
-                            || rec.mode == "ro";
+                        let read_only =
+                            d.mode == nai_protocol::DiskMountMode::ReadOnly || rec.mode == "ro";
                         let tag = nai_protocol::sanitize_virtiofs_tag(
                             &rec.name,
                             &format!("{}:{}", rec.name, guest_path.display()),
@@ -2453,7 +2489,11 @@ impl ManagerState {
                         {
                             use std::os::unix::fs::MetadataExt;
                             let blocks = m.blocks().saturating_mul(512);
-                            if blocks > 0 { blocks } else { m.len() }
+                            if blocks > 0 {
+                                blocks
+                            } else {
+                                m.len()
+                            }
                         }
                         #[cfg(not(unix))]
                         {
@@ -2683,7 +2723,9 @@ impl PullPolicyMode {
             None | Some("") | Some("missing") => Ok(Self::Missing),
             Some("always") => Ok(Self::Always),
             Some("never") => Ok(Self::Never),
-            Some(other) => bail!("invalid pull_policy '{other}' (expected missing, always, or never)"),
+            Some(other) => {
+                bail!("invalid pull_policy '{other}' (expected missing, always, or never)")
+            }
         }
     }
 }
@@ -2925,8 +2967,10 @@ pub(crate) fn package_dir_to_apfs_volume(
     let raw_size = std::fs::metadata(&tmp_dmg)?.len();
     if ext == "obd" {
         let _ = std::fs::remove_file(dst_path);
-        let vsize = nai_storage::import_raw_to_layer(&tmp_dmg, dst_path, "zstd")
-            .with_context(|| format!("import APFS volume into OverlayBD '{}'", dst_path.display()))?;
+        let vsize =
+            nai_storage::import_raw_to_layer(&tmp_dmg, dst_path, "zstd").with_context(|| {
+                format!("import APFS volume into OverlayBD '{}'", dst_path.display())
+            })?;
         Ok(vsize)
     } else {
         let _ = std::fs::remove_file(dst_path);
@@ -2943,7 +2987,9 @@ pub(crate) fn package_dir_to_apfs_volume(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nai_protocol::{DiskSnapshotArtifact, MachineProfile, SnapshotCommitMode, SnapshotManifest};
+    use nai_protocol::{
+        DiskSnapshotArtifact, MachineProfile, SnapshotCommitMode, SnapshotManifest,
+    };
 
     fn test_state(tmp: &tempfile::TempDir) -> Arc<ManagerState> {
         ManagerState::new(
@@ -3162,7 +3208,10 @@ mod tests {
         assert_eq!(list.result.unwrap().as_array().unwrap().len(), 1);
         let df = call(&st, "system_df", json!({})).await;
         assert!(df.error.is_none());
-        assert_eq!(df.result.unwrap()["categories"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            df.result.unwrap()["categories"].as_array().unwrap().len(),
+            5
+        );
         let dv = call(&st, "delete_volume", json!({ "name": "cache-vol" })).await;
         assert!(dv.error.is_none());
         assert!(!tmp.path().join("volumes").join("cache-vol.raw").exists());
@@ -3433,16 +3482,14 @@ mod tests {
         cfg.memory_mib = 4096;
 
         // 1. Clean default match -> Ok
-        assert!(
-            evaluate_warm_snapshot_eligibility(
-                &manifest,
-                &img,
-                local_abi,
-                &cfg,
-                WarmForkOptions::default(),
-            )
-            .is_ok()
-        );
+        assert!(evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            local_abi,
+            &cfg,
+            WarmForkOptions::default(),
+        )
+        .is_ok());
 
         // 1b. Custom firmware_path override -> Err
         cfg.boot_mode = BootMode::Ambrosia {
@@ -3480,19 +3527,17 @@ mod tests {
 
         // 3. Explicit --cpus mismatch -> Err; implicit -> Ok (inherits snapshot)
         cfg.cpus = 8;
-        assert!(
-            evaluate_warm_snapshot_eligibility(
-                &manifest,
-                &img,
-                local_abi,
-                &cfg,
-                WarmForkOptions {
-                    explicit_cpus: false,
-                    ..Default::default()
-                },
-            )
-            .is_ok()
-        );
+        assert!(evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            local_abi,
+            &cfg,
+            WarmForkOptions {
+                explicit_cpus: false,
+                ..Default::default()
+            },
+        )
+        .is_ok());
         let err = evaluate_warm_snapshot_eligibility(
             &manifest,
             &img,
@@ -3555,16 +3600,14 @@ mod tests {
             })
         };
         cfg.mounts = vec![mk_bind("m0", "/Volumes/m0")];
-        assert!(
-            evaluate_warm_snapshot_eligibility(
-                &manifest,
-                &img,
-                local_abi,
-                &cfg,
-                WarmForkOptions::default(),
-            )
-            .is_ok()
-        );
+        assert!(evaluate_warm_snapshot_eligibility(
+            &manifest,
+            &img,
+            local_abi,
+            &cfg,
+            WarmForkOptions::default(),
+        )
+        .is_ok());
         cfg.mounts.push(mk_bind("m1", "/Volumes/m1"));
         let err = evaluate_warm_snapshot_eligibility(
             &manifest,
@@ -3701,7 +3744,10 @@ mod tests {
         };
 
         publish_snap("snap-ok", Some(nai_protocol::current_host_abi()));
-        publish_snap("snap-other-abi", Some("macos-aarch64-cpu00000000-00Z00".to_string()));
+        publish_snap(
+            "snap-other-abi",
+            Some("macos-aarch64-cpu00000000-00Z00".to_string()),
+        );
 
         // 1. Direct `fork_vm` rejects mismatched host_abi!
         let bad = call(
@@ -3782,7 +3828,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            warm_err.to_string().contains("exited before nai-agent became ready"),
+            warm_err
+                .to_string()
+                .contains("exited before nai-agent became ready"),
             "unexpected warm_image error: {warm_err:#}"
         );
         assert!(
@@ -3873,7 +3921,10 @@ mod tests {
             stored.config.overlaybd_upper_dir,
             Some(expected_run.join("root-upper"))
         );
-        assert_eq!(stored.config.serial_log, Some(expected_run.join("serial.log")));
+        assert_eq!(
+            stored.config.serial_log,
+            Some(expected_run.join("serial.log"))
+        );
         assert_eq!(
             stored.config.control_sock,
             expected_run.join("vm-vm-from-linux.ctrl.sock")

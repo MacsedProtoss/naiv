@@ -202,13 +202,10 @@ pub async fn handle_ps(client: &NaiClient, args: PsArgs, out: OutputCtx) -> Resu
 
     // Cluster gateway returns either a scatter-gather JSON array of live `VmRecord` objects with
     // `node_id` injected, or `{ "vms": [VmPlacement, ...] }`.
-    let cluster_arr: Option<&Vec<Value>> = raw
-        .get("vms")
-        .and_then(|v| v.as_array())
-        .or_else(|| {
+    let cluster_arr: Option<&Vec<Value>> =
+        raw.get("vms").and_then(|v| v.as_array()).or_else(|| {
             raw.as_array().filter(|arr| {
-                client.is_remote()
-                    || arr.iter().any(|item| item.get("node_id").is_some())
+                client.is_remote() || arr.iter().any(|item| item.get("node_id").is_some())
             })
         });
     if let Some(arr) = cluster_arr {
@@ -528,11 +525,7 @@ fn print_log_line(line: &str, timestamps: bool) {
     }
 }
 
-pub async fn handle_inspect(
-    client: &NaiClient,
-    args: InspectArgs,
-    out: OutputCtx,
-) -> Result<()> {
+pub async fn handle_inspect(client: &NaiClient, args: InspectArgs, out: OutputCtx) -> Result<()> {
     let mut results = Vec::new();
     let mut errors = Vec::new();
     for target in args.targets {
@@ -554,11 +547,7 @@ pub async fn handle_inspect(
     Ok(())
 }
 
-async fn inspect_one(
-    client: &NaiClient,
-    target: &str,
-    kind: Option<InspectType>,
-) -> Result<Value> {
+async fn inspect_one(client: &NaiClient, target: &str, kind: Option<InspectType>) -> Result<Value> {
     let enc = percent_encode(target);
     match kind {
         Some(InspectType::Vm) => client.get_json(&format!("/v1/vms/{enc}")).await,
@@ -594,8 +583,7 @@ pub async fn handle_tunnel(client: &NaiClient, args: TunnelArgs) -> Result<()> {
         .unwrap_or_else(|| client.api_sock().display().to_string());
     eprintln!(
         "Tunnel listening on {addr} -> {}:{} (via {via})",
-        args.vm,
-        args.guest_port,
+        args.vm, args.guest_port,
     );
 
     let ws_path = format!(

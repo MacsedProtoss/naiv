@@ -288,9 +288,10 @@ async fn run_single_control_session(
         .context("write control upgrade timed out")?
         .context("write control upgrade")?;
 
-    let (status, headers) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_http_response_head(&mut br))
-        .await
-        .context("read control 101 timed out")??;
+    let (status, headers) =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, read_http_response_head(&mut br))
+            .await
+            .context("read control 101 timed out")??;
     if status != 101 {
         bail!("nai-relay control upgrade rejected with HTTP {status}");
     }
@@ -349,14 +350,9 @@ async fn run_single_control_session(
                     let token_cp = api_token.to_string();
                     let conn_cp = conn_id.to_string();
                     tokio::spawn(async move {
-                        if let Err(e) = handle_pickup(
-                            &relay_cp,
-                            &node_cp,
-                            &conn_cp,
-                            &token_cp,
-                            local_target,
-                        )
-                        .await
+                        if let Err(e) =
+                            handle_pickup(&relay_cp, &node_cp, &conn_cp, &token_cp, local_target)
+                                .await
                         {
                             tracing::debug!(
                                 relay = %relay_cp.dial_addr,
@@ -415,10 +411,11 @@ async fn handle_pickup(
     let buffered = br.buffer().to_vec();
     let mut relay_stream = br.into_inner();
 
-    let mut local_stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(local_target))
-        .await
-        .context("connect local nai-manager timed out")?
-        .with_context(|| format!("connect local nai-manager {local_target}"))?;
+    let mut local_stream =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(local_target))
+            .await
+            .context("connect local nai-manager timed out")?
+            .with_context(|| format!("connect local nai-manager {local_target}"))?;
     let _ = local_stream.set_nodelay(true);
 
     if !buffered.is_empty() {
@@ -559,7 +556,11 @@ mod tests {
                 .unwrap();
 
             let mut resp = String::new();
-            pick_br.into_inner().read_to_string(&mut resp).await.unwrap();
+            pick_br
+                .into_inner()
+                .read_to_string(&mut resp)
+                .await
+                .unwrap();
             assert_eq!(resp, "local-got:hello-piggyback");
         });
 

@@ -112,7 +112,8 @@ pub async fn handle(client: &NaiClient, sub: NodeCmd, out: OutputCtx) -> Result<
             let mut filtered_raw = Vec::new();
             let mut parsed = Vec::new();
             for item in nodes_val {
-                let view: ClusterNodeView = serde_json::from_value(item.clone()).unwrap_or_default();
+                let view: ClusterNodeView =
+                    serde_json::from_value(item.clone()).unwrap_or_default();
                 if let Some(ref r) = region {
                     if !view.region.eq_ignore_ascii_case(r) {
                         continue;
@@ -207,7 +208,9 @@ pub async fn handle(client: &NaiClient, sub: NodeCmd, out: OutputCtx) -> Result<
         }
         NodeCmd::Undrain { node_id } => {
             let url = format!("/v1/nodes/{}/drain", percent_encode(&node_id));
-            let val = client.post_json(&url, &json!({ "draining": false })).await?;
+            let val = client
+                .post_json(&url, &json!({ "draining": false }))
+                .await?;
             if out.quiet || !out.is_json() {
                 out.print_id(&node_id);
             } else {

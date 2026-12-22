@@ -42,10 +42,7 @@ impl AccessTokenManager {
     /// Load an explicit seed (from `--access-token-seed` / `NAI_ACCESS_TOKEN_SEED`), or read/create
     /// the node-local managed seed at `<data_dir>/secrets/access-token-seed` (mode `0600`).
     pub fn load_or_create(data_dir: &Path, explicit_seed: Option<&str>) -> Result<Arc<Self>> {
-        if let Some(seed) = explicit_seed
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(seed) = explicit_seed.map(str::trim).filter(|s| !s.is_empty()) {
             return Self::from_seed(seed);
         }
 

@@ -315,7 +315,10 @@ mod tests {
         write_req.extend_from_slice(payload);
         let (hdr, body) = send_fuse(&backend, &mem, FUSE_WRITE, entry.nodeid, &write_req, 256);
         assert_eq!(hdr.error, 0);
-        assert_eq!(read_struct::<FuseWriteOut>(&body).unwrap().size as usize, payload.len());
+        assert_eq!(
+            read_struct::<FuseWriteOut>(&body).unwrap().size as usize,
+            payload.len()
+        );
 
         let read_in = FuseReadIn {
             fh: open_out.fh,
@@ -380,7 +383,11 @@ mod tests {
         assert_eq!(ro_entry.entry_valid, 60);
 
         // com.apple.quarantine hidden by NoQuarantine
-        let mut gx = struct_as_bytes(&FuseGetxattrIn { size: 0, padding: 0 }).to_vec();
+        let mut gx = struct_as_bytes(&FuseGetxattrIn {
+            size: 0,
+            padding: 0,
+        })
+        .to_vec();
         gx.extend_from_slice(b"com.apple.quarantine\0");
         let (hdr, _) = send_fuse(&ro, &mem, FUSE_GETXATTR, ro_entry.nodeid, &gx, 256);
         assert_eq!(hdr.error, -LINUX_ENODATA);

@@ -70,15 +70,13 @@ pub fn open_data_disk_with_remote(
                 lowers.push(spec.source_path.clone());
             }
 
-            let layer_specs: Vec<String> = lowers
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect();
+            let layer_specs: Vec<String> = lowers.iter().map(|p| p.display().to_string()).collect();
             let has_remote = layer_specs.iter().any(|s| is_remote_uri(s));
 
             if has_remote {
                 let read_only = spec.mode == DiskMountMode::ReadOnly;
-                let upper_dir = (!read_only).then(|| run_dir.join(format!("data-{}-upper", spec.id)));
+                let upper_dir =
+                    (!read_only).then(|| run_dir.join(format!("data-{}-upper", spec.id)));
                 let require_daemon = std::env::var("NAI_STORAGED_REQUIRED")
                     .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
                     .unwrap_or(false);
@@ -143,12 +141,7 @@ pub fn open_data_disk_with_remote(
                     let cap = OverlayBdBackend::probe_layer_virtual_size(&lowers[0])?;
                     let upper_dir = run_dir.join(format!("data-{}-upper", spec.id));
                     let b = OverlayBdBackend::create_and_open(
-                        &upper_dir,
-                        &lowers,
-                        cap,
-                        512,
-                        "none",
-                        None,
+                        &upper_dir, &lowers, cap, 512, "none", None,
                     )?;
                     Ok(Arc::new(b))
                 }

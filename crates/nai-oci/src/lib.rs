@@ -8,7 +8,10 @@ use nai_protocol::{
     BootContractKind, DiskBackendKind, ImageKind, ImageLineage, ImageRecord, ImageRuntimeConfig,
     LayerRef, RootfsFsKind,
 };
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    LOCATION, WWW_AUTHENTICATE,
+};
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -141,7 +144,11 @@ pub struct NaiRegistryConfig {
     pub default_registry: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_namespace: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "registry-mirrors")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "registry-mirrors"
+    )]
     pub registry_mirrors: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auths: BTreeMap<String, AuthEntry>,
@@ -233,11 +240,7 @@ pub struct LogoutResult {
 }
 
 /// Verify credentials against `<scheme>://<host>/v2/` (supports Anonymous 200, Basic, and Bearer).
-pub async fn verify_registry_auth(
-    scheme: &str,
-    host: &str,
-    auth: &RegistryAuth,
-) -> Result<()> {
+pub async fn verify_registry_auth(scheme: &str, host: &str, auth: &RegistryAuth) -> Result<()> {
     let http = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
@@ -863,14 +866,20 @@ impl OciClient {
     ) -> Result<reqwest::Response> {
         let full_url = self.url(path);
         for attempt in 0..2 {
-            let mut req = self.http.request(method.clone(), &full_url).headers(extra_headers.clone());
+            let mut req = self
+                .http
+                .request(method.clone(), &full_url)
+                .headers(extra_headers.clone());
             if let Some(ref tok) = self.bearer {
                 req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
             }
             if let Some(ref b) = body {
                 req = req.body(b.clone());
             }
-            let resp = req.send().await.with_context(|| format!("{method} {full_url}"))?;
+            let resp = req
+                .send()
+                .await
+                .with_context(|| format!("{method} {full_url}"))?;
             if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
                 let www = resp
                     .headers()
@@ -1053,7 +1062,9 @@ impl OciClient {
                     Err(err) => {
                         if retry == 3 {
                             return Err(err).with_context(|| {
-                                format!("PATCH chunk transport error for {label} at offset {offset}")
+                                format!(
+                                    "PATCH chunk transport error for {label} at offset {offset}"
+                                )
                             });
                         }
                         eprintln!(
@@ -1159,7 +1170,10 @@ impl OciClient {
         if !resp.status().is_success() {
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            bail!("GET manifest {} failed ({st}): {body}", self.image.reference);
+            bail!(
+                "GET manifest {} failed ({st}): {body}",
+                self.image.reference
+            );
         }
         let hdr_digest = resp
             .headers()
@@ -1363,7 +1377,12 @@ pub async fn push_oci_image_with_progress(
     }
     let nai_cfg = load_nai_config(data_dir);
     let img = ImageRef::parse_with_config(&args.reference, &nai_cfg)?;
-    let auth = resolve_auth(&img.host, &nai_cfg, args.username.clone(), args.password.clone());
+    let auth = resolve_auth(
+        &img.host,
+        &nai_cfg,
+        args.username.clone(),
+        args.password.clone(),
+    );
     let mut client = OciClient::new(img.clone(), auth, "pull,push")?;
 
     let blobs_dir = data_dir.join("blobs/sha256");
@@ -1598,7 +1617,12 @@ pub async fn push_oci_image_with_progress(
     if let Some(ref kernel_path) = args.kernel_path {
         let kernel_idx = effective_refs.len() + usize::from(args.aux_disk.is_some());
         let (digest, size) = client
-            .upload_file_chunked(kernel_path, "kernelcache.im4p", kernel_idx, progress.as_ref())
+            .upload_file_chunked(
+                kernel_path,
+                "kernelcache.im4p",
+                kernel_idx,
+                progress.as_ref(),
+            )
             .await?;
         let mut ann = BTreeMap::new();
         ann.insert(
@@ -1616,7 +1640,9 @@ pub async fn push_oci_image_with_progress(
     }
 
     let compression = image_compression(
-        layer_descs[..effective_refs.len()].iter().map(|d| d.media_type.as_str()),
+        layer_descs[..effective_refs.len()]
+            .iter()
+            .map(|d| d.media_type.as_str()),
     );
     let mut cfg = json!({
         "schemaVersion": 1,
@@ -1651,7 +1677,10 @@ pub async fn push_oci_image_with_progress(
 
     let mut manifest_annotations: BTreeMap<String, String> = BTreeMap::new();
     if let Some(bs) = args.block_size_hint {
-        manifest_annotations.insert(NAI_ANNOTATION_STORAGE_BLOCK_SIZE.to_string(), bs.to_string());
+        manifest_annotations.insert(
+            NAI_ANNOTATION_STORAGE_BLOCK_SIZE.to_string(),
+            bs.to_string(),
+        );
     }
     if let Some(ref sm_path) = args.startup_manifest_path {
         let sm_bytes = tokio::fs::read(sm_path)
@@ -1795,9 +1824,7 @@ pub async fn pull_oci_image_with_progress(
     }
 
     let blobs_dir = data_dir.join("blobs/sha256");
-    let local_name = args
-        .local_name
-        .unwrap_or_else(|| img.default_local_name());
+    let local_name = args.local_name.unwrap_or_else(|| img.default_local_name());
     let img_dir = data_dir.join("images").join(&local_name);
     tokio::fs::create_dir_all(&img_dir).await?;
     tokio::fs::write(img_dir.join("manifest.json"), &manifest_bytes).await?;
@@ -1839,7 +1866,9 @@ pub async fn pull_oci_image_with_progress(
             if let Some(p) = nai_sec
                 .get("profile")
                 .or_else(|| cfg_val.get("profile"))
-                .and_then(|v| serde_json::from_value::<nai_protocol::MachineProfile>(v.clone()).ok())
+                .and_then(|v| {
+                    serde_json::from_value::<nai_protocol::MachineProfile>(v.clone()).ok()
+                })
             {
                 img_profile = p;
             }
@@ -1884,7 +1913,10 @@ pub async fn pull_oci_image_with_progress(
     } else {
         ":"
     };
-    let oci_uri = format!("{oci_scheme}://{}/{}{oci_sep}{}", img.host, img.repo, img.reference);
+    let oci_uri = format!(
+        "{oci_scheme}://{}/{}{oci_sep}{}",
+        img.host, img.repo, img.reference
+    );
 
     let storage_block_size = manifest
         .annotations
@@ -1968,7 +2000,10 @@ pub async fn pull_oci_image_with_progress(
                 } else if is_kernel {
                     "kernelcache.im4p".to_string()
                 } else {
-                    format!("layer-{idx}.{}.obd", LayerEncoding::from_media(&layer.media_type).name())
+                    format!(
+                        "layer-{idx}.{}.obd",
+                        LayerEncoding::from_media(&layer.media_type).name()
+                    )
                 }
             });
         // Always materialize small non-disk artifacts (`aux.img`, `kernelcache.im4p`,
@@ -2082,11 +2117,7 @@ pub async fn pull_oci_image_with_progress(
         tokio::fs::symlink(&blob_path, &link_path)
             .await
             .with_context(|| {
-                format!(
-                    "symlink {} -> {}",
-                    link_path.display(),
-                    blob_path.display()
-                )
+                format!("symlink {} -> {}", link_path.display(), blob_path.display())
             })?;
         if plan.is_startup_manifest {
             startup_manifest_path = Some(link_path);
@@ -2225,7 +2256,8 @@ mod tests {
         assert_eq!(r2.reference, "sha256:abcdef0123456789");
         assert_eq!(r2.default_local_name(), "app-abcdef012345");
 
-        let r3 = ImageRef::parse("oci+http://192.0.2.10:15000/nai/macos:26.5-headless").unwrap();
+        let r3 =
+            ImageRef::parse("oci+http://192.0.2.10:15000/nai/macos:26.5-headless").unwrap();
         assert_eq!(r3.scheme, "http");
         assert_eq!(r3.host, "192.0.2.10:15000");
         assert_eq!(r3.repo, "nai/macos");
@@ -2451,7 +2483,8 @@ mod tests {
                         let rest = path.strip_prefix("/v2/").unwrap_or("");
                         let (repo, dig) = rest.split_once("/blobs/").unwrap_or(("", ""));
                         if blobs.lock().unwrap().contains_key(&format!("{repo}:{dig}")) {
-                            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()
+                            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                                .to_vec()
                         } else {
                             b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()
                         }
@@ -2477,7 +2510,8 @@ mod tests {
                             }
                         }
                         if let (Some(md), Some(fr)) = (mount_dig, from_repo) {
-                            let src_data = blobs.lock().unwrap().get(&format!("{fr}:{md}")).cloned();
+                            let src_data =
+                                blobs.lock().unwrap().get(&format!("{fr}:{md}")).cloned();
                             if let Some(data) = src_data {
                                 blobs.lock().unwrap().insert(format!("{repo}:{md}"), data);
                                 mount_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2538,7 +2572,8 @@ mod tests {
                     } else if method == "GET" && path.contains("/blobs/") {
                         let rest = path.strip_prefix("/v2/").unwrap_or("");
                         let (repo, dig) = rest.split_once("/blobs/").unwrap_or(("", ""));
-                        if let Some(b) = blobs.lock().unwrap().get(&format!("{repo}:{dig}")).cloned()
+                        if let Some(b) =
+                            blobs.lock().unwrap().get(&format!("{repo}:{dig}")).cloned()
                         {
                             let mut out = format!(
                                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
@@ -2551,7 +2586,8 @@ mod tests {
                             b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()
                         }
                     } else {
-                        b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()
+                        b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                            .to_vec()
                     };
                     let _ = sock.write_all(&resp).await;
                 });
@@ -2635,7 +2671,10 @@ mod tests {
         // Per-layer push progress: every layer bar must reach a terminal state with byte totals.
         {
             let events = push_events.lock().unwrap();
-            assert!(!events.is_empty(), "push must emit per-layer progress events");
+            assert!(
+                !events.is_empty(),
+                "push must emit per-layer progress events"
+            );
             assert!(
                 events.iter().any(|e| e.phase == LayerPhase::Hashing),
                 "push must report hashing progress"
@@ -2656,8 +2695,7 @@ mod tests {
         assert_eq!(push_res["layers"][1]["mediaType"], NAI_LZ4_LAYER_MEDIA_TYPE);
         assert_eq!(push_res["layers"][1]["digest"], local_digest);
         assert!(blobs.lock().unwrap().values().any(|bytes| {
-            serde_json::from_slice::<Value>(bytes)
-                .is_ok_and(|cfg| cfg["compression"] == "mixed")
+            serde_json::from_slice::<Value>(bytes).is_ok_and(|cfg| cfg["compression"] == "mixed")
         }));
         // External base layer MUST have used cross-repo blob mount (zero re-upload)!
         assert_eq!(
@@ -2789,7 +2827,8 @@ mod tests {
                         Vec::new()
                     };
                     let head = if body.is_empty() {
-                        "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string()
+                        "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                            .to_string()
                     } else {
                         format!(
                             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
@@ -2826,7 +2865,10 @@ mod tests {
         assert_eq!(rec.layers.len(), 2);
 
         let events = events.lock().unwrap();
-        for (idx, size) in [(0usize, layer_a.len() as u64), (1usize, layer_b.len() as u64)] {
+        for (idx, size) in [
+            (0usize, layer_a.len() as u64),
+            (1usize, layer_b.len() as u64),
+        ] {
             let for_layer: Vec<_> = events.iter().filter(|e| e.index == idx).collect();
             assert!(
                 for_layer.iter().any(|e| e.phase == LayerPhase::Waiting),
@@ -2844,7 +2886,10 @@ mod tests {
             assert_eq!(done.bytes_done, size);
             assert_eq!(done.bytes_total, size);
             let mut last = 0;
-            for e in for_layer.iter().filter(|e| e.phase == LayerPhase::Downloading) {
+            for e in for_layer
+                .iter()
+                .filter(|e| e.phase == LayerPhase::Downloading)
+            {
                 assert!(e.bytes_done >= last, "progress must be monotonic");
                 last = e.bytes_done;
             }

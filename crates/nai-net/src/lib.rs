@@ -124,7 +124,9 @@ mod tests {
                     if text.starts_with("GET ") {
                         // Verify private traffic token header was stripped before reaching guest!
                         assert!(
-                            !text.to_ascii_lowercase().contains("e2b-traffic-access-token"),
+                            !text
+                                .to_ascii_lowercase()
+                                .contains("e2b-traffic-access-token"),
                             "traffic token leaked to guest: {text}"
                         );
                         let _ = s
@@ -166,9 +168,11 @@ mod tests {
 
         // 1. Public subdomain HTTP request (`Host: 3000-fork42.localhost`)
         let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
-        c1.write_all(b"GET / HTTP/1.1\r\nHost: 3000-fork42.localhost:8000\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
+        c1.write_all(
+            b"GET / HTTP/1.1\r\nHost: 3000-fork42.localhost:8000\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
         let mut resp = Vec::new();
         c1.read_to_end(&mut resp).await.unwrap();
         assert!(String::from_utf8_lossy(&resp).ends_with("hello"));
@@ -278,7 +282,8 @@ mod tests {
             dst_addr: gw_mac,
             ethertype: EthernetProtocol::Ipv4,
         };
-        let mut syn = vec![0u8; eth_repr.buffer_len() + ip_repr.buffer_len() + tcp_repr.buffer_len()];
+        let mut syn =
+            vec![0u8; eth_repr.buffer_len() + ip_repr.buffer_len() + tcp_repr.buffer_len()];
         let mut e = EthernetFrame::new_unchecked(&mut syn);
         eth_repr.emit(&mut e);
         let mut ip = Ipv4Packet::new_unchecked(e.payload_mut());
@@ -491,8 +496,8 @@ mod tests {
     #[tokio::test]
     async fn ipv6_ndp_ra_na_airgapped_rst_and_icmpv6_prohibited() {
         use smoltcp::wire::{
-            Icmpv6Message, Icmpv6Packet, Icmpv6Repr, Ipv6Address, Ipv6Packet, Ipv6Repr,
-            NdiscRepr, RawHardwareAddress,
+            Icmpv6Message, Icmpv6Packet, Icmpv6Repr, Ipv6Address, Ipv6Packet, Ipv6Repr, NdiscRepr,
+            RawHardwareAddress,
         };
 
         let dir = tempfile::tempdir().unwrap();

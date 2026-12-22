@@ -264,9 +264,14 @@ impl MetaOp {
             }
             MetaOp::Workdir { path } => format!("WORKDIR {path}"),
             MetaOp::User { user } => format!("USER {user}"),
-            MetaOp::Cmd { argv, .. } => format!("CMD {}", serde_json::to_string(argv).unwrap_or_default()),
+            MetaOp::Cmd { argv, .. } => {
+                format!("CMD {}", serde_json::to_string(argv).unwrap_or_default())
+            }
             MetaOp::Entrypoint { argv, .. } => {
-                format!("ENTRYPOINT {}", serde_json::to_string(argv).unwrap_or_default())
+                format!(
+                    "ENTRYPOINT {}",
+                    serde_json::to_string(argv).unwrap_or_default()
+                )
             }
             MetaOp::Expose { ports } => format!("EXPOSE {}", ports.join(" ")),
             MetaOp::Label { pairs } => {
@@ -281,7 +286,10 @@ impl MetaOp {
                 format!("SHELL {}", serde_json::to_string(argv).unwrap_or_default())
             }
             MetaOp::Volume { paths } => {
-                format!("VOLUME {}", serde_json::to_string(paths).unwrap_or_default())
+                format!(
+                    "VOLUME {}",
+                    serde_json::to_string(paths).unwrap_or_default()
+                )
             }
         }
     }
@@ -335,13 +343,21 @@ impl MetaOp {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CopySource {
-    Context { paths: Vec<String> },
+    Context {
+        paths: Vec<String>,
+    },
     Inline {
         filename: String,
         content: Vec<u8>,
     },
-    Stage { stage_idx: usize, paths: Vec<String> },
-    Image { reference: String, paths: Vec<String> },
+    Stage {
+        stage_idx: usize,
+        paths: Vec<String>,
+    },
+    Image {
+        reference: String,
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,13 +412,8 @@ impl CopyOp {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunCommand {
-    Shell {
-        script: String,
-        shell: Vec<String>,
-    },
-    Exec {
-        argv: Vec<String>,
-    },
+    Shell { script: String, shell: Vec<String> },
+    Exec { argv: Vec<String> },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,7 +424,6 @@ pub enum CacheSharing {
     Private,
     Locked,
 }
-
 
 /// Source of a standard Docker BuildKit `RUN --mount=type=bind` mount.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -626,7 +636,10 @@ impl RunOp {
                 format!("{prefix}{compact}")
             }
             RunCommand::Exec { argv } => {
-                format!("{prefix}{}", serde_json::to_string(argv).unwrap_or_default())
+                format!(
+                    "{prefix}{}",
+                    serde_json::to_string(argv).unwrap_or_default()
+                )
             }
         }
     }

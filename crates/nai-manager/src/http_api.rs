@@ -6,7 +6,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
-use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION, CONNECTION, CONTENT_TYPE, UPGRADE};
+use axum::http::header::{
+    HeaderName, HeaderValue, AUTHORIZATION, CONNECTION, CONTENT_TYPE, UPGRADE,
+};
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -114,13 +116,16 @@ fn parse_optional_json(bytes: &[u8]) -> ApiResult<Value> {
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(json!({}));
     }
-    serde_json::from_slice(bytes)
-        .map_err(|e| ApiErr::new(StatusCode::BAD_REQUEST, "bad_request", format!("bad JSON body: {e}")))
+    serde_json::from_slice(bytes).map_err(|e| {
+        ApiErr::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            format!("bad JSON body: {e}"),
+        )
+    })
 }
 
-fn sse_response(
-    rx: mpsc::Receiver<std::result::Result<Event, Infallible>>,
-) -> impl IntoResponse {
+fn sse_response(rx: mpsc::Receiver<std::result::Result<Event, Infallible>>) -> impl IntoResponse {
     Sse::new(ReceiverStream::new(rx)).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
@@ -260,10 +265,16 @@ async fn tcp_api_auth_middleware(
 fn build_router(state: Arc<ManagerState>) -> Router {
     // Separate streaming `/cp`, `/proxy`, and `/build/contexts` routes so uploads & guest proxies aren't capped at 16 MiB.
     let streaming_routes = Router::new()
-        .route("/v1/build/contexts", post(crate::build::build_context_upload))
+        .route(
+            "/v1/build/contexts",
+            post(crate::build::build_context_upload),
+        )
         .route("/v1/vms/{id}/cp", get(vm_cp_download).put(vm_cp_upload))
         .route("/v1/vms/{id}/proxy/{port}", any(vm_guest_proxy_root))
-        .route("/v1/vms/{id}/proxy/{port}/{*rest}", any(vm_guest_proxy_path))
+        .route(
+            "/v1/vms/{id}/proxy/{port}/{*rest}",
+            any(vm_guest_proxy_path),
+        )
         .layer(DefaultBodyLimit::disable());
 
     Router::new()
@@ -360,10 +371,7 @@ fn build_router(state: Arc<ManagerState>) -> Router {
         // Volumes & Host Disks
         .route("/v1/volumes", get(volumes_list).post(volumes_create))
         .route("/v1/volumes/prune", post(volumes_prune))
-        .route(
-            "/v1/volumes/{id}",
-            get(volume_get).delete(volume_delete),
-        )
+        .route("/v1/volumes/{id}", get(volume_get).delete(volume_delete))
         .route("/v1/disks", post(disks_create))
         // Async Managed Tasks
         .route("/v1/tasks", get(tasks_list))
@@ -404,9 +412,7 @@ async fn healthz() -> impl IntoResponse {
 async fn prometheus_metrics(State(state): State<Arc<ManagerState>>) -> impl IntoResponse {
     let sock = state.effective_storaged_sock();
     let storaged = crate::metrics::query_storaged_stats(sock.as_deref()).await;
-    let body = state
-        .metrics
-        .render_prometheus(&state, storaged.as_ref());
+    let body = state.metrics.render_prometheus(&state, storaged.as_ref());
     (
         StatusCode::OK,
         [(CONTENT_TYPE, crate::metrics::PROMETHEUS_CONTENT_TYPE)],
@@ -603,22 +609,15 @@ async fn images_list(State(state): State<Arc<ManagerState>>) -> impl IntoRespons
     Json(state.list_images_detailed())
 }
 
-async fn images_pull(
-    State(state): State<Arc<ManagerState>>,
-    body: Bytes,
-) -> ApiResult<Response> {
+async fn images_pull(State(state): State<Arc<ManagerState>>, body: Bytes) -> ApiResult<Response> {
     let val = parse_optional_json(&body)?;
-    let pull_req: ImagePullRequest = serde_json::from_value(val).map_err(|e| {
-        ApiErr::new(StatusCode::BAD_REQUEST, "bad_request", format!("{e}"))
-    })?;
+    let pull_req: ImagePullRequest = serde_json::from_value(val)
+        .map_err(|e| ApiErr::new(StatusCode::BAD_REQUEST, "bad_request", format!("{e}")))?;
     let accepted = state.start_pull_image_task(pull_req);
     Ok(json_status(StatusCode::ACCEPTED, &accepted))
 }
 
-async fn images_tag(
-    State(state): State<Arc<ManagerState>>,
-    body: Bytes,
-) -> ApiResult<Response> {
+async fn images_tag(State(state): State<Arc<ManagerState>>, body: Bytes) -> ApiResult<Response> {
     let val = parse_optional_json(&body)?;
     let res = state.dispatch_rpc("tag_image", val).await?;
     if let Ok(rec) = serde_json::from_value::<nai_protocol::ImageRecord>(res.clone()) {
@@ -767,7 +766,9 @@ async fn storage_trace_start(
         .start_trace(stack_key.as_deref())
         .await
         .map_err(ApiErr::from_anyhow)?;
-    Ok(Json(json!({ "ok": true, "armed": stack_key.is_none(), "active_stacks": keys })))
+    Ok(Json(
+        json!({ "ok": true, "armed": stack_key.is_none(), "active_stacks": keys }),
+    ))
 }
 
 async fn storage_trace_stop(
@@ -853,10 +854,7 @@ async fn vms_list(State(state): State<Arc<ManagerState>>) -> ApiResult<Json<Valu
     Ok(Json(state.dispatch_rpc("list_vms", json!({})).await?))
 }
 
-async fn vms_create(
-    State(state): State<Arc<ManagerState>>,
-    body: Bytes,
-) -> ApiResult<Response> {
+async fn vms_create(State(state): State<Arc<ManagerState>>, body: Bytes) -> ApiResult<Response> {
     let val = parse_optional_json(&body)?;
     let start_after = val.get("start").and_then(|v| v.as_bool()).unwrap_or(false);
     let cold = val.get("cold").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -878,9 +876,8 @@ async fn vms_create(
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
     };
-    let pull_policy = crate::state::PullPolicyMode::parse_opt(
-        val.get("pull_policy").and_then(|v| v.as_str()),
-    )?;
+    let pull_policy =
+        crate::state::PullPolicyMode::parse_opt(val.get("pull_policy").and_then(|v| v.as_str()))?;
     let lazy_pull = val.get("lazy").and_then(|v| v.as_bool()).unwrap_or(true);
     let mut config_val = val.get("config").cloned().unwrap_or(val);
 
@@ -1111,7 +1108,10 @@ async fn vms_batch_metrics(
     let mut out = serde_json::Map::with_capacity(existing.len());
     for id in existing {
         let samples = state.metrics.history(&id, q.start_ms, q.end_ms);
-        out.insert(id, serde_json::to_value(samples).unwrap_or_else(|_| json!([])));
+        out.insert(
+            id,
+            serde_json::to_value(samples).unwrap_or_else(|_| json!([])),
+        );
     }
     Ok(json_status(StatusCode::OK, &json!({ "vms": out })))
 }
@@ -1319,7 +1319,9 @@ async fn vm_display_get(
     State(state): State<Arc<ManagerState>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(state.proxy_vmm_rpc(&id, "display_info", json!({})).await?))
+    Ok(Json(
+        state.proxy_vmm_rpc(&id, "display_info", json!({})).await?,
+    ))
 }
 
 async fn vm_display_resize(
@@ -1413,7 +1415,9 @@ async fn vm_recording_status(
     State(state): State<Arc<ManagerState>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(state.proxy_vmm_rpc(&id, "record_status", json!({})).await?))
+    Ok(Json(
+        state.proxy_vmm_rpc(&id, "record_status", json!({})).await?,
+    ))
 }
 
 async fn vm_recording_start(
@@ -1429,14 +1433,18 @@ async fn vm_recording_stop(
     State(state): State<Arc<ManagerState>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(state.proxy_vmm_rpc(&id, "record_stop", json!({})).await?))
+    Ok(Json(
+        state.proxy_vmm_rpc(&id, "record_stop", json!({})).await?,
+    ))
 }
 
 async fn vm_camera_status(
     State(state): State<Arc<ManagerState>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(state.proxy_vmm_rpc(&id, "camera_status", json!({})).await?))
+    Ok(Json(
+        state.proxy_vmm_rpc(&id, "camera_status", json!({})).await?,
+    ))
 }
 
 async fn vm_camera_update(
@@ -1457,7 +1465,9 @@ async fn vm_camera_detach(
     State(state): State<Arc<ManagerState>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(state.proxy_vmm_rpc(&id, "camera_detach", json!({})).await?))
+    Ok(Json(
+        state.proxy_vmm_rpc(&id, "camera_detach", json!({})).await?,
+    ))
 }
 
 // =============================================================================
@@ -1931,10 +1941,8 @@ async fn vm_cp_download(
                                 .header(CONTENT_TYPE, "application/octet-stream");
                             if let Some(stat) = ack.get("stat") {
                                 if let Some(sz) = stat.get("size").and_then(|v| v.as_u64()) {
-                                    builder = builder.header(
-                                        axum::http::header::CONTENT_LENGTH,
-                                        sz.to_string(),
-                                    );
+                                    builder = builder
+                                        .header(axum::http::header::CONTENT_LENGTH, sz.to_string());
                                 }
                                 if let Ok(stat_json) = serde_json::to_string(stat) {
                                     if let Ok(hv) = HeaderValue::from_str(&stat_json) {
@@ -1943,8 +1951,10 @@ async fn vm_cp_download(
                                     }
                                 }
                             }
-                            let body =
-                                Body::from_stream(ReaderStream::with_capacity(br, CP_STREAM_BUF_BYTES));
+                            let body = Body::from_stream(ReaderStream::with_capacity(
+                                br,
+                                CP_STREAM_BUF_BYTES,
+                            ));
                             return builder
                                 .body(body)
                                 .map_err(|e| ApiErr::from_anyhow(anyhow!("{e}")));
@@ -1978,7 +1988,10 @@ async fn vm_cp_download(
 
     let mut br = BufReader::with_capacity(CP_STREAM_BUF_BYTES, r);
     let mut ack_line = String::new();
-    let n = br.read_line(&mut ack_line).await.map_err(anyhow::Error::from)?;
+    let n = br
+        .read_line(&mut ack_line)
+        .await
+        .map_err(anyhow::Error::from)?;
     if n == 0 {
         return Err(ApiErr::new(
             StatusCode::BAD_GATEWAY,
@@ -2032,7 +2045,10 @@ async fn vm_cp_upload(
     let is_raw_file = headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/octet-stream"));
+        .is_some_and(|ct| {
+            ct.to_ascii_lowercase()
+                .starts_with("application/octet-stream")
+        });
 
     let content_len = q.size.or_else(|| {
         headers
@@ -2145,7 +2161,10 @@ async fn snapshots_prune(
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let val = parse_optional_json(&body)?;
-    let dry_run = val.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+    let dry_run = val
+        .get("dry_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     Ok(Json(
         state
             .dispatch_rpc("gc_snapshots", json!({ "dry_run": dry_run }))
@@ -2245,10 +2264,7 @@ async fn volumes_prune(
     Ok(Json(state.dispatch_rpc("prune_volumes", val).await?))
 }
 
-async fn disks_create(
-    State(state): State<Arc<ManagerState>>,
-    body: Bytes,
-) -> ApiResult<Response> {
+async fn disks_create(State(state): State<Arc<ManagerState>>, body: Bytes) -> ApiResult<Response> {
     let val = parse_optional_json(&body)?;
     let res = state.dispatch_rpc("create_disk", val).await?;
     Ok(json_status(StatusCode::CREATED, &res))
@@ -2509,17 +2525,18 @@ async fn proxy_to_guest_http(
         }
     };
 
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(guest_stream)).await {
-        Ok(pair) => pair,
-        Err(e) => {
-            return ApiErr::new(
-                StatusCode::BAD_GATEWAY,
-                "bad_gateway",
-                format!("guest HTTP/1.1 handshake failed for {vm_id}:{port}: {e}"),
-            )
-            .into_response();
-        }
-    };
+    let (mut sender, conn) =
+        match hyper::client::conn::http1::handshake(TokioIo::new(guest_stream)).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                return ApiErr::new(
+                    StatusCode::BAD_GATEWAY,
+                    "bad_gateway",
+                    format!("guest HTTP/1.1 handshake failed for {vm_id}:{port}: {e}"),
+                )
+                .into_response();
+            }
+        };
     tokio::spawn(async move {
         let _ = conn.with_upgrades().await;
     });
@@ -2721,7 +2738,9 @@ mod tests {
 
         let http_dial = tmp.path().join("vm-http.dial.sock");
         let _h1 = spawn_mock_guest_dial_sock(http_dial.clone(), "http");
-        state.dial_registry.register("vm-http".to_string(), http_dial);
+        state
+            .dial_registry
+            .register("vm-http".to_string(), http_dial);
 
         let tcp_dial = tmp.path().join("vm-tcp.dial.sock");
         let _h2 = spawn_mock_guest_dial_sock(tcp_dial.clone(), "echo");
@@ -2767,7 +2786,10 @@ mod tests {
         let mut br = BufReader::new(s);
         let mut status_line = String::new();
         br.read_line(&mut status_line).await.unwrap();
-        assert!(status_line.starts_with("HTTP/1.1 200"), "status={status_line}");
+        assert!(
+            status_line.starts_with("HTTP/1.1 200"),
+            "status={status_line}"
+        );
         // Drain response headers until blank line
         loop {
             let mut hdr = String::new();
@@ -3024,10 +3046,13 @@ mod tests {
                 dax_file: None,
                 labels: std::collections::BTreeMap::new(),
             };
-            state
-                .vms
-                .lock()
-                .insert(vm_id.clone(), crate::state::PersistedVm { record: rec, config: cfg });
+            state.vms.lock().insert(
+                vm_id.clone(),
+                crate::state::PersistedVm {
+                    record: rec,
+                    config: cfg,
+                },
+            );
             state.metrics.record(
                 &vm_id,
                 nai_protocol::VmMetricsSample {
@@ -3131,7 +3156,8 @@ mod tests {
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     assert!(
-                        !req.to_ascii_lowercase().contains("e2b-traffic-access-token"),
+                        !req.to_ascii_lowercase()
+                            .contains("e2b-traffic-access-token"),
                         "traffic token leaked to guest: {req}"
                     );
                     let _ = s
@@ -3186,7 +3212,9 @@ mod tests {
                             )
                         };
                         let _ = w
-                            .write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes())
+                            .write_all(
+                                format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes(),
+                            )
                             .await;
                     }
                 });
@@ -3344,8 +3372,10 @@ mod tests {
         // 4. CONNECT vm-net-1:{guest_port} WITHOUT token -> 403 Forbidden
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(
-            format!("CONNECT vm-net-1:{guest_port} HTTP/1.1\r\nHost: vm-net-1:{guest_port}\r\n\r\n")
-                .as_bytes(),
+            format!(
+                "CONNECT vm-net-1:{guest_port} HTTP/1.1\r\nHost: vm-net-1:{guest_port}\r\n\r\n"
+            )
+            .as_bytes(),
         )
         .await
         .unwrap();
@@ -3521,8 +3551,12 @@ mod tests {
         assert_eq!(rec1["image_id"], "gui-demo-v1");
 
         // 5. Scheme-normalized `find_image_record` hits whether queried with `oci+http://`, `http://`, or bare.
-        assert!(state.find_image_record(&format!("http://{reg_addr}/nai/gui-demo:v1")).is_some());
-        assert!(state.find_image_record(&format!("{reg_addr}/nai/gui-demo:v1")).is_some());
+        assert!(state
+            .find_image_record(&format!("http://{reg_addr}/nai/gui-demo:v1"))
+            .is_some());
+        assert!(state
+            .find_image_record(&format!("{reg_addr}/nai/gui-demo:v1"))
+            .is_some());
 
         // 6. Explicit `--profile headless` (`explicit_profile == true`) overrides image profile.
         let r3 = post_vms(make_create_req("vm-explicit-headless", "missing", true)).await;

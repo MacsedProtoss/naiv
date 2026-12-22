@@ -203,9 +203,7 @@ impl VmNetworkPolicyUpdate {
             allow_public_traffic: self
                 .allow_public_traffic
                 .unwrap_or(current.allow_public_traffic),
-            allow_host_access: self
-                .allow_host_access
-                .unwrap_or(current.allow_host_access),
+            allow_host_access: self.allow_host_access.unwrap_or(current.allow_host_access),
             allowed_host_ports: self
                 .allowed_host_ports
                 .clone()
@@ -392,10 +390,7 @@ fn default_subnet_prefix() -> u8 {
 }
 
 fn default_proxy_domains() -> Vec<String> {
-    vec![
-        "localhost".to_string(),
-        "127.0.0.1.nip.io".to_string(),
-    ]
+    vec!["localhost".to_string(), "127.0.0.1.nip.io".to_string()]
 }
 
 impl Default for NodeNetworkConfig {

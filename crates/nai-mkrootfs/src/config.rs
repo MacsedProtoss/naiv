@@ -369,10 +369,8 @@ pub const GUI_PRIVATEFRAMEWORKS_EXCLUDES: &[&str] = &[
     "AppStoreDaemon.framework",
 ];
 
-pub const GUI_RESTORE_PRIVATEFRAMEWORKS: &[&str] = &[
-    "ContactsPersistence.framework",
-    "FileProvider.framework",
-];
+pub const GUI_RESTORE_PRIVATEFRAMEWORKS: &[&str] =
+    &["ContactsPersistence.framework", "FileProvider.framework"];
 
 pub const GUI_FONT_PATTERNS: &[&str] = &[
     "SF*",

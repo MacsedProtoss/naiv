@@ -645,99 +645,104 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
             }
             #[cfg(target_os = "macos")]
             {
-            let staging = client
-                .data_dir()
-                .join("staging")
-                .join(format!("import-{}", &uuid::Uuid::new_v4().to_string()[..8]));
-            std::fs::create_dir_all(&staging)?;
-            let mut imported_lineage = nai_protocol::ImageLineage::default();
-            let work_raw = if inject_agent {
-                let cloned = staging.join("root.raw");
-                nai_mkrootfs::fs::cow_clone_file(&abs_raw, &cloned)?;
-                let agent_bin = crate::client::find_internal_bin("nai-agent");
-                if !agent_bin.is_file() {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    bail!("--inject-agent requires nai-agent binary at '{}'", agent_bin.display());
+                let staging = client
+                    .data_dir()
+                    .join("staging")
+                    .join(format!("import-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+                std::fs::create_dir_all(&staging)?;
+                let mut imported_lineage = nai_protocol::ImageLineage::default();
+                let work_raw = if inject_agent {
+                    let cloned = staging.join("root.raw");
+                    nai_mkrootfs::fs::cow_clone_file(&abs_raw, &cloned)?;
+                    let agent_bin = crate::client::find_internal_bin("nai-agent");
+                    if !agent_bin.is_file() {
+                        let _ = std::fs::remove_dir_all(&staging);
+                        bail!(
+                            "--inject-agent requires nai-agent binary at '{}'",
+                            agent_bin.display()
+                        );
+                    }
+                    let prep = nai_mkrootfs::prepare_stock_raw(&nai_mkrootfs::StockPrepareArgs {
+                        root_disk: cloned.clone(),
+                        is_block_dev: false,
+                        agent_bin: Some(agent_bin),
+                        inject_agent: true,
+                        user: "nai".to_string(),
+                        password: "nai".to_string(),
+                    })?;
+                    imported_lineage.os_version = prep.os_version;
+                    imported_lineage.os_build = prep.os_build;
+                    imported_lineage.dyld_uuid = prep.dyld_uuid;
+                    imported_lineage.variant = Some("stock".to_string());
+                    cloned
+                } else {
+                    abs_raw
+                };
+                let dst_dir = client.data_dir().join("images").join(&image_id);
+                std::fs::create_dir_all(&dst_dir)?;
+                let layer_path = dst_dir.join("base.obd");
+                let virtual_size =
+                    nai_storage::import_raw_to_layer(&work_raw, &layer_path, &compression)?;
+                let aux_path = if let Some(ref a) = aux {
+                    let abs_a = absolutize_path(a)?;
+                    let dst_a = dst_dir.join("aux.img");
+                    nai_mkrootfs::fs::cow_clone_file(&abs_a, &dst_a)?;
+                    Some(dst_a)
+                } else {
+                    None
+                };
+                let parsed_ecid = ecid.as_deref().map(oci::parse_ecid).transpose()?;
+                let eff_profile = match profile.as_deref() {
+                    Some("headless" | "macos-headless") => {
+                        nai_protocol::MachineProfile::MacosHeadless
+                    }
+                    _ => nai_protocol::MachineProfile::MacosGui,
+                };
+                let rec = nai_protocol::ImageRecord {
+                    name: image_id.clone(),
+                    backend: nai_protocol::DiskBackendKind::OverlayBd,
+                    root_path: layer_path.clone(),
+                    layers: vec![layer_path.clone()],
+                    layer_refs: vec![nai_protocol::LayerRef::Local {
+                        path: layer_path,
+                        digest: None,
+                        size_bytes: None,
+                    }],
+                    aux_path,
+                    aux_digest: None,
+                    storage_block_size: None,
+                    storage_prefetch: None,
+                    startup_manifest_path: None,
+                    startup_manifest_digest: None,
+                    ecid: parsed_ecid,
+                    kernel_path: None,
+                    lineage: imported_lineage,
+                    boot_args,
+                    oci_reference: None,
+                    oci_digest: None,
+                    profile: eff_profile,
+                    kind: nai_protocol::ImageKind::Macos,
+                    rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
+                    boot_contract: nai_protocol::BootContractKind::VmappleDirect,
+                    runtime_config: Default::default(),
+                    warm_snapshot_id: None,
+                    build_provenance: None,
+                    virtual_size,
+                    created_at_unix_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                };
+                let _ = std::fs::remove_dir_all(&staging);
+                let res = client
+                    .post_json("/v1/images/register", &json!({ "record": &rec }))
+                    .await?;
+                if out.is_json() {
+                    out.print_value(&res)
+                } else {
+                    out.print_id(&image_id);
+                    Ok(())
                 }
-                let prep = nai_mkrootfs::prepare_stock_raw(&nai_mkrootfs::StockPrepareArgs {
-                    root_disk: cloned.clone(),
-                    is_block_dev: false,
-                    agent_bin: Some(agent_bin),
-                    inject_agent: true,
-                    user: "nai".to_string(),
-                    password: "nai".to_string(),
-                })?;
-                imported_lineage.os_version = prep.os_version;
-                imported_lineage.os_build = prep.os_build;
-                imported_lineage.dyld_uuid = prep.dyld_uuid;
-                imported_lineage.variant = Some("stock".to_string());
-                cloned
-            } else {
-                abs_raw
-            };
-            let dst_dir = client.data_dir().join("images").join(&image_id);
-            std::fs::create_dir_all(&dst_dir)?;
-            let layer_path = dst_dir.join("base.obd");
-            let virtual_size =
-                nai_storage::import_raw_to_layer(&work_raw, &layer_path, &compression)?;
-            let aux_path = if let Some(ref a) = aux {
-                let abs_a = absolutize_path(a)?;
-                let dst_a = dst_dir.join("aux.img");
-                nai_mkrootfs::fs::cow_clone_file(&abs_a, &dst_a)?;
-                Some(dst_a)
-            } else {
-                None
-            };
-            let parsed_ecid = ecid.as_deref().map(oci::parse_ecid).transpose()?;
-            let eff_profile = match profile.as_deref() {
-                Some("headless" | "macos-headless") => nai_protocol::MachineProfile::MacosHeadless,
-                _ => nai_protocol::MachineProfile::MacosGui,
-            };
-            let rec = nai_protocol::ImageRecord {
-                name: image_id.clone(),
-                backend: nai_protocol::DiskBackendKind::OverlayBd,
-                root_path: layer_path.clone(),
-                layers: vec![layer_path.clone()],
-                layer_refs: vec![nai_protocol::LayerRef::Local {
-                    path: layer_path,
-                    digest: None,
-                    size_bytes: None,
-                }],
-                aux_path,
-                aux_digest: None,
-                storage_block_size: None,
-                storage_prefetch: None,
-                startup_manifest_path: None,
-                startup_manifest_digest: None,
-                ecid: parsed_ecid,
-                kernel_path: None,
-                lineage: imported_lineage,
-                boot_args,
-                oci_reference: None,
-                oci_digest: None,
-                profile: eff_profile,
-                kind: nai_protocol::ImageKind::Macos,
-                rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
-                boot_contract: nai_protocol::BootContractKind::VmappleDirect,
-                runtime_config: Default::default(),
-                warm_snapshot_id: None,
-                build_provenance: None,
-                virtual_size,
-                created_at_unix_ms: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0),
-            };
-            let _ = std::fs::remove_dir_all(&staging);
-            let res = client
-                .post_json("/v1/images/register", &json!({ "record": &rec }))
-                .await?;
-            if out.is_json() {
-                out.print_value(&res)
-            } else {
-                out.print_id(&image_id);
-                Ok(())
-            }
             }
         }
         ImageCmd::ImportIpsw {
@@ -745,7 +750,9 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
             ipsw_path,
             disk_gb,
         } => {
-            eprintln!("note: `nai image import-ipsw` is deprecated; delegating to `nai image init`");
+            eprintln!(
+                "note: `nai image import-ipsw` is deprecated; delegating to `nai image init`"
+            );
             let init_args = InitArgs {
                 target: image_id.clone(),
                 kernel: None,

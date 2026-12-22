@@ -217,14 +217,21 @@ mod tests {
         let out = std::fs::read(&dst_p).unwrap();
         assert_eq!(u32::from_be_bytes(out[0..4].try_into().unwrap()), FAT_MAGIC);
         assert_eq!(u32::from_be_bytes(out[4..8].try_into().unwrap()), 1);
-        assert_eq!(u32::from_be_bytes(out[8..12].try_into().unwrap()), cpu_arm64);
+        assert_eq!(
+            u32::from_be_bytes(out[8..12].try_into().unwrap()),
+            cpu_arm64
+        );
         let off = u32::from_be_bytes(out[16..20].try_into().unwrap()) as usize;
         let sz = u32::from_be_bytes(out[20..24].try_into().unwrap()) as usize;
         assert_eq!(&out[off..off + sz], b"arm64e-payload-bytes");
 
         // `/usr/lib/dyld` and `/sbin/launchd` MUST be exempt
-        assert!(!try_write_stripped_fat_file(&src_f, &mut dst_f, Path::new("/usr/lib/dyld")).unwrap());
-        assert!(!try_write_stripped_fat_file(&src_f, &mut dst_f, Path::new("/sbin/launchd")).unwrap());
+        assert!(
+            !try_write_stripped_fat_file(&src_f, &mut dst_f, Path::new("/usr/lib/dyld")).unwrap()
+        );
+        assert!(
+            !try_write_stripped_fat_file(&src_f, &mut dst_f, Path::new("/sbin/launchd")).unwrap()
+        );
     }
 
     #[test]

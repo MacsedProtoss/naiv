@@ -1032,7 +1032,11 @@ mod tests {
         assert_eq!(name, b"Nai VirtIO Keyboard");
 
         // Query EV_KEY bitmap: KEY_A (30) must be set
-        kbd.write_config(0, 2, ((EV_KEY as u64) << 8) | (VIRTIO_INPUT_CFG_EV_BITS as u64));
+        kbd.write_config(
+            0,
+            2,
+            ((EV_KEY as u64) << 8) | (VIRTIO_INPUT_CFG_EV_BITS as u64),
+        );
         let bm_size = kbd.read_config(2, 1) as usize;
         assert!(bm_size >= 29);
         let byte = kbd.read_config(8 + (KEY_A / 8) as u64, 1) as u8;

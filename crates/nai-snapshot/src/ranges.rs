@@ -27,13 +27,18 @@ pub struct RamRangeTable {
 
 impl RamRangeTable {
     pub fn new(ram_size: u64, ranges: Vec<RamRange>) -> Result<Self> {
-        ensure!(ram_size.is_multiple_of(PAGE_SIZE), "ram_size must be 16 KiB aligned");
+        ensure!(
+            ram_size.is_multiple_of(PAGE_SIZE),
+            "ram_size must be 16 KiB aligned"
+        );
         for r in &ranges {
             ensure!(r.guest_offset % PAGE_SIZE == 0, "guest_offset unaligned");
             ensure!(r.file_offset % PAGE_SIZE == 0, "file_offset unaligned");
             ensure!(r.len % PAGE_SIZE == 0 && r.len > 0, "range len invalid");
             ensure!(
-                r.guest_offset.checked_add(r.len).is_some_and(|e| e <= ram_size),
+                r.guest_offset
+                    .checked_add(r.len)
+                    .is_some_and(|e| e <= ram_size),
                 "range exceeds ram_size"
             );
         }
@@ -76,7 +81,10 @@ impl RamRangeTable {
         f.read_exact(&mut hdr)?;
         ensure!(&hdr[0..8] == RANGES_MAGIC, "invalid VMACRNG1 magic");
         let page_size = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-        ensure!(page_size as u64 == PAGE_SIZE, "unsupported page size {page_size}");
+        ensure!(
+            page_size as u64 == PAGE_SIZE,
+            "unsupported page size {page_size}"
+        );
         let count = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
         let ram_size = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
 

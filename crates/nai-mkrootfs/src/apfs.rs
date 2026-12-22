@@ -164,7 +164,12 @@ pub fn hdiutil_attach_raw(img: &Path, readonly: bool, guard: &CleanupGuard) -> R
         .as_dictionary()
         .and_then(|d| d.get("system-entities"))
         .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow!("hdiutil attach returned no system-entities for {}", img.display()))?;
+        .ok_or_else(|| {
+            anyhow!(
+                "hdiutil attach returned no system-entities for {}",
+                img.display()
+            )
+        })?;
     let dev = pick_whole_disk_dev(entities)?;
     guard.register_dev(dev.clone());
     Ok(dev)
@@ -176,7 +181,15 @@ pub fn hdiutil_attach_dmg(dmg: &Path, guard: &CleanupGuard) -> Result<(String, S
     let dmg_s = dmg.to_string_lossy();
     let out = run_cmd(
         "hdiutil",
-        &["attach", "-readonly", "-nobrowse", "-noverify", "-nomount", "-plist", &dmg_s],
+        &[
+            "attach",
+            "-readonly",
+            "-nobrowse",
+            "-noverify",
+            "-nomount",
+            "-plist",
+            &dmg_s,
+        ],
     )?;
     let doc: PlistValue = plist::from_bytes(&out.stdout).context("parse hdiutil dmg plist")?;
     let entities = doc
@@ -221,7 +234,9 @@ pub fn hdiutil_attach_dmg(dmg: &Path, guard: &CleanupGuard) -> Result<(String, S
 pub fn hdiutil_detach(dev: &str, force: bool, retries: usize, guard: &CleanupGuard) -> Result<()> {
     guard.unregister_dev(dev);
     if force {
-        let _ = Command::new("hdiutil").args(["detach", "-force", dev]).output();
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-force", dev])
+            .output();
         return Ok(());
     }
     for _ in 0..retries {
@@ -373,19 +388,13 @@ pub fn resolve_block_dev_spec(spec: &Path) -> Result<String> {
                             return Ok(format!("/dev/{bsd}"));
                         }
                     }
-                    if let Some(ch) = nd
-                        .get("IORegistryEntryChildren")
-                        .and_then(|v| v.as_array())
-                    {
+                    if let Some(ch) = nd.get("IORegistryEntryChildren").and_then(|v| v.as_array()) {
                         sub_stack.extend(ch.iter());
                     }
                 }
             }
         }
-        if let Some(ch) = d
-            .get("IORegistryEntryChildren")
-            .and_then(|v| v.as_array())
-        {
+        if let Some(ch) = d.get("IORegistryEntryChildren").and_then(|v| v.as_array()) {
             stack.extend(ch.iter());
         }
     }
@@ -430,10 +439,7 @@ type ContainerVolumes = (String, BTreeMap<String, String>, BTreeMap<String, Stri
 
 /// Find the APFS container matching `content_type` (`"Apple_APFS"` or `"Apple_APFS_ISC"`) and return
 /// `(container_id, role -> device_id map, volume_id -> uuid map)`.
-pub fn find_container_and_volumes(
-    whole_dev: &str,
-    content_type: &str,
-) -> Result<ContainerVolumes> {
+pub fn find_container_and_volumes(whole_dev: &str, content_type: &str) -> Result<ContainerVolumes> {
     for c in ioreg_find_containers(whole_dev)? {
         if c.store_content == content_type {
             let mut roles = BTreeMap::new();
@@ -460,7 +466,14 @@ pub fn mount_apfs_ro(dev: &str, mp: &Path, guard: &CleanupGuard) -> Result<()> {
     let mp_s = mp.to_string_lossy();
     for attempt in 0..6 {
         let out = Command::new("mount")
-            .args(["-t", "apfs", "-o", "rdonly,nobrowse,noatime", &dev_path, &mp_s])
+            .args([
+                "-t",
+                "apfs",
+                "-o",
+                "rdonly,nobrowse,noatime",
+                &dev_path,
+                &mp_s,
+            ])
             .output()?;
         if out.status.success() {
             guard.register_mount(mp.to_path_buf());
@@ -471,7 +484,14 @@ pub fn mount_apfs_ro(dev: &str, mp: &Path, guard: &CleanupGuard) -> Result<()> {
     }
     run_cmd(
         "mount",
-        &["-t", "apfs", "-o", "rdonly,nobrowse,noatime", &dev_path, &mp_s],
+        &[
+            "-t",
+            "apfs",
+            "-o",
+            "rdonly,nobrowse,noatime",
+            &dev_path,
+            &mp_s,
+        ],
     )?;
     guard.register_mount(mp.to_path_buf());
     Ok(())
@@ -606,7 +626,8 @@ pub fn create_apfs_volumes_fast(dst_cont: &str) -> Result<CreatedApfsVolumes> {
         type CfDictGetValueFn = unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void;
         type CfStrCreateFn =
             unsafe extern "C" fn(*const c_void, *const libc::c_char, u32) -> *const c_void;
-        type CfNumCreateFn = unsafe extern "C" fn(*const c_void, isize, *const c_void) -> *const c_void;
+        type CfNumCreateFn =
+            unsafe extern "C" fn(*const c_void, isize, *const c_void) -> *const c_void;
         type CfNumGetValueFn = unsafe extern "C" fn(*const c_void, isize, *mut c_void) -> bool;
         type CfArrCreateFn = unsafe extern "C" fn(
             *const c_void,
@@ -616,8 +637,7 @@ pub fn create_apfs_volumes_fast(dst_cont: &str) -> Result<CreatedApfsVolumes> {
         ) -> *const c_void;
         type CfReleaseFn = unsafe extern "C" fn(*const c_void);
         type ApfsVolCreateFn = unsafe extern "C" fn(*const libc::c_char, *mut c_void) -> i32;
-        type ApfsVgAddFn =
-            unsafe extern "C" fn(*const libc::c_char, *const c_void, *mut u8) -> i32;
+        type ApfsVgAddFn = unsafe extern "C" fn(*const libc::c_char, *const c_void, *mut u8) -> i32;
 
         let cf_dict_create = sym!(cf, "CFDictionaryCreateMutable", CfDictCreateMutableFn);
         let cf_dict_set = sym!(cf, "CFDictionarySetValue", CfDictSetValueFn);
@@ -636,8 +656,16 @@ pub fn create_apfs_volumes_fast(dst_cont: &str) -> Result<CreatedApfsVolumes> {
 
         let k_name = *sym!(apfs, "kAPFSVolumeNameKey", *const *const c_void);
         let k_role = *sym!(apfs, "kAPFSVolumeRoleKey", *const *const c_void);
-        let k_noauto = *sym!(apfs, "kAPFSVolumeNoAutomountAtCreateKey", *const *const c_void);
-        let k_sync = *sym!(apfs, "kAPFSVolumeCreateSynchronousKey", *const *const c_void);
+        let k_noauto = *sym!(
+            apfs,
+            "kAPFSVolumeNoAutomountAtCreateKey",
+            *const *const c_void
+        );
+        let k_sync = *sym!(
+            apfs,
+            "kAPFSVolumeCreateSynchronousKey",
+            *const *const c_void
+        );
         let k_fsidx = *sym!(apfs, "kAPFSVolumeFSIndexKey", *const *const c_void);
 
         let apfs_vol_create = sym!(apfs, "APFSVolumeCreate", ApfsVolCreateFn);
@@ -784,7 +812,13 @@ fn write_gpt_layout(f: &mut File, total_bytes: u64, defer_isc: bool) -> Result<(
     let disk_guid = uuid_to_gpt_mixed_endian(&Uuid::new_v4().to_string())?;
 
     let mut entries = vec![0u8; 128 * 128];
-    let write_entry = |buf: &mut [u8], idx: usize, type_g: &[u8; 16], part_g: &[u8; 16], s: u64, e: u64, name: &str| {
+    let write_entry = |buf: &mut [u8],
+                       idx: usize,
+                       type_g: &[u8; 16],
+                       part_g: &[u8; 16],
+                       s: u64,
+                       e: u64,
+                       name: &str| {
         let base = idx * 128;
         buf[base..base + 16].copy_from_slice(type_g);
         buf[base + 16..base + 32].copy_from_slice(part_g);
@@ -795,8 +829,24 @@ fn write_gpt_layout(f: &mut File, total_bytes: u64, defer_isc: bool) -> Result<(
             buf[off..off + 2].copy_from_slice(&ch.to_le_bytes());
         }
     };
-    write_entry(&mut entries, 0, &p1_type, &p1_guid, p1_start, p1_end, "iBootSystemContainer");
-    write_entry(&mut entries, 1, &p2_type, &p2_guid, p2_start, p2_end, "Container");
+    write_entry(
+        &mut entries,
+        0,
+        &p1_type,
+        &p1_guid,
+        p1_start,
+        p1_end,
+        "iBootSystemContainer",
+    );
+    write_entry(
+        &mut entries,
+        1,
+        &p2_type,
+        &p2_guid,
+        p2_start,
+        p2_end,
+        "Container",
+    );
 
     let entries_crc = crc32fast::hash(&entries);
     let pri_hdr = build_gpt_header(1, sectors - 1, 34, sectors - 34, &disk_guid, 2, entries_crc);
@@ -946,7 +996,10 @@ pub fn write_gpt_to_block_dev(
         }
         thread::sleep(Duration::from_millis(100));
     }
-    bail!("partition '{}' did not appear after writing GPT to '{whole_dev}'", p2.display())
+    bail!(
+        "partition '{}' did not appear after writing GPT to '{whole_dev}'",
+        p2.display()
+    )
 }
 
 /// Update Partition 1's GPT Type GUID in both primary and backup GPT tables and recompute CRCs.
@@ -969,7 +1022,10 @@ pub fn set_gpt_p1_type_guid(raw_img: &Path, type_guid: &str) -> Result<()> {
     f.seek(SeekFrom::Start(512))?;
     f.read_exact(&mut pri)?;
     if &pri[0..8] != b"EFI PART" {
-        bail!("'{}' does not have a valid primary GPT header", raw_img.display());
+        bail!(
+            "'{}' does not have a valid primary GPT header",
+            raw_img.display()
+        );
     }
     let backup_lba = u64::from_le_bytes(pri[32..40].try_into().unwrap());
     let backup_arr_lba = backup_lba.saturating_sub(32);
@@ -1154,7 +1210,10 @@ mod tests {
         let mut p1_type = [0u8; 16];
         f.seek(SeekFrom::Start(1024)).unwrap();
         f.read_exact(&mut p1_type).unwrap();
-        assert_eq!(p1_type, uuid_to_gpt_mixed_endian(GPT_TYPE_BASIC_DATA).unwrap());
+        assert_eq!(
+            p1_type,
+            uuid_to_gpt_mixed_endian(GPT_TYPE_BASIC_DATA).unwrap()
+        );
         drop(f);
 
         set_gpt_p1_type_guid(&img, GPT_TYPE_APPLE_APFS_ISC).unwrap();

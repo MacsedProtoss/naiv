@@ -246,7 +246,11 @@ impl VirtioBackend for VirtioBlkBackend {
                     byte_off += d.len as u64;
                     written += d.len;
                 }
-                if ok { 0 } else { 1 }
+                if ok {
+                    0
+                } else {
+                    1
+                }
             }
             1 => {
                 // VIRTIO_BLK_T_OUT (write)
@@ -266,12 +270,20 @@ impl VirtioBackend for VirtioBlkBackend {
                         }
                         byte_off += d.len as u64;
                     }
-                    if ok { 0 } else { 1 }
+                    if ok {
+                        0
+                    } else {
+                        1
+                    }
                 }
             }
             4 => {
                 // VIRTIO_BLK_T_FLUSH
-                if self.disk.flush().is_ok() { 0 } else { 1 }
+                if self.disk.flush().is_ok() {
+                    0
+                } else {
+                    1
+                }
             }
             8 => {
                 // VIRTIO_BLK_T_GET_ID
@@ -355,7 +367,11 @@ impl VirtioBackend for VirtioBlkBackend {
                             break;
                         }
                     }
-                    if ok { 0 } else { 1 }
+                    if ok {
+                        0
+                    } else {
+                        1
+                    }
                 }
             }
             VIRTIO_BLK_T_APPLE_BARRIER => {

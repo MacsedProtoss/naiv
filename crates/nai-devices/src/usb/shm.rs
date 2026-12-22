@@ -69,13 +69,7 @@ unsafe impl Send for ShmCameraWriter {}
 unsafe impl Sync for ShmCameraWriter {}
 
 impl ShmCameraWriter {
-    pub fn create(
-        path: &Path,
-        width: u32,
-        height: u32,
-        fps: u32,
-        slot_count: u32,
-    ) -> Result<Self> {
+    pub fn create(path: &Path, width: u32, height: u32, fps: u32, slot_count: u32) -> Result<Self> {
         if width < 16 || height < 16 || (width & 1) != 0 || (height & 1) != 0 {
             bail!("NV12 dimensions must be even and >= 16 (got {width}x{height})");
         }
@@ -165,7 +159,11 @@ impl ShmCameraWriter {
     }
 
     pub fn active_readers(&self) -> u32 {
-        unsafe { (*(self.ptr.as_ptr() as *const ShmHeader)).active_readers.load(Ordering::Acquire) }
+        unsafe {
+            (*(self.ptr.as_ptr() as *const ShmHeader))
+                .active_readers
+                .load(Ordering::Acquire)
+        }
     }
 
     /// Write an NV12 frame into the next ring slot and atomically publish it.
@@ -352,7 +350,11 @@ impl ShmCameraReader {
     }
 
     pub fn latest_seq(&self) -> u64 {
-        unsafe { (*(self.ptr.as_ptr() as *const ShmHeader)).frame_seq.load(Ordering::Acquire) }
+        unsafe {
+            (*(self.ptr.as_ptr() as *const ShmHeader))
+                .frame_seq
+                .load(Ordering::Acquire)
+        }
     }
 
     /// Borrow a raw pointer to the latest published NV12 slot if `seq > last_seq` (or any frame if `seq > 0`).

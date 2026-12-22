@@ -90,9 +90,13 @@ unsafe impl Sync for MmapLayer {}
 
 impl MmapLayer {
     fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path).with_context(|| format!("open ram layer {}", path.display()))?;
+        let file =
+            File::open(path).with_context(|| format!("open ram layer {}", path.display()))?;
         let len = file.metadata()?.len() as usize;
-        ensure!(len > 0 && len.is_multiple_of(PAGE_SIZE as usize), "ram layer size invalid: {len}");
+        ensure!(
+            len > 0 && len.is_multiple_of(PAGE_SIZE as usize),
+            "ram layer size invalid: {len}"
+        );
         let ptr = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -435,7 +439,10 @@ impl CanonicalMemory {
 
     /// Allocate fresh zero-filled canonical guest RAM of `size` bytes (16 KiB aligned).
     pub fn allocate(guest_base: u64, size: u64) -> Result<Self> {
-        ensure!(size > 0 && size.is_multiple_of(PAGE_SIZE), "RAM size must be 16 KiB aligned");
+        ensure!(
+            size > 0 && size.is_multiple_of(PAGE_SIZE),
+            "RAM size must be 16 KiB aligned"
+        );
         #[cfg(target_os = "macos")]
         {
             let mut addr: mach_ffi::MachVmAddress = 0;
@@ -443,12 +450,7 @@ impl CanonicalMemory {
             // drops physical footprint on macOS without breaking hv_vm_map stage-2 mappings.
             let alloc_flags = mach_ffi::VM_FLAGS_ANYWHERE | (1 << 24);
             let kr = unsafe {
-                mach_ffi::mach_vm_allocate(
-                    mach_ffi::mach_task_self(),
-                    &mut addr,
-                    size,
-                    alloc_flags,
-                )
+                mach_ffi::mach_vm_allocate(mach_ffi::mach_task_self(), &mut addr, size, alloc_flags)
             };
             if kr != mach_ffi::KERN_SUCCESS {
                 bail!("mach_vm_allocate({size}) failed with kern_return={kr}");
@@ -626,12 +628,7 @@ impl CanonicalMemory {
     }
 
     #[cfg(target_os = "macos")]
-    fn remap_range(
-        task: mach_ffi::VmMap,
-        dst_hva: u64,
-        src_hva: u64,
-        len: u64,
-    ) -> Result<()> {
+    fn remap_range(task: mach_ffi::VmMap, dst_hva: u64, src_hva: u64, len: u64) -> Result<()> {
         let mut target = dst_hva;
         let mut cur_prot: mach_ffi::VmProt = 0;
         let mut max_prot: mach_ffi::VmProt = 0;
@@ -866,7 +863,11 @@ impl CanonicalMemory {
             let end_hva = cursor + len;
             while cursor < end_hva {
                 let rc = unsafe {
-                    libc::madvise(cursor as *mut libc::c_void, PAGE_SIZE as usize, libc::MADV_FREE)
+                    libc::madvise(
+                        cursor as *mut libc::c_void,
+                        PAGE_SIZE as usize,
+                        libc::MADV_FREE,
+                    )
                 };
                 if rc != 0 {
                     return None;
@@ -894,7 +895,10 @@ impl CanonicalMemory {
                 let Some(offset) = gpa.checked_sub(self.guest_base) else {
                     continue;
                 };
-                if offset.checked_add(PAGE_SIZE).is_none_or(|end| end > self.size) {
+                if offset
+                    .checked_add(PAGE_SIZE)
+                    .is_none_or(|end| end > self.size)
+                {
                     continue;
                 }
                 if self.has_any_cow_bit(offset, PAGE_SIZE) {
@@ -1204,11 +1208,7 @@ impl Drop for CanonicalMemory {
         #[cfg(target_os = "macos")]
         if self.hva_base != 0 && self.size > 0 {
             unsafe {
-                mach_ffi::mach_vm_deallocate(
-                    mach_ffi::mach_task_self(),
-                    self.hva_base,
-                    self.size,
-                );
+                mach_ffi::mach_vm_deallocate(mach_ffi::mach_task_self(), self.hva_base, self.size);
             }
         }
     }

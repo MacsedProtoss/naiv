@@ -139,7 +139,10 @@ impl MetricsStore {
     pub(crate) fn subscribe(
         &self,
         vm_id: &str,
-    ) -> (Option<VmMetricsSample>, broadcast::Receiver<VmMetricsSample>) {
+    ) -> (
+        Option<VmMetricsSample>,
+        broadcast::Receiver<VmMetricsSample>,
+    ) {
         let mut map = self.buckets.lock();
         let bucket = map.entry(vm_id.to_string()).or_insert_with(|| {
             let (tx, _) = broadcast::channel(32);
@@ -210,7 +213,8 @@ impl MetricsStore {
         // 1. Node hardware & VM state counts.
         let total_vcpus = host_total_vcpus();
         let total_mem_bytes = (host_total_memory_mb() as u64).saturating_mul(1024 * 1024);
-        let disk_free_bytes = (disk_free_gb(&state.data_dir) as u64).saturating_mul(1024 * 1024 * 1024);
+        let disk_free_bytes =
+            (disk_free_gb(&state.data_dir) as u64).saturating_mul(1024 * 1024 * 1024);
         let pressure_str = host_memory_pressure();
         let pressure_level = match pressure_str {
             "critical" => 2,
@@ -312,7 +316,10 @@ impl MetricsStore {
 
         // 2. Ephemeral per-running-VM gauges (computed on scrape so stopped VMs leave no stale series).
         if !live_vms.is_empty() {
-            let _ = writeln!(out, "# HELP nai_vm_vcpus Allocated vCPUs per running VM\n# TYPE nai_vm_vcpus gauge");
+            let _ = writeln!(
+                out,
+                "# HELP nai_vm_vcpus Allocated vCPUs per running VM\n# TYPE nai_vm_vcpus gauge"
+            );
             for (id, profile, cpus, _) in &live_vms {
                 let _ = writeln!(
                     out,
@@ -691,10 +698,22 @@ mod tests {
 
     #[test]
     fn route_normalization_prevents_cardinality_explosion() {
-        assert_eq!(normalize_manager_route("/v1/vms/vm-123/metrics"), "/v1/vms/{id}/metrics");
-        assert_eq!(normalize_manager_route("/v1/vms/metrics"), "/v1/vms/metrics");
-        assert_eq!(normalize_manager_route("/v1/vms/abc-def/proxy/8080/foo"), "/v1/vms/{id}/proxy");
-        assert_eq!(normalize_manager_route("/v1/images/img-42/materialize"), "/v1/images/{id}");
+        assert_eq!(
+            normalize_manager_route("/v1/vms/vm-123/metrics"),
+            "/v1/vms/{id}/metrics"
+        );
+        assert_eq!(
+            normalize_manager_route("/v1/vms/metrics"),
+            "/v1/vms/metrics"
+        );
+        assert_eq!(
+            normalize_manager_route("/v1/vms/abc-def/proxy/8080/foo"),
+            "/v1/vms/{id}/proxy"
+        );
+        assert_eq!(
+            normalize_manager_route("/v1/images/img-42/materialize"),
+            "/v1/images/{id}"
+        );
     }
 
     #[test]

@@ -490,8 +490,8 @@ impl MemoryReclaimCoordinator {
                 let effective_ram = self.guest_ram_bytes.saturating_sub(inflated_bytes);
 
                 let emergency_threshold = (effective_ram / 10).clamp(256 * MIB, 640 * MIB);
-                let burst_threshold = (effective_ram * 18 / 100)
-                    .clamp(self.target_headroom_bytes, 1024 * MIB);
+                let burst_threshold =
+                    (effective_ram * 18 / 100).clamp(self.target_headroom_bytes, 1024 * MIB);
                 let reclaim_step = if self.guest_ram_bytes >= 8 * 1024 * MIB {
                     256 * MIB
                 } else {

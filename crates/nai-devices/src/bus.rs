@@ -169,7 +169,11 @@ impl MmioBus {
         if let Some((dev, off)) = self.find(gpa) {
             dev.read(off, size)
         } else {
-            tracing::trace!(gpa = format_args!("0x{gpa:016x}"), size, "unmapped MMIO read");
+            tracing::trace!(
+                gpa = format_args!("0x{gpa:016x}"),
+                size,
+                "unmapped MMIO read"
+            );
             0
         }
     }

@@ -312,7 +312,10 @@ mod gic_dyn {
     /// the `hv_gic_config_*` functions. It must not be accessed after being passed to
     /// [`hv_gic_create`].
     pub unsafe fn hv_gic_config_create() -> hv_gic_config_t {
-        fns().config_create.map(|f| f()).unwrap_or(std::ptr::null_mut())
+        fns()
+            .config_create
+            .map(|f| f())
+            .unwrap_or(std::ptr::null_mut())
     }
     /// # Safety
     ///
@@ -396,14 +399,20 @@ mod gic_dyn {
     /// The GIC must have been created for the current VM, and `intid` must identify a valid
     /// SPI wired by that VM's interrupt configuration.
     pub unsafe fn hv_gic_set_spi(intid: u32, level: bool) -> hv_return_t {
-        fns().set_spi.map(|f| f(intid, level)).unwrap_or(HV_UNSUPPORTED)
+        fns()
+            .set_spi
+            .map(|f| f(intid, level))
+            .unwrap_or(HV_UNSUPPORTED)
     }
     /// # Safety
     ///
     /// The GIC must have been created for the current VM, and `address` must lie inside the
     /// MSI region configured for that GIC.
     pub unsafe fn hv_gic_send_msi(address: hv_ipa_t, intid: u32) -> hv_return_t {
-        fns().send_msi.map(|f| f(address, intid)).unwrap_or(HV_UNSUPPORTED)
+        fns()
+            .send_msi
+            .map(|f| f(address, intid))
+            .unwrap_or(HV_UNSUPPORTED)
     }
     /// # Safety
     ///
@@ -430,7 +439,10 @@ mod gic_dyn {
     /// `hv_gic_state_*` functions. It must be released with the framework's matching destroy
     /// function once it is no longer needed.
     pub unsafe fn hv_gic_state_create() -> hv_gic_state_t {
-        fns().state_create.map(|f| f()).unwrap_or(std::ptr::null_mut())
+        fns()
+            .state_create
+            .map(|f| f())
+            .unwrap_or(std::ptr::null_mut())
     }
     /// # Safety
     ///
@@ -458,7 +470,10 @@ mod gic_dyn {
     /// `data` must point to `size` readable bytes containing a valid GIC state captured by
     /// [`hv_gic_state_get_data`], and no vCPU may be running while the state is installed.
     pub unsafe fn hv_gic_set_state(data: *const c_void, size: usize) -> hv_return_t {
-        fns().set_state.map(|f| f(data, size)).unwrap_or(HV_UNSUPPORTED)
+        fns()
+            .set_state
+            .map(|f| f(data, size))
+            .unwrap_or(HV_UNSUPPORTED)
     }
     #[allow(dead_code)]
     /// # Safety

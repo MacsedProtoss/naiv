@@ -29,7 +29,8 @@ pub fn parse_cli_mounts_all(
         out.push(spec);
     }
     for m in mounts {
-        let spec = parse_mount_flag(m).map_err(|e| anyhow::anyhow!("invalid --mount '{m}': {e}"))?;
+        let spec =
+            parse_mount_flag(m).map_err(|e| anyhow::anyhow!("invalid --mount '{m}': {e}"))?;
         out.push(spec);
     }
     for im in image_mounts {
@@ -185,7 +186,10 @@ mod tests {
         assert_eq!(parse_byte_size("10K").unwrap(), 10 * 1024);
         assert_eq!(parse_byte_size("256M").unwrap(), 256 * 1024 * 1024);
         assert_eq!(parse_byte_size("20G").unwrap(), 20 * 1024 * 1024 * 1024);
-        assert_eq!(parse_byte_size("1TB").unwrap(), 1024u64 * 1024 * 1024 * 1024);
+        assert_eq!(
+            parse_byte_size("1TB").unwrap(),
+            1024u64 * 1024 * 1024 * 1024
+        );
         assert_eq!(parse_byte_size("4GiB").unwrap(), 4 * 1024 * 1024 * 1024);
         assert!(parse_byte_size("abc").is_err());
         assert!(parse_byte_size("").is_err());
@@ -211,10 +215,19 @@ mod tests {
         assert!(parse_display("1280").is_err());
         assert!(parse_display("0x800").is_err());
 
-        assert_eq!(parse_profile("headless").unwrap(), MachineProfile::MacosHeadless);
-        assert_eq!(parse_profile("macos-headless").unwrap(), MachineProfile::MacosHeadless);
+        assert_eq!(
+            parse_profile("headless").unwrap(),
+            MachineProfile::MacosHeadless
+        );
+        assert_eq!(
+            parse_profile("macos-headless").unwrap(),
+            MachineProfile::MacosHeadless
+        );
         assert_eq!(parse_profile("gui").unwrap(), MachineProfile::MacosGui);
-        assert_eq!(parse_profile("macos-gui").unwrap(), MachineProfile::MacosGui);
+        assert_eq!(
+            parse_profile("macos-gui").unwrap(),
+            MachineProfile::MacosGui
+        );
         assert!(parse_profile("linux").is_err());
     }
 

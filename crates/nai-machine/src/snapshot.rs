@@ -219,13 +219,17 @@ impl VmMachine {
             host_abi: Some(nai_protocol::current_host_abi()),
             kernel_digest: self.config.kernel_digest.clone(),
             tools_digest: self.config.tools_digest.clone(),
-            dax: self.memory.dax.as_ref().map(|d| nai_protocol::DaxSnapshotInfo {
-                path: d.path().to_path_buf(),
-                gpa: d.gpa(),
-                size: d.size(),
-                dyld_uuid: None,
-                os_build: None,
-            }),
+            dax: self
+                .memory
+                .dax
+                .as_ref()
+                .map(|d| nai_protocol::DaxSnapshotInfo {
+                    path: d.path().to_path_buf(),
+                    gpa: d.gpa(),
+                    size: d.size(),
+                    dyld_uuid: None,
+                    os_build: None,
+                }),
         };
         store.publish_snapshot(&manifest, mode)?;
         Ok(manifest)
@@ -247,7 +251,11 @@ impl VmMachine {
             self.aes0.restore_state(aes);
         }
         for snap in &blob.devices.virtio_queues {
-            if let Some(dev) = self.pci_devices.iter().find(|d| d.dev_index == snap.dev_index) {
+            if let Some(dev) = self
+                .pci_devices
+                .iter()
+                .find(|d| d.dev_index == snap.dev_index)
+            {
                 dev.restore_state(snap);
             }
         }

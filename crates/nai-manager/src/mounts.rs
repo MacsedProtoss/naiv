@@ -267,7 +267,13 @@ mod tests {
     use super::*;
     use nai_protocol::FsXattrMode;
 
-    fn make_fs_slot(dev: u8, tag: &str, host: Option<&str>, guest: Option<&str>, reserved: bool) -> SnapshotMountSlot {
+    fn make_fs_slot(
+        dev: u8,
+        tag: &str,
+        host: Option<&str>,
+        guest: Option<&str>,
+        reserved: bool,
+    ) -> SnapshotMountSlot {
         SnapshotMountSlot {
             dev_index: dev,
             kind: MountSlotKind::VirtioFs,

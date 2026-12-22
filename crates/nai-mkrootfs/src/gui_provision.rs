@@ -16,7 +16,12 @@ use uuid::Uuid;
 type HmacSha512 = Hmac<Sha512>;
 
 /// Standard RFC 2898 PBKDF2-HMAC-SHA512 key derivation (compatible with macOS `SALTED-SHA512-PBKDF2`).
-pub fn pbkdf2_hmac_sha512(password: &[u8], salt: &[u8], iterations: u32, out_len: usize) -> Vec<u8> {
+pub fn pbkdf2_hmac_sha512(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    out_len: usize,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(out_len);
     let mut block_idx: u32 = 1;
     while out.len() < out_len {
@@ -68,7 +73,12 @@ fn dump_binary_plist(path: &Path, dict: &Dictionary, mode: u32) -> Result<()> {
 }
 
 fn str_arr(items: &[&str]) -> Value {
-    Value::Array(items.iter().map(|&s| Value::String(s.to_string())).collect())
+    Value::Array(
+        items
+            .iter()
+            .map(|&s| Value::String(s.to_string()))
+            .collect(),
+    )
 }
 
 fn dict_from_pairs(pairs: Vec<(&str, Value)>) -> Dictionary {
@@ -180,14 +190,20 @@ pub fn provision_core_user(
         ("iterations", Value::Integer((iters as u64).into())),
         ("salt", Value::Data(salt.to_vec())),
     ]);
-    let shadow_outer = dict_from_pairs(vec![("SALTED-SHA512-PBKDF2", Value::Dictionary(inner_hash))]);
+    let shadow_outer = dict_from_pairs(vec![(
+        "SALTED-SHA512-PBKDF2",
+        Value::Dictionary(inner_hash),
+    )]);
     let mut shadow_bytes = Vec::new();
     plist::to_writer_binary(&mut shadow_bytes, &Value::Dictionary(shadow_outer))?;
 
-    let admin_guid = Uuid::new_v5(&Uuid::NAMESPACE_DNS, format!("naios.user.{user}").as_bytes())
-        .hyphenated()
-        .to_string()
-        .to_ascii_uppercase();
+    let admin_guid = Uuid::new_v5(
+        &Uuid::NAMESPACE_DNS,
+        format!("naios.user.{user}").as_bytes(),
+    )
+    .hyphenated()
+    .to_string()
+    .to_ascii_uppercase();
     let uid_str = uid.to_string();
     let home_str = format!("/Users/{user}");
     let user_dict = dict_from_pairs(vec![
@@ -203,7 +219,10 @@ pub fn provision_core_user(
             "authentication_authority",
             str_arr(&[";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"]),
         ),
-        ("ShadowHashData", Value::Array(vec![Value::Data(shadow_bytes)])),
+        (
+            "ShadowHashData",
+            Value::Array(vec![Value::Data(shadow_bytes)]),
+        ),
     ]);
     dump_binary_plist(&users_dir.join(format!("{user}.plist")), &user_dict, 0o600)?;
 
@@ -278,7 +297,9 @@ pub fn provision_core_user(
         .map(|l| l.split(':').next().unwrap_or("").to_string())
         .collect();
     if !existing.contains(user) {
-        pw_lines.push(format!("{user}:*:{uid}:20:naiOS Admin:/Users/{user}:/bin/zsh"));
+        pw_lines.push(format!(
+            "{user}:*:{uid}:20:naiOS Admin:/Users/{user}:/bin/zsh"
+        ));
         fs::write(&passwd_path, format!("{}\n", pw_lines.join("\n")))?;
         let _ = fs::set_permissions(&passwd_path, fs::Permissions::from_mode(0o644));
         let mpw_lines: Vec<String> = pw_lines
@@ -415,17 +436,33 @@ pub fn provision_gui_data_with_opts(
                 (parts[0], parts[2], parts[3], parts[4], parts[5], parts[6]);
             let upath = users_dir.join(format!("{uname}.plist"));
             if !upath.exists() {
-                let uguid = Uuid::new_v5(&Uuid::NAMESPACE_DNS, format!("naios.sysuser.{uname}").as_bytes())
-                    .hyphenated()
-                    .to_string()
-                    .to_ascii_uppercase();
+                let uguid = Uuid::new_v5(
+                    &Uuid::NAMESPACE_DNS,
+                    format!("naios.sysuser.{uname}").as_bytes(),
+                )
+                .hyphenated()
+                .to_string()
+                .to_ascii_uppercase();
                 let d = dict_from_pairs(vec![
                     ("name", str_arr(&[uname])),
                     ("uid", str_arr(&[uid_s])),
                     ("gid", str_arr(&[gid_s])),
-                    ("realname", str_arr(&[if gecos.is_empty() { uname } else { gecos }])),
-                    ("home", str_arr(&[if home.is_empty() { "/var/empty" } else { home }])),
-                    ("shell", str_arr(&[if shell.is_empty() { "/usr/bin/false" } else { shell }])),
+                    (
+                        "realname",
+                        str_arr(&[if gecos.is_empty() { uname } else { gecos }]),
+                    ),
+                    (
+                        "home",
+                        str_arr(&[if home.is_empty() { "/var/empty" } else { home }]),
+                    ),
+                    (
+                        "shell",
+                        str_arr(&[if shell.is_empty() {
+                            "/usr/bin/false"
+                        } else {
+                            shell
+                        }]),
+                    ),
                     ("passwd", str_arr(&["*"])),
                     ("generateduid", str_arr(&[&uguid])),
                 ]);
@@ -450,10 +487,13 @@ pub fn provision_gui_data_with_opts(
             let (gname, gid_s, members_s) = (parts[0], parts[2], parts[3]);
             let gpath = groups_dir.join(format!("{gname}.plist"));
             if !gpath.exists() {
-                let gguid = Uuid::new_v5(&Uuid::NAMESPACE_DNS, format!("naios.sysgroup.{gname}").as_bytes())
-                    .hyphenated()
-                    .to_string()
-                    .to_ascii_uppercase();
+                let gguid = Uuid::new_v5(
+                    &Uuid::NAMESPACE_DNS,
+                    format!("naios.sysgroup.{gname}").as_bytes(),
+                )
+                .hyphenated()
+                .to_string()
+                .to_ascii_uppercase();
                 let mut d = dict_from_pairs(vec![
                     ("name", str_arr(&[gname])),
                     ("gid", str_arr(&[gid_s])),
@@ -484,14 +524,20 @@ pub fn provision_gui_data_with_opts(
         ("iterations", Value::Integer((iters as u64).into())),
         ("salt", Value::Data(salt.to_vec())),
     ]);
-    let shadow_outer = dict_from_pairs(vec![("SALTED-SHA512-PBKDF2", Value::Dictionary(inner_hash))]);
+    let shadow_outer = dict_from_pairs(vec![(
+        "SALTED-SHA512-PBKDF2",
+        Value::Dictionary(inner_hash),
+    )]);
     let mut shadow_bytes = Vec::new();
     plist::to_writer_binary(&mut shadow_bytes, &Value::Dictionary(shadow_outer))?;
 
-    let admin_guid = Uuid::new_v5(&Uuid::NAMESPACE_DNS, format!("naios.user.{user}").as_bytes())
-        .hyphenated()
-        .to_string()
-        .to_ascii_uppercase();
+    let admin_guid = Uuid::new_v5(
+        &Uuid::NAMESPACE_DNS,
+        format!("naios.user.{user}").as_bytes(),
+    )
+    .hyphenated()
+    .to_string()
+    .to_ascii_uppercase();
     let uid_str = uid.to_string();
     let home_str = format!("/Users/{user}");
     let user_dict = dict_from_pairs(vec![
@@ -507,7 +553,10 @@ pub fn provision_gui_data_with_opts(
             "authentication_authority",
             str_arr(&[";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"]),
         ),
-        ("ShadowHashData", Value::Array(vec![Value::Data(shadow_bytes)])),
+        (
+            "ShadowHashData",
+            Value::Array(vec![Value::Data(shadow_bytes)]),
+        ),
     ]);
     dump_binary_plist(&users_dir.join(format!("{user}.plist")), &user_dict, 0o600)?;
 
@@ -615,7 +664,11 @@ pub fn provision_gui_data_with_opts(
             ("TALLogoutSavesState", Value::Boolean(false)),
             ("LoginwindowLaunchesRelaunchApps", Value::Boolean(false)),
         ]);
-        dump_binary_plist(&mp_dir.join("com.apple.loginwindow.plist"), &managed_lw, 0o644)?;
+        dump_binary_plist(
+            &mp_dir.join("com.apple.loginwindow.plist"),
+            &managed_lw,
+            0o644,
+        )?;
     }
 
     let pm_ac = dict_from_pairs(vec![
@@ -638,7 +691,10 @@ pub fn provision_gui_data_with_opts(
         ),
         (
             "Custom Profile",
-            Value::Dictionary(dict_from_pairs(vec![("AC Power", Value::Dictionary(pm_ac))])),
+            Value::Dictionary(dict_from_pairs(vec![(
+                "AC Power",
+                Value::Dictionary(pm_ac),
+            )])),
         ),
     ]);
     dump_binary_plist(
@@ -723,7 +779,10 @@ pub fn provision_gui_data_with_opts(
     ] {
         seen.insert(k.to_string(), Value::String(build.clone()));
     }
-    seen.insert("MiniBuddyLaunchReason".to_string(), Value::Integer(0.into()));
+    seen.insert(
+        "MiniBuddyLaunchReason".to_string(),
+        Value::Integer(0.into()),
+    );
     seen.insert(
         "MiniBuddyShouldLaunchToResumeSetup".to_string(),
         Value::Boolean(false),
@@ -833,7 +892,9 @@ pub fn provision_gui_data_with_opts(
         pw_lines.push("_windowserver:*:88:88:WindowServer:/var/empty:/usr/bin/false".to_string());
     }
     if !existing.contains(user) {
-        pw_lines.push(format!("{user}:*:{uid}:20:naiOS Admin:/Users/{user}:/bin/zsh"));
+        pw_lines.push(format!(
+            "{user}:*:{uid}:20:naiOS Admin:/Users/{user}:/bin/zsh"
+        ));
     }
     fs::write(&passwd_path, format!("{}\n", pw_lines.join("\n")))?;
     let _ = fs::set_permissions(&passwd_path, fs::Permissions::from_mode(0o644));
@@ -930,7 +991,9 @@ mod tests {
             plist::from_file(data.join("private/var/db/dslocal/nodes/Default/users/admin.plist"))
                 .unwrap();
         let ud = user_pl.as_dictionary().unwrap();
-        let sh_data = ud["ShadowHashData"].as_array().unwrap()[0].as_data().unwrap();
+        let sh_data = ud["ShadowHashData"].as_array().unwrap()[0]
+            .as_data()
+            .unwrap();
         let sh_val: Value = plist::from_bytes(sh_data).unwrap();
         let pbkdf = sh_val.as_dictionary().unwrap()["SALTED-SHA512-PBKDF2"]
             .as_dictionary()

@@ -210,7 +210,10 @@ fn parse_posix_id(kind: &str, val: &str) -> Result<u32, String> {
         .parse::<u32>()
         .map_err(|_| format!("invalid {kind} {:?}", val))?;
     if parsed == u32::MAX {
-        return Err(format!("invalid {kind} {:?} (reserved sentinel u32::MAX)", val));
+        return Err(format!(
+            "invalid {kind} {:?} (reserved sentinel u32::MAX)",
+            val
+        ));
     }
     Ok(parsed)
 }
@@ -330,9 +333,7 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
         }
         let dst = PathBuf::from(dst_str);
         let id = sanitize_disk_id(
-            dst.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("anon"),
+            dst.file_name().and_then(|s| s.to_str()).unwrap_or("anon"),
             dst_str,
         );
         validate_disk_id(&id)?;
@@ -475,7 +476,8 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
         } else {
             DiskMountMode::Direct
         });
-        let id = explicit_id.unwrap_or_else(|| sanitize_disk_id(src_str, &format!("{src_str}:{dst_str}")));
+        let id = explicit_id
+            .unwrap_or_else(|| sanitize_disk_id(src_str, &format!("{src_str}:{dst_str}")));
         validate_disk_id(&id)?;
         return Ok(MountSpec::Disk(DiskMountSpec {
             id,
@@ -531,10 +533,7 @@ pub fn parse_volume_flag(spec: &str) -> Result<MountSpec, String> {
             }
         });
         let id = explicit_id.unwrap_or_else(|| {
-            let stem = src
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("data");
+            let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("data");
             sanitize_disk_id(stem, &format!("{src_str}:{dst_str}"))
         });
         validate_disk_id(&id)?;
@@ -746,10 +745,12 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
         }
     }
 
-    let kind = raw
-        .mount_type
-        .as_deref()
-        .ok_or_else(|| format!("--mount {:?} missing required type=bind|disk|volume|image", spec))?;
+    let kind = raw.mount_type.as_deref().ok_or_else(|| {
+        format!(
+            "--mount {:?} missing required type=bind|disk|volume|image",
+            spec
+        )
+    })?;
     let dst_path = raw.dst.as_deref().map(PathBuf::from);
     if let Some(ref d) = dst_path {
         if !d.is_absolute() {
@@ -786,9 +787,8 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
             let src_str = raw.src.ok_or_else(|| {
                 format!("--mount {:?} type=image requires src=<image-or-uri>", spec)
             })?;
-            let dst = dst_path.ok_or_else(|| {
-                format!("--mount {:?} type=image requires dst=/guest/path", spec)
-            })?;
+            let dst = dst_path
+                .ok_or_else(|| format!("--mount {:?} type=image requires dst=/guest/path", spec))?;
             // Aligned with Docker 28 & Podman: `type=image` defaults to ReadOnly unless
             // `readonly=false` / `rw=true` / `cow` / `mode=cow` is requested.
             let mode = match (raw.explicit_mode, raw.readonly) {
@@ -846,9 +846,7 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
             };
             let id = raw.id.unwrap_or_else(|| {
                 let seed_name = if vol_name.is_empty() {
-                    dst.file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("anon")
+                    dst.file_name().and_then(|s| s.to_str()).unwrap_or("anon")
                 } else {
                     vol_name.as_str()
                 };
@@ -877,8 +875,8 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
                 .src
                 .map(PathBuf::from)
                 .ok_or_else(|| format!("--mount {:?} missing required src=...", spec))?;
-            let dst = dst_path
-                .ok_or_else(|| format!("--mount {:?} type=bind requires dst=...", spec))?;
+            let dst =
+                dst_path.ok_or_else(|| format!("--mount {:?} type=bind requires dst=...", spec))?;
             let tag = raw.tag.unwrap_or_else(|| {
                 let name = dst
                     .file_name()
@@ -919,10 +917,7 @@ pub fn parse_mount_flag(spec: &str) -> Result<MountSpec, String> {
                 },
             };
             let id = raw.id.unwrap_or_else(|| {
-                let stem = src
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("data");
+                let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("data");
                 sanitize_disk_id(
                     stem,
                     &format!(
@@ -987,10 +982,7 @@ pub fn parse_image_mount_flag(spec: &str, read_only: bool) -> Result<MountSpec, 
         ));
     }
     let dst = PathBuf::from(dst_str);
-    let stem = dst
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("image");
+    let stem = dst.file_name().and_then(|s| s.to_str()).unwrap_or("image");
     let id = sanitize_unique_disk_id(stem, &format!("image:{img_str}:{dst_str}"));
     validate_disk_id(&id)?;
     Ok(MountSpec::Disk(DiskMountSpec {
@@ -1254,7 +1246,10 @@ mod tests {
         assert!(long_tag.len() <= MAX_VIRTIO_FS_TAG_LEN);
         validate_virtiofs_tag(&long_tag).unwrap();
 
-        assert_eq!(max_mount_slots_for_profile(MachineProfile::MacosGui, true), 23);
+        assert_eq!(
+            max_mount_slots_for_profile(MachineProfile::MacosGui, true),
+            23
+        );
         assert_eq!(
             max_mount_slots_for_profile(MachineProfile::MacosHeadless, true),
             26
@@ -1268,7 +1263,9 @@ mod tests {
         let bad_path = parse_mount_flag("type=bind,src=/tmp,dst=/opt/nai").unwrap();
         assert!(validate_mount_specs(MachineProfile::MacosHeadless, true, &[bad_path], 0).is_err());
         let bad_subpath = parse_mount_flag("type=disk,src=/tmp/a.raw,dst=/opt/nai/bin").unwrap();
-        assert!(validate_mount_specs(MachineProfile::MacosHeadless, true, &[bad_subpath], 0).is_err());
+        assert!(
+            validate_mount_specs(MachineProfile::MacosHeadless, true, &[bad_subpath], 0).is_err()
+        );
     }
 
     #[test]
@@ -1336,8 +1333,8 @@ mod tests {
         }
 
         // Remote OCI/S3 URIs are explicitly rejected in `-v` (must use `--mount type=image` or `--image-mount`).
-        let bad_v = parse_volume_flag("s3://my-bucket/repos/base.zstd.obd:/Volumes/repo")
-            .unwrap_err();
+        let bad_v =
+            parse_volume_flag("s3://my-bucket/repos/base.zstd.obd:/Volumes/repo").unwrap_err();
         assert!(bad_v.contains("type=image") && bad_v.contains("--image-mount"));
 
         // Docker 28 / Podman `--mount type=image` (defaults to ReadOnly; `rw` / `cow` -> Cow)
@@ -1449,7 +1446,8 @@ mod tests {
         }
 
         // 4. Presigned HTTP Range URL in `--image-mount` preserves `=`, `&`, and `,`
-        let presigned = "https://bucket.s3.amazonaws.com/a,b.zstd.obd?X-Amz-Algorithm=AWS4&X-Amz-Sig=xyz";
+        let presigned =
+            "https://bucket.s3.amazonaws.com/a,b.zstd.obd?X-Amz-Algorithm=AWS4&X-Amz-Sig=xyz";
         match parse_image_mount_flag(&format!("/Volumes/http={presigned}"), false).unwrap() {
             MountSpec::Disk(d) => {
                 assert_eq!(d.source_path, PathBuf::from(presigned));
@@ -1473,9 +1471,11 @@ mod tests {
         assert!(parse_mount_flag("type=bind,src=/tmp,dst=/data,noowners").is_err());
         assert!(parse_mount_flag("type=volume,src=v1,dst=/data,cache=none").is_err());
         assert!(parse_mount_flag(r#"type=image,"src=unterminated,dst=/data"#).is_err());
-        assert!(parse_volume_flag("hub.example.com/org/repo:head:/Volumes/repo")
-            .unwrap_err()
-            .contains("type=image"));
+        assert!(
+            parse_volume_flag("hub.example.com/org/repo:head:/Volumes/repo")
+                .unwrap_err()
+                .contains("type=image")
+        );
     }
 
     #[test]
@@ -1524,10 +1524,8 @@ mod tests {
         }
 
         // type=volume with noowners=false and uid
-        let vol = parse_mount_flag(
-            "type=volume,src=myvol,dst=/Volumes/v,noowners=false,uid=502",
-        )
-        .unwrap();
+        let vol = parse_mount_flag("type=volume,src=myvol,dst=/Volumes/v,noowners=false,uid=502")
+            .unwrap();
         match &vol {
             MountSpec::Disk(d) => {
                 assert_eq!(d.uid, Some(502));

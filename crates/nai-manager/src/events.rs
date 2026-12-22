@@ -68,8 +68,7 @@ impl EventBus {
                 let ring = self.ring.lock();
                 ring.iter()
                     .filter(|e| {
-                        e.seq > after
-                            && resource_type.is_none_or(|rt| e.resource_type == rt)
+                        e.seq > after && resource_type.is_none_or(|rt| e.resource_type == rt)
                     })
                     .cloned()
                     .collect()

@@ -276,10 +276,7 @@ mod tests {
 
         let mut reasm = Ipv4FragmentReassembler::new();
         assert_eq!(reasm.push(&padded_last).unwrap(), None);
-        let full = reasm
-            .push(&frags[0][14..])
-            .unwrap()
-            .expect("reassembled");
+        let full = reasm.push(&frags[0][14..]).unwrap().expect("reassembled");
         assert_eq!(full.len(), 20 + 8 + payload.len());
         assert_eq!(&full[28..], payload.as_slice());
         assert_eq!(reasm.active_groups(), 0);
@@ -301,10 +298,7 @@ mod tests {
         // 2. Duplicate exact offset drops entire group fail-closed
         let f0 = make_raw_frag(2, 0, true, &[0xaa; 16]);
         assert_eq!(reasm.push(&f0), Ok(None));
-        assert_eq!(
-            reasm.push(&f0),
-            Err(FragmentDropReason::OverlapOrDuplicate)
-        );
+        assert_eq!(reasm.push(&f0), Err(FragmentDropReason::OverlapOrDuplicate));
         assert_eq!(reasm.active_groups(), 0);
         assert_eq!(reasm.buffered_bytes(), 0);
 

@@ -208,7 +208,10 @@ async fn agent_v2_client_roundtrip_against_real_nai_agent_binary() {
             _ => None,
         })
         .collect();
-    assert!(combined_logs.contains("from-agent-v2"), "logs: {combined_logs}");
+    assert!(
+        combined_logs.contains("from-agent-v2"),
+        "logs: {combined_logs}"
+    );
 
     // 3. Streaming multi-MiB upload + `download_path` roundtrip verifies zero-buffer streaming tar!
     let big_staged = tmp.path().join("big-staged");
@@ -287,7 +290,10 @@ async fn vmm_control_client_uses_snapshot_rpc_and_repoint_lower_layer() {
 
     let vmm = VmmControlClient::new(sock);
     let updated = vmm
-        .repoint_lower_layer(Path::new("/tmp/scratch.obd"), Path::new("/blobs/sha256/abc"))
+        .repoint_lower_layer(
+            Path::new("/tmp/scratch.obd"),
+            Path::new("/blobs/sha256/abc"),
+        )
         .await
         .unwrap();
     assert!(updated);
@@ -472,7 +478,10 @@ async fn stage1_vm_session_creates_missing_workdir_and_cleans_up_cache_symlink()
         )
         .await
         .unwrap();
-    assert!(outcome.success(), "RUN with missing WORKDIR + cache mount must succeed");
+    assert!(
+        outcome.success(),
+        "RUN with missing WORKDIR + cache mount must succeed"
+    );
     // P0 #2: missing WORKDIR was created on disk!
     assert!(missing_workdir.is_dir());
     // P0 #4: data landed inside backing cache volume...

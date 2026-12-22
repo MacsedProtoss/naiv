@@ -882,7 +882,10 @@ mod tests {
         let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
         assert!(ip.verify_checksum());
         let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
-        assert!(tcp.verify_checksum(&IpAddress::Ipv4(ip.src_addr()), &IpAddress::Ipv4(ip.dst_addr())));
+        assert!(tcp.verify_checksum(
+            &IpAddress::Ipv4(ip.src_addr()),
+            &IpAddress::Ipv4(ip.dst_addr())
+        ));
         assert!(tcp.rst() && tcp.ack());
         assert_eq!(tcp.ack_number(), TcpSeqNumber(1001));
 
@@ -950,11 +953,13 @@ mod tests {
         let orig_dst: Ipv6Addr = "2001:db8::2".parse().unwrap();
 
         // Build a 1,148-byte IPv6 UDP packet, then truncate to 104 bytes like UdpConntrack does.
-        let full = build_udp_v6_reply_frame(guest, gw, guest_v6, orig_dst, 54000, 443, &vec![0x77; 1100]);
+        let full =
+            build_udp_v6_reply_frame(guest, gw, guest_v6, orig_dst, 54000, 443, &vec![0x77; 1100]);
         let truncated_quote = &full[14..14 + 104];
 
-        let ptb = build_icmpv6_packet_too_big(gw, guest, router_v6, guest_v6, 1500, truncated_quote)
-            .expect("PTB frame");
+        let ptb =
+            build_icmpv6_packet_too_big(gw, guest, router_v6, guest_v6, 1500, truncated_quote)
+                .expect("PTB frame");
         let eth = EthernetFrame::new_checked(&ptb).unwrap();
         let ip6 = Ipv6Packet::new_checked(eth.payload()).unwrap();
         let icmp6 = Icmpv6Packet::new_checked(ip6.payload()).unwrap();
@@ -1025,12 +1030,18 @@ mod tests {
         ext_pkt[41] = 0; // 8 bytes
         ext_pkt[48] = 6; // Next: TCP
         ext_pkt[49] = 0; // 8 bytes
-        assert_eq!(parse_ipv6_transport(&ext_pkt), Some((IpProtocol::Tcp, 56, false)));
+        assert_eq!(
+            parse_ipv6_transport(&ext_pkt),
+            Some((IpProtocol::Tcp, 56, false))
+        );
 
         // Fragment header (44) sets fragmented = true
         ext_pkt[40] = 44; // Fragment
         ext_pkt[48] = 17; // Next: UDP inside fragment header
-        assert_eq!(parse_ipv6_transport(&ext_pkt), Some((IpProtocol::Udp, 56, true)));
+        assert_eq!(
+            parse_ipv6_transport(&ext_pkt),
+            Some((IpProtocol::Udp, 56, true))
+        );
 
         // Truncated extension header returns None
         let mut bad_ext = vec![0u8; 44];

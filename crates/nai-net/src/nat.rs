@@ -154,7 +154,9 @@ impl VmUserspaceNat {
         let compiled = Arc::new(CompiledNetworkPolicy::compile(&initial_snapshot)?);
         let init_gen = initial_snapshot.generation;
         let counters = Arc::new(NatCounters::default());
-        counters.applied_generation.store(init_gen, Ordering::Release);
+        counters
+            .applied_generation
+            .store(init_gen, Ordering::Release);
         let telemetry = EngineTelemetry::default();
         telemetry.engine_mtu.store(1500, Ordering::Relaxed);
         Ok(Arc::new(Self {
@@ -395,7 +397,10 @@ impl VmUserspaceNat {
             std::fs::create_dir_all(parent)?;
         }
         let listener = UnixListener::bind(&self.dial_sock_path).with_context(|| {
-            format!("bind internal dial socket {}", self.dial_sock_path.display())
+            format!(
+                "bind internal dial socket {}",
+                self.dial_sock_path.display()
+            )
         })?;
         let nat = Arc::clone(self);
         let (dial_tx, mut dial_rx) = mpsc::channel::<InboundDialReq>(128);
@@ -484,10 +489,7 @@ impl VmUserspaceNat {
                         Ordering::Relaxed,
                     );
                     nat.counters.udp_icmp_ptb_sent.store(
-                        udp_conntrack
-                            .counters
-                            .icmp_ptb_sent
-                            .load(Ordering::Relaxed),
+                        udp_conntrack.counters.icmp_ptb_sent.load(Ordering::Relaxed),
                         Ordering::Relaxed,
                     );
                     last_reap = std::time::Instant::now();
@@ -1090,18 +1092,18 @@ fn spawn_domain_proxy_task(
             return;
         };
 
-        let mut upstream = match connect_allowed_domain(&policy, &hostname, port, cancel.clone()).await
-        {
-            Ok(s) => s,
-            Err(status) => {
-                if status == http::StatusCode::FORBIDDEN {
-                    tracing::debug!(%hostname, port, "TLS SNI egress denied by policy");
-                    denied_counter.fetch_add(1, Ordering::Relaxed);
+        let mut upstream =
+            match connect_allowed_domain(&policy, &hostname, port, cancel.clone()).await {
+                Ok(s) => s,
+                Err(status) => {
+                    if status == http::StatusCode::FORBIDDEN {
+                        tracing::debug!(%hostname, port, "TLS SNI egress denied by policy");
+                        denied_counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    io.abort().await;
+                    return;
                 }
-                io.abort().await;
-                return;
-            }
-        };
+            };
 
         if upstream.write_all(&preface).await.is_err() {
             io.abort().await;
@@ -1351,7 +1353,9 @@ fn handle_guest_udp(
             }
             Ok(None) => return,
             Err(_) => {
-                counters.udp_dropped_fragment.fetch_add(1, Ordering::Relaxed);
+                counters
+                    .udp_dropped_fragment
+                    .fetch_add(1, Ordering::Relaxed);
                 return;
             }
         }
@@ -1389,8 +1393,11 @@ fn handle_guest_udp(
                 }
                 let mtu = guest_mtu.load(Ordering::Relaxed).max(1500) as usize;
                 let max_udp4_payload = mtu.saturating_sub(28);
-                let wire =
-                    truncate_dns_wire_if_needed(reply.wire, reply.client_udp_limit, max_udp4_payload);
+                let wire = truncate_dns_wire_if_needed(
+                    reply.wire,
+                    reply.client_udp_limit,
+                    max_udp4_payload,
+                );
                 let frames = build_udp_reply_frames(
                     GW_MAC,
                     guest_mac,
@@ -1477,8 +1484,11 @@ fn handle_guest_udp6(
                 }
                 let mtu = guest_mtu.load(Ordering::Relaxed).max(1500) as usize;
                 let max_udp6_payload = mtu.saturating_sub(48);
-                let wire =
-                    truncate_dns_wire_if_needed(reply.wire, reply.client_udp_limit, max_udp6_payload);
+                let wire = truncate_dns_wire_if_needed(
+                    reply.wire,
+                    reply.client_udp_limit,
+                    max_udp6_payload,
+                );
                 let frame = build_udp_v6_reply_frame(
                     GW_MAC,
                     guest_mac,

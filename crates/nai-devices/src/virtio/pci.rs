@@ -308,8 +308,7 @@ impl VirtioPciDevice {
             let stored = ((self.msix_vectors as u16) - 1)
                 | (if g.msix_enabled { 1 << 15 } else { 0 })
                 | (if g.msix_func_mask { 1 << 14 } else { 0 });
-            g.config_space[msix_ctrl_off..msix_ctrl_off + 2]
-                .copy_from_slice(&stored.to_le_bytes());
+            g.config_space[msix_ctrl_off..msix_ctrl_off + 2].copy_from_slice(&stored.to_le_bytes());
             tracing::debug!(
                 dev = self.dev_index,
                 enabled = g.msix_enabled,
@@ -446,7 +445,13 @@ impl VirtioPciDevice {
                 if !q.ready || q.size == 0 {
                     return completed;
                 }
-                (q.size, q.desc_addr, q.avail_addr, q.used_addr, q.last_avail_idx)
+                (
+                    q.size,
+                    q.desc_addr,
+                    q.avail_addr,
+                    q.used_addr,
+                    q.last_avail_idx,
+                )
             };
 
             let Ok(avail_idx) = self.mem.read_u16(avail_addr + 2) else {
@@ -608,7 +613,8 @@ impl VirtioPciDevice {
         g.msix_config_vector = snap.msix_config_vector;
         g.config_generation = snap.config_generation;
         let cap_off = g.msix_cap_off;
-        let mut msg_ctrl = u16::from_le_bytes([g.config_space[cap_off + 2], g.config_space[cap_off + 3]]);
+        let mut msg_ctrl =
+            u16::from_le_bytes([g.config_space[cap_off + 2], g.config_space[cap_off + 3]]);
         if snap.msix_enabled {
             msg_ctrl |= 0x8000;
         } else {
@@ -693,7 +699,8 @@ impl MmioDevice for VirtioPciDevice {
             self.irq.set_spi(self.spi_intid, false);
             v
         } else if offset >= Self::DEVICE_OFF as u64 && offset < Self::MSIX_TABLE_OFF as u64 {
-            self.backend.read_config(offset - Self::DEVICE_OFF as u64, size)
+            self.backend
+                .read_config(offset - Self::DEVICE_OFF as u64, size)
         } else if offset >= Self::MSIX_TABLE_OFF as u64 && offset < Self::MSIX_PBA_OFF as u64 {
             let rel = (offset - Self::MSIX_TABLE_OFF as u64) as usize;
             let idx = rel / 16;
@@ -710,7 +717,9 @@ impl MmioDevice for VirtioPciDevice {
                 0xc => e.vec_ctrl as u64,
                 _ => 0,
             }
-        } else if offset >= Self::MSIX_PBA_OFF as u64 && offset < (Self::MSIX_PBA_OFF as u64 + 0x1000) {
+        } else if offset >= Self::MSIX_PBA_OFF as u64
+            && offset < (Self::MSIX_PBA_OFF as u64 + 0x1000)
+        {
             let rel = offset - Self::MSIX_PBA_OFF as u64;
             let pba = self.inner.lock().msix_pba;
             match rel {
@@ -792,13 +801,15 @@ impl MmioDevice for VirtioPciDevice {
                             if size == 8 {
                                 q.desc_addr = value;
                             } else {
-                                q.desc_addr = (q.desc_addr & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
+                                q.desc_addr =
+                                    (q.desc_addr & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
                             }
                         }
                     }
                     0x24 => {
                         if let Some(q) = g.queues.get_mut(qsel) {
-                            q.desc_addr = (q.desc_addr & 0x0000_0000_ffff_ffff) | ((value & 0xffff_ffff) << 32);
+                            q.desc_addr = (q.desc_addr & 0x0000_0000_ffff_ffff)
+                                | ((value & 0xffff_ffff) << 32);
                         }
                     }
                     0x28 => {
@@ -806,13 +817,15 @@ impl MmioDevice for VirtioPciDevice {
                             if size == 8 {
                                 q.avail_addr = value;
                             } else {
-                                q.avail_addr = (q.avail_addr & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
+                                q.avail_addr =
+                                    (q.avail_addr & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
                             }
                         }
                     }
                     0x2c => {
                         if let Some(q) = g.queues.get_mut(qsel) {
-                            q.avail_addr = (q.avail_addr & 0x0000_0000_ffff_ffff) | ((value & 0xffff_ffff) << 32);
+                            q.avail_addr = (q.avail_addr & 0x0000_0000_ffff_ffff)
+                                | ((value & 0xffff_ffff) << 32);
                         }
                     }
                     0x30 => {
@@ -820,13 +833,15 @@ impl MmioDevice for VirtioPciDevice {
                             if size == 8 {
                                 q.used_addr = value;
                             } else {
-                                q.used_addr = (q.used_addr & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
+                                q.used_addr =
+                                    (q.used_addr & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
                             }
                         }
                     }
                     0x34 => {
                         if let Some(q) = g.queues.get_mut(qsel) {
-                            q.used_addr = (q.used_addr & 0x0000_0000_ffff_ffff) | ((value & 0xffff_ffff) << 32);
+                            q.used_addr = (q.used_addr & 0x0000_0000_ffff_ffff)
+                                | ((value & 0xffff_ffff) << 32);
                         }
                     }
                     _ => {}
@@ -1149,14 +1164,23 @@ mod tests {
             mem.write_bytes(off + 14, &next.to_le_bytes()).unwrap();
         };
         write_desc(ind_addr, 0, 0x8000, 16, VRING_DESC_F_NEXT, 1);
-        write_desc(ind_addr, 1, 0x9000, 4096, VRING_DESC_F_NEXT | VRING_DESC_F_WRITE, 2);
+        write_desc(
+            ind_addr,
+            1,
+            0x9000,
+            4096,
+            VRING_DESC_F_NEXT | VRING_DESC_F_WRITE,
+            2,
+        );
         write_desc(ind_addr, 2, 0xa000, 1, VRING_DESC_F_WRITE, 0);
 
         // Main ring slot 5 points to indirect table (3 * 16 = 48 bytes)
         write_desc(desc_addr, 5, ind_addr, 48, VRING_DESC_F_INDIRECT, 0);
         // Avail ring: ring[0] = 5, avail.idx = 1
-        mem.write_bytes(avail_addr + 4, &5u16.to_le_bytes()).unwrap();
-        mem.write_bytes(avail_addr + 2, &1u16.to_le_bytes()).unwrap();
+        mem.write_bytes(avail_addr + 4, &5u16.to_le_bytes())
+            .unwrap();
+        mem.write_bytes(avail_addr + 2, &1u16.to_le_bytes())
+            .unwrap();
 
         assert_eq!(dev.process_queue(0), 1);
 
@@ -1218,7 +1242,11 @@ mod tests {
         // 1-queue device advertises 4 MSI-X vectors (table_size - 1 == 3), not 16.
         let msix_off = dev.inner.lock().msix_cap_off as u64;
         let msg_ctrl = dev.config_read(msix_off + 2, 2) as u16;
-        assert_eq!(msg_ctrl & 0x07ff, 3, "1-queue device should advertise 4 MSI-X vectors");
+        assert_eq!(
+            msg_ctrl & 0x07ff,
+            3,
+            "1-queue device should advertise 4 MSI-X vectors"
+        );
 
         // Program vector 1 in MSI-X table, keeping it masked (vec_ctrl = 1).
         let vec_base = VirtioPciDevice::MSIX_TABLE_OFF as u64 + 16;
@@ -1230,7 +1258,11 @@ mod tests {
         // Enable MSI-X (bit 15) and bind queue 0 to vector 1.
         dev.config_write(msix_off + 2, 2, 1 << 15);
         let msg_ctrl_after = dev.config_read(msix_off + 2, 2) as u16;
-        assert_eq!(msg_ctrl_after & 0x07ff, 3, "table_size - 1 must remain 3 after control write");
+        assert_eq!(
+            msg_ctrl_after & 0x07ff,
+            3,
+            "table_size - 1 must remain 3 after control write"
+        );
         assert_ne!(msg_ctrl_after & (1 << 15), 0);
 
         dev.write(0x16, 2, 0); // queue_select = 0

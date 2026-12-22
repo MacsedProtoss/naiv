@@ -48,15 +48,30 @@ use std::time::{Duration, Instant};
 )]
 struct Cli {
     /// Persistent nai data directory (defaults to `~/.nai` or `$NAI_DATA_DIR`).
-    #[arg(long, env = "NAI_DATA_DIR", global = true, help_heading = "Global Options")]
+    #[arg(
+        long,
+        env = "NAI_DATA_DIR",
+        global = true,
+        help_heading = "Global Options"
+    )]
     data_dir: Option<PathBuf>,
 
     /// Control-plane UNIX socket path (defaults to `<data-dir>/nai.sock` or `$NAI_SOCKET`).
-    #[arg(long, env = "NAI_SOCKET", global = true, help_heading = "Global Options")]
+    #[arg(
+        long,
+        env = "NAI_SOCKET",
+        global = true,
+        help_heading = "Global Options"
+    )]
     socket: Option<PathBuf>,
 
     /// Remote cluster `nai-gateway` HTTP(S) endpoint (e.g. `https://gw.internal` or `$NAI_ENDPOINT`).
-    #[arg(long, env = "NAI_ENDPOINT", global = true, help_heading = "Global Options")]
+    #[arg(
+        long,
+        env = "NAI_ENDPOINT",
+        global = true,
+        help_heading = "Global Options"
+    )]
     endpoint: Option<String>,
 
     /// Named cluster context from `<data-dir>/config.json` (or `local`, or `$NAI_CONTEXT`).
@@ -70,11 +85,21 @@ struct Cli {
     cluster_context: Option<String>,
 
     /// Optional API/Bearer authentication token for remote cluster endpoints (`$NAI_API_TOKEN` or `$NAI_TOKEN`).
-    #[arg(long, env = "NAI_TOKEN", global = true, help_heading = "Global Options")]
+    #[arg(
+        long,
+        env = "NAI_TOKEN",
+        global = true,
+        help_heading = "Global Options"
+    )]
     token: Option<String>,
 
     /// Optional PEM CA certificate bundle for verifying `https://` cluster gateways (`$NAI_CA_CERT`).
-    #[arg(long = "ca-cert", env = "NAI_CA_CERT", global = true, help_heading = "Global Options")]
+    #[arg(
+        long = "ca-cert",
+        env = "NAI_CA_CERT",
+        global = true,
+        help_heading = "Global Options"
+    )]
     ca_cert: Option<PathBuf>,
 
     /// Skip TLS certificate verification for self-signed `https://` cluster gateways (`$NAI_INSECURE_TLS`).
@@ -369,12 +394,8 @@ fn run_cli() -> Result<()> {
             let rec = rt.block_on(cmd::run::handle_run(&client, args, out))?;
             if open_view {
                 wait_for_sock(&rec.control_sock, Duration::from_secs(5));
-                let view_res = cmd::gui::run_view(
-                    &data_dir,
-                    &rec.vm_id,
-                    Some(&rec.control_sock),
-                    None,
-                );
+                let view_res =
+                    cmd::gui::run_view(&data_dir, &rec.vm_id, Some(&rec.control_sock), None);
                 if auto_rm {
                     let _ = rt.block_on(client.delete_json(&format!(
                         "/v1/vms/{}?force=true",
@@ -768,8 +789,8 @@ mod tests {
         assert_eq!(conn.shell, "/bin/zsh");
 
         // `nai cp -a -L ./a.txt dev1:/tmp/a.txt`
-        let c = Cli::try_parse_from(["nai", "cp", "-a", "-L", "./a.txt", "dev1:/tmp/a.txt"])
-            .unwrap();
+        let c =
+            Cli::try_parse_from(["nai", "cp", "-a", "-L", "./a.txt", "dev1:/tmp/a.txt"]).unwrap();
         let Cmd::Cp(cp) = c.cmd else {
             panic!("expected Cp");
         };
@@ -785,7 +806,12 @@ mod tests {
 
         // `nai login` / `nai logout` / `nai tag` / `nai image tag`
         let c = Cli::try_parse_from([
-            "nai", "login", "registry.example.com", "-u", "alice", "--password-stdin",
+            "nai",
+            "login",
+            "registry.example.com",
+            "-u",
+            "alice",
+            "--password-stdin",
         ])
         .unwrap();
         assert!(matches!(
@@ -797,11 +823,16 @@ mod tests {
         ));
         let c = Cli::try_parse_from(["nai", "logout", "registry.example.com"]).unwrap();
         assert!(matches!(c.cmd, Cmd::Logout(_)));
-        let c = Cli::try_parse_from(["nai", "tag", "base:v1", "registry.example.com/nai/base:v1"])
-            .unwrap();
+        let c =
+            Cli::try_parse_from(["nai", "tag", "base:v1", "registry.example.com/nai/base:v1"]).unwrap();
         assert!(matches!(c.cmd, Cmd::Tag(_)));
         let c = Cli::try_parse_from(["nai", "image", "tag", "base:v1", "alias:v1"]).unwrap();
-        assert!(matches!(c.cmd, Cmd::Image { sub: ImageCmd::Tag(_) }));
+        assert!(matches!(
+            c.cmd,
+            Cmd::Image {
+                sub: ImageCmd::Tag(_)
+            }
+        ));
 
         // `nai run --rm -e A=1 --env-file .env --env-file .env.local demo:v1 -- /bin/sh -c 'exit 7'`
         let c = Cli::try_parse_from([
@@ -844,13 +875,22 @@ mod tests {
         let c = Cli::try_parse_from(["nai", "tasks", "ls"]).unwrap();
         assert!(matches!(c.cmd, Cmd::Task { sub: TaskCmd::Ls }));
         let c = Cli::try_parse_from(["nai", "task", "watch", "t-123"]).unwrap();
-        assert!(matches!(c.cmd, Cmd::Task { sub: TaskCmd::Watch { task_id } } if task_id == "t-123"));
+        assert!(
+            matches!(c.cmd, Cmd::Task { sub: TaskCmd::Watch { task_id } } if task_id == "t-123")
+        );
         let c = Cli::try_parse_from(["nai", "task", "cancel", "t-123"]).unwrap();
-        assert!(matches!(c.cmd, Cmd::Task { sub: TaskCmd::Cancel { task_id } } if task_id == "t-123"));
+        assert!(
+            matches!(c.cmd, Cmd::Task { sub: TaskCmd::Cancel { task_id } } if task_id == "t-123")
+        );
 
         // `nai snapshot tree` & `nai snapshot promote`
         let c = Cli::try_parse_from(["nai", "snapshot", "tree"]).unwrap();
-        assert!(matches!(c.cmd, Cmd::Snapshot { sub: SnapshotCmd::Tree }));
+        assert!(matches!(
+            c.cmd,
+            Cmd::Snapshot {
+                sub: SnapshotCmd::Tree
+            }
+        ));
         let c = Cli::try_parse_from(["nai", "snapshot", "promote", "snap1"]).unwrap();
         assert!(
             matches!(c.cmd, Cmd::Snapshot { sub: SnapshotCmd::Promote { snapshot_id, .. } } if snapshot_id == "snap1")
@@ -861,7 +901,8 @@ mod tests {
         assert!(
             matches!(c.cmd, Cmd::Image { sub: ImageCmd::Materialize { image } } if image == "base:v1")
         );
-        let c = Cli::try_parse_from(["nai", "image", "cache-prune", "--max-bytes", "1024"]).unwrap();
+        let c =
+            Cli::try_parse_from(["nai", "image", "cache-prune", "--max-bytes", "1024"]).unwrap();
         assert!(matches!(
             c.cmd,
             Cmd::Image {
@@ -937,7 +978,8 @@ mod tests {
         assert!(r.cold);
         assert!(r.profile.is_none());
 
-        let c = Cli::try_parse_from(["nai", "build", "--no-snapshot", "-t", "app:v1", "."]).unwrap();
+        let c =
+            Cli::try_parse_from(["nai", "build", "--no-snapshot", "-t", "app:v1", "."]).unwrap();
         let Cmd::Build(b) = c.cmd else {
             panic!("expected Build");
         };
@@ -960,14 +1002,15 @@ mod tests {
         ));
 
         // Step 3 P0-Core CLI flags (`--kernel-override`, `push --kernel / --os-build / --dyld-uuid / --variant`)
-        let c = Cli::try_parse_from([
-            "nai", "run", "--kernel-override", "/tmp/kc.im4p", "demo:v1",
-        ])
-        .unwrap();
+        let c = Cli::try_parse_from(["nai", "run", "--kernel-override", "/tmp/kc.im4p", "demo:v1"])
+            .unwrap();
         let Cmd::Run(r) = c.cmd else {
             panic!("expected Run");
         };
-        assert_eq!(r.kernel_override.as_deref(), Some(Path::new("/tmp/kc.im4p")));
+        assert_eq!(
+            r.kernel_override.as_deref(),
+            Some(Path::new("/tmp/kc.im4p"))
+        );
 
         let c = Cli::try_parse_from([
             "nai",

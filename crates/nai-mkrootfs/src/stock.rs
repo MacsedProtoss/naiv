@@ -185,7 +185,10 @@ pub fn prepare_stock_raw(args: &StockPrepareArgs) -> Result<StockPrepareResult> 
         chown_root(&setup_done);
 
         let fb_sh = support_dir.join("firstboot.sh");
-        fs::write(&fb_sh, render_stock_firstboot_sh(&args.user, &args.password))?;
+        fs::write(
+            &fb_sh,
+            render_stock_firstboot_sh(&args.user, &args.password),
+        )?;
         fs::set_permissions(&fb_sh, fs::Permissions::from_mode(0o755))?;
         chown_root(&fb_sh);
 

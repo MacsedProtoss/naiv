@@ -119,7 +119,14 @@ impl LabelOverlay {
     }
 
     /// Stamp the pre-rasterized overlay directly onto an NV12 frame at `(x0, y0)`.
-    pub fn apply_nv12(&self, frame: &mut [u8], frame_w: usize, frame_h: usize, x0: usize, y0: usize) {
+    pub fn apply_nv12(
+        &self,
+        frame: &mut [u8],
+        frame_w: usize,
+        frame_h: usize,
+        x0: usize,
+        y0: usize,
+    ) {
         let y_len = frame_w * frame_h;
         if frame.len() < y_len + y_len / 2 {
             return;

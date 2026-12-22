@@ -70,7 +70,13 @@ pub async fn handle_cp(client: &NaiClient, args: CpArgs, out: OutputCtx) -> Resu
     let animate = crate::progress::progress_enabled(&out);
 
     match (src, dst) {
-        (CpEndpoint::Host(host_src), CpEndpoint::Vm { vm_id, path: guest_dst }) => {
+        (
+            CpEndpoint::Host(host_src),
+            CpEndpoint::Vm {
+                vm_id,
+                path: guest_dst,
+            },
+        ) => {
             let rec = resolve_running_vm(client, &vm_id).await?;
             upload_to_vm(
                 client,
@@ -94,7 +100,13 @@ pub async fn handle_cp(client: &NaiClient, args: CpArgs, out: OutputCtx) -> Resu
             }
             Ok(())
         }
-        (CpEndpoint::Vm { vm_id, path: guest_src }, CpEndpoint::Host(host_dst)) => {
+        (
+            CpEndpoint::Vm {
+                vm_id,
+                path: guest_src,
+            },
+            CpEndpoint::Host(host_dst),
+        ) => {
             let rec = resolve_running_vm(client, &vm_id).await?;
             download_from_vm(
                 client,
@@ -434,9 +446,10 @@ async fn download_from_vm(
     }
 
     let (headers, body_reader) = client.open_download_stream(&get_url).await?;
-    let is_raw_file = headers
-        .get("content-type")
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/octet-stream"));
+    let is_raw_file = headers.get("content-type").is_some_and(|ct| {
+        ct.to_ascii_lowercase()
+            .starts_with("application/octet-stream")
+    });
     let src_stat: AgentPathStat = match headers.get("x-nai-path-stat") {
         Some(raw) => serde_json::from_str(raw).context("parse X-Nai-Path-Stat header")?,
         None => stat_guest(client, vm_id, effective_guest_src, follow_link).await?,
@@ -490,7 +503,10 @@ async fn download_from_vm(
     }
 
     enum ExtractPlan {
-        Direct { dir: PathBuf, strip_one: bool },
+        Direct {
+            dir: PathBuf,
+            strip_one: bool,
+        },
         RenameFile {
             staging_parent: PathBuf,
             expected_name: String,
@@ -621,9 +637,9 @@ impl ChannelWriter {
             &mut self.buf,
             Vec::with_capacity(TAR_STREAM_CHUNK_BYTES),
         ));
-        self.tx
-            .blocking_send(Ok(chunk))
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "upload stream closed"))
+        self.tx.blocking_send(Ok(chunk)).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "upload stream closed")
+        })
     }
 
     fn finish_flush(&mut self) -> std::io::Result<()> {
@@ -955,14 +971,27 @@ mod tests {
 
         // 1. Directory pack with rename (`orig_dir` -> `renamed_dir`) + preserve symlink
         let mut tar_bytes = Vec::new();
-        pack_tar_entry_to_writer(src.path(), "orig_dir", Some("renamed_dir"), false, &mut tar_bytes)
-            .unwrap();
+        pack_tar_entry_to_writer(
+            src.path(),
+            "orig_dir",
+            Some("renamed_dir"),
+            false,
+            &mut tar_bytes,
+        )
+        .unwrap();
 
         let out1 = tempfile::tempdir().unwrap();
         extract_tar_reader(std::io::Cursor::new(&tar_bytes), out1.path(), true, false).unwrap();
         let extracted_script = out1.path().join("renamed_dir/sub/run.sh");
-        assert_eq!(std::fs::read(&extracted_script).unwrap(), b"#!/bin/sh\necho hi\n");
-        let mode = std::fs::metadata(&extracted_script).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            std::fs::read(&extracted_script).unwrap(),
+            b"#!/bin/sh\necho hi\n"
+        );
+        let mode = std::fs::metadata(&extracted_script)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o755);
         let link_meta = std::fs::symlink_metadata(out1.path().join("renamed_dir/link.sh")).unwrap();
         assert!(link_meta.file_type().is_symlink());
@@ -1015,10 +1044,7 @@ mod tests {
             sanitize_tar_rel_path(Path::new("./top/nested/file.txt"), true).unwrap(),
             Some(PathBuf::from("nested/file.txt"))
         );
-        assert_eq!(
-            sanitize_tar_rel_path(Path::new("top"), true).unwrap(),
-            None
-        );
+        assert_eq!(sanitize_tar_rel_path(Path::new("top"), true).unwrap(), None);
     }
 
     #[test]

@@ -33,7 +33,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 
 #[derive(Parser, Debug)]
-#[command(name = "nai-manager", about = "Control-plane daemon and dynamic proxy for nai")]
+#[command(
+    name = "nai-manager",
+    about = "Control-plane daemon and dynamic proxy for nai"
+)]
 struct Args {
     /// Persistent data directory (images, snapshots, metadata, sockets).
     #[arg(long, env = "NAI_DATA_DIR")]
@@ -179,7 +182,12 @@ async fn main() -> Result<()> {
     });
     let require_storaged = std::env::var("NAI_STORAGED_REQUIRED")
         .ok()
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(false);
     // Align with AgentENV (`uvm-ublk-daemon`): supervise `nai-storaged` by default unless
     // explicitly disabled via `--no-manage-storaged` or `NAI_MANAGE_STORAGED=0`.
@@ -327,7 +335,10 @@ async fn main() -> Result<()> {
             }
         };
         let connectivity_preference = args.connectivity.trim().to_ascii_lowercase();
-        if !matches!(connectivity_preference.as_str(), "auto" | "direct" | "reverse") {
+        if !matches!(
+            connectivity_preference.as_str(),
+            "auto" | "direct" | "reverse"
+        ) {
             bail!(
                 "invalid --connectivity '{}' (expected auto, direct, or reverse)",
                 args.connectivity
@@ -337,10 +348,7 @@ async fn main() -> Result<()> {
             .api_token
             .clone()
             .unwrap_or_else(|| args.join_token.clone());
-        let node_id = args
-            .node_id
-            .clone()
-            .unwrap_or_else(cluster::host_hostname);
+        let node_id = args.node_id.clone().unwrap_or_else(cluster::host_hostname);
         let cfg = ClusterJoinConfig {
             gateway_url,
             join_token: args.join_token.clone(),

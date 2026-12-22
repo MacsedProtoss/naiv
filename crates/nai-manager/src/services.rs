@@ -4,9 +4,7 @@
 use crate::state::{dir_size_recursive, ManagerState};
 use crate::{now_unix_ms, send_uds_rpc};
 use anyhow::{bail, Context, Result};
-use nai_oci::{
-    pull_oci_image_with_progress, LayerProgress, ProgressSink, PullArgs,
-};
+use nai_oci::{pull_oci_image_with_progress, LayerProgress, ProgressSink, PullArgs};
 use nai_protocol::{
     BootMode, DiskBackendKind, DoctorCheck, DoctorReport, ImageDetail, ImageLayerSummary,
     ImagePullRequest, ImageRecord, LayerBitmapSummary, MachineProfile, NetworkMode, PortEndpoint,
@@ -155,7 +153,11 @@ impl ManagerState {
         };
         let images_total = self.images.lock().len();
         let volumes_total = self.volumes.lock().len();
-        let snapshots_total = self.snapshots.list_published().map(|s| s.len()).unwrap_or(0);
+        let snapshots_total = self
+            .snapshots
+            .list_published()
+            .map(|s| s.len())
+            .unwrap_or(0);
         let lazy_cache_bytes = dir_size_recursive(&self.data_dir.join("registryfs-cache"));
 
         SystemInfo {
@@ -182,7 +184,11 @@ impl ManagerState {
         checks.push(DoctorCheck {
             name: "host.arch".to_string(),
             status: if is_arm64 { "ok" } else { "error" }.to_string(),
-            detail: format!("arch={} os={}", std::env::consts::ARCH, std::env::consts::OS),
+            detail: format!(
+                "arch={} os={}",
+                std::env::consts::ARCH,
+                std::env::consts::OS
+            ),
         });
 
         let fw_path = nai_protocol::default_firmware_path();
@@ -200,12 +206,21 @@ impl ManagerState {
         checks.push(DoctorCheck {
             name: "daemon.socket".to_string(),
             status: "ok".to_string(),
-            detail: format!("listening on {} (pid={})", sock_path.display(), std::process::id()),
+            detail: format!(
+                "listening on {} (pid={})",
+                sock_path.display(),
+                std::process::id()
+            ),
         });
 
         checks.push(DoctorCheck {
             name: "data_dir".to_string(),
-            status: if self.data_dir.is_dir() { "ok" } else { "error" }.to_string(),
+            status: if self.data_dir.is_dir() {
+                "ok"
+            } else {
+                "error"
+            }
+            .to_string(),
             detail: self.data_dir.display().to_string(),
         });
 
@@ -255,7 +270,11 @@ impl ManagerState {
             };
 
             let ratio = if remote_bytes == 0 {
-                if layer_lazy { 0.0 } else { 1.0 }
+                if layer_lazy {
+                    0.0
+                } else {
+                    1.0
+                }
             } else {
                 (cached_bytes as f64 / remote_bytes as f64).clamp(0.0, 1.0) as f32
             };
@@ -283,7 +302,11 @@ impl ManagerState {
         }
 
         let cache_ratio = if remote_total == 0 {
-            if is_lazy { 0.0 } else { 1.0 }
+            if is_lazy {
+                0.0
+            } else {
+                1.0
+            }
         } else {
             (local_total as f64 / remote_total as f64).clamp(0.0, 1.0) as f32
         };
@@ -385,7 +408,10 @@ impl ManagerState {
         let fill = ((layer.cache_ratio * 255.0).round() as u32).min(255) as u8;
         let mut out_buckets = vec![0u8; bucket_count];
         let filled_buckets = ((bucket_count as f32) * layer.cache_ratio).round() as usize;
-        for b in out_buckets.iter_mut().take(filled_buckets.min(bucket_count)) {
+        for b in out_buckets
+            .iter_mut()
+            .take(filled_buckets.min(bucket_count))
+        {
             *b = fill.max(1);
         }
         Ok(LayerBitmapSummary {
@@ -437,7 +463,8 @@ impl ManagerState {
             "remaining_bytes": total_bytes,
             "files_removed": files_removed,
         });
-        self.events.emit("cache.pruned", "cache", "registryfs", out.clone());
+        self.events
+            .emit("cache.pruned", "cache", "registryfs", out.clone());
         Ok(out)
     }
 
@@ -451,8 +478,13 @@ impl ManagerState {
         let sink = task_layer_progress_sink(self, task_id.clone());
         let st = Arc::clone(self);
         tokio::spawn(async move {
-            st.tasks
-                .update_progress(&tid, 0.05, None, None, Some(format!("Resolving manifest for {}", req.reference)));
+            st.tasks.update_progress(
+                &tid,
+                0.05,
+                None,
+                None,
+                Some(format!("Resolving manifest for {}", req.reference)),
+            );
             let pull_fut = pull_oci_image_with_progress(
                 &st.data_dir,
                 PullArgs {
@@ -480,7 +512,8 @@ impl ManagerState {
                     }
                     let detail = st.image_detail(&rec);
                     let detail_val = serde_json::to_value(&detail).unwrap_or(Value::Null);
-                    st.events.emit("image.updated", "image", &name, detail_val.clone());
+                    st.events
+                        .emit("image.updated", "image", &name, detail_val.clone());
                     st.tasks.complete_task(
                         &tid,
                         detail_val,
@@ -522,7 +555,9 @@ impl ManagerState {
                 st.tasks.complete_task(
                     &tid,
                     val,
-                    Some(format!("Image '{image_id}' is already fully materialized locally")),
+                    Some(format!(
+                        "Image '{image_id}' is already fully materialized locally"
+                    )),
                 );
                 return;
             }
@@ -564,7 +599,8 @@ impl ManagerState {
                     }
                     let new_detail = st.image_detail(&new_rec);
                     let val = serde_json::to_value(&new_detail).unwrap_or(Value::Null);
-                    st.events.emit("image.updated", "image", &image_id, val.clone());
+                    st.events
+                        .emit("image.updated", "image", &image_id, val.clone());
                     st.tasks.complete_task(
                         &tid,
                         val,
@@ -586,7 +622,10 @@ impl ManagerState {
     ) -> TaskAccepted {
         let (task, _cancel_rx) = self.tasks.create_task(
             TaskKind::ImageImportRaw,
-            format!("Importing raw image '{image_id}' from {}", raw_path.display()),
+            format!(
+                "Importing raw image '{image_id}' from {}",
+                raw_path.display()
+            ),
         );
         let task_id = task.task_id.clone();
         let tid = task_id.clone();
@@ -634,7 +673,10 @@ impl ManagerState {
                     virtual_size,
                     created_at_unix_ms: now_unix_ms(),
                 };
-                st_blocking.images.lock().insert(id_copy.clone(), rec.clone());
+                st_blocking
+                    .images
+                    .lock()
+                    .insert(id_copy.clone(), rec.clone());
                 st_blocking.persist_images()?;
                 Ok::<ImageRecord, anyhow::Error>(rec)
             })
@@ -644,7 +686,8 @@ impl ManagerState {
                 Ok(Ok(rec)) => {
                     let detail = st.image_detail(&rec);
                     let val = serde_json::to_value(&detail).unwrap_or(Value::Null);
-                    st.events.emit("image.updated", "image", &image_id, val.clone());
+                    st.events
+                        .emit("image.updated", "image", &image_id, val.clone());
                     st.tasks.complete_task(
                         &tid,
                         val,
@@ -750,7 +793,8 @@ impl ManagerState {
             );
             let st_bg = Arc::clone(&st);
             let sid = snapshot_id.clone();
-            let res = tokio::task::spawn_blocking(move || st_bg.snapshots.promote_snapshot(&sid)).await;
+            let res =
+                tokio::task::spawn_blocking(move || st_bg.snapshots.promote_snapshot(&sid)).await;
             match res {
                 Ok(Ok(manifest)) => {
                     let val = serde_json::to_value(&manifest).unwrap_or(Value::Null);
@@ -1216,10 +1260,7 @@ impl ManagerState {
         .await;
 
         let _ = self
-            .dispatch_rpc(
-                "delete_vm",
-                json!({ "vm_id": warm_vm_id, "force": true }),
-            )
+            .dispatch_rpc("delete_vm", json!({ "vm_id": warm_vm_id, "force": true }))
             .await;
 
         warm_result
@@ -1266,7 +1307,10 @@ impl ManagerState {
                 host_ip: p.host_ip.clone(),
                 host_port: p.host_port,
                 guest_port: p.guest_port,
-                proxy_url: format!("http://{}-{}.localhost:{}", p.guest_port, rec.vm_id, proxy_port),
+                proxy_url: format!(
+                    "http://{}-{}.localhost:{}",
+                    p.guest_port, rec.vm_id, proxy_port
+                ),
             })
             .collect())
     }

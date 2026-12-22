@@ -85,7 +85,11 @@ fn cc_aes_crypt(
     if src.is_empty() {
         return true;
     }
-    let op = if is_encrypt { K_CC_ENCRYPT } else { K_CC_DECRYPT };
+    let op = if is_encrypt {
+        K_CC_ENCRYPT
+    } else {
+        K_CC_DECRYPT
+    };
     let opts = if is_ecb { K_CC_OPTION_ECB_MODE } else { 0 };
     let iv_ptr = if is_ecb {
         std::ptr::null()
@@ -151,7 +155,6 @@ struct KeySlot {
     key_len: usize,
     key: [u8; 32],
 }
-
 
 fn builtin_key(select: u32) -> KeySlot {
     let mut k = KeySlot::default();
@@ -289,7 +292,11 @@ impl AesInner {
 
         let mut src = vec![0u8; len];
         if mem.read_bytes(src_addr, &mut src).is_err() {
-            tracing::warn!(src_addr = format_args!("{src_addr:#x}"), len, "vmapple-aes: DMA read failed");
+            tracing::warn!(
+                src_addr = format_args!("{src_addr:#x}"),
+                len,
+                "vmapple-aes: DMA read failed"
+            );
             return false;
         }
         let mut dst = vec![0u8; len];
@@ -307,7 +314,11 @@ impl AesInner {
             return false;
         }
         if mem.write_bytes(dst_addr, &dst).is_err() {
-            tracing::warn!(dst_addr = format_args!("{dst_addr:#x}"), len, "vmapple-aes: DMA write failed");
+            tracing::warn!(
+                dst_addr = format_args!("{dst_addr:#x}"),
+                len,
+                "vmapple-aes: DMA write failed"
+            );
             return false;
         }
         // Update CBC chaining IV with the last ciphertext block so subsequent

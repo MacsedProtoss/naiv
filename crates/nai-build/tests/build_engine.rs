@@ -4,12 +4,12 @@ use nai_build::{
     collect_context_entries, compute_copy_content_hash, parse_dockerfile, scan_active_leases,
     BaseImageResolver, BaseSource, BlobStore, BuildCache, BuildExecutor, BuildJob, BuildObserver,
     BuildOrchestrator, BuildSession, BuildStep, CacheEntry, CommitLayerOpts, CommittedLayer,
-    CopyOp, CopySource, DockerIgnore, ParseOptions, ResolvedBaseImage, RunCommand, RunMount,
-    RunOp, RunOutcome, SessionStartReq, StepExecCtx,
+    CopyOp, CopySource, DockerIgnore, ParseOptions, ResolvedBaseImage, RunCommand, RunMount, RunOp,
+    RunOutcome, SessionStartReq, StepExecCtx,
 };
 use nai_protocol::{
-    BootContractKind, BuildEvent, BuildRequest, BuilderPruneRequest, ImageKind,
-    ImageRuntimeConfig, LayerRef, MachineProfile, RootfsFsKind,
+    BootContractKind, BuildEvent, BuildRequest, BuilderPruneRequest, ImageKind, ImageRuntimeConfig,
+    LayerRef, MachineProfile, RootfsFsKind,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
@@ -84,7 +84,10 @@ CMD ["/srv/out.bin"]
             _ => None,
         })
         .unwrap();
-    assert_eq!(String::from_utf8(inline_copy).unwrap(), "raw = \"${TOOL_VER}\"\n");
+    assert_eq!(
+        String::from_utf8(inline_copy).unwrap(),
+        "raw = \"${TOOL_VER}\"\n"
+    );
 
     // Verify RUN mounts parsed both cache and secret cleanly
     let run_op = plan.stages[0]
@@ -152,7 +155,10 @@ target
     );
 
     let entries = collect_context_entries(dir.path(), &ignore, &[".".to_string()]).unwrap();
-    let paths: Vec<&str> = entries.iter().map(|e| e.context_rel_path.as_str()).collect();
+    let paths: Vec<&str> = entries
+        .iter()
+        .map(|e| e.context_rel_path.as_str())
+        .collect();
     assert!(paths.contains(&"src/main.rs"), "paths: {paths:?}");
     assert!(paths.contains(&"target/important.bin"), "paths: {paths:?}");
     assert!(!paths.contains(&"src/notes.log"), "paths: {paths:?}");
@@ -168,8 +174,10 @@ target
         .write(true)
         .open(dir.path().join("src/main.rs"))
         .unwrap();
-    f.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
-        .unwrap();
+    f.set_modified(
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+    )
+    .unwrap();
     drop(f);
     let entries2 = collect_context_entries(dir.path(), &ignore, &[".".to_string()]).unwrap();
     let h2 = compute_copy_content_hash(&entries2).unwrap();
@@ -183,7 +191,10 @@ target
     .unwrap();
     let entries3 = collect_context_entries(dir.path(), &ignore, &[".".to_string()]).unwrap();
     let h3 = compute_copy_content_hash(&entries3).unwrap();
-    assert_ne!(h1, h3, "permission bit change MUST change copy content hash!");
+    assert_ne!(
+        h1, h3,
+        "permission bit change MUST change copy content hash!"
+    );
 }
 
 #[test]
@@ -228,7 +239,10 @@ fn build_cache_flock_concurrency_and_lease_gc_protection() {
     assert_eq!(blobs.len(), 8 * 15);
 
     // 2. Active BuildLease protects pinned blob from prune(); dropping lease allows reclaim!
-    let (pinned_digest, pinned_sz, _) = cache.blob_store().ingest_bytes(b"pinned-blob-data").unwrap();
+    let (pinned_digest, pinned_sz, _) = cache
+        .blob_store()
+        .ingest_bytes(b"pinned-blob-data")
+        .unwrap();
     cache
         .put(CacheEntry {
             cache_key: "sha256:pinned".to_string(),
@@ -388,13 +402,13 @@ impl BuildExecutor for MockBuildExecutor {
     }
 }
 
-    struct MockSession {
-        vm_id: String,
-        state: Arc<MockExecutorState>,
-        dirty_payload: Vec<u8>,
-        guest_files: BTreeMap<String, Vec<u8>>,
-        disk_mounts: BTreeMap<String, PathBuf>,
-    }
+struct MockSession {
+    vm_id: String,
+    state: Arc<MockExecutorState>,
+    dirty_payload: Vec<u8>,
+    guest_files: BTreeMap<String, Vec<u8>>,
+    disk_mounts: BTreeMap<String, PathBuf>,
+}
 
 #[async_trait]
 impl BuildSession for MockSession {
@@ -475,9 +489,7 @@ impl BuildSession for MockSession {
                             let off: u64 = parts[1].parse().unwrap_or(0);
                             let byte = u8::from_str_radix(parts[2], 16).unwrap_or(0xaa);
                             use std::io::{Seek, SeekFrom, Write};
-                            let mut f = std::fs::OpenOptions::new()
-                                .write(true)
-                                .open(raw_path)?;
+                            let mut f = std::fs::OpenOptions::new().write(true).open(raw_path)?;
                             f.seek(SeekFrom::Start(off))?;
                             f.write_all(&vec![byte; 4096])?;
                             f.sync_all()?;
@@ -511,8 +523,10 @@ impl BuildSession for MockSession {
             });
         }
         if script.contains("EMIT_ARTIFACT") {
-            self.guest_files
-                .insert("/out/artifact.bin".to_string(), b"COMPILED-BINARY-V1".to_vec());
+            self.guest_files.insert(
+                "/out/artifact.bin".to_string(),
+                b"COMPILED-BINARY-V1".to_vec(),
+            );
         }
         if script.contains("EMIT_DUAL_BASENAME") {
             self.guest_files
@@ -571,7 +585,8 @@ impl BuildSession for MockSession {
             });
         }
         let payload = std::mem::take(&mut self.dirty_payload);
-        let (digest, size_bytes, blob_path) = blob_store.ingest_bytes(&mock_layer(&opts.compression, &payload))?;
+        let (digest, size_bytes, blob_path) =
+            blob_store.ingest_bytes(&mock_layer(&opts.compression, &payload))?;
         let snap_id = if opts.save_builder_checkpoint {
             Some(format!(
                 "builder-{}",
@@ -711,15 +726,25 @@ CMD ["/bin/sh"]
 
     assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 1);
     assert_eq!(out1.executed_steps, 3); // COPY + NOOP_EMPTY + echo step2
-    // Layers: 1 External base + 1 Local (COPY) + 0 (NOOP_EMPTY skipped!) + 1 Local (RUN echo step2) = 3!
+                                        // Layers: 1 External base + 1 Local (COPY) + 0 (NOOP_EMPTY skipped!) + 1 Local (RUN echo step2) = 3!
     assert_eq!(out1.primary_image.layer_refs.len(), 3);
     assert!(out1.primary_image.layer_refs[0].is_external());
     assert!(!out1.primary_image.layer_refs[1].is_external());
     assert!(!out1.primary_image.layer_refs[2].is_external());
     // Local image dir has ONLY 2 local symlinks (External base is NOT symlinked!)
     assert_eq!(out1.primary_image.layers.len(), 2);
-    assert_eq!(out1.primary_image.runtime_config.env.get("APP_MODE").map(String::as_str), Some("prod"));
-    assert_eq!(out1.primary_image.runtime_config.workdir.as_deref(), Some("/app"));
+    assert_eq!(
+        out1.primary_image
+            .runtime_config
+            .env
+            .get("APP_MODE")
+            .map(String::as_str),
+        Some("prod")
+    );
+    assert_eq!(
+        out1.primary_image.runtime_config.workdir.as_deref(),
+        Some("/app")
+    );
 
     // Confirm final disk step used `final_clean == true`, intermediate steps used `final_clean == false`!
     {
@@ -758,7 +783,14 @@ CMD ["/bin/sh"]
     );
     assert_eq!(out2.executed_steps, 0);
     assert_eq!(out2.primary_image.layer_refs.len(), 3);
-    assert_eq!(out2.primary_image.runtime_config.env.get("APP_MODE").map(String::as_str), Some("staging"));
+    assert_eq!(
+        out2.primary_image
+            .runtime_config
+            .env
+            .get("APP_MODE")
+            .map(String::as_str),
+        Some("staging")
+    );
 
     // 3. Partial prefix hit: modify ONLY final `RUN` -> reuses COPY + Warm Builder Snapshot!
     let df3 = df1.replace("echo step2", "echo step2-edited");
@@ -862,7 +894,10 @@ COPY --from=builder /out/artifact.bin /usr/local/bin/
     // Verify secret reached builder RUN in-memory...
     assert_eq!(
         exec_state.observed_secrets.lock().unwrap().as_slice(),
-        &[("npm_token".to_string(), "SUPER_SECRET_TOKEN_XYZ".to_string())]
+        &[(
+            "npm_token".to_string(),
+            "SUPER_SECRET_TOKEN_XYZ".to_string()
+        )]
     );
     // ...and artifact was extracted from builder stage and copied into final stage!
     assert_eq!(
@@ -934,7 +969,8 @@ fn per_dockerfile_dockerignore_takes_precedence_over_default() {
     std::fs::write(dir.path().join("Dockerfile.b.dockerignore"), "keep_b.txt\n").unwrap();
 
     // Default Dockerfile uses `.dockerignore` (ignores keep_a.txt)
-    let ig_default = DockerIgnore::for_dockerfile(dir.path(), Some(&dir.path().join("Dockerfile"))).unwrap();
+    let ig_default =
+        DockerIgnore::for_dockerfile(dir.path(), Some(&dir.path().join("Dockerfile"))).unwrap();
     assert!(ig_default.is_ignored("keep_a.txt"));
     assert!(!ig_default.is_ignored("keep_b.txt"));
 
@@ -1020,7 +1056,8 @@ VOLUME /var/cache/app
 }
 
 #[tokio::test]
-async fn orchestrator_materializes_leading_mid_and_trailing_workdirs_while_keeping_meta_fast_path() {
+async fn orchestrator_materializes_leading_mid_and_trailing_workdirs_while_keeping_meta_fast_path()
+{
     let data_dir = tempfile::tempdir().unwrap();
     let (executor, exec_state) = MockBuildExecutor::new();
     let orch = BuildOrchestrator::new(
@@ -1080,9 +1117,18 @@ async fn orchestrator_materializes_leading_mid_and_trailing_workdirs_while_keepi
         .await
         .unwrap();
     let ensured = exec_state.ensured_workdirs.lock().unwrap().clone();
-    assert!(ensured.iter().any(|(p, _)| p == "/build-dir"), "ensured={ensured:?}");
-    assert!(ensured.iter().any(|(p, _)| p == "/mid-dir"), "ensured={ensured:?}");
-    assert!(ensured.iter().any(|(p, _)| p == "/final-dir"), "ensured={ensured:?}");
+    assert!(
+        ensured.iter().any(|(p, _)| p == "/build-dir"),
+        "ensured={ensured:?}"
+    );
+    assert!(
+        ensured.iter().any(|(p, _)| p == "/mid-dir"),
+        "ensured={ensured:?}"
+    );
+    assert!(
+        ensured.iter().any(|(p, _)| p == "/final-dir"),
+        "ensured={ensured:?}"
+    );
 }
 
 #[tokio::test]
@@ -1096,10 +1142,7 @@ async fn multistage_copy_from_isolates_same_basename_preserves_gui_profile_and_c
     base.aux_path = Some(base_aux_src.clone());
 
     let (executor, exec_state) = MockBuildExecutor::new();
-    let orch = BuildOrchestrator::new(
-        Arc::new(MockResolver { base }),
-        Arc::new(executor),
-    );
+    let orch = BuildOrchestrator::new(Arc::new(MockResolver { base }), Arc::new(executor));
 
     // Two distinct upstream paths sharing basename `app.bin` copied by two separate COPY --from steps!
     let df = r#"
@@ -1149,7 +1192,10 @@ COPY --from=builder /dir_b/app.bin /out/beta/
     // P2 #7: aux.img is a symlink into global BlobStore with matching content & digest!
     let aux1 = out1.primary_image.aux_path.as_ref().unwrap();
     assert!(
-        std::fs::symlink_metadata(aux1).unwrap().file_type().is_symlink(),
+        std::fs::symlink_metadata(aux1)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
         "aux.img should be symlinked into BlobStore, not hard-copied!"
     );
     assert_eq!(std::fs::read(aux1).unwrap(), b"BASE-AUX-NVRAM-DEFAULT");
@@ -1177,7 +1223,10 @@ COPY --from=builder /dir_b/app.bin /out/beta/
         .await
         .unwrap();
     let aux2 = out2.primary_image.aux_path.as_ref().unwrap();
-    assert!(std::fs::symlink_metadata(aux2).unwrap().file_type().is_symlink());
+    assert!(std::fs::symlink_metadata(aux2)
+        .unwrap()
+        .file_type()
+        .is_symlink());
     assert_eq!(std::fs::read(aux2).unwrap(), b"MODIFIED-AUX-NVRAM-POLICY");
     let custom_aux_digest = out2.primary_image.aux_digest.clone().unwrap();
     assert_ne!(
@@ -1394,8 +1443,7 @@ RUN echo final
         "startup-manifest"
     );
     assert_eq!(
-        manifest_json["annotations"]["org.naios.storage.startup-manifest.digest"]
-            .as_str(),
+        manifest_json["annotations"]["org.naios.storage.startup-manifest.digest"].as_str(),
         img.startup_manifest_digest.as_deref()
     );
 
@@ -1475,13 +1523,23 @@ async fn build_inherits_lineage_and_detached_kernel_layer_across_from() {
     );
     assert_eq!(img.lineage.variant.as_deref(), Some("minimal"));
     assert_eq!(img.lineage.kernel_type.as_deref(), Some("naios-xnu"));
-    assert!(img.lineage.kernel_digest.as_deref().is_some_and(|d| d.starts_with("sha256:")));
+    assert!(img
+        .lineage
+        .kernel_digest
+        .as_deref()
+        .is_some_and(|d| d.starts_with("sha256:")));
     let kpath = img
         .kernel_path
         .as_ref()
         .expect("detached kernelcache.im4p must be inherited");
-    assert!(std::fs::symlink_metadata(kpath).unwrap().file_type().is_symlink());
-    assert_eq!(std::fs::read(kpath).unwrap(), b"\xcf\xfa\xed\xfetest-detached-kernelcache");
+    assert!(std::fs::symlink_metadata(kpath)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        std::fs::read(kpath).unwrap(),
+        b"\xcf\xfa\xed\xfetest-detached-kernelcache"
+    );
 
     let manifest_bytes = std::fs::read(
         data_dir
@@ -1497,7 +1555,10 @@ async fn build_inherits_lineage_and_detached_kernel_layer_across_from() {
         manifest_json["annotations"]["org.naios.dyld.uuid"],
         "E4F81234-5678-90AB-CDEF-1234567890AB"
     );
-    assert_eq!(manifest_json["annotations"]["org.naios.kernel.type"], "naios-xnu");
+    assert_eq!(
+        manifest_json["annotations"]["org.naios.kernel.type"],
+        "naios-xnu"
+    );
     assert_eq!(
         manifest_json["annotations"]["org.naios.kernel.digest"].as_str(),
         img.lineage.kernel_digest.as_deref()
@@ -1682,13 +1743,22 @@ LABEL org.naios.variant="minimal" org.naios.profile="macos-headless"
 
     assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 2);
     assert_eq!(out1.primary_image.layer_refs.len(), 2);
-    assert_eq!(out1.primary_image.lineage.os_version.as_deref(), Some("26.5"));
-    assert_eq!(out1.primary_image.lineage.os_build.as_deref(), Some("25F71"));
+    assert_eq!(
+        out1.primary_image.lineage.os_version.as_deref(),
+        Some("26.5")
+    );
+    assert_eq!(
+        out1.primary_image.lineage.os_build.as_deref(),
+        Some("25F71")
+    );
     assert_eq!(
         out1.primary_image.lineage.dyld_uuid.as_deref(),
         Some("46E0097F-F385-36C8-84A9-A40D315A32D1")
     );
-    assert_eq!(out1.primary_image.lineage.variant.as_deref(), Some("minimal"));
+    assert_eq!(
+        out1.primary_image.lineage.variant.as_deref(),
+        Some("minimal")
+    );
 
     // Verify the REAL host-compressed 2-layer OverlayBD stack byte-for-byte!
     let layer_paths: Vec<PathBuf> = out1
@@ -1703,11 +1773,20 @@ LABEL org.naios.variant="minimal" org.naios.profile="macos-headless"
     let ro = nai_storage::OverlayBdBackend::open_read_only(&layer_paths, 512, None).unwrap();
     let mut buf = vec![0u8; 8192];
     ro.read_at(0, &mut buf).unwrap();
-    assert!(buf[0..4096].iter().all(|&b| b == 0xaa), "Layer 0 data mismatch");
-    assert!(buf[4096..8192].iter().all(|&b| b == 0xbb), "Layer 1 diff data mismatch");
+    assert!(
+        buf[0..4096].iter().all(|&b| b == 0xaa),
+        "Layer 0 data mismatch"
+    );
+    assert!(
+        buf[4096..8192].iter().all(|&b| b == 0xbb),
+        "Layer 1 diff data mismatch"
+    );
 
     // 2. Modify ONLY `l1-core` (`0xbb` -> `0xcc`): `l0-preboot` MUST hit 0-VM BuildCache!
-    let df_v2 = df_v1.replace("MOCK_WRITE_DISK:core:4096:bb", "MOCK_WRITE_DISK:core:4096:cc");
+    let df_v2 = df_v1.replace(
+        "MOCK_WRITE_DISK:core:4096:bb",
+        "MOCK_WRITE_DISK:core:4096:cc",
+    );
     let out2 = orch
         .execute(
             BuildJob {
@@ -2029,8 +2108,9 @@ async fn zero_copy_stage_bind_copy_from_skips_host_export_and_deduplicates_slots
                 src_paths.to_vec(),
                 op.dest.clone(),
             ));
-            self.dirty
-                .extend_from_slice(format!("bindcopy:{slot_id}:{:?}->{}", src_paths, op.dest).as_bytes());
+            self.dirty.extend_from_slice(
+                format!("bindcopy:{slot_id}:{:?}->{}", src_paths, op.dest).as_bytes(),
+            );
             Ok(())
         }
         async fn apply_run(
@@ -2040,7 +2120,8 @@ async fn zero_copy_stage_bind_copy_from_skips_host_export_and_deduplicates_slots
             _observer: &dyn BuildObserver,
             _cancel: CancellationToken,
         ) -> Result<RunOutcome> {
-            self.dirty.extend_from_slice(format!("{:?}", op.command).as_bytes());
+            self.dirty
+                .extend_from_slice(format!("{:?}", op.command).as_bytes());
             Ok(RunOutcome {
                 exit_code: 0,
                 signal: None,
@@ -2072,7 +2153,8 @@ async fn zero_copy_stage_bind_copy_from_skips_host_export_and_deduplicates_slots
                 });
             }
             let payload = std::mem::take(&mut self.dirty);
-            let (digest, size_bytes, blob_path) = blob_store.ingest_bytes(&mock_layer(&opts.compression, &payload))?;
+            let (digest, size_bytes, blob_path) =
+                blob_store.ingest_bytes(&mock_layer(&opts.compression, &payload))?;
             Ok(CommittedLayer {
                 empty: false,
                 digest: Some(digest),
@@ -2175,7 +2257,9 @@ async fn compression_precedence_aliases_and_cache_isolation() {
     let data = tempfile::tempdir().unwrap();
     let (executor, state) = MockBuildExecutor::new();
     let orch = BuildOrchestrator::new(
-        Arc::new(MockResolver { base: hybrid_base_image() }),
+        Arc::new(MockResolver {
+            base: hybrid_base_image(),
+        }),
         Arc::new(executor),
     );
     for (idx, (header, flag, wanted, executed)) in [
@@ -2186,33 +2270,48 @@ async fn compression_precedence_aliases_and_cache_isolation() {
         ("# nai-compression=lz4", Some("none"), "raw", 1),
         ("# nai-compression=raw", None, "raw", 0),
         ("# nai-compression=raw", Some("zstd"), "zstd", 0),
-    ].into_iter().enumerate() {
-        let out = orch.execute(
-            BuildJob {
-                build_id: format!("codec-{idx}"),
-                node_id: "local".into(),
-                data_dir: data.path().to_path_buf(),
-                request: BuildRequest {
-                    dockerfile_inline: Some(format!("{header}\nFROM base:26.5\nRUN echo codec\n")),
-                    tags: vec![format!("test:codec{idx}")],
-                    compression: flag.map(str::to_owned),
-                    ..Default::default()
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = orch
+            .execute(
+                BuildJob {
+                    build_id: format!("codec-{idx}"),
+                    node_id: "local".into(),
+                    data_dir: data.path().to_path_buf(),
+                    request: BuildRequest {
+                        dockerfile_inline: Some(format!(
+                            "{header}\nFROM base:26.5\nRUN echo codec\n"
+                        )),
+                        tags: vec![format!("test:codec{idx}")],
+                        compression: flag.map(str::to_owned),
+                        ..Default::default()
+                    },
+                    context_dir: None,
+                    secret_values: BTreeMap::new(),
                 },
-                context_dir: None,
-                secret_values: BTreeMap::new(),
-            },
-            CollectingObserver::new(),
-            CancellationToken::new(),
-        ).await.unwrap();
+                CollectingObserver::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
         assert_eq!(out.executed_steps, executed, "case {idx}");
-        assert!(out.primary_image.layers[0].to_string_lossy().ends_with(&format!(".{wanted}.obd")));
+        assert!(out.primary_image.layers[0]
+            .to_string_lossy()
+            .ends_with(&format!(".{wanted}.obd")));
         let dir = out.primary_image.layers[0].parent().unwrap();
-        let config: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(dir.join("config.json")).unwrap(),
-        ).unwrap();
-        assert_eq!(config["nai"]["compression"], if wanted == "zstd" { "zstd" } else { "mixed" });
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(
+            config["nai"]["compression"],
+            if wanted == "zstd" { "zstd" } else { "mixed" }
+        );
         if executed == 1 {
-            assert_eq!(state.commits.lock().unwrap().last().unwrap().compression, wanted);
+            assert_eq!(
+                state.commits.lock().unwrap().last().unwrap().compression,
+                wanted
+            );
         }
     }
 }

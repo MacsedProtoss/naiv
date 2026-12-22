@@ -194,11 +194,12 @@ mod tests {
 
     #[test]
     fn parses_macos_dgram_icmp_reply_with_bsd_host_endian_ip_len() {
-        let raw = hex::decode(
-            "45000c004af500003601750c01010101c0a802320000366604d2000161626364",
-        )
-        .unwrap();
-        assert_eq!(extract_icmp_echo_reply_payload(&raw), Some(b"abcd".to_vec()));
+        let raw = hex::decode("45000c004af500003601750c01010101c0a802320000366604d2000161626364")
+            .unwrap();
+        assert_eq!(
+            extract_icmp_echo_reply_payload(&raw),
+            Some(b"abcd".to_vec())
+        );
     }
 
     #[test]

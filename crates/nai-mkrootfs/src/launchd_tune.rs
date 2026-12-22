@@ -135,11 +135,8 @@ pub fn tune_launchd(args: &LaunchdTuneArgs) -> Result<LaunchdTuneResult> {
         write_xml_atomic(&usr_path, &usr_dict)?;
     }
 
-    let count_true = |d: &Dictionary| -> usize {
-        d.values()
-            .filter(|v| v.as_boolean() == Some(true))
-            .count()
-    };
+    let count_true =
+        |d: &Dictionary| -> usize { d.values().filter(|v| v.as_boolean() == Some(true)).count() };
 
     Ok(LaunchdTuneResult {
         system_plist: touch_sys.then_some(sys_path),

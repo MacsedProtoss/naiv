@@ -259,4 +259,3 @@ echo "[nai-firstboot] convergence complete"
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
-

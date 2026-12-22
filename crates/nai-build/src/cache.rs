@@ -50,14 +50,16 @@ impl BlobStore {
     }
 
     pub fn exists(&self, digest: &str) -> bool {
-        self.blob_path(digest)
-            .map(|p| p.is_file())
-            .unwrap_or(false)
+        self.blob_path(digest).map(|p| p.is_file()).unwrap_or(false)
     }
 
     /// Atomically move (or copy+remove across devices) `src_path` into `<blobs>/sha256/<hex>`.
     /// Returns `(canonical_digest, size_bytes, final_path)`.
-    pub fn ingest_file(&self, src_path: &Path, known_digest: Option<&str>) -> Result<(String, u64, PathBuf)> {
+    pub fn ingest_file(
+        &self,
+        src_path: &Path,
+        known_digest: Option<&str>,
+    ) -> Result<(String, u64, PathBuf)> {
         std::fs::create_dir_all(&self.root)?;
         let (digest, size_bytes) = match known_digest {
             Some(d) => {
@@ -72,31 +74,27 @@ impl BlobStore {
         if dst.is_file() {
             // Content-addressed dedup: already stored immutably!
             let _ = std::fs::remove_file(src_path);
-            let existing_sz = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(size_bytes);
+            let existing_sz = std::fs::metadata(&dst)
+                .map(|m| m.len())
+                .unwrap_or(size_bytes);
             return Ok((digest, existing_sz, dst));
         }
 
         // Write into a unique staging temp file in the same directory so final rename is atomic.
-        let tmp = self.root.join(format!(".ingest-{}.tmp", uuid::Uuid::new_v4()));
+        let tmp = self
+            .root
+            .join(format!(".ingest-{}.tmp", uuid::Uuid::new_v4()));
         match std::fs::rename(src_path, &tmp) {
             Ok(()) => {}
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
                 std::fs::copy(src_path, &tmp).with_context(|| {
-                    format!(
-                        "copy blob '{}' -> '{}'",
-                        src_path.display(),
-                        tmp.display()
-                    )
+                    format!("copy blob '{}' -> '{}'", src_path.display(), tmp.display())
                 })?;
                 let _ = std::fs::remove_file(src_path);
             }
             Err(e) => {
                 return Err(e).with_context(|| {
-                    format!(
-                        "stage blob '{}' -> '{}'",
-                        src_path.display(),
-                        tmp.display()
-                    )
+                    format!("stage blob '{}' -> '{}'", src_path.display(), tmp.display())
                 });
             }
         }
@@ -111,9 +109,8 @@ impl BlobStore {
         }
         // Atomic rename: on POSIX, if another writer raced to create the exact same content,
         // rename atomically replaces with identical bytes.
-        std::fs::rename(&tmp, &dst).with_context(|| {
-            format!("commit blob '{}' -> '{}'", tmp.display(), dst.display())
-        })?;
+        std::fs::rename(&tmp, &dst)
+            .with_context(|| format!("commit blob '{}' -> '{}'", tmp.display(), dst.display()))?;
         sync_dir_best_effort(&self.root);
         Ok((digest, size_bytes, dst))
     }
@@ -126,12 +123,11 @@ impl BlobStore {
         if dst.is_file() {
             return Ok((digest, data.len() as u64, dst));
         }
-        let tmp = self.root.join(format!(".ingest-{}.tmp", uuid::Uuid::new_v4()));
+        let tmp = self
+            .root
+            .join(format!(".ingest-{}.tmp", uuid::Uuid::new_v4()));
         {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
+            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             f.write_all(data)?;
             f.sync_all()?;
         }
@@ -173,10 +169,14 @@ impl BlobStore {
         };
         let dst = self.blob_path(&digest)?;
         if dst.is_file() {
-            let existing_sz = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(size_bytes);
+            let existing_sz = std::fs::metadata(&dst)
+                .map(|m| m.len())
+                .unwrap_or(size_bytes);
             return Ok((digest, existing_sz, dst));
         }
-        let tmp = self.root.join(format!(".ingest-{}.tmp", uuid::Uuid::new_v4()));
+        let tmp = self
+            .root
+            .join(format!(".ingest-{}.tmp", uuid::Uuid::new_v4()));
         nai_storage::apfs_clonefile(src_path, &tmp).with_context(|| {
             format!(
                 "clone/copy blob '{}' -> '{}'",
@@ -192,9 +192,8 @@ impl BlobStore {
         if let Ok(f) = File::open(&tmp) {
             let _ = f.sync_all();
         }
-        std::fs::rename(&tmp, &dst).with_context(|| {
-            format!("commit blob '{}' -> '{}'", tmp.display(), dst.display())
-        })?;
+        std::fs::rename(&tmp, &dst)
+            .with_context(|| format!("commit blob '{}' -> '{}'", tmp.display(), dst.display()))?;
         sync_dir_best_effort(&self.root);
         Ok((digest, size_bytes, dst))
     }
@@ -209,7 +208,8 @@ pub fn normalize_digest(raw: &str) -> Result<String> {
 }
 
 pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
-    let mut f = File::open(path).with_context(|| format!("open '{}' for sha256", path.display()))?;
+    let mut f =
+        File::open(path).with_context(|| format!("open '{}' for sha256", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 512 * 1024];
     let mut total = 0u64;
@@ -302,7 +302,11 @@ pub fn compute_step_cache_key(input: &CacheKeyInput<'_>) -> String {
     hasher.update(b"\0");
     hasher.update(input.os_version.as_bytes());
     hasher.update(b"\0");
-    hasher.update(serde_json::to_string(&input.rootfs_fs).unwrap_or_default().as_bytes());
+    hasher.update(
+        serde_json::to_string(&input.rootfs_fs)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     hasher.update(b"\0");
 
     let normalized_step = serde_json::json!({
@@ -312,7 +316,11 @@ pub fn compute_step_cache_key(input: &CacheKeyInput<'_>) -> String {
         "workdir": input.workdir,
         "user": input.user,
     });
-    hasher.update(serde_json::to_string(&normalized_step).unwrap_or_default().as_bytes());
+    hasher.update(
+        serde_json::to_string(&normalized_step)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     hasher.update(b"\0");
     if let Some(ch) = input.copy_content_hash {
         hasher.update(ch.as_bytes());
@@ -437,10 +445,7 @@ impl BuildCache {
                 .join(format!(".index-{}.tmp", uuid::Uuid::new_v4()));
             let serialized = serde_json::to_vec_pretty(&index)?;
             {
-                let mut tf = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp)?;
+                let mut tf = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
                 tf.write_all(&serialized)?;
                 tf.sync_all()?;
             }
@@ -668,7 +673,10 @@ impl BuildCache {
                 if let Ok(rd) = std::fs::read_dir(blobs_root) {
                     for ent in rd.flatten() {
                         let fname = ent.file_name().to_string_lossy().to_string();
-                        if fname.starts_with('.') || fname.len() != 64 || !fname.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        if fname.starts_with('.')
+                            || fname.len() != 64
+                            || !fname.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
                             continue;
                         }
                         let digest = format!("sha256:{}", fname.to_ascii_lowercase());
@@ -804,7 +812,10 @@ impl BuildCache {
             if let Ok(rd) = std::fs::read_dir(blobs_root) {
                 for ent in rd.flatten() {
                     let fname = ent.file_name().to_string_lossy().to_string();
-                    if fname.starts_with('.') || fname.len() != 64 || !fname.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if fname.starts_with('.')
+                        || fname.len() != 64
+                        || !fname.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
                         continue;
                     }
                     let digest = format!("sha256:{}", fname.to_ascii_lowercase());
@@ -1368,18 +1379,28 @@ mod prune_disks_tests {
 
         // 1. With an active BuildLease, stage disks MUST NOT be deleted mid-build!
         let lease = BuildLease::acquire(data_dir, "live-build").unwrap();
-        let _ = cache.prune(data_dir, &req, &protected, &HashSet::new()).unwrap();
+        let _ = cache
+            .prune(data_dir, &req, &protected, &HashSet::new())
+            .unwrap();
         assert!(dead_disk.exists(), "active lease must protect stage disks");
         drop(lease);
 
         // 2. Once lease is dropped, pruning removes unreferenced dead disk, stale tmp, and dead export
         //    while preserving the protected `kept_disk` and `kept_prefix` export dir!
-        let (rep, _) = cache.prune(data_dir, &req, &protected, &HashSet::new()).unwrap();
+        let (rep, _) = cache
+            .prune(data_dir, &req, &protected, &HashSet::new())
+            .unwrap();
         assert!(kept_disk.exists(), "kept disk must remain");
-        assert!(exports_dir.join(kept_prefix).is_dir(), "kept export must remain");
+        assert!(
+            exports_dir.join(kept_prefix).is_dir(),
+            "kept export must remain"
+        );
         assert!(!dead_disk.exists(), "dead disk must be pruned");
         assert!(!stale_tmp.exists(), "stale tmp disk must be pruned");
-        assert!(!exports_dir.join(dead_prefix).exists(), "dead export must be pruned");
+        assert!(
+            !exports_dir.join(dead_prefix).exists(),
+            "dead export must be pruned"
+        );
         assert!(rep.bytes_reclaimed > 0);
     }
 
@@ -1405,7 +1426,13 @@ mod prune_disks_tests {
         let orphan_warm = snaps_dir.join("warm-orphan00001");
         let orphan_bldr = snaps_dir.join("builder-orphan01");
         let user_snap = snaps_dir.join("my-custom-snap");
-        for d in [&parent_dir, &child_dir, &orphan_warm, &orphan_bldr, &user_snap] {
+        for d in [
+            &parent_dir,
+            &child_dir,
+            &orphan_warm,
+            &orphan_bldr,
+            &user_snap,
+        ] {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(

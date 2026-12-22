@@ -286,7 +286,10 @@ fn load_pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     Ok(certs)
 }
 
-fn build_tls_client_config(ca_cert: Option<&Path>, insecure_tls: bool) -> Result<Arc<ClientConfig>> {
+fn build_tls_client_config(
+    ca_cert: Option<&Path>,
+    insecure_tls: bool,
+) -> Result<Arc<ClientConfig>> {
     let _ = tls_crypto_provider().install_default();
     let mut cfg = if insecure_tls {
         ClientConfig::builder_with_provider(Arc::new(tls_crypto_provider()))
@@ -558,11 +561,7 @@ impl NaiClient {
     }
 
     #[allow(dead_code)]
-    pub fn with_endpoint(
-        data_dir: PathBuf,
-        endpoint: &str,
-        token: Option<String>,
-    ) -> Result<Self> {
+    pub fn with_endpoint(data_dir: PathBuf, endpoint: &str, token: Option<String>) -> Result<Self> {
         let parsed = RemoteEndpoint::parse(endpoint, token)?;
         Ok(Self::with_remote_endpoint(data_dir, parsed))
     }
@@ -1093,7 +1092,11 @@ impl NaiClient {
     pub async fn open_ws(&self, path_and_query: &str) -> Result<WebSocketStream<ClientStream>> {
         let stream = self.connect().await?;
         let scheme = if self.is_tls() { "wss" } else { "ws" };
-        let url = format!("{scheme}://{}{}", self.host_header(), self.resolve_uri(path_and_query));
+        let url = format!(
+            "{scheme}://{}{}",
+            self.host_header(),
+            self.resolve_uri(path_and_query)
+        );
         let mut ws_req = url
             .into_client_request()
             .with_context(|| format!("build WebSocket request for {path_and_query}"))?;
@@ -1106,7 +1109,9 @@ impl NaiClient {
                 resp.status().as_u16(),
                 resp.body().as_deref().unwrap_or(&[]),
             )),
-            Err(e) => Err(anyhow!("WebSocket handshake failed for {path_and_query}: {e}")),
+            Err(e) => Err(anyhow!(
+                "WebSocket handshake failed for {path_and_query}: {e}"
+            )),
         }
     }
 
@@ -1453,7 +1458,8 @@ mod tests {
         assert_eq!(ep3.connect_addr(), "[::1]:9090");
         assert!(!ep3.tls);
 
-        let ep4 = RemoteEndpoint::parse("https://gw.example.com/api/", Some("tok-tls".into())).unwrap();
+        let ep4 =
+            RemoteEndpoint::parse("https://gw.example.com/api/", Some("tok-tls".into())).unwrap();
         assert!(ep4.tls);
         assert_eq!(ep4.port, 443);
         assert_eq!(ep4.connect_addr(), "gw.example.com:443");

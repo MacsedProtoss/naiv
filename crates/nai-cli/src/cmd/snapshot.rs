@@ -220,11 +220,7 @@ pub async fn handle(client: &NaiClient, sub: SnapshotCmd, out: OutputCtx) -> Res
             let mut results: Vec<Value> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
             for snap_id in snapshots {
-                let mut url = format!(
-                    "/v1/snapshots/{}?force={}",
-                    percent_encode(&snap_id),
-                    force
-                );
+                let mut url = format!("/v1/snapshots/{}?force={}", percent_encode(&snap_id), force);
                 if let Some(ref n) = node {
                     url.push_str(&format!("&node_id={}", percent_encode(n)));
                 }

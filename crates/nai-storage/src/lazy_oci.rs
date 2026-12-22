@@ -353,8 +353,7 @@ async fn load_nai_or_docker_basic_auth(registry: &str) -> Option<(String, String
     }
     // 4. Generic external credential process (outputs JSON {"username":"...","password":"..."} or {"Username":"...","Secret":"..."})
     if let Ok(cmd) = std::env::var("NAI_REGISTRY_CREDENTIAL_PROCESS") {
-        if let Some(creds) =
-            run_credential_process(&cmd, registry, CREDENTIAL_HELPER_TIMEOUT).await
+        if let Some(creds) = run_credential_process(&cmd, registry, CREDENTIAL_HELPER_TIMEOUT).await
         {
             return Some(creds);
         }
@@ -515,8 +514,7 @@ async fn resolve_oci_manifest(reference_uri: &str) -> Result<ResolvedOciManifest
 
     let manifest: serde_json::Value = resp.json().await.context("parse OCI manifest")?;
     let blob_base_url = manifest_url.join(&format!("/v2/{repo}/blobs"))?.to_string();
-    let hints =
-        crate::parse_storage_hints_from_oci_manifest(&manifest, Some(&blob_base_url));
+    let hints = crate::parse_storage_hints_from_oci_manifest(&manifest, Some(&blob_base_url));
 
     let all_layers = manifest
         .get("layers")
@@ -543,10 +541,20 @@ async fn resolve_oci_manifest(reference_uri: &str) -> Result<ResolvedOciManifest
     let typed_obd: Vec<&serde_json::Value> = non_aux
         .iter()
         .copied()
-        .filter(|l| matches!(l.get("mediaType").and_then(|v| v.as_str()),
-            Some(NAI_LAYER_MEDIA_TYPE | NAI_LZ4_LAYER_MEDIA_TYPE | NAI_RAW_LAYER_MEDIA_TYPE
-                | "application/vnd.nai.overlaybd.layer.v1"))
-            || l.pointer("/annotations/io.nai.layer.role").and_then(|v| v.as_str()) == Some("overlaybd"))
+        .filter(|l| {
+            matches!(
+                l.get("mediaType").and_then(|v| v.as_str()),
+                Some(
+                    NAI_LAYER_MEDIA_TYPE
+                        | NAI_LZ4_LAYER_MEDIA_TYPE
+                        | NAI_RAW_LAYER_MEDIA_TYPE
+                        | "application/vnd.nai.overlaybd.layer.v1"
+                )
+            ) || l
+                .pointer("/annotations/io.nai.layer.role")
+                .and_then(|v| v.as_str())
+                == Some("overlaybd")
+        })
         .collect();
     let candidates = if !typed_obd.is_empty() {
         typed_obd
@@ -736,7 +744,8 @@ pub(crate) async fn open_lazy_oci_layers_with_pool(
     shared_pool: Option<&::overlaybd::backend::cache::FileCacheBackend>,
     device_key: Option<&str>,
 ) -> Result<Vec<crate::lazy_remote::OpenedRemoteLayer>> {
-    let (layers, _, _) = open_lazy_oci_layers_with_pool_and_hints(cfg, shared_pool, device_key).await?;
+    let (layers, _, _) =
+        open_lazy_oci_layers_with_pool_and_hints(cfg, shared_pool, device_key).await?;
     Ok(layers)
 }
 
@@ -1004,7 +1013,10 @@ mod tests {
 
         // $NAI_DATA_DIR/config.json takes precedence over ~/.nai/config.json (case-insensitive host).
         assert_eq!(
-            load_nai_config_auth_from_paths(&[data_cfg.clone(), home_cfg.clone()], "reg.example.io"),
+            load_nai_config_auth_from_paths(
+                &[data_cfg.clone(), home_cfg.clone()],
+                "reg.example.io"
+            ),
             Some(("data-user".to_string(), "p1".to_string()))
         );
         // Falls back to legacy `registries` in ~/.nai/config.json.
@@ -1033,10 +1045,7 @@ mod tests {
             Duration::from_secs(5),
         )
         .await;
-        assert_eq!(
-            docker_creds,
-            Some(("u1".to_string(), "p1".to_string()))
-        );
+        assert_eq!(docker_creds, Some(("u1".to_string(), "p1".to_string())));
 
         assert_eq!(
             run_credential_process("exit 1", "reg.example.io", Duration::from_secs(5)).await,

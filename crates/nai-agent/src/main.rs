@@ -21,7 +21,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Parser, Debug)]
-#[command(name = "nai-agent", about = "Lightweight guest agent for nai macOS VMs")]
+#[command(
+    name = "nai-agent",
+    about = "Lightweight guest agent for nai macOS VMs"
+)]
 struct Args {
     /// TCP listen address inside the guest (reached via `nai-manager` DIAL / dynamic proxy).
     #[arg(long, default_value = "0.0.0.0:9900")]
@@ -243,7 +246,14 @@ fn ensure_guest_dual_stack_network() {
         }
         if !has_vm_v6 {
             let _ = Command::new("/sbin/ifconfig")
-                .args(["en0", "inet6", "fd00:10:0:2::15", "prefixlen", "64", "alias"])
+                .args([
+                    "en0",
+                    "inet6",
+                    "fd00:10:0:2::15",
+                    "prefixlen",
+                    "64",
+                    "alias",
+                ])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
@@ -336,37 +346,35 @@ async fn handle_connection(stream: TcpStream) {
     };
 
     match req {
-        AgentReq::Tunnel { host, port } => {
-            match TcpStream::connect((host.as_str(), port)).await {
-                Ok(mut upstream) => {
-                    let _ = upstream.set_nodelay(true);
-                    let _ = client.set_nodelay(true);
-                    if send_json_line(&mut client, &AgentResp::ok_empty())
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    if !buffered.is_empty() && upstream.write_all(&buffered).await.is_err() {
-                        return;
-                    }
-                    let _ = tokio::io::copy_bidirectional_with_sizes(
-                        &mut client,
-                        &mut upstream,
-                        256 * 1024,
-                        256 * 1024,
-                    )
-                    .await;
+        AgentReq::Tunnel { host, port } => match TcpStream::connect((host.as_str(), port)).await {
+            Ok(mut upstream) => {
+                let _ = upstream.set_nodelay(true);
+                let _ = client.set_nodelay(true);
+                if send_json_line(&mut client, &AgentResp::ok_empty())
+                    .await
+                    .is_err()
+                {
+                    return;
                 }
-                Err(e) => {
-                    let _ = send_json_line(
-                        &mut client,
-                        &AgentResp::err(format!("tunnel connect {host}:{port} failed: {e}")),
-                    )
-                    .await;
+                if !buffered.is_empty() && upstream.write_all(&buffered).await.is_err() {
+                    return;
                 }
+                let _ = tokio::io::copy_bidirectional_with_sizes(
+                    &mut client,
+                    &mut upstream,
+                    256 * 1024,
+                    256 * 1024,
+                )
+                .await;
             }
-        }
+            Err(e) => {
+                let _ = send_json_line(
+                    &mut client,
+                    &AgentResp::err(format!("tunnel connect {host}:{port} failed: {e}")),
+                )
+                .await;
+            }
+        },
         AgentReq::ExecStream { params } => {
             exec::handle_exec_stream(client, buffered, params).await;
         }
@@ -626,9 +634,7 @@ fn query_guest_mem_stats() -> Result<AgentMemStats> {
     }
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
     let total_bytes = sysctl_u64("hw.memsize").unwrap_or(0);
-    let memorystatus_level = sysctl_u64("kern.memorystatus_level")
-        .unwrap_or(0)
-        .min(100) as u32;
+    let memorystatus_level = sysctl_u64("kern.memorystatus_level").unwrap_or(0).min(100) as u32;
     let vm_pressure_level = sysctl_u64("kern.memorystatus_vm_pressure_level").unwrap_or(1) as u32;
     Ok(AgentMemStats {
         total_bytes,
@@ -782,10 +788,7 @@ fn apply_resume_context(ctx: &ResumeContext) -> AgentResp {
     }
 }
 
-fn apply_mounts_request(
-    mounts: &[AgentMountDirective],
-    unmount_paths: &[PathBuf],
-) -> AgentResp {
+fn apply_mounts_request(mounts: &[AgentMountDirective], unmount_paths: &[PathBuf]) -> AgentResp {
     let (ok, items, error) = reconcile_mounts(mounts, unmount_paths);
     AgentResp {
         ok,
@@ -873,7 +876,10 @@ mod tests {
         // Send stdin + EOF
         let data = b"hello-nai\n";
         br.get_mut()
-            .write_all(&encode_agent_frame_header(AgentStreamTag::Stdin, data.len()))
+            .write_all(&encode_agent_frame_header(
+                AgentStreamTag::Stdin,
+                data.len(),
+            ))
             .await
             .unwrap();
         br.get_mut().write_all(data).await.unwrap();
@@ -965,7 +971,10 @@ mod tests {
             }
         }
         let text = String::from_utf8_lossy(&output);
-        assert!(text.contains("/dev/ttys") || text.contains("/dev/pts"), "tty output: {text}");
+        assert!(
+            text.contains("/dev/ttys") || text.contains("/dev/pts"),
+            "tty output: {text}"
+        );
         assert_eq!(exit, Some(0));
     }
 
@@ -1109,7 +1118,10 @@ mod tests {
         let addr = spawn_test_agent().await;
         let stream = TcpStream::connect(addr).await.unwrap();
         let mut br = BufReader::new(stream);
-        br.get_mut().write_all(b"{\"op\":\"ping\"}\n").await.unwrap();
+        br.get_mut()
+            .write_all(b"{\"op\":\"ping\"}\n")
+            .await
+            .unwrap();
         let resp = read_resp_line(&mut br).await;
         assert!(resp.ok);
         assert_eq!(resp.protocol_version, Some(NAI_AGENT_PROTOCOL_VERSION));

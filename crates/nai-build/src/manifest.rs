@@ -174,7 +174,9 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
                 let (resolved_digest, resolved_size) = match (digest.clone(), *size_bytes) {
                     (Some(d), Some(sz)) => (d, sz),
                     (Some(d), None) => {
-                        let sz = std::fs::metadata(&target_blob).map(|m| m.len()).unwrap_or(0);
+                        let sz = std::fs::metadata(&target_blob)
+                            .map(|m| m.len())
+                            .unwrap_or(0);
                         (d, sz)
                     }
                     (None, _) => sha256_file(&target_blob)?,
@@ -282,7 +284,10 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
             final_aux_path = Some(dst_aux);
             final_aux_digest = Some(aux_sha.clone());
             let mut aux_ann = HashMap::new();
-            aux_ann.insert("org.opencontainers.image.title".to_string(), "aux.img".to_string());
+            aux_ann.insert(
+                "org.opencontainers.image.title".to_string(),
+                "aux.img".to_string(),
+            );
             aux_ann.insert("io.nai.layer.role".to_string(), "aux-disk".to_string());
             let oci_dig = OciDigest::from_str(&aux_sha)?;
             let desc = DescriptorBuilder::default()
@@ -354,8 +359,8 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
     let mut final_sm_digest: Option<String> = None;
     if let Some(ref src_sm) = input.startup_manifest_path {
         if src_sm.is_file() {
-            let (sm_sha, sm_sz, sm_blob) =
-                blob_store.ingest_copy_or_existing(src_sm, input.startup_manifest_digest.as_deref())?;
+            let (sm_sha, sm_sz, sm_blob) = blob_store
+                .ingest_copy_or_existing(src_sm, input.startup_manifest_digest.as_deref())?;
             let dst_sm = image_dir.join("startup-manifest.json");
             if dst_sm.exists() || dst_sm.symlink_metadata().is_ok() {
                 let _ = std::fs::remove_file(&dst_sm);
@@ -494,8 +499,12 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
         nai: NaiConfigExtension {
             schema_version: 2,
             compression: nai_oci::image_compression(
-                manifest_layers.iter().take(input.layer_refs.len()).map(|d| d.media_type().as_ref()),
-            ).to_owned(),
+                manifest_layers
+                    .iter()
+                    .take(input.layer_refs.len())
+                    .map(|d| d.media_type().as_ref()),
+            )
+            .to_owned(),
             image_kind: input.image_kind,
             rootfs_fs: input.rootfs_fs,
             boot_contract: input.boot_contract,
@@ -553,7 +562,10 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
         annotations.insert("org.naios.ecid".to_string(), ecid.to_string());
     }
     if let Some(bs) = input.storage_block_size {
-        annotations.insert(NAI_ANNOTATION_STORAGE_BLOCK_SIZE.to_string(), bs.to_string());
+        annotations.insert(
+            NAI_ANNOTATION_STORAGE_BLOCK_SIZE.to_string(),
+            bs.to_string(),
+        );
     }
     if let Some(ref sm_dig) = final_sm_digest {
         annotations.insert(

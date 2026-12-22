@@ -253,18 +253,10 @@ pub fn collect_context_entries(
 
         if !has_glob {
             let target = canonical_root.join(&pat);
-            let meta = std::fs::symlink_metadata(&target).with_context(|| {
-                format!("COPY source '{}' not found in build context", raw_pat)
-            })?;
+            let meta = std::fs::symlink_metadata(&target)
+                .with_context(|| format!("COPY source '{}' not found in build context", raw_pat))?;
             if meta.file_type().is_dir() {
-                walk_context_tree(
-                    &canonical_root,
-                    &target,
-                    &pat,
-                    "",
-                    ignore,
-                    &mut collected,
-                )?;
+                walk_context_tree(&canonical_root, &target, &pat, "", ignore, &mut collected)?;
             } else if !ignore.is_ignored(&pat) {
                 let basename = target
                     .file_name()
@@ -310,7 +302,10 @@ pub fn collect_context_entries(
                 }
             }
             if !matched_any {
-                bail!("COPY pattern '{}' matched no files in build context", raw_pat);
+                bail!(
+                    "COPY pattern '{}' matched no files in build context",
+                    raw_pat
+                );
             }
         }
     }
@@ -438,7 +433,8 @@ fn try_clonefile(src: &Path, dst: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     extern "C" {
-        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
+            -> libc::c_int;
     }
     let Ok(c_src) = CString::new(src.as_os_str().as_bytes()) else {
         return false;

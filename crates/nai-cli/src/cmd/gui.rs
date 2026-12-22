@@ -246,10 +246,9 @@ pub fn run_record_foreground(data_dir: &Path, args: &RecordArgs, out: OutputCtx)
         .vm_id
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("missing <VM_ID>; usage: nai gui record <VM> <PATH.mp4>"))?;
-    let output = args
-        .path
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("missing <PATH.mp4>; usage: nai gui record <VM> <PATH.mp4>"))?;
+    let output = args.path.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("missing <PATH.mp4>; usage: nai gui record <VM> <PATH.mp4>")
+    })?;
 
     if (args.width == 0) != (args.height == 0) {
         bail!("specify both --width and --height, or omit both to follow guest resolution");
@@ -450,10 +449,9 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
                     }
                     ("input_key", p)
                 }
-                InputCmd::Text { text, delay_ms } => (
-                    "input_text",
-                    json!({ "text": text, "delay_ms": delay_ms }),
-                ),
+                InputCmd::Text { text, delay_ms } => {
+                    ("input_text", json!({ "text": text, "delay_ms": delay_ms }))
+                }
                 InputCmd::Move { x, y } => ("input_mouse_move", json!({ "x": x, "y": y })),
                 InputCmd::Click { x, y, button } => (
                     "input_mouse_button",

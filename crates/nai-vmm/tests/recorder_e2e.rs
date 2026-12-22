@@ -85,8 +85,12 @@ fn test_out_of_process_recorder_sigterm_flushes_hevc_mp4() {
     let base_pts_ns = 1_000_000_000u64;
     let step_ns = 33_333_333u64;
     let f0 = ring.frame_info(1, 1, 0, base_pts_ns);
-    writeln!(stream, "{}", serde_json::json!({ "event": "frame", "frame": f0 }))
-        .expect("write frame 0");
+    writeln!(
+        stream,
+        "{}",
+        serde_json::json!({ "event": "frame", "frame": f0 })
+    )
+    .expect("write frame 0");
     stream.flush().expect("flush frame 0");
 
     let wait_init = Instant::now();
@@ -309,7 +313,8 @@ fn test_concurrent_four_vm_hardware_recorders() {
                 let base_pts_ns = 10_000_000_000u64 + (idx as u64) * 1_000_000_000;
                 let step_ns = 33_333_333u64;
                 for f in 0..20u64 {
-                    let frame = ring.frame_info(1, f + 1, (f % 3) as u32, base_pts_ns + f * step_ns);
+                    let frame =
+                        ring.frame_info(1, f + 1, (f % 3) as u32, base_pts_ns + f * step_ns);
                     writeln!(
                         stream,
                         "{}",
@@ -334,7 +339,11 @@ fn test_concurrent_four_vm_hardware_recorders() {
                 )
                 .expect("parse stats");
                 assert!(stats.hardware_accelerated);
-                assert!(stats.frames_encoded >= 18, "vm-{idx} encoded {}", stats.frames_encoded);
+                assert!(
+                    stats.frames_encoded >= 18,
+                    "vm-{idx} encoded {}",
+                    stats.frames_encoded
+                );
 
                 let probe = probe_video_file(&mp4_path).expect("probe vm mp4");
                 assert_eq!(probe.codec_fourcc, "hvc1");
@@ -354,7 +363,9 @@ fn test_concurrent_four_vm_hardware_recorders() {
         .collect();
 
     for (idx, h) in handles.into_iter().enumerate() {
-        let (stats, probe) = h.join().unwrap_or_else(|_| panic!("vm-{idx} thread panicked"));
+        let (stats, probe) = h
+            .join()
+            .unwrap_or_else(|_| panic!("vm-{idx} thread panicked"));
         eprintln!(
             "vm-{idx}: {}x{} {} hw={} encoded={} decoded={} duration={}ms",
             probe.width,

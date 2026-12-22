@@ -367,7 +367,10 @@ pub fn handle(
                 } else if out.is_json() {
                     out.print_value(&json!({ "current_cluster": null, "mode": "local" }))?;
                 } else {
-                    println!("Switched active context to 'local' ({})", data_dir.join("nai.sock").display());
+                    println!(
+                        "Switched active context to 'local' ({})",
+                        data_dir.join("nai.sock").display()
+                    );
                 }
                 return Ok(());
             }
@@ -422,7 +425,11 @@ pub fn handle(
             let mut rows = Vec::new();
             #[cfg(target_os = "macos")]
             rows.push(ContextTableRow {
-                active: if active.is_none() { "*".into() } else { String::new() },
+                active: if active.is_none() {
+                    "*".into()
+                } else {
+                    String::new()
+                },
                 name: "local".into(),
                 endpoint: data_dir.join("nai.sock").display().to_string(),
                 auth: "-".into(),
@@ -529,9 +536,7 @@ pub fn handle(
                 Ok(())
             }
             ResolvedConnection::Local { socket, source } => {
-                let sock_path = socket
-                    .clone()
-                    .unwrap_or_else(|| data_dir.join("nai.sock"));
+                let sock_path = socket.clone().unwrap_or_else(|| data_dir.join("nai.sock"));
                 let payload = json!({
                     "mode": "local",
                     "context": "local",
@@ -608,7 +613,8 @@ mod tests {
         );
         save_nai_config(tmp.path(), &init_cfg).unwrap();
 
-        let initial_conn = resolve_connection(tmp.path(), None, None, None, None, false, None).unwrap();
+        let initial_conn =
+            resolve_connection(tmp.path(), None, None, None, None, false, None).unwrap();
         assert!(!initial_conn.is_remote());
 
         let out = OutputCtx {
@@ -721,12 +727,17 @@ mod tests {
         // Verify OCI auths survived untouched and `prod` became active automatically.
         let reloaded = load_nai_config(tmp.path());
         assert_eq!(reloaded.default_registry.as_deref(), Some("registry.example.com"));
-        assert_eq!(reloaded.auths["registry.example.com"].username.as_deref(), Some("alice"));
+        assert_eq!(
+            reloaded.auths["registry.example.com"].username.as_deref(),
+            Some("alice")
+        );
         assert_eq!(reloaded.current_cluster.as_deref(), Some("prod"));
 
         // Active context resolves automatically without flags.
         let conn = resolve_connection(tmp.path(), None, None, None, None, false, None).unwrap();
-        let ep = conn.remote_endpoint().expect("expected active remote context");
+        let ep = conn
+            .remote_endpoint()
+            .expect("expected active remote context");
         assert_eq!(ep.raw, "https://gw.internal:8443/cluster");
         assert!(ep.tls);
         assert_eq!(ep.token.as_deref(), Some("tok-prod"));

@@ -18,7 +18,9 @@ pub use store::{SnapshotPublishState, SnapshotStore, VmStateBlob};
 mod tests {
     use super::*;
     use nai_devices::GuestMemory;
-    use nai_protocol::{DiskBackendKind, DiskSnapshotArtifact, SnapshotCommitMode, SnapshotManifest};
+    use nai_protocol::{
+        DiskBackendKind, DiskSnapshotArtifact, SnapshotCommitMode, SnapshotManifest,
+    };
     use std::collections::HashSet;
 
     #[test]
@@ -55,9 +57,7 @@ mod tests {
 
         // 1. Build base RAM image and write distinctive pattern into page 0 and page 10
         let base_mem = CanonicalMemory::allocate(guest_base, ram_size).unwrap();
-        base_mem
-            .write_bytes(guest_base, &[0x11; 16384])
-            .unwrap();
+        base_mem.write_bytes(guest_base, &[0x11; 16384]).unwrap();
         base_mem
             .write_bytes(guest_base + 10 * PAGE_SIZE, &[0x22; 16384])
             .unwrap();
@@ -92,8 +92,9 @@ mod tests {
         let ranges_path = dir.path().join("ram.ranges");
         let delta_tbl = vm_a.export_dirty_delta(&delta_path, &ranges_path).unwrap();
         assert!(
-            delta_tbl.ranges.iter().any(|r| r.guest_offset <= 10 * PAGE_SIZE
-                && r.guest_offset + r.len > 10 * PAGE_SIZE),
+            delta_tbl.ranges.iter().any(
+                |r| r.guest_offset <= 10 * PAGE_SIZE && r.guest_offset + r.len > 10 * PAGE_SIZE
+            ),
             "page 10 must be captured in delta ranges: {:?}",
             delta_tbl.ranges
         );
@@ -125,7 +126,8 @@ mod tests {
         let mut b_p0 = [0u8; 16];
         let mut b_p10 = [0u8; 16];
         vm_b.read_bytes(guest_base, &mut b_p0).unwrap();
-        vm_b.read_bytes(guest_base + 10 * PAGE_SIZE, &mut b_p10).unwrap();
+        vm_b.read_bytes(guest_base + 10 * PAGE_SIZE, &mut b_p10)
+            .unwrap();
         assert_eq!(b_p0, [0x11; 16]);
         assert_eq!(b_p10, [0xaa; 16]);
 
@@ -133,7 +135,8 @@ mod tests {
         vm_b.write_bytes(guest_base + 10 * PAGE_SIZE, &[0xff; 16])
             .unwrap();
         let mut a_p10 = [0u8; 16];
-        vm_a.read_bytes(guest_base + 10 * PAGE_SIZE, &mut a_p10).unwrap();
+        vm_a.read_bytes(guest_base + 10 * PAGE_SIZE, &mut a_p10)
+            .unwrap();
         assert_eq!(a_p10, [0xaa; 16]);
     }
 
@@ -157,7 +160,12 @@ mod tests {
             cpus: 4,
             memory_bytes: 4 * 1024 * 1024,
             page_size: PAGE_SIZE,
-            ram_file: if parent.is_some() { "ram.delta" } else { "ram.base" }.to_string(),
+            ram_file: if parent.is_some() {
+                "ram.delta"
+            } else {
+                "ram.base"
+            }
+            .to_string(),
             ranges_file: parent.map(|_| "ram.ranges".to_string()),
             aux_file: None,
             vmstate_file: "vmstate.bin".to_string(),
@@ -257,9 +265,11 @@ mod tests {
         .unwrap();
 
         let mut buf = [0u8; 14];
-        fork.read_bytes(guest_base + 2 * PAGE_SIZE, &mut buf).unwrap();
+        fork.read_bytes(guest_base + 2 * PAGE_SIZE, &mut buf)
+            .unwrap();
         assert_eq!(&buf, b"KEEP-ME-PAGE-2");
-        fork.read_bytes(guest_base + 5 * PAGE_SIZE, &mut buf).unwrap();
+        fork.read_bytes(guest_base + 5 * PAGE_SIZE, &mut buf)
+            .unwrap();
         assert_eq!(&buf, &[0u8; 14]);
 
         // 4. Touching an omitted sparse hole page (page 10) stays pure anonymous
@@ -289,7 +299,8 @@ mod tests {
         ));
         fork.overwrite_guest_range_with_anon(guest_base + 2 * PAGE_SIZE, PAGE_SIZE)
             .unwrap();
-        fork.read_bytes(guest_base + 2 * PAGE_SIZE, &mut buf).unwrap();
+        fork.read_bytes(guest_base + 2 * PAGE_SIZE, &mut buf)
+            .unwrap();
         assert_eq!(&buf, &[0u8; 14]);
 
         fork.write_bytes(guest_base + 2 * PAGE_SIZE, b"NOW-ANON-PG-2!")

@@ -248,7 +248,10 @@ pub fn resolve_http_proxy_route<B>(req: &Request<B>, domains: &[String]) -> Resu
         });
     }
 
-    bail!("unable to determine target VM/port from Host={host_hdr:?} uri={:?}", req.uri())
+    bail!(
+        "unable to determine target VM/port from Host={host_hdr:?} uri={:?}",
+        req.uri()
+    )
 }
 
 /// Convenience helper for parsing raw HTTP/1.1 head bytes using `httparse` (zero manual string splitting).
@@ -256,10 +259,7 @@ pub fn parse_proxy_route(head_bytes: &[u8]) -> Result<ProxyRoute> {
     parse_proxy_route_with_domains(head_bytes, &default_proxy_domains())
 }
 
-pub fn parse_proxy_route_with_domains(
-    head_bytes: &[u8],
-    domains: &[String],
-) -> Result<ProxyRoute> {
+pub fn parse_proxy_route_with_domains(head_bytes: &[u8], domains: &[String]) -> Result<ProxyRoute> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Request::new(&mut headers);
     match parsed.parse(head_bytes)? {
@@ -308,7 +308,11 @@ fn text_resp(status: StatusCode, body: String) -> Response<ProxyBody> {
 fn empty_resp(status: StatusCode) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
-        .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+        .body(
+            Empty::<Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed(),
+        )
         .unwrap()
 }
 
@@ -551,9 +555,7 @@ async fn handle_hyper_proxy_req(
                 if let Some(client_on_up) = client_upgrade {
                     let upstream_on_up = hyper::upgrade::on(&mut resp);
                     tokio::spawn(async move {
-                        if let (Ok(c_up), Ok(u_up)) =
-                            (client_on_up.await, upstream_on_up.await)
-                        {
+                        if let (Ok(c_up), Ok(u_up)) = (client_on_up.await, upstream_on_up.await) {
                             let mut c_io = TokioIo::new(c_up);
                             let mut u_io = TokioIo::new(u_up);
                             let _ = tokio::io::copy_bidirectional_with_sizes(

@@ -7,9 +7,6 @@ use crate::storaged_proto::{StorageDaemonClient, StorageDaemonRoStack};
 use crate::{durable_path, sync_dir, BlockBackend, SealResult, OBD_MAX_IO};
 use ::overlaybd::backend::cache::CachedFile;
 use ::overlaybd::backend::switch::SwitchFile;
-use anyhow::{bail, ensure, Context, Result};
-use nai_protocol::DiskBackendKind;
-use sha2::{Digest, Sha256};
 use ::overlaybd::{
     backend::local::LocalFile,
     config::UpperMode,
@@ -23,7 +20,10 @@ use ::overlaybd::{
     virtual_file::VirtualFile,
     zfile::{is_zfile, zfile_open_ro_vfile, CompressArgs, CompressOptions, ZFileCompactWriter},
 };
+use anyhow::{bail, ensure, Context, Result};
+use nai_protocol::DiskBackendKind;
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -562,7 +562,10 @@ impl OverlayBdBackend {
             !layer_specs.is_empty(),
             "open_remote requires at least one layer URI or path"
         );
-        let lower_specs: Vec<PathBuf> = layer_specs.iter().map(|s| PathBuf::from(s.trim())).collect();
+        let lower_specs: Vec<PathBuf> = layer_specs
+            .iter()
+            .map(|s| PathBuf::from(s.trim()))
+            .collect();
         let rt_owner = Self::make_rt(rt)?;
         let s3_cfg = LazyS3Config::from_env(cache_dir.join("s3"));
         let http_cfg = LazyHttpConfig::from_env(cache_dir.join("http"));
@@ -578,8 +581,7 @@ impl OverlayBdBackend {
                     vfs.append(&mut lv);
                     cached.append(&mut cf);
                 } else if is_s3_uri(s) {
-                    let (mut lv, mut cf) =
-                        open_lazy_s3_layers(&[s.to_string()], &s3_cfg).await?;
+                    let (mut lv, mut cf) = open_lazy_s3_layers(&[s.to_string()], &s3_cfg).await?;
                     vfs.append(&mut lv);
                     cached.append(&mut cf);
                 } else if is_http_uri(s) {
@@ -746,7 +748,10 @@ impl OverlayBdBackend {
             ))
         })?;
 
-        let lower_specs: Vec<PathBuf> = layer_specs.iter().map(|s| PathBuf::from(s.trim())).collect();
+        let lower_specs: Vec<PathBuf> = layer_specs
+            .iter()
+            .map(|s| PathBuf::from(s.trim()))
+            .collect();
         Ok(Self {
             rt: rt_owner,
             image: tokio::sync::RwLock::new(image),
@@ -774,15 +779,12 @@ impl OverlayBdBackend {
         layer_index: usize,
         local_path: impl AsRef<Path>,
     ) -> Result<()> {
-        let vf = self
-            .remote_layers
-            .get(layer_index)
-            .with_context(|| {
-                format!(
-                    "remote layer index {layer_index} out of bounds (len={})",
-                    self.remote_layers.len()
-                )
-            })?;
+        let vf = self.remote_layers.get(layer_index).with_context(|| {
+            format!(
+                "remote layer index {layer_index} out of bounds (len={})",
+                self.remote_layers.len()
+            )
+        })?;
         let switch = vf
             .as_any()
             .and_then(|a| a.downcast_ref::<SwitchFile>())
@@ -894,7 +896,10 @@ impl OverlayBdBackend {
         dest_layer: &Path,
         compression_override: Option<&str>,
     ) -> Result<SealResult> {
-        ensure!(!self.read_only, "cannot seal layer on read-only OverlayBD disk");
+        ensure!(
+            !self.read_only,
+            "cannot seal layer on read-only OverlayBD disk"
+        );
         let comp = match compression_override {
             Some(c) => ObdCompression::parse(c)?,
             None => self.export_compression,
@@ -1217,7 +1222,10 @@ impl BlockBackend for OverlayBdBackend {
     }
 
     fn export_snapshot_layer(&self, dest_path: &Path) -> Result<()> {
-        ensure!(!self.read_only, "cannot export upper layer from read-only OverlayBD disk");
+        ensure!(
+            !self.read_only,
+            "cannot export upper layer from read-only OverlayBD disk"
+        );
         if let Some(parent) = dest_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1244,10 +1252,14 @@ impl BlockBackend for OverlayBdBackend {
             if is_unstacked {
                 img.commit_with_args(commit_args).await?;
             } else {
-                let data_vf: Arc<dyn VirtualFile> =
-                    Arc::new(LocalFile::open_rw(self.upper_dir.join("upper.data"), false)?);
-                let index_vf: Arc<dyn VirtualFile> =
-                    Arc::new(LocalFile::open_rw(self.upper_dir.join("upper.index"), false)?);
+                let data_vf: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(
+                    self.upper_dir.join("upper.data"),
+                    false,
+                )?);
+                let index_vf: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(
+                    self.upper_dir.join("upper.index"),
+                    false,
+                )?);
                 let rw_upper = open_file_rw(data_vf, Some(index_vf))
                     .await
                     .context("re-open OverlayBD upper for incremental delta commit")?;
@@ -1541,8 +1553,8 @@ pub fn flatten_layers_to_layer(
 
 /// Import a raw disk image file into a sealed read-only OverlayBD base layer file.
 pub fn import_raw_to_layer(raw_path: &Path, dest_layer: &Path, compression: &str) -> Result<u64> {
-    let raw = File::open(raw_path)
-        .with_context(|| format!("open raw image {}", raw_path.display()))?;
+    let raw =
+        File::open(raw_path).with_context(|| format!("open raw image {}", raw_path.display()))?;
     let raw_size = raw.metadata()?.len();
     if raw_size == 0 || raw_size % 512 != 0 {
         bail!("raw disk size {raw_size} must be a non-zero multiple of 512 bytes");
@@ -1966,8 +1978,8 @@ mod tests {
         );
 
         // Re-open [base, delta] read-only and verify discarded range still shadows base as zeros.
-        let ro =
-            OverlayBdBackend::open_read_only(&[base_layer.clone(), delta_layer], 512, None).unwrap();
+        let ro = OverlayBdBackend::open_read_only(&[base_layer.clone(), delta_layer], 512, None)
+            .unwrap();
         let mut ro_buf = vec![0xFFu8; 2 * 1024 * 1024];
         ro.read_at(1024 * 1024, &mut ro_buf).unwrap();
         assert_eq!(ro_buf, buf);
@@ -1991,9 +2003,18 @@ mod tests {
         let zstd_layer = dir.path().join("zstd.obd");
         let lz4_layer = dir.path().join("lz4.obd");
 
-        assert_eq!(import_raw_to_layer(&raw_path, &raw_layer, "none").unwrap(), cap);
-        assert_eq!(import_raw_to_layer(&raw_path, &zstd_layer, "zstd").unwrap(), cap);
-        assert_eq!(import_raw_to_layer(&raw_path, &lz4_layer, "lz4").unwrap(), cap);
+        assert_eq!(
+            import_raw_to_layer(&raw_path, &raw_layer, "none").unwrap(),
+            cap
+        );
+        assert_eq!(
+            import_raw_to_layer(&raw_path, &zstd_layer, "zstd").unwrap(),
+            cap
+        );
+        assert_eq!(
+            import_raw_to_layer(&raw_path, &lz4_layer, "lz4").unwrap(),
+            cap
+        );
 
         // Verify authentic upstream OverlayBD ZFile magic header.
         let zfile_magic = b"ZFile\0\x01\0";
@@ -2015,14 +2036,21 @@ mod tests {
 
         // Verify probe_layer_virtual_size, open_read_only, and stacked COW over zfile layers.
         for layer in [&zstd_layer, &lz4_layer] {
-            assert_eq!(OverlayBdBackend::probe_layer_virtual_size(layer).unwrap(), cap);
+            assert_eq!(
+                OverlayBdBackend::probe_layer_virtual_size(layer).unwrap(),
+                cap
+            );
 
-            let ro = OverlayBdBackend::open_read_only(std::slice::from_ref(layer), 512, None).unwrap();
+            let ro =
+                OverlayBdBackend::open_read_only(std::slice::from_ref(layer), 512, None).unwrap();
             let mut readback = vec![0u8; cap as usize];
             ro.read_at(0, &mut readback).unwrap();
             assert_eq!(readback, raw_data);
 
-            let upper_dir = dir.path().join(format!("upper-{}", layer.file_name().unwrap().to_string_lossy()));
+            let upper_dir = dir.path().join(format!(
+                "upper-{}",
+                layer.file_name().unwrap().to_string_lossy()
+            ));
             let cow = OverlayBdBackend::create_and_open(
                 &upper_dir,
                 std::slice::from_ref(layer),
@@ -2035,7 +2063,10 @@ mod tests {
             cow.write_at(4096, b"COW_OVER_ZFILE!").unwrap();
             cow.flush().unwrap();
 
-            let delta = dir.path().join(format!("delta-{}.obd", layer.file_name().unwrap().to_string_lossy()));
+            let delta = dir.path().join(format!(
+                "delta-{}.obd",
+                layer.file_name().unwrap().to_string_lossy()
+            ));
             cow.export_snapshot_layer(&delta).unwrap();
             assert_eq!(&std::fs::read(&delta).unwrap()[..8], zfile_magic);
 
@@ -2096,8 +2127,14 @@ mod tests {
         let l0_len = std::fs::metadata(&l0).unwrap().len();
         let l1_len = std::fs::metadata(&l1).unwrap().len();
         let l2_len = std::fs::metadata(&l2).unwrap().len();
-        assert!(l1_len < l0_len / 5, "l1 ({l1_len}) should not include l0 ({l0_len})");
-        assert!(l2_len < l0_len / 5, "l2 ({l2_len}) should not include l0 ({l0_len})");
+        assert!(
+            l1_len < l0_len / 5,
+            "l1 ({l1_len}) should not include l0 ({l0_len})"
+        );
+        assert!(
+            l2_len < l0_len / 5,
+            "l2 ({l2_len}) should not include l0 ({l0_len})"
+        );
 
         // Verify [l0, l1] matches raw1 byte-for-byte.
         let ro1 = OverlayBdBackend::open_read_only(&[l0.clone(), l1.clone()], 512, None).unwrap();
@@ -2140,19 +2177,30 @@ mod tests {
         }
 
         let status = std::process::Command::new("cp")
-            .args(["-c", base_path.to_str().unwrap(), child_path.to_str().unwrap()])
+            .args([
+                "-c",
+                base_path.to_str().unwrap(),
+                child_path.to_str().unwrap(),
+            ])
             .status()
             .unwrap();
         assert!(status.success(), "cp -c APFS CoW clone failed");
 
         {
-            let f = OpenOptions::new().read(true).write(true).open(&child_path).unwrap();
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&child_path)
+                .unwrap();
             // Modify a single 4 KiB block inside a shared 2 MiB region
-            f.write_all_at(&vec![0x77u8; 4096], 10 * 1024 * 1024 + 64 * 1024).unwrap();
+            f.write_all_at(&vec![0x77u8; 4096], 10 * 1024 * 1024 + 64 * 1024)
+                .unwrap();
             // Zero 64 KiB inside a shared region
-            f.write_all_at(&vec![0u8; 64 * 1024], 10 * 1024 * 1024 + 256 * 1024).unwrap();
+            f.write_all_at(&vec![0u8; 64 * 1024], 10 * 1024 * 1024 + 256 * 1024)
+                .unwrap();
             // Write 256 KiB into a previously sparse hole
-            f.write_all_at(&vec![0xC3u8; 256 * 1024], 20 * 1024 * 1024).unwrap();
+            f.write_all_at(&vec![0xC3u8; 256 * 1024], 20 * 1024 * 1024)
+                .unwrap();
             f.sync_all().unwrap();
         }
 
@@ -2162,11 +2210,17 @@ mod tests {
         let stats = import_raw_diff_to_layer(&child_path, &base_path, &l1, "zstd").unwrap();
         assert_eq!(stats.written_bytes, 16 * 1024 + 256 * 1024);
         assert_eq!(stats.zeroed_bytes, 64 * 1024);
-        assert_eq!(stats.written_bytes + stats.zeroed_bytes + stats.skipped_bytes, cap);
+        assert_eq!(
+            stats.written_bytes + stats.zeroed_bytes + stats.skipped_bytes,
+            cap
+        );
 
         let ro = OverlayBdBackend::open_read_only(&[l0, l1], 512, None).unwrap();
         let mut expected = vec![0u8; cap as usize];
-        File::open(&child_path).unwrap().read_exact_at(&mut expected, 0).unwrap();
+        File::open(&child_path)
+            .unwrap()
+            .read_exact_at(&mut expected, 0)
+            .unwrap();
         let mut actual = vec![0u8; cap as usize];
         ro.read_at(0, &mut actual).unwrap();
         assert_eq!(actual, expected);
@@ -2179,8 +2233,8 @@ mod tests {
 
         // Create base layer filled with 0x11 at [0..64 KiB)
         let base_upper = dir.path().join("base-upper");
-        let base = OverlayBdBackend::create_and_open(&base_upper, &[], cap, 512, "zstd", None)
-            .unwrap();
+        let base =
+            OverlayBdBackend::create_and_open(&base_upper, &[], cap, 512, "zstd", None).unwrap();
         base.write_at(0, &vec![0x11u8; 64 * 1024]).unwrap();
         base.flush().unwrap();
         let base_layer = dir.path().join("base.zstd.obd");
@@ -2228,7 +2282,10 @@ mod tests {
 
         // Calling seal again immediately with no new writes returns Empty!
         let empty2 = dir.path().join("empty2.obd");
-        assert_eq!(vm.seal_layer(&empty2, Some("zstd")).unwrap(), SealResult::Empty);
+        assert_eq!(
+            vm.seal_layer(&empty2, Some("zstd")).unwrap(),
+            SealResult::Empty
+        );
         assert!(!empty2.exists());
 
         // 3. Step 2 (compression = "zstd"):

@@ -187,9 +187,8 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         }
         None => resolve_default_dockerfile(&context_dir),
     };
-    let dockerfile_text = std::fs::read_to_string(&dockerfile_path).with_context(|| {
-        format!("read Dockerfile '{}'", dockerfile_path.display())
-    })?;
+    let dockerfile_text = std::fs::read_to_string(&dockerfile_path)
+        .with_context(|| format!("read Dockerfile '{}'", dockerfile_path.display()))?;
 
     let build_args = parse_build_args_flags(&args.build_args);
     let secrets = parse_secret_flags(&args.secrets)?;
@@ -259,7 +258,8 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
     }
     if let Some(region) = args.region.as_deref().or_else(|| client.default_region()) {
         if !region.trim().is_empty() {
-            extra_headers_owned.push(("X-Nai-Prefer-Region".to_string(), region.trim().to_string()));
+            extra_headers_owned
+                .push(("X-Nai-Prefer-Region".to_string(), region.trim().to_string()));
         }
     }
     if let Some(dc) = args.dc.as_deref().or_else(|| client.default_dc()) {
@@ -340,9 +340,7 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let req_val = serde_json::to_value(&req)?;
-    let (resp_headers, mut sse) = client
-        .post_sse("/v1/build", &req_val, &header_refs)
-        .await?;
+    let (resp_headers, mut sse) = client.post_sse("/v1/build", &req_val, &header_refs).await?;
     let build_id = resp_headers.get("x-nai-build-id").cloned();
 
     let json_events = out.is_json() || args.progress == BuildProgress::Json;
@@ -532,7 +530,12 @@ fn render_build_event(ev: &BuildEvent) {
         } => {
             let bytes = match (bytes_done, bytes_total) {
                 (Some(d), Some(t)) if *t > 0 => {
-                    format!(" [{}/{}, {:.0}%]", format_bytes(*d), format_bytes(*t), 100.0 * *d as f64 / *t as f64)
+                    format!(
+                        " [{}/{}, {:.0}%]",
+                        format_bytes(*d),
+                        format_bytes(*t),
+                        100.0 * *d as f64 / *t as f64
+                    )
                 }
                 _ => String::new(),
             };
@@ -590,7 +593,10 @@ fn render_build_event(ev: &BuildEvent) {
 /// Pack a `.dockerignore`-filtered tar archive of `context_dir` for remote `POST /v1/build/contexts`
 /// using pure-Rust `tar::Builder` (cross-platform macOS & Linux, zero external `/usr/bin/tar` or
 /// staging tempdir overhead). Honors BuildKit's per-Dockerfile `<dockerfile>.dockerignore` convention.
-fn pack_filtered_context_tar(context_dir: &Path, dockerfile_path: Option<&Path>) -> Result<Vec<u8>> {
+fn pack_filtered_context_tar(
+    context_dir: &Path,
+    dockerfile_path: Option<&Path>,
+) -> Result<Vec<u8>> {
     let ignore = DockerIgnore::for_dockerfile(context_dir, dockerfile_path)?;
     let entries = collect_context_entries(context_dir, &ignore, &[".".to_string()])?;
 
@@ -626,21 +632,13 @@ fn pack_filtered_context_tar(context_dir: &Path, dockerfile_path: Option<&Path>)
                 builder
                     .append_dir(&entry.staged_rel_path, &entry.host_path)
                     .with_context(|| {
-                        format!(
-                            "pack context directory '{}'",
-                            entry.staged_rel_path
-                        )
+                        format!("pack context directory '{}'", entry.staged_rel_path)
                     })?;
             }
             ContextEntryKind::File | ContextEntryKind::Symlink => {
                 builder
                     .append_path_with_name(&entry.host_path, &entry.staged_rel_path)
-                    .with_context(|| {
-                        format!(
-                            "pack context entry '{}'",
-                            entry.staged_rel_path
-                        )
-                    })?;
+                    .with_context(|| format!("pack context entry '{}'", entry.staged_rel_path))?;
             }
         }
     }
@@ -741,9 +739,7 @@ fn validate_safe_subdir(root: &Path, subdir: &str) -> Result<PathBuf> {
     }
     let joined = root.join(rel);
     if !joined.is_dir() {
-        bail!(
-            "build context subdirectory '{subdir}' not found inside fetched context"
-        );
+        bail!("build context subdirectory '{subdir}' not found inside fetched context");
     }
     Ok(joined)
 }
@@ -856,12 +852,8 @@ async fn resolve_build_context(raw_path: &Path) -> Result<(PathBuf, Option<tempf
     }
 
     // 3. Local filesystem directory context
-    let context_dir = std::fs::canonicalize(raw_path).with_context(|| {
-        format!(
-            "resolve build context directory '{}'",
-            raw_path.display()
-        )
-    })?;
+    let context_dir = std::fs::canonicalize(raw_path)
+        .with_context(|| format!("resolve build context directory '{}'", raw_path.display()))?;
     if !context_dir.is_dir() {
         bail!(
             "build context '{}' is not a directory",

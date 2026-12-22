@@ -110,8 +110,7 @@ pub async fn spawn_port_forwards(
                                 );
                             }
                         }
-                    } else if let Ok(mut upstream) =
-                        dial_guest_tcp(&sock, mapping.guest_port).await
+                    } else if let Ok(mut upstream) = dial_guest_tcp(&sock, mapping.guest_port).await
                     {
                         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                     }

@@ -18,9 +18,7 @@ use ::overlaybd::{
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
-use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, RANGE,
-};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use reqwest::{Client, StatusCode};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -226,7 +224,12 @@ pub(crate) fn lazy_cache_block_size() -> u64 {
 pub(crate) fn lazy_bk_download_config() -> Option<DownloadConfig> {
     let enabled = std::env::var("NAI_LAZY_BK_DOWNLOAD")
         .ok()
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(false);
     if !enabled {
         return None;
@@ -339,7 +342,10 @@ pub(crate) async fn open_lazy_s3_layers_with_pool(
     shared_pool: Option<&FileCacheBackend>,
     device_key: Option<&str>,
 ) -> Result<Vec<OpenedRemoteLayer>> {
-    ensure!(!urls.is_empty(), "open_lazy_s3_layers requires at least one URI");
+    ensure!(
+        !urls.is_empty(),
+        "open_lazy_s3_layers requires at least one URI"
+    );
     let backend = OssBackend::new(&cfg.oss).context("initialize OverlayBD OssBackend")?;
     let mut opened_layers = Vec::with_capacity(urls.len());
 
@@ -416,7 +422,10 @@ pub struct HttpRangeFile {
 impl HttpRangeFile {
     pub fn new(url: impl Into<String>, cfg: &LazyHttpConfig) -> Result<Self> {
         let url = url.into();
-        ensure!(is_http_uri(&url), "expected http:// or https:// URI, got `{url}`");
+        ensure!(
+            is_http_uri(&url),
+            "expected http:// or https:// URI, got `{url}`"
+        );
 
         let mut headers = HeaderMap::new();
         for (k, v) in &cfg.headers {
@@ -648,10 +657,10 @@ pub async fn open_lazy_http_layers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
     use crate::{BlockBackend, OverlayBdBackend};
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
@@ -659,7 +668,9 @@ mod tests {
     fn remote_uri_classification() {
         assert!(is_s3_uri("s3://my-bucket/macos/preboot.zstd.obd"));
         assert!(is_s3_uri("oss://my-bucket/macos/core.zstd.obd?endpoint=https://tos-s3.example.com&region=ap-southeast-1"));
-        assert!(is_http_uri("https://cdn.example.com/macos/preboot.zstd.obd"));
+        assert!(is_http_uri(
+            "https://cdn.example.com/macos/preboot.zstd.obd"
+        ));
         assert!(is_http_uri("http://127.0.0.1:8080/layer.obd"));
         assert!(is_remote_layer_uri("oci://registry.example.com/ns/img:tag"));
         assert!(is_remote_layer_uri("s3://bucket/key"));
@@ -694,7 +705,15 @@ mod tests {
 
         let top_path = tmp.path().join("top.zstd.obd");
         let u2 = tmp.path().join("u2");
-        let d2 = OverlayBdBackend::create_and_open(&u2, std::slice::from_ref(&base_path), vsize, 512, "zstd", None).unwrap();
+        let d2 = OverlayBdBackend::create_and_open(
+            &u2,
+            std::slice::from_ref(&base_path),
+            vsize,
+            512,
+            "zstd",
+            None,
+        )
+        .unwrap();
         d2.write_at(0, &vec![0x99; 32 * 1024]).unwrap();
         d2.flush().unwrap();
         d2.export_snapshot_layer(&top_path).unwrap();
@@ -727,7 +746,8 @@ mod tests {
                         "/base.zstd.obd" => &b_data,
                         "/top.zstd.obd" => &t_data,
                         _ => {
-                            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                            let _ =
+                                s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                             return;
                         }
                     };
@@ -772,25 +792,28 @@ mod tests {
         let cache_dir = tmp.path().join("http-cache");
         let upper_dir = tmp.path().join("upper");
 
-        let disk = OverlayBdBackend::open_remote(
-            &urls,
-            &cache_dir,
-            Some(&upper_dir),
-            false,
-            512,
-            None,
-        )
-        .expect("open multi-layer lazy HTTP OverlayBD stack");
+        let disk =
+            OverlayBdBackend::open_remote(&urls, &cache_dir, Some(&upper_dir), false, 512, None)
+                .expect("open multi-layer lazy HTTP OverlayBD stack");
 
         let mut buf0 = vec![0u8; 4096];
         disk.read_at(0, &mut buf0).unwrap();
-        assert!(buf0.iter().all(|&b| b == 0x99), "top HTTP layer must shadow base");
+        assert!(
+            buf0.iter().all(|&b| b == 0x99),
+            "top HTTP layer must shadow base"
+        );
 
         let mut buf1 = vec![0u8; 4096];
         disk.read_at(64 * 1024, &mut buf1).unwrap();
-        assert!(buf1.iter().all(|&b| b == 0x22), "base HTTP layer must serve non-overridden blocks");
+        assert!(
+            buf1.iter().all(|&b| b == 0x22),
+            "base HTTP layer must serve non-overridden blocks"
+        );
 
-        assert!(range_hits.load(Ordering::Relaxed) > 0, "expected HTTP 206 Range requests");
+        assert!(
+            range_hits.load(Ordering::Relaxed) > 0,
+            "expected HTTP 206 Range requests"
+        );
 
         // Now hot-swap both remote layers to their local sealed `.obd` files via SwitchFile
         // and verify subsequent reads hit local disk with zero additional HTTP requests.
@@ -800,9 +823,15 @@ mod tests {
         let hits_before = range_hits.load(Ordering::Relaxed);
         let mut post_buf = vec![0u8; 4096];
         disk.read_at(0, &mut post_buf).unwrap();
-        assert!(post_buf.iter().all(|&b| b == 0x99), "top local layer after SwitchFile hot-swap");
+        assert!(
+            post_buf.iter().all(|&b| b == 0x99),
+            "top local layer after SwitchFile hot-swap"
+        );
         disk.read_at(64 * 1024, &mut post_buf).unwrap();
-        assert!(post_buf.iter().all(|&b| b == 0x22), "base local layer after SwitchFile hot-swap");
+        assert!(
+            post_buf.iter().all(|&b| b == 0x22),
+            "base local layer after SwitchFile hot-swap"
+        );
         assert_eq!(
             range_hits.load(Ordering::Relaxed),
             hits_before,
@@ -833,15 +862,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache_dir = tmp.path().join("cache");
         let t0 = std::time::Instant::now();
-        let remote = OverlayBdBackend::open_remote(
-            &remote_uris,
-            &cache_dir,
-            None,
-            true,
-            512,
-            None,
-        )
-        .expect("open remote OverlayBD layer");
+        let remote = OverlayBdBackend::open_remote(&remote_uris, &cache_dir, None, true, 512, None)
+            .expect("open remote OverlayBD layer");
         let open_ms = t0.elapsed().as_millis();
 
         let local = OverlayBdBackend::open_read_only(&local_paths, 512, None)

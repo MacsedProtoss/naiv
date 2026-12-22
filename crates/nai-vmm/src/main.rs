@@ -200,7 +200,6 @@ fn main() -> Result<()> {
 }
 
 async fn async_main(args: Args) -> Result<()> {
-
     if let Some(raw_path) = args.import_raw {
         let out_path = args
             .import_out
@@ -307,9 +306,8 @@ async fn async_main(args: Args) -> Result<()> {
                             snap_dax.os_build
                         )
                     })?;
-                let actual_size =
-                    (std::fs::metadata(&resolved)?.len() / nai_snapshot::PAGE_SIZE)
-                        * nai_snapshot::PAGE_SIZE;
+                let actual_size = (std::fs::metadata(&resolved)?.len() / nai_snapshot::PAGE_SIZE)
+                    * nai_snapshot::PAGE_SIZE;
                 anyhow::ensure!(
                     actual_size == snap_dax.size,
                     "Split-Mapping DAX file '{}' size mismatch for snapshot '{}': expected {} bytes, got {} bytes",
@@ -503,32 +501,36 @@ async fn async_main(args: Args) -> Result<()> {
 
     // Optional cold-boot Startup Manifest recording (`nai image warm` / `nai image init`).
     // Starts at millisecond 0 so Ambrosia early Preboot / TrustCache reads are included too.
-    let startup_recorder: Option<Arc<nai_storage::StartupTraceRecorder>> =
-        if config.labels.get("nai.record_startup_manifest").map(String::as_str) == Some("1") {
-            let rec = Arc::new(nai_storage::StartupTraceRecorder::new(
-                root_disk.capacity_bytes(),
-            ));
-            let layer_digests: Vec<String> = config
-                .labels
-                .get("nai.record_startup_manifest.layers")
-                .map(|s| {
-                    s.split(',')
-                        .map(str::trim)
-                        .filter(|d| !d.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            rec.start(Some(262_144), layer_digests);
-            tracing::info!(
-                vm_id = %config.vm_id,
-                virtual_size = root_disk.capacity_bytes(),
-                "Startup Manifest cold-boot block trace recording armed"
-            );
-            Some(rec)
-        } else {
-            None
-        };
+    let startup_recorder: Option<Arc<nai_storage::StartupTraceRecorder>> = if config
+        .labels
+        .get("nai.record_startup_manifest")
+        .map(String::as_str)
+        == Some("1")
+    {
+        let rec = Arc::new(nai_storage::StartupTraceRecorder::new(
+            root_disk.capacity_bytes(),
+        ));
+        let layer_digests: Vec<String> = config
+            .labels
+            .get("nai.record_startup_manifest.layers")
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        rec.start(Some(262_144), layer_digests);
+        tracing::info!(
+            vm_id = %config.vm_id,
+            virtual_size = root_disk.capacity_bytes(),
+            "Startup Manifest cold-boot block trace recording armed"
+        );
+        Some(rec)
+    } else {
+        None
+    };
     let root_disk: Arc<dyn BlockBackend> = if let Some(ref rec) = startup_recorder {
         Arc::new(nai_storage::TracingBlockBackend::new(
             root_disk,
@@ -545,7 +547,9 @@ async fn async_main(args: Args) -> Result<()> {
             .map(|f| store.snapshot_dir(sid).join(f))
             .filter(|p| p.exists())
     });
-    let aux_src = snap_aux.or(args.aux_disk).or_else(|| config.aux_disk.clone());
+    let aux_src = snap_aux
+        .or(args.aux_disk)
+        .or_else(|| config.aux_disk.clone());
     let aux_dst = run_dir.join("aux.raw");
     let aux_disk: Option<Arc<dyn BlockBackend>> = if let Some(ref aux_path) = aux_src {
         if !aux_dst.exists() {
@@ -954,7 +958,9 @@ fn run_standalone_recorder(
         fragment_interval_sec: 2,
         realtime: true,
     };
-    let max_duration = max_duration_secs.filter(|&s| s > 0).map(Duration::from_secs);
+    let max_duration = max_duration_secs
+        .filter(|&s| s > 0)
+        .map(Duration::from_secs);
 
     tracing::info!(
         ctrl_sock = %ctrl_sock.display(),
@@ -967,13 +973,8 @@ fn run_standalone_recorder(
         "nai-vmm hardware screen recorder started"
     );
 
-    let stats = nai_gpu::recorder::run_recorder_on_ctrl_sock(
-        ctrl_sock,
-        &cfg,
-        None,
-        max_duration,
-        true,
-    )?;
+    let stats =
+        nai_gpu::recorder::run_recorder_on_ctrl_sock(ctrl_sock, &cfg, None, max_duration, true)?;
 
     if let Some(stats_path) = stats_json_path {
         let tmp = stats_path.with_extension("json.tmp");

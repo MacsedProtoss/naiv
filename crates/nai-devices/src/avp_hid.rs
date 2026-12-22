@@ -23,9 +23,7 @@
 
 use crate::bus::GuestMemory;
 use crate::input::*;
-use crate::virtio::{
-    Descriptor, PCI_VENDOR_APPLE, VIRTIO_PCI_DEVICE_APPLE_HID, VirtioBackend,
-};
+use crate::virtio::{Descriptor, VirtioBackend, PCI_VENDOR_APPLE, VIRTIO_PCI_DEVICE_APPLE_HID};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 
@@ -577,8 +575,9 @@ impl AvpHidBridgeBackend {
         phase: GesturePhase,
         momentum: ScrollMomentum,
     ) {
-        let scroll =
-            Self::encode_iohid_scroll_event(dx_lines, dy_lines, dx_pixels, dy_pixels, phase, momentum);
+        let scroll = Self::encode_iohid_scroll_event(
+            dx_lines, dy_lines, dx_pixels, dy_pixels, phase, momentum,
+        );
         self.enqueue_message(AVP_HID_DEV_TRACKPAD, &scroll);
         if phase != GesturePhase::None {
             let dig = Self::encode_iohid_digitizer_scroll_event(
@@ -645,7 +644,11 @@ impl Default for AvpHidBridgeBackend {
     }
 }
 
-fn write_to_writable_chain(chain: &[Descriptor], mem: &dyn GuestMemory, data: &[u8]) -> Option<u32> {
+fn write_to_writable_chain(
+    chain: &[Descriptor],
+    mem: &dyn GuestMemory,
+    data: &[u8],
+) -> Option<u32> {
     let total_cap: usize = chain
         .iter()
         .filter(|d| d.is_write_only())
@@ -991,7 +994,10 @@ mod tests {
         assert_eq!(rot.len(), 56);
         assert_eq!(u32_le(&rot, 32), 5);
         assert_eq!(u32_le(&rot, 36), 0x0100_0000);
-        assert_eq!(i32_le(&rot, 52), f64_to_iohid_fixed((-15.5f64).to_radians()));
+        assert_eq!(
+            i32_le(&rot, 52),
+            f64_to_iohid_fixed((-15.5f64).to_radians())
+        );
 
         // 5. ZoomToggle (Smart Zoom, 44 bytes)
         let zt = AvpHidBridgeBackend::encode_iohid_zoom_toggle_event();

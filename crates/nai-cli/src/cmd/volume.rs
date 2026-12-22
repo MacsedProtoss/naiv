@@ -166,8 +166,7 @@ pub async fn handle(client: &NaiClient, sub: VolumeCmd, out: OutputCtx) -> Resul
                                         &json!({ "all": true, "dry_run": true }),
                                     )
                                     .await?;
-                                dangling_set =
-                                    Some(rep.volumes_removed.into_iter().collect());
+                                dangling_set = Some(rep.volumes_removed.into_iter().collect());
                             }
                             let set = dangling_set.as_ref().unwrap();
                             vols.retain(|vol| set.contains(&vol.name) == want_dangling);

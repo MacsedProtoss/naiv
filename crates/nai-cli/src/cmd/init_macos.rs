@@ -152,13 +152,8 @@ fn ingest_blob_and_symlink(
         let _ = fs::remove_file(link);
     }
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&blob_path, link).with_context(|| {
-        format!(
-            "symlink '{}' -> '{}'",
-            link.display(),
-            blob_path.display()
-        )
-    })?;
+    std::os::unix::fs::symlink(&blob_path, link)
+        .with_context(|| format!("symlink '{}' -> '{}'", link.display(), blob_path.display()))?;
     #[cfg(not(unix))]
     fs::copy(&blob_path, link)?;
     Ok((digest, size))
@@ -285,10 +280,14 @@ async fn download_ipsw_resumable(url: &str, dest: &Path) -> Result<()> {
     };
 
     let mut downloaded = if resuming { existing_len } else { 0 };
-    let enabled = std::io::stderr().is_terminal()
-        && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
+    let enabled =
+        std::io::stderr().is_terminal() && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
     let bar = crate::progress::TransferBar::new(enabled, "IPSW", total);
-    bar.set_message(if resuming { "resuming download" } else { "downloading" });
+    bar.set_message(if resuming {
+        "resuming download"
+    } else {
+        "downloading"
+    });
     bar.set_bytes(downloaded);
     let mut last_report = std::time::Instant::now();
     let mut stream = resp.bytes_stream();
@@ -336,8 +335,8 @@ fn run_ipsw_install(
 
     let stderr = child.stderr.take().unwrap();
     let reader = BufReader::new(stderr);
-    let enabled = std::io::stderr().is_terminal()
-        && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
+    let enabled =
+        std::io::stderr().is_terminal() && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
     let bar = crate::progress::TransferBar::new(enabled, "Installing macOS", None);
     bar.set_message("Virtualization.framework install");
     for line in reader.lines().map_while(Result::ok) {
@@ -356,8 +355,7 @@ fn run_ipsw_install(
         bail!("nai-ipsw-helper install failed ({})", output.status);
     }
     let meta_path = out_dir.join("install-meta.json");
-    let raw = fs::read(&meta_path)
-        .with_context(|| format!("read '{}'", meta_path.display()))?;
+    let raw = fs::read(&meta_path).with_context(|| format!("read '{}'", meta_path.display()))?;
     serde_json::from_slice(&raw).context("parse install-meta.json")
 }
 
@@ -368,7 +366,10 @@ fn resolve_kernel_spec(
     target_os_build: &str,
 ) -> Result<(PathBuf, String)> {
     let as_path = Path::new(spec);
-    if as_path.is_file() || spec.contains('/') || spec.ends_with(".im4p") || spec.ends_with(".macho")
+    if as_path.is_file()
+        || spec.contains('/')
+        || spec.ends_with(".im4p")
+        || spec.ends_with(".macho")
     {
         let abs = absolutize_path(as_path)?;
         if !abs.is_file() {
@@ -415,10 +416,7 @@ fn resolve_kernel_spec(
     )
 }
 
-async fn find_matching_local_stock_base(
-    client: &NaiClient,
-    target: &str,
-) -> Option<ImageDetail> {
+async fn find_matching_local_stock_base(client: &NaiClient, target: &str) -> Option<ImageDetail> {
     let imgs: Vec<ImageDetail> = client.get_typed("/v1/images").await.ok()?;
     let cleaned = target.strip_prefix("macos:").unwrap_or(target);
     // Exact name match first
@@ -430,8 +428,7 @@ async fn find_matching_local_stock_base(
     }
     // Match by lineage (variant == "stock") & version/build
     imgs.into_iter().find(|i| {
-        let is_stock = i.lineage.variant.as_deref() == Some("stock")
-            || i.name.ends_with("-base");
+        let is_stock = i.lineage.variant.as_deref() == Some("stock") || i.name.ends_with("-base");
         if !is_stock {
             return false;
         }
@@ -468,7 +465,8 @@ fn export_image_to_raw(detail: &ImageDetail, out_raw: &Path) -> Result<()> {
         layers.len()
     );
     let backend = nai_storage::OverlayBdBackend::open_read_only(&layers, 512, None)?;
-    let vsize = <nai_storage::OverlayBdBackend as nai_storage::BlockBackend>::capacity_bytes(&backend);
+    let vsize =
+        <nai_storage::OverlayBdBackend as nai_storage::BlockBackend>::capacity_bytes(&backend);
     let mut dst = OpenOptions::new()
         .create(true)
         .write(true)
@@ -521,7 +519,11 @@ async fn send_agent_rpc(dial_sock: &Path, payload: Value, timeout: Duration) -> 
     Ok(val)
 }
 
-async fn agent_exec_checked(dial_sock: &Path, shell_cmd: &str, timeout: Duration) -> Result<String> {
+async fn agent_exec_checked(
+    dial_sock: &Path,
+    shell_cmd: &str,
+    timeout: Duration,
+) -> Result<String> {
     let val = send_agent_rpc(
         dial_sock,
         json!({
@@ -538,7 +540,14 @@ async fn agent_exec_checked(dial_sock: &Path, shell_cmd: &str, timeout: Duration
             .and_then(|v| v.as_str())
             .unwrap_or("unknown agent exec error");
         let out = val.get("output").and_then(|v| v.as_str()).unwrap_or("");
-        bail!("in-VM command failed: {err}{}", if out.is_empty() { String::new() } else { format!("\n{out}") });
+        bail!(
+            "in-VM command failed: {err}{}",
+            if out.is_empty() {
+                String::new()
+            } else {
+                format!("\n{out}")
+            }
+        );
     }
     Ok(val
         .get("output")
@@ -602,7 +611,9 @@ async fn wait_vm_agent_ready(
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if let Ok(val) = send_agent_rpc(dial_sock, json!({ "op": "ping" }), Duration::from_secs(5)).await {
+        if let Ok(val) =
+            send_agent_rpc(dial_sock, json!({ "op": "ping" }), Duration::from_secs(5)).await
+        {
             if val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                 return Ok(());
             }
@@ -612,10 +623,7 @@ async fn wait_vm_agent_ready(
             .get_json(&format!("/v1/vms/{}", percent_encode(vm_id)))
             .await
         {
-            let state = info
-                .get("state")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let state = info.get("state").and_then(|v| v.as_str()).unwrap_or("");
             if state == "stopped" || state == "error" {
                 bail!("temporary VM '{vm_id}' exited prematurely (state={state})");
             }
@@ -1091,138 +1099,138 @@ async fn run_init_inner(
     {
         let meta_out = staging_root.join("stock-meta.json");
         let stock_res: StockPrepareResult = match &exec_mode {
-                ExecMode::HostDirect => prepare_stock_raw(&StockPrepareArgs {
-                    root_disk: source_raw.clone(),
-                    is_block_dev: false,
-                    agent_bin: agent_bin.clone(),
-                    inject_agent: !args.no_agent,
-                    user: args.user.clone(),
-                    password: args.password.clone(),
-                })?,
-                ExecMode::HostSudo => {
-                    let mut sargs = vec![
-                        "stock".to_string(),
-                        "--root-disk".to_string(),
-                        source_raw.display().to_string(),
-                        "--user".to_string(),
-                        args.user.clone(),
-                        "--password".to_string(),
-                        args.password.clone(),
-                        "--meta-out".to_string(),
-                        meta_out.display().to_string(),
-                        "--chown-uid".to_string(),
-                        cur_uid.to_string(),
-                        "--chown-gid".to_string(),
-                        cur_gid.to_string(),
-                    ];
-                    if !args.no_agent {
-                        sargs.push("--inject-agent".to_string());
-                        if let Some(ref ab) = agent_bin {
-                            sargs.push("--agent-bin".to_string());
-                            sargs.push(ab.display().to_string());
-                        }
-                    }
-                    invoke_sudo_mkrootfs(&sargs)?;
-                    serde_json::from_slice(&fs::read(&meta_out)?)?
-                }
-                ExecMode::BuilderVm { image } => {
-                    let disk_mounts = vec![MountSpec::Disk(DiskMountSpec {
-                        id: "stock-root".to_string(),
-                        volume_name: None,
-                        source_path: source_raw.clone(),
-                        guest_path: None,
-                        backend: Some(DiskBackendKind::RawApfs),
-                        mode: DiskMountMode::Direct,
-                        snapshot: false,
-                        fs_type: None,
-                        overlaybd_lower_layers: vec![],
-                        copy_up: false,
-                        uid: None,
-                        gid: None,
-                        no_owners: false,
-                    })];
-                    let mut vm_args = vec![
-                        "stock".to_string(),
-                        "--root-disk".to_string(),
-                        "$NAI_DISK_DEV".to_string(),
-                        "--is-block-dev".to_string(),
-                        "--user".to_string(),
-                        args.user.clone(),
-                        "--password".to_string(),
-                        args.password.clone(),
-                        "--meta-out".to_string(),
-                        "/tmp/nai-mkrootfs-work/out/stock-meta.json".to_string(),
-                    ];
-                    if !args.no_agent {
-                        vm_args.push("--inject-agent".to_string());
-                        vm_args.push("--agent-bin".to_string());
-                        vm_args.push("/tmp/nai-mkrootfs-work/bin/nai-agent".to_string());
-                    }
-                    run_in_builder_vm(client, image, disk_mounts, staging_root, vm_args).await?;
-                    serde_json::from_slice(&fs::read(&meta_out)?)?
-                }
-            };
-            let mut stock_dyld_uuid = stock_res.dyld_uuid;
-            if let Some(v) = stock_res.os_version {
-                os_version = v;
-            }
-            if let Some(b) = stock_res.os_build {
-                os_build = b;
-            }
-
-            if !args.no_agent {
-                if let Some(e) = ecid {
-                    let probed = converge_stock_firstboot(client, &source_raw, &aux_raw, e).await?;
-                    if stock_dyld_uuid.is_none() {
-                        stock_dyld_uuid = probed;
+            ExecMode::HostDirect => prepare_stock_raw(&StockPrepareArgs {
+                root_disk: source_raw.clone(),
+                is_block_dev: false,
+                agent_bin: agent_bin.clone(),
+                inject_agent: !args.no_agent,
+                user: args.user.clone(),
+                password: args.password.clone(),
+            })?,
+            ExecMode::HostSudo => {
+                let mut sargs = vec![
+                    "stock".to_string(),
+                    "--root-disk".to_string(),
+                    source_raw.display().to_string(),
+                    "--user".to_string(),
+                    args.user.clone(),
+                    "--password".to_string(),
+                    args.password.clone(),
+                    "--meta-out".to_string(),
+                    meta_out.display().to_string(),
+                    "--chown-uid".to_string(),
+                    cur_uid.to_string(),
+                    "--chown-gid".to_string(),
+                    cur_gid.to_string(),
+                ];
+                if !args.no_agent {
+                    sargs.push("--inject-agent".to_string());
+                    if let Some(ref ab) = agent_bin {
+                        sargs.push("--agent-bin".to_string());
+                        sargs.push(ab.display().to_string());
                     }
                 }
+                invoke_sudo_mkrootfs(&sargs)?;
+                serde_json::from_slice(&fs::read(&meta_out)?)?
             }
-            dyld_uuid = stock_dyld_uuid;
+            ExecMode::BuilderVm { image } => {
+                let disk_mounts = vec![MountSpec::Disk(DiskMountSpec {
+                    id: "stock-root".to_string(),
+                    volume_name: None,
+                    source_path: source_raw.clone(),
+                    guest_path: None,
+                    backend: Some(DiskBackendKind::RawApfs),
+                    mode: DiskMountMode::Direct,
+                    snapshot: false,
+                    fs_type: None,
+                    overlaybd_lower_layers: vec![],
+                    copy_up: false,
+                    uid: None,
+                    gid: None,
+                    no_owners: false,
+                })];
+                let mut vm_args = vec![
+                    "stock".to_string(),
+                    "--root-disk".to_string(),
+                    "$NAI_DISK_DEV".to_string(),
+                    "--is-block-dev".to_string(),
+                    "--user".to_string(),
+                    args.user.clone(),
+                    "--password".to_string(),
+                    args.password.clone(),
+                    "--meta-out".to_string(),
+                    "/tmp/nai-mkrootfs-work/out/stock-meta.json".to_string(),
+                ];
+                if !args.no_agent {
+                    vm_args.push("--inject-agent".to_string());
+                    vm_args.push("--agent-bin".to_string());
+                    vm_args.push("/tmp/nai-mkrootfs-work/bin/nai-agent".to_string());
+                }
+                run_in_builder_vm(client, image, disk_mounts, staging_root, vm_args).await?;
+                serde_json::from_slice(&fs::read(&meta_out)?)?
+            }
+        };
+        let mut stock_dyld_uuid = stock_res.dyld_uuid;
+        if let Some(v) = stock_res.os_version {
+            os_version = v;
+        }
+        if let Some(b) = stock_res.os_build {
+            os_build = b;
+        }
 
-            let obd_path = staging_root.join(format!("macos-{os_version}-{os_build}-base.zstd.obd"));
-            eprintln!("[init] compressing Stock rootfs to OverlayBD Layer 0...");
-            let virtual_size = nai_storage::import_raw_to_layer(&source_raw, &obd_path, "zstd")?;
+        if !args.no_agent {
+            if let Some(e) = ecid {
+                let probed = converge_stock_firstboot(client, &source_raw, &aux_raw, e).await?;
+                if stock_dyld_uuid.is_none() {
+                    stock_dyld_uuid = probed;
+                }
+            }
+        }
+        dyld_uuid = stock_dyld_uuid;
 
-            let tags = if args.tags.is_empty() {
-                vec![
-                    format!("macos:{os_version}-{os_build}-base"),
-                    format!("macos:{os_version}-base"),
-                ]
+        let obd_path = staging_root.join(format!("macos-{os_version}-{os_build}-base.zstd.obd"));
+        eprintln!("[init] compressing Stock rootfs to OverlayBD Layer 0...");
+        let virtual_size = nai_storage::import_raw_to_layer(&source_raw, &obd_path, "zstd")?;
+
+        let tags = if args.tags.is_empty() {
+            vec![
+                format!("macos:{os_version}-{os_build}-base"),
+                format!("macos:{os_version}-base"),
+            ]
+        } else {
+            args.tags.clone()
+        };
+        let lineage = ImageLineage {
+            os_version: Some(os_version.clone()),
+            os_build: Some(os_build.clone()),
+            dyld_uuid: dyld_uuid.clone(),
+            variant: Some("stock".to_string()),
+            kernel_type: Some(if resolved_kernel.is_some() {
+                "naios-xnu".to_string()
             } else {
-                args.tags.clone()
-            };
-            let lineage = ImageLineage {
-                os_version: Some(os_version.clone()),
-                os_build: Some(os_build.clone()),
-                dyld_uuid: dyld_uuid.clone(),
-                variant: Some("stock".to_string()),
-                kernel_type: Some(if resolved_kernel.is_some() {
-                    "naios-xnu".to_string()
-                } else {
-                    "stock".to_string()
-                }),
-                kernel_digest: resolved_kernel.as_ref().map(|(_, d)| d.clone()),
-            };
-            let boot_args = Some("serial=3".to_string());
-            let recs = register_image_tags(
-                client,
-                &tags,
-                &[(&format!("macos-{os_version}-base.zstd.obd"), &obd_path)],
-                aux_raw.is_file().then_some(aux_raw.as_path()),
-                resolved_kernel.as_ref().map(|(p, _)| p.as_path()),
-                ecid,
-                boot_args,
-                MachineProfile::MacosGui,
-                lineage,
-                virtual_size,
-                &mut blob_cache,
-            )
-            .await?;
-            for r in &recs {
-                registered_names.push(r.name.clone());
-            }
-            primary_warm_target = tags[0].clone();
+                "stock".to_string()
+            }),
+            kernel_digest: resolved_kernel.as_ref().map(|(_, d)| d.clone()),
+        };
+        let boot_args = Some("serial=3".to_string());
+        let recs = register_image_tags(
+            client,
+            &tags,
+            &[(&format!("macos-{os_version}-base.zstd.obd"), &obd_path)],
+            aux_raw.is_file().then_some(aux_raw.as_path()),
+            resolved_kernel.as_ref().map(|(p, _)| p.as_path()),
+            ecid,
+            boot_args,
+            MachineProfile::MacosGui,
+            lineage,
+            virtual_size,
+            &mut blob_cache,
+        )
+        .await?;
+        for r in &recs {
+            registered_names.push(r.name.clone());
+        }
+        primary_warm_target = tags[0].clone();
     }
 
     // 6. Optional default Warm Snapshot + Startup Manifest capture (unless `--no-snapshot` or `--no-agent`)
@@ -1588,8 +1596,8 @@ pub async fn handle_ipsw(client: &NaiClient, sub: IpswCmd, out: OutputCtx) -> Re
                 println!("  (none)");
             } else {
                 for e in &local_entries {
-                    let gib = e["size_bytes"].as_u64().unwrap_or(0) as f64
-                        / (1024.0 * 1024.0 * 1024.0);
+                    let gib =
+                        e["size_bytes"].as_u64().unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
                     println!("  {}  ({:.2} GiB)", e["file"].as_str().unwrap_or("-"), gib);
                 }
             }
@@ -1625,7 +1633,11 @@ pub async fn handle_ipsw(client: &NaiClient, sub: IpswCmd, out: OutputCtx) -> Re
                 }
             }
             files.sort_by_key(|a| std::cmp::Reverse(a.2));
-            let skip = if keep_latest && !files.is_empty() { 1 } else { 0 };
+            let skip = if keep_latest && !files.is_empty() {
+                1
+            } else {
+                0
+            };
             let mut removed = 0usize;
             let mut reclaimed = 0u64;
             for (p, sz, _) in files.into_iter().skip(skip) {

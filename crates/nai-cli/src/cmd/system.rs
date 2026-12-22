@@ -189,7 +189,10 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
     println!("Architecture     : {}", std::env::consts::ARCH);
     println!("OS               : {}", std::env::consts::OS);
     println!("Page size        : {page_size} bytes");
-    println!("Local host       : unsupported on {} (Apple Silicon macOS required for local VMs)", std::env::consts::OS);
+    println!(
+        "Local host       : unsupported on {} (Apple Silicon macOS required for local VMs)",
+        std::env::consts::OS
+    );
     match client.endpoint_url() {
         Some(ep) => {
             println!("Cluster endpoint : {ep}");
@@ -199,7 +202,9 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
                     c.get("nodes_ready").and_then(|v| v.as_u64()).unwrap_or(0),
                     c.get("nodes_total").and_then(|v| v.as_u64()).unwrap_or(0),
                     c.get("vms_total").and_then(|v| v.as_u64()).unwrap_or(0),
-                    c.get("snapshots_total").and_then(|v| v.as_u64()).unwrap_or(0),
+                    c.get("snapshots_total")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
                 );
             } else {
                 println!("Cluster status   : UNREACHABLE");
@@ -214,15 +219,12 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
-    let sw_vers = Command::new("sw_vers")
-        .output()
-        .ok()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .replace('\n', "  ")
-                .trim()
-                .to_string()
-        });
+    let sw_vers = Command::new("sw_vers").output().ok().map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .replace('\n', "  ")
+            .trim()
+            .to_string()
+    });
     let hv_support = Command::new("sysctl")
         .args(["-n", "kern.hv_support"])
         .output()
@@ -341,7 +343,9 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
             }
         );
     } else {
-        println!("nai-ipsw-helper  : not found (run scripts/build-ipsw-helper.sh for `nai image init`)");
+        println!(
+            "nai-ipsw-helper  : not found (run scripts/build-ipsw-helper.sh for `nai image init`)"
+        );
     }
     println!(
         "Ambrosia FW      : {} ({})",

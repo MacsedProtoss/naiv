@@ -91,7 +91,11 @@ impl LayerBars {
             bar
         });
 
-        let prefix = format!("{:>width$}", truncate(&layer.label, self.label_width), width = self.label_width);
+        let prefix = format!(
+            "{:>width$}",
+            truncate(&layer.label, self.label_width),
+            width = self.label_width
+        );
         bar.set_prefix(prefix);
 
         let message = phase_message(&layer.state, self.is_push);
@@ -123,7 +127,6 @@ impl LayerBars {
         }
         let _ = self.multi.clear();
     }
-
 }
 
 impl Drop for LayerBars {
@@ -199,7 +202,10 @@ impl TaskProgress {
             bar.enable_steady_tick(Duration::from_millis(100));
             bar
         });
-        let msg = info.message.clone().unwrap_or_else(|| "Working".to_string());
+        let msg = info
+            .message
+            .clone()
+            .unwrap_or_else(|| "Working".to_string());
         spinner.set_message(format!("{:.0}% {msg}", info.progress * 100.0));
     }
 
@@ -351,7 +357,13 @@ impl BuildView {
         }
     }
 
-    fn phase_detail(&self, phase: &str, message: &str, bytes_done: Option<u64>, bytes_total: Option<u64>) {
+    fn phase_detail(
+        &self,
+        phase: &str,
+        message: &str,
+        bytes_done: Option<u64>,
+        bytes_total: Option<u64>,
+    ) {
         match (bytes_done, bytes_total) {
             (Some(done), Some(total)) if total > 0 => {
                 self.detail.set_style(active_style());
@@ -394,9 +406,7 @@ impl BuildView {
         use nai_protocol::api::BuildEvent as Ev;
         match ev {
             Ev::Started {
-                total_steps,
-                stage,
-                ..
+                total_steps, stage, ..
             } => {
                 self.header.set_length(*total_steps as u64);
                 self.header
@@ -410,11 +420,13 @@ impl BuildView {
             } => {
                 self.header.set_length(*total_steps as u64);
                 self.header.set_position(*step_index as u64);
-                self.header
-                    .set_message(format!("({stage}) {instruction}"));
+                self.header.set_message(format!("({stage}) {instruction}"));
                 self.detail.set_style(passive_style());
-                self.detail
-                    .set_message(format!("step {}/{} starting", step_index + 1, total_steps));
+                self.detail.set_message(format!(
+                    "step {}/{} starting",
+                    step_index + 1,
+                    total_steps
+                ));
             }
             Ev::StepCached {
                 step_index,
@@ -436,7 +448,9 @@ impl BuildView {
                 ..
             } => {
                 if *empty {
-                    self.println(&format!("  --> sealed empty delta (skipped, {duration_ms}ms)"));
+                    self.println(&format!(
+                        "  --> sealed empty delta (skipped, {duration_ms}ms)"
+                    ));
                 } else {
                     let dig = layer_digest.as_deref().unwrap_or("sha256:unknown");
                     self.println(&format!(

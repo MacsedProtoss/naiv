@@ -8,12 +8,8 @@
 //! `feature.toml` (plus an optional `[overlays."<major>"]` upgrade diff against an existing
 //! `feature.toml`).
 
-use crate::deps::{
-    parse_macho_deps, resolve_in_root, CacheCheckMode, DyldCacheIndex,
-};
-use crate::profile::{
-    FeatureFiles, FeatureLaunchd, FeatureOverlay, FeaturePack, FeatureSmoke,
-};
+use crate::deps::{parse_macho_deps, resolve_in_root, CacheCheckMode, DyldCacheIndex};
+use crate::profile::{FeatureFiles, FeatureLaunchd, FeatureOverlay, FeaturePack, FeatureSmoke};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -118,11 +114,7 @@ pub fn parse_fs_usage_paths(log_text: &str) -> BTreeSet<String> {
         if let Some(pos) = trimmed.find(" /") {
             let after = &trimmed[pos + 1..];
             // `fs_usage -w` pads path with 2+ spaces before elapsed time `0.000012`
-            let path_part = after
-                .split("  ")
-                .next()
-                .unwrap_or(after)
-                .trim();
+            let path_part = after.split("  ").next().unwrap_or(after).trim();
             // Strip any trailing `(F=...)` or `F=...` descriptor annotation
             let clean = path_part
                 .split(" F=")
@@ -614,7 +606,10 @@ enable = ["com.apple.diskimagesiod"]
             vec!["com.apple.DriverKit-AppleVirtIOUSB.dext"]
         );
         assert_eq!(res.candidate.files.fonts, vec!["PingFang.ttc"]);
-        assert_eq!(res.candidate.launchd.enable, vec!["com.apple.diskimagesiod"]);
+        assert_eq!(
+            res.candidate.launchd.enable,
+            vec!["com.apple.diskimagesiod"]
+        );
 
         // Diff must pinpoint the exact new macOS 27 framework and emit `[overlays."27"]`!
         let diff = res.diff.as_ref().unwrap();
@@ -624,7 +619,10 @@ enable = ["com.apple.diskimagesiod"]
         );
         assert!(diff.removed_frameworks.is_empty());
         let ov = res.overlay_toml.as_deref().unwrap();
-        assert!(ov.contains("[overlays.27]") || ov.contains("[overlays.\"27\"]"), "{ov}");
+        assert!(
+            ov.contains("[overlays.27]") || ov.contains("[overlays.\"27\"]"),
+            "{ov}"
+        );
         assert!(ov.contains("DiskImages3.framework"), "{ov}");
     }
 }

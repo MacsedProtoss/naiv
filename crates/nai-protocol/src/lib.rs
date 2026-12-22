@@ -224,7 +224,11 @@ impl PortMapping {
             [g] => ("127.0.0.1", "", *g),
             [h, g] => ("127.0.0.1", *h, *g),
             [ip, h, g] => (if ip.is_empty() { "127.0.0.1" } else { *ip }, *h, *g),
-            _ => return Err(format!("invalid port mapping '{spec}' (expected [host_ip:][host_port]:guest_port)")),
+            _ => {
+                return Err(format!(
+                    "invalid port mapping '{spec}' (expected [host_ip:][host_port]:guest_port)"
+                ))
+            }
         };
         let host_port = if host_port_str.is_empty() {
             0
@@ -1131,7 +1135,10 @@ mod tests {
         assert!(rec.warm_snapshot_id.is_none());
         let eff = rec.effective_layer_refs();
         assert_eq!(eff.len(), 1);
-        assert_eq!(eff[0].local_path(), Some(std::path::Path::new("/tmp/base.obd")));
+        assert_eq!(
+            eff[0].local_path(),
+            Some(std::path::Path::new("/tmp/base.obd"))
+        );
     }
 
     #[test]

@@ -11,15 +11,14 @@ use crate::apfs::{
     format_fresh_apfs_volumes, format_fresh_apfs_volumes_on_block_dev, hdiutil_attach_dmg,
     hdiutil_attach_raw, hdiutil_detach, mount_apfs_ro, mount_apfs_rw, resolve_block_dev_spec,
     run_cmd, set_gpt_p1_type_guid, sparse_copy_range, unmount_fsck_and_detach,
-    write_gpt_to_block_dev, CleanupGuard, GPT_TYPE_APPLE_APFS_ISC, GPT_TYPE_BASIC_DATA,
-    ISC_P1_LEN, ISC_P1_OFF,
+    write_gpt_to_block_dev, CleanupGuard, GPT_TYPE_APPLE_APFS_ISC, GPT_TYPE_BASIC_DATA, ISC_P1_LEN,
+    ISC_P1_OFF,
 };
 use crate::config::{
     launchd_allow_core_set, launchd_allow_exact_set, CORE_FILESYSTEMS, CORE_SYSLIB_EXCLUDES,
-    CORE_SYSLIB_SUBS,
-    CRYPTEX_CURRENT_FILES, GUI_EXTRA_LIBEXEC_BINS, GUI_HID_PLUGINS, GUI_LIBEXEC_ALLOW,
-    GUI_METAL_EXTENSIONS, GUI_REMOVE_LAUNCHD_PLISTS, GUI_RESTORE_PRIVATEFRAMEWORKS,
-    GUI_SUPPORT_SUBS, LIBEXEC_ALLOW, USR_CORE_ONLY_EXCLUDES,
+    CORE_SYSLIB_SUBS, CRYPTEX_CURRENT_FILES, GUI_EXTRA_LIBEXEC_BINS, GUI_HID_PLUGINS,
+    GUI_LIBEXEC_ALLOW, GUI_METAL_EXTENSIONS, GUI_REMOVE_LAUNCHD_PLISTS,
+    GUI_RESTORE_PRIVATEFRAMEWORKS, GUI_SUPPORT_SUBS, LIBEXEC_ALLOW, USR_CORE_ONLY_EXCLUDES,
 };
 use crate::fs::{copy_tree, cow_clone_file, symlink_force, CopyOpts};
 use crate::gui_provision::{provision_core_user, provision_gui_data_with_opts, GuiProvisionOpts};
@@ -154,7 +153,10 @@ fn unpack_cryptexes_no_rosetta(
         }
     }
 
-    for rel_dyld in ["System/Library/dyld", "System/DriverKit/System/Library/dyld"] {
+    for rel_dyld in [
+        "System/Library/dyld",
+        "System/DriverKit/System/Library/dyld",
+    ] {
         let sdir = src_osdmg_mp.join(rel_dyld);
         if sdir.is_dir() {
             let ddir = os_dst.join(rel_dyld);
@@ -171,7 +173,10 @@ fn unpack_cryptexes_no_rosetta(
         }
     }
 
-    let _ = Command::new("umount").args(["-f"]).arg(&src_osdmg_mp).output();
+    let _ = Command::new("umount")
+        .args(["-f"])
+        .arg(&src_osdmg_mp)
+        .output();
     guard.unregister_mount(&src_osdmg_mp);
     hdiutil_detach(&os_dev, true, 3, guard)?;
 
@@ -181,18 +186,22 @@ fn unpack_cryptexes_no_rosetta(
         let src_appdmg_mp = work_mnt.join("src_appdmg");
         let (app_dev, app_vol) = hdiutil_attach_dmg(&app_dmg, guard)?;
         mount_apfs_ro(&app_vol, &src_appdmg_mp, guard)?;
-        copy_tree(&src_appdmg_mp, &dst_preboot.join("Cryptexes/App"), &copy_opts)?;
-        let _ = Command::new("umount").args(["-f"]).arg(&src_appdmg_mp).output();
+        copy_tree(
+            &src_appdmg_mp,
+            &dst_preboot.join("Cryptexes/App"),
+            &copy_opts,
+        )?;
+        let _ = Command::new("umount")
+            .args(["-f"])
+            .arg(&src_appdmg_mp)
+            .output();
         guard.unregister_mount(&src_appdmg_mp);
         hdiutil_detach(&app_dev, true, 3, guard)?;
     }
 
     let dyld_cache = os_dst.join("System/Library/dyld/dyld_shared_cache_arm64e");
     if !dyld_cache.is_file() {
-        bail!(
-            "failed to populate '{}'",
-            dyld_cache.display()
-        );
+        bail!("failed to populate '{}'", dyld_cache.display());
     }
     let dyld_uuid = extract_dyld_uuid(&dyld_cache).ok();
 
@@ -225,11 +234,7 @@ fn stage_preboot_from_source(
 ) -> Result<(String, Option<String>)> {
     let uuid_dir =
         find_uuid_dir(src_preboot).ok_or_else(|| anyhow!("source Preboot UUID dir not found"))?;
-    let src_uuid = uuid_dir
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
+    let src_uuid = uuid_dir.file_name().unwrap().to_string_lossy().to_string();
 
     fs::create_dir_all(dst_preboot.join(dst_vg_uuid))?;
     for d in [
@@ -310,7 +315,10 @@ fn finalize_isc_partition(
     if source_isc_offset == 0 {
         let mut src = fs::File::open(source_img)
             .with_context(|| format!("open ISC source '{}'", source_img.display()))?;
-        let mut dst = fs::OpenOptions::new().read(true).write(true).open(preboot_raw)?;
+        let mut dst = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(preboot_raw)?;
         let mut buf = vec![0u8; 1024 * 1024];
         let mut rem = ISC_P1_LEN;
         let mut cur = ISC_P1_OFF;
@@ -357,7 +365,10 @@ fn finalize_isc_partition(
     if new_dir.is_dir() {
         // Protect iSCPreboot/<vg_uuid>/LocalPolicy from macOS `opendirectoryd` (`libbootpolicy`)
         // garbage-collecting the boot policy on GUI auto-login (which otherwise breaks Ambrosia boot).
-        let _ = run_cmd("/usr/bin/chflags", &["-R", "uchg", &new_dir.to_string_lossy()]);
+        let _ = run_cmd(
+            "/usr/bin/chflags",
+            &["-R", "uchg", &new_dir.to_string_lossy()],
+        );
     }
 
     unmount_fsck_and_detach(&[isc_mp], &isc_cont, Some(&attached), guard)?;
@@ -378,10 +389,7 @@ fn find_live_root_isc_rdev() -> Result<PathBuf> {
                     return Ok(PathBuf::from(format!("/dev/r{bsd}")));
                 }
             }
-            if let Some(ch) = d
-                .get("IORegistryEntryChildren")
-                .and_then(|v| v.as_array())
-            {
+            if let Some(ch) = d.get("IORegistryEntryChildren").and_then(|v| v.as_array()) {
                 stack.extend(ch.iter());
             }
         }
@@ -442,8 +450,8 @@ fn merge_os_cryptex_into_sys(
 }
 
 fn copy_binary_data_only(src: &Path, dst: &Path) -> Result<()> {
-    let mut reader = fs::File::open(src)
-        .with_context(|| format!("open binary '{}'", src.display()))?;
+    let mut reader =
+        fs::File::open(src).with_context(|| format!("open binary '{}'", src.display()))?;
     let mut writer = fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -705,7 +713,8 @@ fn stage_core_system(
             }
         }
         for pack in &profile.feature_packs {
-            let rep = apply_feature_to_root(src_sys, dst_sys, dst_data, pack, is_root, strip_x86_64)?;
+            let rep =
+                apply_feature_to_root(src_sys, dst_sys, dst_data, pack, is_root, strip_x86_64)?;
             stripped += rep.thinned_binaries;
         }
     }
@@ -912,7 +921,10 @@ fn patch_static_network_preferences(path: &Path) -> Result<()> {
     net_sys.insert("HostNames".into(), Value::Dictionary(hostnames));
     let mut sys_inner = Dictionary::new();
     sys_inner.insert("ComputerName".into(), Value::String("nai".into()));
-    sys_inner.insert("ComputerNameEncoding".into(), Value::Integer(134_217_984u64.into()));
+    sys_inner.insert(
+        "ComputerNameEncoding".into(),
+        Value::Integer(134_217_984u64.into()),
+    );
     let mut sys_root = Dictionary::new();
     sys_root.insert("Network".into(), Value::Dictionary(net_sys));
     sys_root.insert("System".into(), Value::Dictionary(sys_inner));
@@ -959,7 +971,11 @@ fn write_launchd_disabled_plists(
                     let Some(dict) = entry.as_dictionary_mut() else {
                         continue;
                     };
-                    let Some(label) = dict.get("Label").and_then(|v| v.as_string()).map(str::to_string) else {
+                    let Some(label) = dict
+                        .get("Label")
+                        .and_then(|v| v.as_string())
+                        .map(str::to_string)
+                    else {
                         continue;
                     };
                     if path_key == "/System/Library/LaunchDaemons/com.apple.configd.plist" {
@@ -978,7 +994,8 @@ fn write_launchd_disabled_plists(
             if configd_patched {
                 let dst_ld = dst_sys.join("System/Library/xpc/launchd.plist");
                 let _ = plist::to_file_binary(&dst_ld, &Value::Dictionary(doc));
-                let cfgd_plist = dst_sys.join("System/Library/LaunchDaemons/com.apple.configd.plist");
+                let cfgd_plist =
+                    dst_sys.join("System/Library/LaunchDaemons/com.apple.configd.plist");
                 if let Ok(Value::Dictionary(mut cd)) = plist::from_file::<_, Value>(&cfgd_plist) {
                     cd.insert("RunAtLoad".to_string(), Value::Boolean(true));
                     let _ = plist::to_file_xml(&cfgd_plist, &Value::Dictionary(cd));
@@ -1033,12 +1050,20 @@ fn stage_gui_layer2(
             let n = ent.file_name();
             let ns = n.to_string_lossy();
             if ns.starts_with("icudt") && ns.ends_with(".dat") {
-                copy_tree(&ent.path(), &dst_sys.join("usr/share/icu").join(&n), &skip_opts)?;
+                copy_tree(
+                    &ent.path(),
+                    &dst_sys.join("usr/share/icu").join(&n),
+                    &skip_opts,
+                )?;
             }
         }
     }
 
-    let extra_ex_refs: Vec<&str> = profile.extra_exclude_globs.iter().map(String::as_str).collect();
+    let extra_ex_refs: Vec<&str> = profile
+        .extra_exclude_globs
+        .iter()
+        .map(String::as_str)
+        .collect();
     let lproj_opts = CopyOpts {
         is_root,
         excludes: &extra_ex_refs,
@@ -1049,7 +1074,11 @@ fn stage_gui_layer2(
     for ext in GUI_METAL_EXTENSIONS {
         let sp = src_sys.join("System/Library/Extensions").join(ext);
         if sp.symlink_metadata().is_ok() {
-            copy_tree(&sp, &dst_sys.join("System/Library/Extensions").join(ext), &lproj_opts)?;
+            copy_tree(
+                &sp,
+                &dst_sys.join("System/Library/Extensions").join(ext),
+                &lproj_opts,
+            )?;
         }
     }
     for sub in GUI_SUPPORT_SUBS {
@@ -1140,8 +1169,8 @@ fn stage_gui_layer2(
     }
 
     // Neutralize Dock first-run app-injection template
-    let dock_fixup =
-        dst_sys.join("System/Library/CoreServices/Dock.app/Contents/Resources/com.apple.dockfixup.plist");
+    let dock_fixup = dst_sys
+        .join("System/Library/CoreServices/Dock.app/Contents/Resources/com.apple.dockfixup.plist");
     if dock_fixup.is_file() {
         if let Ok(Value::Dictionary(mut doc)) = plist::from_file::<_, Value>(&dock_fixup) {
             doc.insert("add-app".to_string(), Value::Array(Vec::new()));
@@ -1338,15 +1367,18 @@ pub fn build_layered(args: &LayeredBuildArgs) -> Result<LayeredBuildResult> {
     let preboot_raw = args.out_dir.join("work-preboot-base.raw");
     let core_raw = args.out_dir.join("work-core-unsealed.raw");
     let gui_raw = args.out_dir.join("work-gui-unsealed.raw");
-    let preboot_obd = args
-        .out_dir
-        .join(format!("naios-{}-preboot.{}.obd", args.os_tag, args.compression));
-    let core_obd = args
-        .out_dir
-        .join(format!("naios-{}-core.{}.obd", args.os_tag, args.compression));
-    let gui_obd = args
-        .out_dir
-        .join(format!("naios-{}-gui.{}.obd", args.os_tag, args.compression));
+    let preboot_obd = args.out_dir.join(format!(
+        "naios-{}-preboot.{}.obd",
+        args.os_tag, args.compression
+    ));
+    let core_obd = args.out_dir.join(format!(
+        "naios-{}-core.{}.obd",
+        args.os_tag, args.compression
+    ));
+    let gui_obd = args.out_dir.join(format!(
+        "naios-{}-gui.{}.obd",
+        args.os_tag, args.compression
+    ));
 
     let resolved_source_path = if args.source_live_root {
         PathBuf::from("/")
@@ -1368,7 +1400,10 @@ pub fn build_layered(args: &LayeredBuildArgs) -> Result<LayeredBuildResult> {
 
     // ==================== Layer 0: Preboot + Cryptexes ====================
     let t_l0 = std::time::Instant::now();
-    eprintln!("[nai-mkrootfs] Layer 0: building preboot base ({} GiB sparse)...", args.virtual_size_gib);
+    eprintln!(
+        "[nai-mkrootfs] Layer 0: building preboot base ({} GiB sparse)...",
+        args.virtual_size_gib
+    );
     let (src_preboot_mp, l0_src_detach, l0_src_mounted) = if args.source_live_root {
         (PathBuf::from("/System/Volumes/Preboot"), None, false)
     } else {
@@ -1401,7 +1436,10 @@ pub fn build_layered(args: &LayeredBuildArgs) -> Result<LayeredBuildResult> {
     unmount_fsck_and_detach(&[dst_preboot_mp], &dst_cont_l0, Some(&attached_l0), &guard)?;
 
     if l0_src_mounted {
-        let _ = Command::new("umount").args(["-f"]).arg(&src_preboot_mp).output();
+        let _ = Command::new("umount")
+            .args(["-f"])
+            .arg(&src_preboot_mp)
+            .output();
         guard.unregister_mount(&src_preboot_mp);
     }
     if let Some(ref sd) = l0_src_detach {
@@ -1483,7 +1521,12 @@ pub fn build_layered(args: &LayeredBuildArgs) -> Result<LayeredBuildResult> {
             if loaded.base_kind()? == ProfileBase::BuiltinGui {
                 ResolvedProfile::builtin_legacy(ProfileBase::BuiltinCore, args.strip_rosetta)
             } else {
-                ResolvedProfile::from_profile(&loaded, os_version.as_deref(), &[], args.strip_rosetta)?
+                ResolvedProfile::from_profile(
+                    &loaded,
+                    os_version.as_deref(),
+                    &[],
+                    args.strip_rosetta,
+                )?
             }
         }
         None => ResolvedProfile::builtin_legacy(ProfileBase::BuiltinCore, args.strip_rosetta),
@@ -1654,7 +1697,10 @@ pub fn build_layered(args: &LayeredBuildArgs) -> Result<LayeredBuildResult> {
             false,
         )?;
         let eff_user = gui_profile.user.as_deref().unwrap_or(&args.gui_user);
-        let eff_pass = gui_profile.password.as_deref().unwrap_or(&args.gui_password);
+        let eff_pass = gui_profile
+            .password
+            .as_deref()
+            .unwrap_or(&args.gui_password);
         provision_gui_data_with_opts(
             &dst_data_mp_l2,
             &dst_sys_mp_l2,
@@ -1706,7 +1752,10 @@ pub fn build_layered(args: &LayeredBuildArgs) -> Result<LayeredBuildResult> {
     }
 
     // ==================== Host-side OverlayBD Import (F_LOG2PHYS_EXT sparse skip) ====================
-    eprintln!("[nai-mkrootfs] importing OverlayBD layers into {}...", args.out_dir.display());
+    eprintln!(
+        "[nai-mkrootfs] importing OverlayBD layers into {}...",
+        args.out_dir.display()
+    );
     let t_imp0 = std::time::Instant::now();
     nai_storage::import_raw_to_layer(&preboot_raw, &preboot_obd, &args.compression)?;
     eprintln!(
@@ -2099,7 +2148,10 @@ pub fn stage_preboot(args: &StagePrebootArgs) -> Result<StagePrebootResult> {
         }
         // Protect iSCPreboot/<vg_uuid>/LocalPolicy from macOS `opendirectoryd` (`libbootpolicy`)
         // garbage-collecting the boot policy during GUI auto-login (which otherwise breaks Ambrosia boot).
-        let _ = run_cmd("/usr/bin/chflags", &["-R", "uchg", &new_dir.to_string_lossy()]);
+        let _ = run_cmd(
+            "/usr/bin/chflags",
+            &["-R", "uchg", &new_dir.to_string_lossy()],
+        );
         unmount_fsck_and_detach(&[isc_mp], &isc_cont, Some(&isc_att), &guard)?;
 
         // Copy finalized ISC partition bytes `[ISC_P1_OFF..]` straight into `/dev/rdiskNs1`

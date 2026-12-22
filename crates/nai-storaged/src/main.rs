@@ -147,9 +147,8 @@ async fn main() -> Result<()> {
         "nai-storaged ready"
     );
 
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .context("install SIGTERM handler")?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("install SIGTERM handler")?;
 
     loop {
         tokio::select! {

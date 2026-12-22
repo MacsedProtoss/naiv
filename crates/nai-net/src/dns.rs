@@ -77,11 +77,7 @@ pub async fn handle_dns_query_with_ipv6(
                 let rot = policy.next_rr_index(ips.len());
                 for i in 0..ips.len() {
                     let ip = ips[(rot + i) % ips.len()];
-                    resp.add_answer(Record::from_rdata(
-                        query.name().clone(),
-                        5,
-                        RData::A(A(ip)),
-                    ));
+                    resp.add_answer(Record::from_rdata(query.name().clone(), 5, RData::A(A(ip))));
                 }
             }
         }
@@ -231,7 +227,10 @@ mod tests {
         let parsed = Message::from_vec(&rep_a.wire).unwrap();
         assert_eq!(parsed.response_code, ResponseCode::NoError);
         assert_eq!(parsed.answers.len(), 1);
-        assert_eq!(parsed.answers[0].data, RData::A(A(Ipv4Addr::new(10, 0, 2, 2))));
+        assert_eq!(
+            parsed.answers[0].data,
+            RData::A(A(Ipv4Addr::new(10, 0, 2, 2)))
+        );
 
         // Local IPv6 extra_host returns AAAA when ipv6_enabled == true, NODATA when false
         let q_v6 = make_query("myv6.internal.", RecordType::AAAA);
@@ -242,18 +241,26 @@ mod tests {
             parsed_v6.answers[0].data,
             RData::AAAA(AAAA("fd12:3456::42".parse::<Ipv6Addr>().unwrap()))
         );
-        let rep_v6_off = handle_dns_query_with_ipv6(&q_v6, &pol, false).await.unwrap();
+        let rep_v6_off = handle_dns_query_with_ipv6(&q_v6, &pol, false)
+            .await
+            .unwrap();
         let parsed_v6_off = Message::from_vec(&rep_v6_off.wire).unwrap();
         assert_eq!(parsed_v6_off.response_code, ResponseCode::NoError);
         assert!(parsed_v6_off.answers.is_empty());
 
         let q_api = make_query("api.", RecordType::A);
         let r1 = Message::from_vec(
-            &handle_dns_query_with_ipv6(&q_api, &pol, true).await.unwrap().wire,
+            &handle_dns_query_with_ipv6(&q_api, &pol, true)
+                .await
+                .unwrap()
+                .wire,
         )
         .unwrap();
         let r2 = Message::from_vec(
-            &handle_dns_query_with_ipv6(&q_api, &pol, true).await.unwrap().wire,
+            &handle_dns_query_with_ipv6(&q_api, &pol, true)
+                .await
+                .unwrap()
+                .wire,
         )
         .unwrap();
         assert_eq!(r1.answers.len(), 2);
@@ -267,7 +274,12 @@ mod tests {
             ..Default::default()
         };
         let pol = CompiledNetworkPolicy::compile(&snap).unwrap();
-        for rtype in [RecordType::A, RecordType::AAAA, RecordType::TXT, RecordType::SRV] {
+        for rtype in [
+            RecordType::A,
+            RecordType::AAAA,
+            RecordType::TXT,
+            RecordType::SRV,
+        ] {
             let q = make_query("example.com.", rtype);
             let rep = handle_dns_query_with_ipv6(&q, &pol, true).await.unwrap();
             assert!(rep.denied);
@@ -351,7 +363,10 @@ mod tests {
         let udp2 = truncate_dns_wire_if_needed(rep2.wire, rep2.client_udp_limit, 1452);
         let parsed2 = Message::from_vec(&udp2).unwrap();
         assert!(!parsed2.metadata.truncation);
-        assert!(parsed2.edns.is_some(), "EDNS0 response must include OPT record");
+        assert!(
+            parsed2.edns.is_some(),
+            "EDNS0 response must include OPT record"
+        );
         assert_eq!(parsed2.answers.len(), 24);
     }
 }

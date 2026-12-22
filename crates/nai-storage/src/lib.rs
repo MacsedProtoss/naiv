@@ -222,7 +222,12 @@ pub fn apfs_clonefile(src: &Path, dst: &Path) -> Result<()> {
             });
         }
     }
-    std::fs::copy(src, dst)
-        .with_context(|| format!("fallback copy({} -> {}) failed", src.display(), dst.display()))?;
+    std::fs::copy(src, dst).with_context(|| {
+        format!(
+            "fallback copy({} -> {}) failed",
+            src.display(),
+            dst.display()
+        )
+    })?;
     Ok(())
 }

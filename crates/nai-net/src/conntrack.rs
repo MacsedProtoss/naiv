@@ -506,10 +506,7 @@ mod tests {
             reply_rx.try_recv().is_err(),
             "oversized IPv6 UDP reply must NOT be delivered to 1500-MTU guest"
         );
-        assert_eq!(
-            ct.counters.dropped_ipv6_oversize.load(Ordering::Relaxed),
-            1
-        );
+        assert_eq!(ct.counters.dropped_ipv6_oversize.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -595,7 +592,10 @@ mod tests {
             &dummy_ip,
             b"overflow",
         );
-        assert_eq!(ct_small.counters.dropped_queue_full.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            ct_small.counters.dropped_queue_full.load(Ordering::Relaxed),
+            1
+        );
         assert!(
             ct_small
                 .flows
