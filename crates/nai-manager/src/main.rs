@@ -56,7 +56,7 @@ struct Args {
     api_token: Option<String>,
 
     /// Bind address for the dynamic reverse proxy (`Mode A`, default `127.0.0.1:8000`).
-    #[arg(long, default_value = "127.0.0.1:8000")]
+    #[arg(long, env = "NAI_PROXY_BIND", default_value = "127.0.0.1:8000")]
     proxy_bind: SocketAddr,
 
     /// Subdomain suffixes recognized by Mode A `DynamicProxyServer` (comma-separated).
@@ -254,7 +254,7 @@ async fn main() -> Result<()> {
         proxy_domains: args.proxy_domains.clone(),
         ..Default::default()
     };
-    let state = ManagerState::new_with_network(
+    let mut state = ManagerState::new_with_network(
         data_dir.clone(),
         vmm_bin,
         args.proxy_bind,
@@ -273,6 +273,9 @@ async fn main() -> Result<()> {
         .with_domains(&state.node_network.proxy_domains)
         .with_access_tokens(Arc::clone(&state.access_tokens));
     let (proxy_addr, _proxy_handle) = proxy.start().await?;
+    if let Some(s) = Arc::get_mut(&mut state) {
+        s.proxy_bind = proxy_addr;
+    }
     tracing::info!(%proxy_addr, "nai-manager dynamic proxy ready (Mode A, rootless)");
 
     // Start background child reaper (250ms) and per-VM metrics sampler (1Hz)

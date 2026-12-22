@@ -363,9 +363,31 @@ impl DynamicProxyServer {
     }
 
     pub async fn start(self) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-        let listener = TcpListener::bind(self.bind_addr)
-            .await
-            .with_context(|| format!("bind dynamic proxy at {}", self.bind_addr))?;
+        let listener = match TcpListener::bind(self.bind_addr).await {
+            Ok(listener) => listener,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AddrInUse && self.bind_addr.port() != 0 =>
+            {
+                let fallback = SocketAddr::new(self.bind_addr.ip(), 0);
+                let listener = TcpListener::bind(fallback).await.with_context(|| {
+                    format!(
+                        "bind dynamic proxy at {} failed (AddrInUse) and fallback {} failed",
+                        self.bind_addr, fallback
+                    )
+                })?;
+                let actual = listener.local_addr()?;
+                tracing::warn!(
+                    requested = %self.bind_addr,
+                    actual = %actual,
+                    "dynamic proxy port already in use; fell back to ephemeral port"
+                );
+                listener
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("bind dynamic proxy at {}", self.bind_addr));
+            }
+        };
         let local_addr = listener.local_addr()?;
         let registry = self.registry;
         let domains = self.proxy_domains;
@@ -575,5 +597,24 @@ async fn handle_hyper_proxy_req(
             StatusCode::BAD_GATEWAY,
             format!("upstream HTTP/1.1 error for {vm_id}:{port}: {e}\n"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dynamic_proxy_falls_back_to_ephemeral_port_on_addr_in_use() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+
+        let proxy = DynamicProxyServer::new(occupied_addr, VmDialRegistry::new());
+        let (actual_addr, handle) = proxy.start().await.expect("fallback bind should succeed");
+        assert_eq!(actual_addr.ip(), occupied_addr.ip());
+        assert_ne!(actual_addr.port(), 0);
+        assert_ne!(actual_addr.port(), occupied_addr.port());
+        handle.abort();
+        drop(occupied);
     }
 }
