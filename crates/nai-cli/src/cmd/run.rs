@@ -655,6 +655,8 @@ fn build_vm_config(
         memory_reclaim: build_memory_reclaim_config(memory_reclaim_str, memory_min_str)?,
         kernel_override,
         kernel_digest: None,
+        local_policy_override: None,
+        sfr_apticket_override: None,
         tools_dir: None,
         tools_digest: None,
         dax_mode: if no_dax {

@@ -456,6 +456,16 @@ pub struct VmConfig {
     /// so Warm Snapshots are automatically invalidated when the image's kernel changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_digest: Option<String>,
+    /// Optional path to a detached `LocalPolicy` (`*.img4`) injected into Ambrosia's in-memory
+    /// `bundle.cpio` as `override-local-policy.img4` so Minimal disks need not keep boot policy
+    /// inside a writable `Apple_APFS_ISC` partition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_policy_override: Option<PathBuf>,
+    /// Optional path to a detached SFR `apticket.der` injected into Ambrosia's in-memory
+    /// `bundle.cpio` as `override-sfr-apticket.der`. When paired with `local_policy_override`,
+    /// Ambrosia skips opening the guest disk's `Apple_APFS_ISC` partition entirely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sfr_apticket_override: Option<PathBuf>,
     /// Resolved host path to the immutable, content-addressed `nai-tools` directory
     /// (`<data_dir>/tools/macos-arm64/<sha256>/`, containing `bin/nai-agent` and optional `lib/`),
     /// attached read-only via `virtio-fs` (`tag="nai-tools"`, guest path `/opt/nai`).

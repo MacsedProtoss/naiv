@@ -84,6 +84,8 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         },
         kernel_override: None,
         kernel_digest: None,
+        local_policy_override: None,
+        sfr_apticket_override: None,
         tools_dir: None,
         tools_digest: None,
         dax_mode: nai_protocol::DaxMode::Auto,

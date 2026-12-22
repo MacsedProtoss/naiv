@@ -1000,6 +1000,8 @@ impl ManagerState {
             memory_reclaim: Default::default(),
             kernel_override: rec.kernel_path.clone(),
             kernel_digest: rec.lineage.kernel_digest.clone(),
+            local_policy_override: None,
+            sfr_apticket_override: None,
             tools_dir: None,
             tools_digest: None,
             dax_mode: nai_protocol::DaxMode::Auto,

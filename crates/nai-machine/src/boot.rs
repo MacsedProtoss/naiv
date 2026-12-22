@@ -50,11 +50,60 @@ impl VmMachine {
                     } else {
                         None
                     };
-                    if !args_str.is_empty() || inject_balloon_patch || override_kernel.is_some() {
+                    let override_local_policy = if let Some(ref lp_path) =
+                        self.config.local_policy_override
+                    {
+                        let bytes = std::fs::read(lp_path).with_context(|| {
+                            format!("read override local-policy {}", lp_path.display())
+                        })?;
+                        ensure!(
+                            !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024,
+                            "override local-policy '{}' size {} bytes out of valid range (1..=16 MiB)",
+                            lp_path.display(),
+                            bytes.len()
+                        );
+                        tracing::info!(
+                            path = %lp_path.display(),
+                            bytes = bytes.len(),
+                            "injecting override-local-policy.img4 into Ambrosia bundle.cpio"
+                        );
+                        Some(bytes)
+                    } else {
+                        None
+                    };
+                    let override_sfr_apticket = if let Some(ref sfr_path) =
+                        self.config.sfr_apticket_override
+                    {
+                        let bytes = std::fs::read(sfr_path).with_context(|| {
+                            format!("read override sfr-apticket {}", sfr_path.display())
+                        })?;
+                        ensure!(
+                            !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024,
+                            "override sfr-apticket '{}' size {} bytes out of valid range (1..=16 MiB)",
+                            sfr_path.display(),
+                            bytes.len()
+                        );
+                        tracing::info!(
+                            path = %sfr_path.display(),
+                            bytes = bytes.len(),
+                            "injecting override-sfr-apticket.der into Ambrosia bundle.cpio"
+                        );
+                        Some(bytes)
+                    } else {
+                        None
+                    };
+                    if !args_str.is_empty()
+                        || inject_balloon_patch
+                        || override_kernel.is_some()
+                        || override_local_policy.is_some()
+                        || override_sfr_apticket.is_some()
+                    {
                         let cpio = build_ambrosia_bundle_cpio(
                             args_str,
                             inject_balloon_patch,
                             override_kernel.as_deref(),
+                            override_local_policy.as_deref(),
+                            override_sfr_apticket.as_deref(),
                         );
                         let bundle_gpa = RAM_BASE_GPA + 0x2000_0000;
                         let max_bundle_len: u64 = 512 << 20; // Ambrosia `bundle::MAX_LEN`
@@ -158,6 +207,8 @@ fn build_ambrosia_bundle_cpio(
     boot_args: &str,
     inject_balloon_patch: bool,
     override_kernelcache: Option<&[u8]>,
+    override_local_policy: Option<&[u8]>,
+    override_sfr_apticket: Option<&[u8]>,
 ) -> Vec<u8> {
     let unsealed_ssv = boot_args.split_whitespace().any(|t| t == "naios.unsealed_ssv=1");
     // Preserve `naios.unsealed_ssv=1` in kernel boot-args so custom naiOS XNU handles
@@ -371,6 +422,12 @@ fn build_ambrosia_bundle_cpio(
     if let Some(kc_bytes) = override_kernelcache {
         append_cpio_newc_entry(&mut out, "override-kernelcache.im4p", 0o100644, kc_bytes);
     }
+    if let Some(lp_bytes) = override_local_policy {
+        append_cpio_newc_entry(&mut out, "override-local-policy.img4", 0o100644, lp_bytes);
+    }
+    if let Some(sfr_bytes) = override_sfr_apticket {
+        append_cpio_newc_entry(&mut out, "override-sfr-apticket.der", 0o100644, sfr_bytes);
+    }
     append_cpio_newc_entry(&mut out, "TRAILER!!!", 0, &[]);
     out
 }
@@ -403,13 +460,17 @@ mod tests {
     #[test]
     fn bundle_cpio_carries_override_kernelcache_and_stock_patches_coexisting() {
         let fake_kc = b"\xcf\xfa\xed\xfefake-custom-xnu-kernelcache";
+        let fake_lp = b"fake-local-policy-img4";
+        let fake_sfr = b"fake-sfr-apticket-der";
         let cpio = build_ambrosia_bundle_cpio(
             "naios.unsealed_ssv=1 naios.free_page_report=1",
             true,
             Some(fake_kc),
+            Some(fake_lp),
+            Some(fake_sfr),
         );
         let entries = parse_cpio_entries(&cpio);
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 4);
         assert_eq!(entries[0].0, "config.plist");
         let plist = std::str::from_utf8(&entries[0].1).unwrap();
         assert!(plist.contains("naios.unsealed_ssv=1"));
@@ -417,6 +478,10 @@ mod tests {
         assert!(plist.contains("com.apple.driver.AppleVirtIO"));
         assert_eq!(entries[1].0, "override-kernelcache.im4p");
         assert_eq!(entries[1].1.as_slice(), fake_kc);
+        assert_eq!(entries[2].0, "override-local-policy.img4");
+        assert_eq!(entries[2].1.as_slice(), fake_lp);
+        assert_eq!(entries[3].0, "override-sfr-apticket.der");
+        assert_eq!(entries[3].1.as_slice(), fake_sfr);
     }
 }
 
