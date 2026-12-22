@@ -56,6 +56,14 @@ struct Args {
     #[arg(long, env = "NAI_STORAGED_SOCK")]
     storage_sock: Option<PathBuf>,
 
+    /// Optional per-image lazy cache block size hint (bytes) forwarded to `nai-storaged`.
+    #[arg(long)]
+    storage_block_size: Option<u64>,
+
+    /// Optional local path (or URL) to `startup-manifest.json` forwarded to `nai-storaged`.
+    #[arg(long)]
+    startup_manifest: Option<PathBuf>,
+
     /// Run an end-to-end real Apple Silicon HVF boot + live snapshot + dual COW fork self-test.
     #[arg(long)]
     self_test_hvf: bool,
@@ -410,7 +418,7 @@ async fn async_main(args: Args) -> Result<()> {
                             remote_layers = ?remote_layers,
                             "connecting remote OverlayBD root disk stack to node-level nai-storaged"
                         );
-                        match OverlayBdBackend::open_remote_via_daemon_with_device(
+                        match OverlayBdBackend::open_remote_via_daemon_with_options(
                             sock,
                             &remote_layers,
                             Some(&upper),
@@ -418,6 +426,8 @@ async fn async_main(args: Args) -> Result<()> {
                             512,
                             None,
                             Some(&config.vm_id),
+                            args.storage_block_size,
+                            args.startup_manifest.as_deref().and_then(|p| p.to_str()),
                         ) {
                             Ok(backend) => Some(Arc::new(backend)),
                             Err(err) if require_daemon => {

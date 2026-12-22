@@ -11,7 +11,9 @@
 //! - Persists merged multi-layer LSMT indices via upstream `PremergedIndexCache`.
 
 use crate::lazy_oci::{
-    is_oci_uri, open_lazy_oci_layers_with_pool_and_hints, resolve_oci_storage_hints, LazyOciConfig,
+    is_direct_oci_blob_uri, is_oci_uri, open_lazy_oci_layers_from_resolved,
+    open_lazy_oci_layers_with_pool_and_hints, resolve_oci_manifest, LazyOciConfig,
+    ResolvedOciManifest,
 };
 use crate::lazy_remote::{
     is_http_uri, is_s3_uri, lazy_cache_block_size, open_lazy_http_layers_with_pool,
@@ -1098,10 +1100,15 @@ impl SharedRemotePool {
         // `startup-manifest.digest`) from the first OCI layer spec (if any) before selecting the
         // block-size-isolated `FileCacheBackend` pool.
         let mut manifest_hint_block_size: Option<u64> = block_size_override;
+        let mut preresolved_manifests: HashMap<String, ResolvedOciManifest> = HashMap::new();
         if manifest_hint_block_size.is_none() {
-            if let Some(first_oci) = layers.iter().find(|s| is_oci_uri(s)) {
-                if let Ok(hints) = resolve_oci_storage_hints(first_oci).await {
-                    manifest_hint_block_size = hints.block_size;
+            if let Some(first_oci) = layers
+                .iter()
+                .find(|s| is_oci_uri(s) && !is_direct_oci_blob_uri(s))
+            {
+                if let Ok(resolved) = resolve_oci_manifest(first_oci).await {
+                    manifest_hint_block_size = resolved.hints.block_size;
+                    preresolved_manifests.insert(first_oci.clone(), resolved);
                 }
             }
         }
@@ -1120,12 +1127,23 @@ impl SharedRemotePool {
         for spec in layers {
             let opened: Option<Vec<OpenedRemoteLayer>> = if is_oci_uri(spec) {
                 let oci_cfg = LazyOciConfig::new(spec.clone(), pool_cache_dir.clone());
-                let (oci_layers, oci_hints, oci_auth) = open_lazy_oci_layers_with_pool_and_hints(
-                    oci_cfg,
-                    Some(pool.as_ref()),
-                    device_key,
-                )
-                .await?;
+                let (oci_layers, oci_hints, oci_auth) =
+                    if let Some(resolved) = preresolved_manifests.remove(spec) {
+                        open_lazy_oci_layers_from_resolved(
+                            resolved,
+                            oci_cfg,
+                            Some(pool.as_ref()),
+                            device_key,
+                        )
+                        .await?
+                    } else {
+                        open_lazy_oci_layers_with_pool_and_hints(
+                            oci_cfg,
+                            Some(pool.as_ref()),
+                            device_key,
+                        )
+                        .await?
+                    };
                 if discovered_startup_manifest.is_none()
                     && oci_hints.prefetch.as_deref() != Some("on-demand")
                 {

@@ -696,6 +696,33 @@ impl OverlayBdBackend {
         rt: Option<Handle>,
         device_key: Option<&str>,
     ) -> Result<Self> {
+        Self::open_remote_via_daemon_with_options(
+            storaged_sock,
+            layer_specs,
+            upper_dir,
+            read_only,
+            sector_size,
+            rt,
+            device_key,
+            None,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::open_remote_via_daemon_with_device`] that also forwards per-image
+    /// `block_size` and local/remote `startup_manifest` hints directly to `nai-storaged`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_remote_via_daemon_with_options(
+        storaged_sock: &Path,
+        layer_specs: &[String],
+        upper_dir: Option<&Path>,
+        read_only: bool,
+        sector_size: u32,
+        rt: Option<Handle>,
+        device_key: Option<&str>,
+        block_size: Option<u64>,
+        startup_manifest: Option<&str>,
+    ) -> Result<Self> {
         ensure!(
             !layer_specs.is_empty(),
             "open_remote_via_daemon requires at least one layer URI or path"
@@ -705,7 +732,12 @@ impl OverlayBdBackend {
             let client = StorageDaemonClient::connect(storaged_sock).await?;
             let ro_stack = Arc::new(
                 client
-                    .open_ro_stack_with_device(layer_specs, device_key)
+                    .open_ro_stack_with_options(
+                        layer_specs,
+                        device_key,
+                        block_size,
+                        startup_manifest,
+                    )
                     .await?,
             );
             let vsize = ro_stack.virtual_size();

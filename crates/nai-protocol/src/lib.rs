@@ -823,6 +823,43 @@ impl LayerRef {
             Self::External { oci_ref, .. } => oci_ref.clone(),
         }
     }
+
+    /// Return a pre-resolved direct OCI blob URI (`oci[+http]://<host>/<repo>/blobs/<digest>?size=<bytes>`)
+    /// when this external layer already carries a valid SHA-256 digest and non-zero size, allowing
+    /// `nai-storaged` to bypass OCI manifest HTTP fetches on cold start. Falls back to [`Self::storage_spec`].
+    pub fn direct_storage_spec(&self) -> String {
+        if let Self::External {
+            oci_ref,
+            digest,
+            size_bytes,
+            ..
+        } = self
+        {
+            if digest.starts_with("sha256:") && digest.len() == 71 && *size_bytes > 0 {
+                let raw = oci_ref.trim();
+                let (scheme, stripped) = if let Some(r) = raw.strip_prefix("oci+http://") {
+                    ("oci+http", r)
+                } else if let Some(r) = raw.strip_prefix("oci://") {
+                    ("oci", r)
+                } else {
+                    return self.storage_spec();
+                };
+                if let Some((registry, repo_and_ref)) = stripped.split_once('/') {
+                    let repo = if let Some((r, _)) = repo_and_ref.split_once('@') {
+                        r
+                    } else if let Some((r, _)) = repo_and_ref.rsplit_once(':') {
+                        r
+                    } else {
+                        repo_and_ref
+                    };
+                    if !registry.is_empty() && !repo.is_empty() {
+                        return format!("{scheme}://{registry}/{repo}/blobs/{digest}?size={size_bytes}");
+                    }
+                }
+            }
+        }
+        self.storage_spec()
+    }
 }
 
 /// OCI-compatible runtime defaults inherited from Dockerfile instructions (`ENV`, `WORKDIR`, `USER`,
@@ -1234,5 +1271,33 @@ mod tests {
         );
         assert_eq!(DaxMode::default(), DaxMode::Auto);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn layer_ref_direct_storage_spec_emits_blob_uri_when_digest_and_size_present() {
+        let dig = format!("sha256:{}", "a".repeat(64));
+        let ext = LayerRef::External {
+            oci_ref: "oci://registry.example.com/demo/nai-macos:26.5-headless".to_string(),
+            digest: dig.clone(),
+            size_bytes: 2_237_977_819,
+            media_type: None,
+            title: None,
+        };
+        assert_eq!(
+            ext.direct_storage_spec(),
+            format!("oci://registry.example.com/demo/nai-macos/blobs/{dig}?size=2237977819")
+        );
+
+        let fallback = LayerRef::External {
+            oci_ref: "oci://registry.example.com/demo/nai-macos:26.5-headless".to_string(),
+            digest: "sha256:short".to_string(),
+            size_bytes: 1024,
+            media_type: None,
+            title: None,
+        };
+        assert_eq!(
+            fallback.direct_storage_spec(),
+            "oci://registry.example.com/demo/nai-macos:26.5-headless"
+        );
     }
 }

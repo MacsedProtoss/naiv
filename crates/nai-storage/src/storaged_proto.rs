@@ -1160,11 +1160,24 @@ impl StorageDaemonClient {
         layers: &[String],
         device_key: Option<&str>,
     ) -> Result<StorageDaemonRoStack> {
+        self.open_ro_stack_with_options(layers, device_key, None, None)
+            .await
+    }
+
+    /// Open (or share) a read-only OverlayBD layer stack on `nai-storaged` with optional per-image
+    /// `block_size` and local/remote `startup_manifest` overrides.
+    pub async fn open_ro_stack_with_options(
+        self: &Arc<Self>,
+        layers: &[String],
+        device_key: Option<&str>,
+        block_size: Option<u64>,
+        startup_manifest: Option<&str>,
+    ) -> Result<StorageDaemonRoStack> {
         let req = serde_json::to_vec(&OpenStackReq {
             layers: layers.to_vec(),
             device_key: device_key.map(str::to_string),
-            block_size: None,
-            startup_manifest: None,
+            block_size,
+            startup_manifest: startup_manifest.map(str::to_string),
         })?;
         let resp = self.call_raw(OP_OPEN_STACK, &req).await?;
         ensure!(

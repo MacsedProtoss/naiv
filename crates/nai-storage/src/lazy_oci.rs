@@ -46,7 +46,7 @@ pub fn is_oci_uri(s: &str) -> bool {
     t.starts_with("oci://") || t.starts_with("oci+http://")
 }
 
-struct ResolvedBlob {
+pub(crate) struct ResolvedBlob {
     blob_url: String,
     digest: String,
     blob_size: u64,
@@ -438,14 +438,83 @@ async fn exchange_bearer_token(
         .ok_or_else(|| anyhow!("Bearer token JSON missing `token`"))
 }
 
-struct ResolvedOciManifest {
-    blobs: Vec<ResolvedBlob>,
-    hints: crate::StorageHints,
-    auth_header: Option<String>,
-    basic_auth: Option<(String, String)>,
+pub(crate) struct ResolvedOciManifest {
+    pub(crate) blobs: Vec<ResolvedBlob>,
+    pub(crate) hints: crate::StorageHints,
+    pub(crate) auth_header: Option<String>,
+    pub(crate) basic_auth: Option<(String, String)>,
 }
 
-async fn resolve_oci_manifest(reference_uri: &str) -> Result<ResolvedOciManifest> {
+struct DirectOciBlobSpec {
+    registry: String,
+    blob_url: String,
+    digest: String,
+    blob_size: u64,
+}
+
+/// Parse a pre-resolved direct OCI blob URI:
+/// `oci[+http]://<registry>/<repo>/blobs/<sha256:64hex>?size=<bytes>`
+/// allowing `nai-storaged` to open `RegistryFsV2` with zero OCI manifest HTTP requests.
+fn parse_direct_oci_blob_uri(reference_uri: &str) -> Option<DirectOciBlobSpec> {
+    let raw = reference_uri.trim();
+    let (force_http, stripped) = if let Some(r) = raw.strip_prefix("oci+http://") {
+        (true, r)
+    } else if let Some(r) = raw.strip_prefix("oci://") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let (path_part, query) = stripped.split_once('?')?;
+    let (prefix, digest) = path_part.rsplit_once("/blobs/")?;
+    if !digest.starts_with("sha256:") || digest.len() != 71 {
+        return None;
+    }
+    let (registry, repo) = prefix.split_once('/')?;
+    if registry.is_empty() || repo.is_empty() {
+        return None;
+    }
+    let mut blob_size: Option<u64> = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "size" {
+                blob_size = v.parse::<u64>().ok().filter(|&s| s > 0);
+            }
+        }
+    }
+    let blob_size = blob_size?;
+    let host_only = registry.split(':').next().unwrap_or(registry);
+    let scheme = if force_http || matches!(host_only, "127.0.0.1" | "localhost" | "::1") {
+        "http"
+    } else {
+        "https"
+    };
+    let blob_url = format!("{scheme}://{registry}/v2/{repo}/blobs/{digest}");
+    Some(DirectOciBlobSpec {
+        registry: registry.to_string(),
+        blob_url,
+        digest: digest.to_string(),
+        blob_size,
+    })
+}
+
+pub(crate) fn is_direct_oci_blob_uri(s: &str) -> bool {
+    parse_direct_oci_blob_uri(s).is_some()
+}
+
+pub(crate) async fn resolve_oci_manifest(reference_uri: &str) -> Result<ResolvedOciManifest> {
+    if let Some(direct) = parse_direct_oci_blob_uri(reference_uri) {
+        let auth = load_nai_or_docker_basic_auth(&direct.registry).await;
+        return Ok(ResolvedOciManifest {
+            blobs: vec![ResolvedBlob {
+                blob_url: direct.blob_url,
+                digest: direct.digest,
+                blob_size: direct.blob_size,
+            }],
+            hints: crate::StorageHints::default(),
+            auth_header: None,
+            basic_auth: auth,
+        });
+    }
     let raw = reference_uri.trim();
     let (force_http, stripped) = if let Some(r) = raw.strip_prefix("oci+http://") {
         (true, r)
@@ -596,10 +665,6 @@ async fn resolve_oci_manifest(reference_uri: &str) -> Result<ResolvedOciManifest
     })
 }
 
-pub(crate) async fn resolve_oci_storage_hints(reference_uri: &str) -> Result<crate::StorageHints> {
-    Ok(resolve_oci_manifest(reference_uri).await?.hints)
-}
-
 struct ReadOnlyRemoteFile(Arc<dyn VirtualFile>);
 
 #[async_trait]
@@ -655,6 +720,19 @@ pub(crate) async fn open_lazy_oci_layers_with_pool_and_hints(
     Option<String>,
 )> {
     let resolved_manifest = resolve_oci_manifest(&cfg.reference).await?;
+    open_lazy_oci_layers_from_resolved(resolved_manifest, cfg, shared_pool, device_key).await
+}
+
+pub(crate) async fn open_lazy_oci_layers_from_resolved(
+    resolved_manifest: ResolvedOciManifest,
+    cfg: LazyOciConfig,
+    shared_pool: Option<&::overlaybd::backend::cache::FileCacheBackend>,
+    device_key: Option<&str>,
+) -> Result<(
+    Vec<crate::lazy_remote::OpenedRemoteLayer>,
+    crate::StorageHints,
+    Option<String>,
+)> {
     let hints = resolved_manifest.hints;
     let auth_header = resolved_manifest.auth_header;
     let resolved_blobs = resolved_manifest.blobs;
@@ -1057,5 +1135,33 @@ mod tests {
             run_credential_process("sleep 5", "reg.example.io", Duration::from_millis(100)).await,
             None
         );
+    }
+
+    #[test]
+    fn parse_direct_oci_blob_uri_parses_https_and_http_variants() {
+        let dig = format!("sha256:{}", "b".repeat(64));
+        let https_uri = format!("oci://registry.example.com/demo/nai-macos/blobs/{dig}?size=123456");
+        let parsed = parse_direct_oci_blob_uri(&https_uri).expect("should parse https direct blob");
+        assert_eq!(parsed.registry, "registry.example.com");
+        assert_eq!(
+            parsed.blob_url,
+            format!("https://registry.example.com/v2/demo/nai-macos/blobs/{dig}")
+        );
+        assert_eq!(parsed.digest, dig);
+        assert_eq!(parsed.blob_size, 123456);
+
+        let http_uri = format!("oci+http://127.0.0.1:5000/org/app/blobs/{dig}?size=4096");
+        let parsed_http =
+            parse_direct_oci_blob_uri(&http_uri).expect("should parse http direct blob");
+        assert_eq!(
+            parsed_http.blob_url,
+            format!("http://127.0.0.1:5000/v2/org/app/blobs/{dig}")
+        );
+
+        assert!(parse_direct_oci_blob_uri("oci://registry.example.com/demo/nai-macos:26.5").is_none());
+        assert!(parse_direct_oci_blob_uri(&format!(
+            "oci://registry.example.com/demo/nai-macos/blobs/{dig}?size=0"
+        ))
+        .is_none());
     }
 }

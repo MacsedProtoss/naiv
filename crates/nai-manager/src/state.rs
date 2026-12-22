@@ -1576,9 +1576,9 @@ impl ManagerState {
             if persisted.config.overlaybd_lower_layers.is_empty() {
                 let mut eff_layers: Vec<PathBuf> = Vec::new();
                 for lref in img.effective_layer_refs() {
-                    let spec = PathBuf::from(lref.storage_spec());
-                    // Multiple `LayerRef::External` entries from the same OCI manifest share one
-                    // `oci://` / `oci+http://` URI (which opens all layers of that manifest once).
+                    let spec = PathBuf::from(lref.direct_storage_spec());
+                    // Multiple `LayerRef::External` entries without per-layer digest/size share one
+                    // manifest `oci://` / `oci+http://` URI (which opens all layers once).
                     if lref.is_external() && eff_layers.last() == Some(&spec) {
                         continue;
                     }
@@ -1655,6 +1655,14 @@ impl ManagerState {
             cmd.arg("--root-disk").arg(&img.root_path);
             if let Some(ref aux) = img.aux_path {
                 cmd.arg("--aux-disk").arg(aux);
+            }
+            if let Some(bs) = img.storage_block_size {
+                cmd.arg("--storage-block-size").arg(bs.to_string());
+            }
+            if let Some(ref sm) = img.startup_manifest_path {
+                if sm.is_file() {
+                    cmd.arg("--startup-manifest").arg(sm);
+                }
             }
         }
 
