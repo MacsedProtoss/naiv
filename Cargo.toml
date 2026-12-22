@@ -115,5 +115,5 @@ nai-snapshot = { path = "crates/nai-snapshot" }
 nai-machine = { path = "crates/nai-machine" }
 nai-mkrootfs = { path = "crates/nai-mkrootfs" }
 
-# Upstream OverlayBD storage engine from kvcache-ai/AgentENV
-overlaybd = { git = "https://github.com/kvcache-ai/AgentENV.git", rev = "94118b72" }
+# Forked OverlayBD storage engine (fixes public-blob fallback when /v2/ ping requires token)
+overlaybd = { git = "https://github.com/nai-vm/AgentENV.git", rev = "ffdaf5fc" }

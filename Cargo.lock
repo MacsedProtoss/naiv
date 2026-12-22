@@ -2395,7 +2395,7 @@ dependencies = [
 [[package]]
 name = "object-store-operator"
 version = "0.1.0"
-source = "git+https://github.com/kvcache-ai/AgentENV.git?rev=94118b72#94118b72bf3602f563f56ddf7e09af554d9c6568"
+source = "git+https://github.com/nai-vm/AgentENV.git?rev=ffdaf5fc#ffdaf5fca55783efd1432eb6f013b8d1dab31b2c"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2579,7 +2579,7 @@ dependencies = [
 [[package]]
 name = "overlaybd"
 version = "0.1.0"
-source = "git+https://github.com/kvcache-ai/AgentENV.git?rev=94118b72#94118b72bf3602f563f56ddf7e09af554d9c6568"
+source = "git+https://github.com/nai-vm/AgentENV.git?rev=ffdaf5fc#ffdaf5fca55783efd1432eb6f013b8d1dab31b2c"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3711,7 +3711,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "storage-util"
 version = "0.1.0"
-source = "git+https://github.com/kvcache-ai/AgentENV.git?rev=94118b72#94118b72bf3602f563f56ddf7e09af554d9c6568"
+source = "git+https://github.com/nai-vm/AgentENV.git?rev=ffdaf5fc#ffdaf5fca55783efd1432eb6f013b8d1dab31b2c"
 dependencies = [
  "anyhow",
  "async-trait",
