@@ -25,6 +25,7 @@ pub const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1
 pub const DOCKER_MANIFEST_MEDIA_TYPE: &str = "application/vnd.docker.distribution.manifest.v2+json";
 pub const NAI_CONFIG_MEDIA_TYPE: &str = "application/vnd.nai.image.config.v1+json";
 pub use nai_protocol::{NAI_LAYER_MEDIA_TYPE, NAI_LZ4_LAYER_MEDIA_TYPE, NAI_RAW_LAYER_MEDIA_TYPE};
+mod download;
 mod encoding;
 pub use encoding::{image_compression, LayerEncoding};
 pub const NAI_AUX_DISK_MEDIA_TYPE: &str = "application/vnd.nai.aux-disk.v1+raw";
@@ -1214,109 +1215,6 @@ impl OciClient {
         }
         Ok(resp.bytes().await?.to_vec())
     }
-
-    async fn download_blob_to_store(
-        &mut self,
-        blobs_dir: &Path,
-        digest: &str,
-        expected_size: u64,
-        label: &str,
-        index: usize,
-        progress: Option<&ProgressSink>,
-    ) -> Result<PathBuf> {
-        let emit = |phase: LayerPhase, done: u64| {
-            if let Some(sink) = progress {
-                sink(LayerProgress {
-                    index,
-                    label: label.to_string(),
-                    digest: Some(digest.to_string()),
-                    phase,
-                    bytes_done: done,
-                    bytes_total: expected_size,
-                });
-            }
-        };
-        let hex_hash = digest
-            .strip_prefix("sha256:")
-            .ok_or_else(|| anyhow!("unsupported digest algorithm (expected sha256): {digest}"))?;
-        tokio::fs::create_dir_all(blobs_dir).await?;
-        let final_path = blobs_dir.join(hex_hash);
-        if let Ok(meta) = tokio::fs::metadata(&final_path).await {
-            if meta.is_file() && meta.len() == expected_size {
-                emit(LayerPhase::Cached, expected_size);
-                if progress.is_none() {
-                    eprintln!(
-                        "[pull] {label}: cached ({:.1} MiB, sha256:{})",
-                        expected_size as f64 / 1048576.0,
-                        &hex_hash[..hex_hash.len().min(12)]
-                    );
-                }
-                return Ok(final_path);
-            }
-        }
-
-        emit(LayerPhase::Downloading, 0);
-        let t0 = Instant::now();
-        let path = format!("/v2/{}/blobs/{}", self.image.repo, digest);
-        let resp = self
-            .send_bytes(Method::GET, &path, HeaderMap::new(), None)
-            .await?;
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            bail!("GET blob {digest} failed ({st}): {body}");
-        }
-
-        let tmp_path = blobs_dir.join(format!("{hex_hash}.tmp.{}", std::process::id()));
-        let mut out = tokio::fs::File::create(&tmp_path)
-            .await
-            .with_context(|| format!("create {}", tmp_path.display()))?;
-        let mut hasher = Sha256::new();
-        let mut downloaded: u64 = 0;
-        let mut last_log = Instant::now();
-        let mut last_emit = Instant::now();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("read OCI blob stream")?;
-            hasher.update(&chunk);
-            out.write_all(&chunk).await?;
-            downloaded += chunk.len() as u64;
-            if last_emit.elapsed() >= PROGRESS_INTERVAL {
-                emit(LayerPhase::Downloading, downloaded);
-                last_emit = Instant::now();
-            }
-            if last_log.elapsed() >= Duration::from_secs(3) && progress.is_none() {
-                let elapsed = t0.elapsed().as_secs_f64().max(0.01);
-                eprintln!(
-                    "[pull] {label}: {:.1}/{:.1} MiB ({:.1}%, {:.1} MiB/s)",
-                    downloaded as f64 / 1048576.0,
-                    expected_size as f64 / 1048576.0,
-                    100.0 * downloaded as f64 / expected_size.max(1) as f64,
-                    (downloaded as f64 / 1048576.0) / elapsed
-                );
-                last_log = Instant::now();
-            }
-        }
-        out.flush().await?;
-        drop(out);
-
-        let actual = format!("sha256:{}", hex::encode(hasher.finalize()));
-        if actual != digest {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            bail!("digest mismatch for {label}: expected {digest}, got {actual}");
-        }
-        tokio::fs::rename(&tmp_path, &final_path).await?;
-        emit(LayerPhase::Done, expected_size);
-        if progress.is_none() {
-            eprintln!(
-                "[pull] {label}: downloaded ({:.1} MiB in {:.1}s, sha256:{})",
-                downloaded as f64 / 1048576.0,
-                t0.elapsed().as_secs_f64(),
-                &hex_hash[..hex_hash.len().min(12)]
-            );
-        }
-        Ok(final_path)
-    }
 }
 
 pub struct PushArgs {
@@ -2370,8 +2268,7 @@ mod tests {
         assert_eq!(r2.reference, "sha256:abcdef0123456789");
         assert_eq!(r2.default_local_name(), "app-abcdef012345");
 
-        let r3 =
-            ImageRef::parse("oci+http://192.0.2.10:15000/nai/macos:26.5-headless").unwrap();
+        let r3 = ImageRef::parse("oci+http://192.0.2.10:15000/nai/macos:26.5-headless").unwrap();
         assert_eq!(r3.scheme, "http");
         assert_eq!(r3.host, "192.0.2.10:15000");
         assert_eq!(r3.repo, "nai/macos");
