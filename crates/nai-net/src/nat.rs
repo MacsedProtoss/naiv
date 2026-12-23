@@ -13,7 +13,10 @@ use crate::egress_proxy::{
     connect_allowed_domain, default_domain_tcp_dial, extract_tls_sni, host_has_ipv6,
     serve_http_domain_proxy, InspectSniResult, MAX_PREFACE_BYTES, PREFACE_TIMEOUT,
 };
-use crate::engine::{EngineTelemetry, FramePool, GuestOffloadSink, SmoltcpEngine, TcpNatEngine};
+use crate::engine::{
+    normalize_ephemeral_port, EngineTelemetry, FramePool, GuestOffloadSink, SmoltcpEngine,
+    TcpNatEngine, EPHEMERAL_PORT_MIN,
+};
 use crate::fragment::Ipv4FragmentReassembler;
 use crate::icmp::{spawn_external_icmp_echo, spawn_external_icmpv6_echo};
 use crate::l3_nat::{
@@ -39,7 +42,7 @@ use smoltcp::wire::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -135,6 +138,8 @@ pub struct VmUserspaceNat {
     guest_mtu_atomic: Arc<AtomicU64>,
     /// Deterministic IPv6 mode override (`0` = auto via `host_has_ipv6()`, `1` = force on, `2` = force off).
     ipv6_override: AtomicU8,
+    /// Monotonic inbound ephemeral source-port cursor shared with `SmoltcpEngine` and persisted in `vmstate.bin`.
+    next_ephemeral_port: Arc<AtomicU16>,
     counters: Arc<NatCounters>,
 }
 
@@ -177,6 +182,7 @@ impl VmUserspaceNat {
             engine_telemetry: Arc::new(RwLock::new(telemetry)),
             guest_mtu_atomic: Arc::new(AtomicU64::new(1500)),
             ipv6_override: AtomicU8::new(0),
+            next_ephemeral_port: Arc::new(AtomicU16::new(EPHEMERAL_PORT_MIN)),
             counters,
         }))
     }
@@ -441,13 +447,15 @@ impl VmUserspaceNat {
 
             let tcp_buf_bytes = configured_tcp_buf_bytes();
             let initial_mtu = nat.guest_mtu_atomic.load(Ordering::Relaxed).max(1500) as usize;
-            let mut tcp_engine: Box<dyn TcpNatEngine + Send> = Box::new(SmoltcpEngine::new(
-                GW_MAC,
-                offload_sink,
-                nat.frame_pool.clone(),
-                initial_mtu,
-                tcp_buf_bytes,
-            ));
+            let mut tcp_engine: Box<dyn TcpNatEngine + Send> =
+                Box::new(SmoltcpEngine::with_ephemeral_port_cursor(
+                    GW_MAC,
+                    offload_sink,
+                    nat.frame_pool.clone(),
+                    initial_mtu,
+                    tcp_buf_bytes,
+                    Arc::clone(&nat.next_ephemeral_port),
+                ));
             *nat.engine_telemetry.write() = tcp_engine.telemetry();
 
             let mut pending_direct_flows: HashSet<TcpFlowKey> = HashSet::new();
@@ -1030,6 +1038,17 @@ impl NetFrameChannel for VmUserspaceNat {
         self.guest_mtu_atomic
             .store(caps.mtu.max(1500) as u64, Ordering::Relaxed);
         self.tx_notify.notify_one();
+    }
+
+    fn next_ephemeral_port(&self) -> Option<u16> {
+        Some(normalize_ephemeral_port(
+            self.next_ephemeral_port.load(Ordering::Relaxed),
+        ))
+    }
+
+    fn set_next_ephemeral_port(&self, port: u16) {
+        self.next_ephemeral_port
+            .store(normalize_ephemeral_port(port), Ordering::Relaxed);
     }
 }
 

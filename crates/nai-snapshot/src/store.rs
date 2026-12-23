@@ -32,6 +32,10 @@ pub struct VmStateBlob {
     /// `HVC #0x4e42` op 5 so forked VMs inherit zero-STW free-page pruning on future snapshots.
     #[serde(default)]
     pub guest_free_bitmap: Option<GuestFreeBitmap>,
+    /// Monotonic host NAT inbound ephemeral source-port cursor (`40000..=60000`) saved at snapshot
+    /// time so COW-forked VMs continue monotonically and never collide with guest `TIME_WAIT` sockets.
+    #[serde(default)]
+    pub nat_next_ephemeral_port: Option<u16>,
 }
 
 impl VmStateBlob {

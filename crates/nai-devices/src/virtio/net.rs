@@ -89,6 +89,10 @@ impl VirtioNetBackend {
         self.io_frames.load(Ordering::Relaxed)
     }
 
+    pub fn channel(&self) -> &Arc<dyn NetFrameChannel> {
+        &self.channel
+    }
+
     fn report_negotiated(&self, driver_features: u64) {
         let negotiated = driver_features & self.device_features();
         let csum = (negotiated & VIRTIO_NET_F_CSUM) != 0;

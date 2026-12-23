@@ -597,13 +597,30 @@ async fn async_main(args: Args) -> Result<()> {
         config.aux_disk = Some(aux_dst);
     }
 
-    // 3. Start per-VM event-driven `smoltcp 0.14` userspace network engine + `vm-<id>.dial.sock`
+    // 3. Load restored vmstate before spawning NAT/dial.sock or building VmMachine so
+    //    (a) `SmoltcpEngine` starts from the persisted `nat_next_ephemeral_port` before any
+    //        inbound `dial.sock` client can race in on port 40000 (`TIME_WAIT` collision), and
+    //    (b) `ParavirtualizedGraphics` can restore PGDevice/PGIOSurfaceHostDevice atomically.
+    let restored_blob = if let Some(ref vmstate_path) = restored_vmstate {
+        Some(VmStateBlob::read_from_file(vmstate_path)?)
+    } else {
+        None
+    };
+
+    // 4. Start per-VM event-driven `smoltcp 0.14` userspace network engine + `vm-<id>.dial.sock`
     let dial_sock = if config.dial_sock.as_os_str().is_empty() {
         run_dir.join(format!("vm-{}.dial.sock", config.vm_id))
     } else {
         config.dial_sock.clone()
     };
     let nat = VmUserspaceNat::with_snapshot(&dial_sock, config.initial_network_snapshot())?;
+    if let Some(port) = restored_blob
+        .as_ref()
+        .and_then(|b| b.nat_next_ephemeral_port)
+    {
+        use nai_devices::NetFrameChannel;
+        nat.set_next_ephemeral_port(port);
+    }
     let _nat_task = nat.spawn()?;
     let port_forwards = nai_net::spawn_port_forwards(dial_sock.clone(), &config.ports).await?;
     for pf in &port_forwards {
@@ -617,7 +634,7 @@ async fn async_main(args: Args) -> Result<()> {
     }
     let _port_forwards = port_forwards;
 
-    // 4. Open serial log
+    // 5. Open serial log
     let serial_path = config
         .serial_log
         .clone()
@@ -626,14 +643,6 @@ async fn async_main(args: Args) -> Result<()> {
         .create(true)
         .append(true)
         .open(&serial_path)?;
-
-    // 5. Load restored vmstate before building VmMachine so ParavirtualizedGraphics
-    // can initialize + restore PGDevice/PGIOSurfaceHostDevice atomically in one step.
-    let restored_blob = if let Some(ref vmstate_path) = restored_vmstate {
-        Some(VmStateBlob::read_from_file(vmstate_path)?)
-    } else {
-        None
-    };
 
     // 5b. Open extra data disks & resolve virtio-fs slots (preserving exact parent PCIe order on restore)
     let data_cache_dir = run_dir

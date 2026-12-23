@@ -178,6 +178,7 @@ impl VmMachine {
             virtual_timer_offset: 0,
             saved_host_cntpct,
             guest_free_bitmap: free_bm,
+            nat_next_ephemeral_port: self.net_backend.channel().next_ephemeral_port(),
         };
         vmstate.write_to_file(&dir.join("vmstate.bin"))?;
 
@@ -241,6 +242,9 @@ impl VmMachine {
     pub fn restore_devices_from_blob(&self, blob: &VmStateBlob) {
         if let Some(fb) = blob.guest_free_bitmap {
             self.memory.set_guest_free_bitmap(fb);
+        }
+        if let Some(port) = blob.nat_next_ephemeral_port {
+            self.net_backend.channel().set_next_ephemeral_port(port);
         }
         if let Some(ref pl011) = blob.devices.pl011 {
             self.uart.restore_state(pl011);

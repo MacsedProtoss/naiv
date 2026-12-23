@@ -122,6 +122,13 @@ pub trait NetFrameChannel: Send + Sync {
     fn notify_shutdown(&self) {}
     /// Notify the network engine of the VirtIO-Net offload features negotiated by the guest.
     fn on_negotiated_offloads(&self, _caps: NetOffloadCaps) {}
+    /// Current monotonic inbound ephemeral source-port cursor (host NAT -> guest TCP).
+    /// Persisted in `vmstate.bin` so COW-forked VMs never collide with guest `TIME_WAIT` sockets.
+    fn next_ephemeral_port(&self) -> Option<u16> {
+        None
+    }
+    /// Restore the inbound ephemeral source-port cursor from `vmstate.bin` on snapshot restore.
+    fn set_next_ephemeral_port(&self, _port: u16) {}
 }
 
 /// Memory-mapped I/O device interface.

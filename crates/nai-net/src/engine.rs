@@ -23,7 +23,7 @@ use smoltcp::wire::{
 use std::collections::{HashSet, VecDeque};
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -230,6 +230,17 @@ impl Device for SmolNic {
 }
 
 /// Default `TcpNatEngine` implementation backed by `smoltcp 0.14.0`.
+pub(crate) const EPHEMERAL_PORT_MIN: u16 = 40000;
+pub(crate) const EPHEMERAL_PORT_MAX: u16 = 60000;
+
+pub(crate) fn normalize_ephemeral_port(port: u16) -> u16 {
+    if (EPHEMERAL_PORT_MIN..=EPHEMERAL_PORT_MAX).contains(&port) {
+        port
+    } else {
+        EPHEMERAL_PORT_MIN
+    }
+}
+
 pub struct SmoltcpEngine {
     gw_mac: EthernetAddress,
     nic: SmolNic,
@@ -238,7 +249,7 @@ pub struct SmoltcpEngine {
     bridges: Vec<TcpBridgeState>,
     active_outbound: HashSet<TcpFlowKey>,
     tcp_buf_bytes: usize,
-    next_ephemeral_port: u16,
+    next_ephemeral_port: Arc<AtomicU16>,
     applied_caps: Option<NetOffloadCaps>,
 }
 
@@ -249,6 +260,24 @@ impl SmoltcpEngine {
         pool: FramePool,
         initial_mtu: usize,
         tcp_buf_bytes: usize,
+    ) -> Self {
+        Self::with_ephemeral_port_cursor(
+            gw_mac,
+            sink,
+            pool,
+            initial_mtu,
+            tcp_buf_bytes,
+            Arc::new(AtomicU16::new(EPHEMERAL_PORT_MIN)),
+        )
+    }
+
+    pub fn with_ephemeral_port_cursor(
+        gw_mac: EthernetAddress,
+        sink: GuestOffloadSink,
+        pool: FramePool,
+        initial_mtu: usize,
+        tcp_buf_bytes: usize,
+        next_ephemeral_port: Arc<AtomicU16>,
     ) -> Self {
         let telemetry = EngineTelemetry::default();
         let ip_mtu = initial_mtu.max(1500);
@@ -274,7 +303,7 @@ impl SmoltcpEngine {
             bridges: Vec::new(),
             active_outbound: HashSet::new(),
             tcp_buf_bytes,
-            next_ephemeral_port: 40000,
+            next_ephemeral_port,
             applied_caps: None,
         }
     }
@@ -430,12 +459,13 @@ impl TcpNatEngine for SmoltcpEngine {
 
     fn connect_inbound(&mut self, guest_port: u16, notify: Arc<Notify>) -> Option<BridgeIo> {
         let mut sock = self.make_socket();
-        let local_port = self.next_ephemeral_port;
-        self.next_ephemeral_port = if self.next_ephemeral_port >= 60000 {
-            40000
+        let local_port = normalize_ephemeral_port(self.next_ephemeral_port.load(Ordering::Relaxed));
+        let next = if local_port >= EPHEMERAL_PORT_MAX {
+            EPHEMERAL_PORT_MIN
         } else {
-            self.next_ephemeral_port + 1
+            local_port + 1
         };
+        self.next_ephemeral_port.store(next, Ordering::Relaxed);
         sock.connect(
             self.iface.context(),
             (Ipv4Address::new(10, 0, 2, 15), guest_port),
