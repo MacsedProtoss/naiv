@@ -25,7 +25,18 @@ impl VmMachine {
         entry_pc: u64,
         restored_blob: Option<VmStateBlob>,
     ) -> Result<()> {
+        self.run_live_in(entry_pc, restored_blob, None)
+    }
+
+    /// The host run directory is supplied by the VMM, not by the guest.
+    pub fn run_live_in(
+        self: &Arc<Self>,
+        entry_pc: u64,
+        restored_blob: Option<VmStateBlob>,
+        run_dir: Option<&std::path::Path>,
+    ) -> Result<()> {
         let nr_cpus = self.config.cpus.max(1) as usize;
+        let scheduling = self.config.vcpu_scheduling;
         let restored_vcpus: Vec<Option<VcpuState>> = if let Some(ref blob) = restored_blob {
             let mut v = vec![None; nr_cpus];
             for st in &blob.vcpus {
@@ -58,6 +69,7 @@ impl VmMachine {
                 None
             };
 
+            let trace_dir = run_dir.map(std::path::Path::to_owned);
             let handle = std::thread::Builder::new()
                 .name(format!("nai-vcpu-{cpu_idx}"))
                 .spawn(move || -> Result<()> {
@@ -71,8 +83,14 @@ impl VmMachine {
                     if machine.shutdown_flag.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    let vcpu = match HvfVcpu::create(cpu_idx as u32, machine.vm.has_gic())
-                        .with_context(|| format!("create vCPU {cpu_idx}"))
+                    let (vcpu, mut trace) = match crate::vcpu_sched::start(
+                        scheduling, trace_dir.as_deref(), cpu_idx,
+                    )
+                    .and_then(|trace| {
+                        HvfVcpu::create(cpu_idx as u32, machine.vm.has_gic())
+                            .map(|vcpu| (vcpu, trace))
+                            .with_context(|| format!("create vCPU {cpu_idx}"))
+                    })
                     {
                         Ok(v) => v,
                         Err(err) => {
@@ -223,7 +241,13 @@ impl VmMachine {
                             }
                         }
 
-                        let keep_going = machine.step_vcpu(&vcpu, cpu_idx, &mut powered_on)?;
+                        let keep_going = machine.step_vcpu(&vcpu, cpu_idx, &mut powered_on, trace.as_mut())?;
+                        if let Some(recorder) = &mut trace {
+                            if let Err(err) = recorder.observe() {
+                                tracing::error!(cpu = cpu_idx, %err, "vCPU trace stopped");
+                                trace = None;
+                            }
+                        }
                         if !keep_going {
                             break;
                         }
@@ -260,7 +284,13 @@ impl VmMachine {
 
     /// Execute one `hv_vcpu_run` iteration and handle the exit reason.
     /// Returns `Ok(false)` when this vCPU should terminate.
-    fn step_vcpu(&self, vcpu: &HvfVcpu, cpu_idx: usize, powered_on: &mut bool) -> Result<bool> {
+    fn step_vcpu(
+        &self,
+        vcpu: &HvfVcpu,
+        cpu_idx: usize,
+        powered_on: &mut bool,
+        trace: Option<&mut crate::vcpu_sched::Trace>,
+    ) -> Result<bool> {
         let exit = vcpu.run()?;
         match exit.reason {
             hv_exit_reason_t::Canceled => Ok(true),
@@ -297,9 +327,41 @@ impl VmMachine {
                             let op = vcpu.get_x(0)?;
                             let x1 = vcpu.get_x(1)?;
                             let x2 = vcpu.get_x(2)?;
+                            if op == 0x4e43 {
+                                let ok = trace.is_some_and(|t| t.marker(x1, x2).is_ok());
+                                vcpu.set_x(0, if ok { op } else { u64::MAX })?;
+                                return Ok(true);
+                            }
                             let ret = self.handle_naios_hvc(op, x1, x2);
                             vcpu.set_x(0, ret)?;
                             return Ok(true);
+                        }
+                        #[cfg(feature = "apfs-ring")]
+                        if ec == 0x16 && std::env::var_os("NAI_APFS_SESSION").is_some() {
+                            match syn & 0xffff {
+                                0x4e44 => {
+                                    let result = crate::apfs_ring::hvc(
+                                        &self.memory,
+                                        &self.root_disk,
+                                        vcpu.get_x(0)?,
+                                        vcpu.get_x(1)?,
+                                    );
+                                    vcpu.set_x(0, result)?;
+                                    return Ok(true);
+                                }
+                                0x4e43 => {
+                                    tracing::info!(
+                                        "COPY_HVC {} {} {} {}",
+                                        vcpu.get_x(0)?,
+                                        vcpu.get_x(1)?,
+                                        vcpu.get_x(2)?,
+                                        vcpu.get_x(3)?
+                                    );
+                                    vcpu.set_x(0, 0)?;
+                                    return Ok(true);
+                                }
+                                _ => {}
+                            }
                         }
                         // HVC64 / SMC64 -> PSCI / SMCCC
                         let x0 = vcpu.get_x(0)?;
@@ -434,7 +496,7 @@ impl VmMachine {
             if self.shutdown_flag.load(Ordering::Relaxed) {
                 break;
             }
-            if !self.step_vcpu(&vcpu, 0, &mut powered_on)? {
+            if !self.step_vcpu(&vcpu, 0, &mut powered_on, None)? {
                 break;
             }
         }

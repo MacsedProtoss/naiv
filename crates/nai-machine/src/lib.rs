@@ -1,11 +1,14 @@
 //! `nai-machine`: `vmapple` / Ambrosia 0.1.3 machine builder, multi-vCPU HVF execution engine
 //! (with `ISV=0` MMIO decoding, PSCI PAC inheritance, and live pause/snapshot/resume barrier).
 
+#[cfg(feature = "apfs-ring")]
+pub mod apfs_ring;
 mod boot;
 mod memory;
 pub mod reclaim;
 mod snapshot;
 mod vcpu;
+mod vcpu_sched;
 
 pub use memory::{LiveControl, MachineMemory};
 pub use reclaim::{HostPressureLevel, MemoryReclaimCoordinator};

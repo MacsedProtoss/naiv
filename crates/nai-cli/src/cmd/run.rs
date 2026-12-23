@@ -105,6 +105,25 @@ impl PlacementCliArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct VcpuSchedulingArgs {
+    /// Host vCPU thread QoS: inherit, background, utility, default, user-initiated, user-interactive.
+    #[arg(long, default_value = "inherit")]
+    pub vcpu_qos: nai_protocol::VcpuQos,
+    /// Record host CPU and per-performance-level CPU time under run/<vm>/vcpu-*.csv.
+    #[arg(long)]
+    pub vcpu_trace: bool,
+}
+
+impl VcpuSchedulingArgs {
+    fn config(&self) -> nai_protocol::VcpuScheduling {
+        nai_protocol::VcpuScheduling {
+            qos: self.vcpu_qos,
+            trace: self.vcpu_trace,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
 pub struct RunArgs {
     /// Image name, local snapshot ID, or remote OCI reference.
     pub target: String,
@@ -159,6 +178,8 @@ pub struct RunArgs {
     /// Number of vCPUs (default `4` for cold boot; inherits snapshot CPUs on fork).
     #[arg(long, alias = "cpu")]
     pub cpus: Option<u32>,
+    #[command(flatten)]
+    pub scheduling: VcpuSchedulingArgs,
     /// Memory size (e.g. `4G`, `4096M`, or plain MiB; default `4G` on cold boot).
     #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"])]
     pub memory: Option<String>,
@@ -248,6 +269,8 @@ pub struct CreateArgs {
     /// Number of vCPUs.
     #[arg(long, alias = "cpu", default_value_t = 4)]
     pub cpus: u32,
+    #[command(flatten)]
+    pub scheduling: VcpuSchedulingArgs,
     /// Memory size (e.g. `4G`, `4096M`, or plain MiB).
     #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"], default_value = "4G")]
     pub memory: String,
@@ -342,6 +365,8 @@ pub struct ForkArgs {
     /// Override vCPU count.
     #[arg(long, alias = "cpu")]
     pub cpus: Option<u32>,
+    #[command(flatten)]
+    pub scheduling: VcpuSchedulingArgs,
     /// Override memory size (e.g. `4G`, `4096M`, or plain MiB).
     #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"])]
     pub memory: Option<String>,
@@ -665,6 +690,7 @@ fn build_vm_config(
         ports: parsed_ports,
         camera,
         camera_label,
+        vcpu_scheduling: Default::default(),
         memory_reclaim: build_memory_reclaim_config(memory_reclaim_str, memory_min_str)?,
         kernel_override,
         kernel_digest: None,
@@ -684,7 +710,7 @@ fn build_vm_config(
 
 pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx) -> Result<()> {
     let vm_id = args.name.unwrap_or_else(|| generate_id("nai"));
-    let cfg = build_vm_config(
+    let mut cfg = build_vm_config(
         client.data_dir(),
         client.is_remote(),
         vm_id,
@@ -712,6 +738,7 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
         args.no_dax,
         &args.network,
     )?;
+    cfg.vcpu_scheduling = args.scheduling.config();
     let mut req_body = json!({
         "config": cfg,
         "pull_policy": "missing",
@@ -834,6 +861,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
             let mut body = json!({
                 "vm_id": vm_id,
                 "cpus": args.cpus,
+                "vcpu_scheduling": args.scheduling.config(),
                 "memory_mib": memory_mib,
                 "mounts": parsed_mounts,
                 "ports": parsed_ports,
@@ -1051,7 +1079,7 @@ async fn create_and_start_from_image(
         .as_deref()
         .or(default_profile)
         .unwrap_or("headless");
-    let cfg = build_vm_config(
+    let mut cfg = build_vm_config(
         client.data_dir(),
         client.is_remote(),
         vm_id.clone(),
@@ -1079,6 +1107,7 @@ async fn create_and_start_from_image(
         args.no_dax,
         &args.network,
     )?;
+    cfg.vcpu_scheduling = args.scheduling.config();
     let mut req_body = json!({
         "config": cfg,
         "start": true,
@@ -1153,6 +1182,7 @@ pub async fn handle_fork(
         };
         let mut body = json!({
             "vm_id": vm_id,
+            "vcpu_scheduling": args.scheduling.config(),
             "cpus": args.cpus,
             "memory_mib": memory_mib,
             "mounts": parsed_mounts,
@@ -1225,6 +1255,28 @@ fn print_started_summary(rec: &VmRecord) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vcpu_scheduling_options() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Options {
+            #[command(flatten)]
+            scheduling: VcpuSchedulingArgs,
+        }
+        let cfg = Options::try_parse_from(["nai"])
+            .unwrap()
+            .scheduling
+            .config();
+        assert_eq!(cfg, nai_protocol::VcpuScheduling::default());
+        let cfg = Options::try_parse_from(["nai", "--vcpu-qos", "user-initiated", "--vcpu-trace"])
+            .unwrap()
+            .scheduling
+            .config();
+        assert_eq!(cfg.qos, nai_protocol::VcpuQos::UserInitiated);
+        assert!(cfg.trace);
+        assert!(Options::try_parse_from(["nai", "--vcpu-qos", "bad"]).is_err());
+    }
 
     #[test]
     fn resolve_run_target_prefers_snapshot_then_image_then_oci() {

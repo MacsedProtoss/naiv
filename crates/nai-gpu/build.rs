@@ -18,15 +18,18 @@ fn main() {
         let rec_obj = out_dir.join("video_recorder.o");
         let lib_path = out_dir.join("libnai_pvg_bridge.a");
 
-        // Always use Apple Clang (`/usr/bin/clang`) so Objective-C ARC and the
-        // host macOS SDK (ParavirtualizedGraphics + Metal + IOSurface + Cocoa +
-        // VideoToolbox + AVFoundation) resolve natively without Nix stdenv SDK mismatches.
+        // Use the configured C/archiver tools. Nix sets these to Xcode's clang and ar
+        // so Objective-C ARC and the host macOS SDK (ParavirtualizedGraphics + Metal +
+        // IOSurface + Cocoa + VideoToolbox + AVFoundation) resolve without Nix stdenv
+        // SDK mismatches.
+        let cc = env::var("CC").unwrap_or_else(|_| "clang".to_string());
+        let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
         for (src, obj) in [
             ("objc/pvg_bridge.m", &pvg_obj),
             ("objc/metal_window.m", &win_obj),
             ("objc/video_recorder.m", &rec_obj),
         ] {
-            let status = Command::new("/usr/bin/clang")
+            let status = Command::new(&cc)
                 .args([
                     "-c",
                     "-O2",
@@ -40,18 +43,18 @@ fn main() {
                 ])
                 .arg(obj)
                 .status()
-                .expect("failed to invoke /usr/bin/clang");
+                .unwrap_or_else(|e| panic!("failed to invoke CC ({cc}): {e}"));
             assert!(status.success(), "clang failed compiling {src}");
         }
 
-        let status = Command::new("/usr/bin/ar")
+        let status = Command::new(&ar)
             .args(["rcs"])
             .arg(&lib_path)
             .arg(&pvg_obj)
             .arg(&win_obj)
             .arg(&rec_obj)
             .status()
-            .expect("failed to invoke /usr/bin/ar");
+            .unwrap_or_else(|e| panic!("failed to invoke AR ({ar}): {e}"));
         assert!(status.success(), "ar failed creating libnai_pvg_bridge.a");
 
         println!("cargo:rustc-link-search=native={}", out_dir.display());

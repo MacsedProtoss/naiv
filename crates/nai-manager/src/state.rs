@@ -1082,6 +1082,12 @@ impl ManagerState {
                         .get("camera_label")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string()),
+                    vcpu_scheduling: params
+                        .get("vcpu_scheduling")
+                        .map(|v| serde_json::from_value(v.clone()))
+                        .transpose()
+                        .context("parse fork vcpu_scheduling")?
+                        .unwrap_or_default(),
                     memory_reclaim: params
                         .get("memory_reclaim")
                         .map(|v| serde_json::from_value(v.clone()))
@@ -2105,6 +2111,7 @@ impl ManagerState {
             "display_hidpi": config.display_hidpi,
             "camera": config.camera,
             "camera_label": config.camera_label,
+            "vcpu_scheduling": config.vcpu_scheduling,
             "memory_reclaim": config.memory_reclaim,
             "networks": config.networks,
             "network_policy": config.network_policy,
@@ -3058,6 +3065,7 @@ mod tests {
             ports: vec![PortMapping::parse_docker_spec("18080:8080").unwrap()],
             camera: None,
             camera_label: None,
+            vcpu_scheduling: Default::default(),
             memory_reclaim: Default::default(),
             kernel_override: None,
             kernel_digest: None,

@@ -1068,6 +1068,7 @@ impl ManagerState {
             ports: vec![],
             camera: None,
             camera_label: None,
+            vcpu_scheduling: Default::default(),
             memory_reclaim: Default::default(),
             kernel_override: rec.kernel_path.clone(),
             kernel_digest: rec.lineage.kernel_digest.clone(),

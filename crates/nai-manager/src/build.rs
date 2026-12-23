@@ -763,6 +763,7 @@ impl VmRuntimeProvider for ManagerVmProvider {
             control_sock: PathBuf::new(),
             snapshot_parent_id: None,
             image_id: None,
+            vcpu_scheduling: Default::default(),
             memory_reclaim: Default::default(),
             kernel_override: req.kernel_path.clone(),
             kernel_digest: req.kernel_digest.clone(),

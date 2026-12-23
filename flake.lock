@@ -1,5 +1,22 @@
 {
   "nodes": {
+    "ambrosia": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797930452,
+        "narHash": "sha256-+hfJ8UNZqECdhBECPmTGqLPdpWbTodxWgAxRU7a+IUo=",
+        "owner": "nai-vm",
+        "repo": "ambrosia",
+        "rev": "ae3790ad7de461ca9632ed5557c090ff19a8cec3",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nai-vm",
+        "repo": "ambrosia",
+        "rev": "ae3790ad7de461ca9632ed5557c090ff19a8cec3",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1796840808,
@@ -18,6 +35,7 @@
     },
     "root": {
       "inputs": {
+        "ambrosia": "ambrosia",
         "nixpkgs": "nixpkgs",
         "rust-overlay": "rust-overlay"
       }

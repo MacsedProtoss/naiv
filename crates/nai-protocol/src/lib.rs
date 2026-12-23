@@ -352,6 +352,48 @@ pub struct MemoryReclaimSummary {
     pub balloon_emergency_deflates: u64,
 }
 
+/// Host scheduling only. Never part of the guest CPU topology or snapshot state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VcpuQos {
+    #[default]
+    Inherit,
+    Background,
+    Utility,
+    Default,
+    UserInitiated,
+    UserInteractive,
+}
+
+impl std::str::FromStr for VcpuQos {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "inherit" => Ok(Self::Inherit),
+            "background" => Ok(Self::Background),
+            "utility" => Ok(Self::Utility),
+            "default" => Ok(Self::Default),
+            "user-initiated" => Ok(Self::UserInitiated),
+            "user-interactive" => Ok(Self::UserInteractive),
+            _ => Err(format!("invalid vCPU QoS: {s}")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VcpuScheduling {
+    pub qos: VcpuQos,
+    pub trace: bool,
+}
+
+impl VcpuScheduling {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Per-instance launch configuration passed from `nai-manager` (or CLI) to `nai-vmm`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VmConfig {
@@ -361,6 +403,8 @@ pub struct VmConfig {
     pub profile: MachineProfile,
     pub boot_mode: BootMode,
     pub cpus: u32,
+    #[serde(default, skip_serializing_if = "VcpuScheduling::is_default")]
+    pub vcpu_scheduling: VcpuScheduling,
     pub memory_mib: u64,
     #[serde(default)]
     pub disk_backend: DiskBackendKind,
@@ -1151,6 +1195,30 @@ impl RpcResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vcpu_scheduling_wire_defaults_and_roundtrip() {
+        let default: VcpuScheduling = serde_json::from_str("{}").unwrap();
+        assert!(default.is_default());
+        for name in [
+            "inherit",
+            "background",
+            "utility",
+            "default",
+            "user-initiated",
+            "user-interactive",
+        ] {
+            let qos: VcpuQos = name.parse().unwrap();
+            let value = serde_json::json!({"qos": name, "trace": true});
+            let cfg = VcpuScheduling { qos, trace: true };
+            assert_eq!(serde_json::to_value(cfg).unwrap(), value);
+            assert_eq!(
+                serde_json::from_value::<VcpuScheduling>(value).unwrap(),
+                cfg
+            );
+        }
+        assert!("p-core".parse::<VcpuQos>().is_err());
+    }
 
     #[test]
     fn legacy_image_record_deserializes_with_defaults() {

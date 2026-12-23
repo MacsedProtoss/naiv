@@ -11,3 +11,8 @@
 /tmp
 __pycache__/
 *.pyc
+
+# Local firmware build artifact; releases use the source-built Nix package.
+/firmware/ambrosia.bin
+/result
+/result-*

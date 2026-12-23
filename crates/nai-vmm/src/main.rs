@@ -852,8 +852,10 @@ async fn async_main(args: Args) -> Result<()> {
     );
 
     let run_machine = Arc::clone(&machine);
-    let run_res =
-        tokio::task::spawn_blocking(move || run_machine.run_live(entry_pc, restored_blob)).await?;
+    let run_res = tokio::task::spawn_blocking(move || {
+        run_machine.run_live_in(entry_pc, restored_blob, Some(&run_dir))
+    })
+    .await?;
     // Durably flush root and writable data disks (F_FULLFSYNC) before exit so offline layer
     // sealing after PSCI_SYSTEM_OFF sees 100% of guest unmount/journal writes.
     {

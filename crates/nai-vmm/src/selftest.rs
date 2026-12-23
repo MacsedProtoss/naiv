@@ -78,6 +78,7 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         ports: vec![],
         camera: None,
         camera_label: None,
+        vcpu_scheduling: Default::default(),
         memory_reclaim: nai_protocol::MemoryReclaimConfig {
             mode: nai_protocol::MemoryReclaimMode::None,
             ..Default::default()
