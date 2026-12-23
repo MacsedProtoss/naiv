@@ -2,6 +2,7 @@
 /System/Library/LaunchDaemons/com.apple.opendirectoryd.plist
 /System/Library/LaunchDaemons/com.apple.notifyd.plist
 /System/Library/LaunchDaemons/com.apple.cfprefsd.xpc.daemon.plist
+/System/Library/LaunchDaemons/com.apple.fseventsd.plist
 /System/Library/LaunchDaemons/com.apple.distnoted.xpc.daemon.plist
 /System/Library/LaunchDaemons/com.apple.logd.plist
 /System/Library/LaunchDaemons/com.apple.logd_helper.plist

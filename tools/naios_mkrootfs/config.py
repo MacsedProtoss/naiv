@@ -65,11 +65,13 @@ LIBEXEC_ALLOW = (
 CORE_SYSLIB_SUBS = (
     "LaunchDaemons", "LaunchAgents", "Sandbox", "Security", "DirectoryServices",
     "OpenDirectory", "LifecyclePolicy", "RunningBoard",
+    "Frameworks/CoreServices.framework",
     "CoreServices/SystemVersion.plist", "CoreServices/SystemVersionCompat.plist",
 )
 
 CORE_SYSLIB_EXCLUDES = (
     "*.lproj",
+    "Metadata.framework",
     "Resources/*.car",
     "Resources/*.icns",
     "Resources/*.tiff",

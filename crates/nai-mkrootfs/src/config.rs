@@ -95,6 +95,7 @@ pub const CORE_SYSLIB_SUBS: &[&str] = &[
     "Security",
     "Keychains",
     "Frameworks/Security.framework",
+    "Frameworks/CoreServices.framework",
     "Perl/5.34",
     "PrivateFrameworks/APFS.framework",
     "PrivateFrameworks/DiskImages.framework",
@@ -113,6 +114,7 @@ pub const CORE_SYSLIB_SUBS: &[&str] = &[
 
 pub const CORE_SYSLIB_EXCLUDES: &[&str] = &[
     "*.lproj",
+    "Metadata.framework",
     "Resources/*.car",
     "Resources/*.icns",
     "Resources/*.tiff",
