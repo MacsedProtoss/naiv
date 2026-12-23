@@ -2,12 +2,13 @@
 //! lowering parsed BuildKit-compatible AST instructions into a Stage-DAG [`BuildPlan`].
 
 use crate::plan::{
-    normalize_posix_path, BaseSource, BindSource, BuildPlan, BuildStage, BuildStep, CacheSharing,
-    CopyOp, CopySource, DiskMountAccess, DiskMountSource, ImportOp, ImportSource, MetaOp,
-    RunCommand, RunMount, RunNetworkMode, RunOp,
+    normalize_posix_path, BaseSource, BindSource, BuildDirectives, BuildNetworkMode, BuildPlan,
+    BuildStage, BuildStep, CacheSharing, CopyOp, CopySource, DiskMountAccess, DiskMountSource,
+    ImportOp, ImportSource, MetaOp, RunCommand, RunMount, RunNetworkMode, RunOp,
+    StartupManifestMode,
 };
 use anyhow::{anyhow, bail, Result};
-use nai_protocol::ImageKind;
+use nai_protocol::{ImageKind, ImageRecommendConfig, MachineProfile};
 use parse_dockerfile::{Command as AstCommand, Flag as AstFlag, Instruction, Source as AstSource};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -62,27 +63,300 @@ pub fn normalize_compression(value: &str) -> Result<&'static str> {
     }
 }
 
-fn compression_directive(input: &str) -> Result<Option<String>> {
-    let mut codec = None;
-    for (n, line) in input.lines().enumerate() {
-        let line = line.trim();
+/// Normalize a machine profile string (`macos-headless`, `headless`, `macos-gui`, `gui`).
+pub fn parse_profile_value(value: &str) -> Result<MachineProfile> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "headless" | "macos-headless" => Ok(MachineProfile::MacosHeadless),
+        "gui" | "macos-gui" => Ok(MachineProfile::MacosGui),
+        _ => bail!(
+            "invalid machine profile '{value}' (expected macos-headless, headless, macos-gui, or gui)"
+        ),
+    }
+}
+
+/// Parse a build network mode (`nat` or `none`).
+pub fn parse_build_network_mode(value: &str) -> Result<BuildNetworkMode> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "nat" | "default" => Ok(BuildNetworkMode::Nat),
+        "none" => Ok(BuildNetworkMode::None),
+        _ => bail!("invalid build network mode '{value}' (expected nat or none)"),
+    }
+}
+
+/// Parse a strict explicit-unit memory size (`M`/`MB`/`MiB`/`G`/`GB`/`GiB`, binary 1024-based)
+/// within `512 MiB ..= 128 GiB` (`131072 MiB`). Unitless numbers are rejected to avoid ambiguity.
+pub fn parse_explicit_size_mib(value: &str) -> Result<u64> {
+    const MIN_MIB: u64 = 512;
+    const MAX_MIB: u64 = 128 * 1024;
+    let s = value.trim();
+    if s.is_empty() {
+        bail!("memory size cannot be empty (expected e.g. 4G or 4096M)");
+    }
+    let split = s
+        .find(|c: char| !c.is_ascii_digit())
+        .ok_or_else(|| {
+            anyhow!(
+                "invalid memory size '{value}': explicit unit required (expected M/MiB/G/GiB, e.g. 8G or 4096M)"
+            )
+        })?;
+    let (num_part, unit_part) = s.split_at(split);
+    if num_part.is_empty() {
+        bail!("invalid memory size '{value}' (expected e.g. 8G or 4096M)");
+    }
+    let num: u64 = num_part
+        .parse()
+        .map_err(|_| anyhow!("invalid memory size '{value}'"))?;
+    let mib = match unit_part.trim().to_ascii_lowercase().as_str() {
+        "m" | "mb" | "mib" => num,
+        "g" | "gb" | "gib" => num
+            .checked_mul(1024)
+            .ok_or_else(|| anyhow!("memory size '{value}' overflows"))?,
+        _ => bail!(
+            "invalid memory size unit in '{value}' (expected M, MB, MiB, G, GB, or GiB)"
+        ),
+    };
+    if !(MIN_MIB..=MAX_MIB).contains(&mib) {
+        bail!("memory size '{value}' ({mib} MiB) out of range (expected 512M..=128G)");
+    }
+    Ok(mib)
+}
+
+/// Parse a duration (`<u64>[s|m|h]`, unitless defaults to seconds) within `1s..=24h`.
+pub fn parse_duration_secs(value: &str) -> Result<u64> {
+    const MIN_SECS: u64 = 1;
+    const MAX_SECS: u64 = 24 * 3600;
+    let s = value.trim();
+    if s.is_empty() {
+        bail!("duration cannot be empty (expected e.g. 600s, 30m, or 1h)");
+    }
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num_part, unit_part) = s.split_at(split);
+    if num_part.is_empty() {
+        bail!("invalid duration '{value}' (expected e.g. 600s, 30m, or 1h)");
+    }
+    let num: u64 = num_part
+        .parse()
+        .map_err(|_| anyhow!("invalid duration '{value}'"))?;
+    let secs = match unit_part.trim().to_ascii_lowercase().as_str() {
+        "" | "s" => num,
+        "m" => num
+            .checked_mul(60)
+            .ok_or_else(|| anyhow!("duration '{value}' overflows"))?,
+        "h" => num
+            .checked_mul(3600)
+            .ok_or_else(|| anyhow!("duration '{value}' overflows"))?,
+        _ => bail!("invalid duration unit in '{value}' (expected s, m, or h)"),
+    };
+    if !(MIN_SECS..=MAX_SECS).contains(&secs) {
+        bail!("duration '{value}' ({secs}s) out of range (expected 1s..=24h)");
+    }
+    Ok(secs)
+}
+
+/// Parse and validate a display spec `<W>x<H>` or `<W>x<H>@<scale>x` (`640..=7680` x `480..=4320`, scale `1..=3`).
+pub fn parse_display_spec(value: &str) -> Result<String> {
+    let s = value.trim();
+    let (dims, scale) = match s.split_once('@') {
+        Some((d, sc)) => {
+            let sc_lower = sc.to_ascii_lowercase();
+            let sc_num = sc_lower
+                .strip_suffix('x')
+                .ok_or_else(|| {
+                    anyhow!(
+                        "invalid display spec '{value}' (expected <W>x<H> or <W>x<H>@<1-3>x)"
+                    )
+                })?
+                .parse::<u32>()
+                .map_err(|_| {
+                    anyhow!(
+                        "invalid display scale in '{value}' (expected @1x, @2x, or @3x)"
+                    )
+                })?;
+            if !(1..=3).contains(&sc_num) {
+                bail!("display scale in '{value}' out of range (expected 1..=3)");
+            }
+            (d, Some(sc_num))
+        }
+        None => (s, None),
+    };
+    let (w_str, h_str) = dims
+        .split_once('x')
+        .or_else(|| dims.split_once('X'))
+        .ok_or_else(|| {
+            anyhow!("invalid display spec '{value}' (expected <W>x<H> or <W>x<H>@<1-3>x)")
+        })?;
+    let w: u32 = w_str
+        .parse()
+        .map_err(|_| anyhow!("invalid display width in '{value}'"))?;
+    let h: u32 = h_str
+        .parse()
+        .map_err(|_| anyhow!("invalid display height in '{value}'"))?;
+    if !(640..=7680).contains(&w) || !(480..=4320).contains(&h) {
+        bail!(
+            "display resolution '{w}x{h}' out of range (expected 640..=7680 x 480..=4320)"
+        );
+    }
+    Ok(match scale {
+        Some(sc) => format!("{w}x{h}@{sc}x"),
+        None => format!("{w}x{h}"),
+    })
+}
+
+fn parse_directive_bool(value: &str, key: &str, line: usize) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => bail!(
+            "line {line}: invalid boolean '{value}' for # {key} directive (expected true, false, 1, 0, yes, or no)"
+        ),
+    }
+}
+
+fn parse_cpus_value(value: &str) -> Result<u32> {
+    let n: u32 = value
+        .trim()
+        .parse()
+        .map_err(|_| anyhow!("invalid vCPU count '{value}' (expected integer 1..=64)"))?;
+    if !(1..=64).contains(&n) {
+        bail!("vCPU count '{value}' out of range (expected 1..=64)");
+    }
+    Ok(n)
+}
+
+/// Parse leading `# nai-*` build-time directives from the top comment block of a Dockerfile.
+/// Stops immediately at the first non-empty, non-comment line (aligned with Docker parser directives).
+pub fn parse_nai_directives(input: &str) -> Result<BuildDirectives> {
+    let mut out = BuildDirectives::default();
+    let mut seen = std::collections::HashSet::<String>::new();
+
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
         let Some(comment) = line.strip_prefix('#') else {
             break;
         };
-        let Some((key, value)) = comment.split_once('=') else {
+        let Some((raw_key, raw_val)) = comment.split_once('=') else {
             continue;
         };
-        if key.trim().eq_ignore_ascii_case("nai-compression") {
-            if codec.is_some() {
-                bail!("line {}: duplicate # nai-compression directive", n + 1);
+        let key = raw_key.trim().to_ascii_lowercase();
+        if !key.starts_with("nai-")
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            continue;
+        }
+        if !seen.insert(key.clone()) {
+            bail!("line {line_no}: duplicate # {key} directive");
+        }
+        let val = raw_val.trim();
+        if val.is_empty() {
+            bail!("line {line_no}: empty value for # {key} directive");
+        }
+
+        match key.as_str() {
+            "nai-compression" => {
+                out.compression = Some(
+                    normalize_compression(val)
+                        .map_err(|e| anyhow!("line {line_no}: {e}"))?
+                        .to_owned(),
+                );
             }
-            codec = Some(normalize_compression(value)?.to_owned());
+            "nai-squash" => {
+                out.squash = Some(parse_directive_bool(val, &key, line_no)?);
+            }
+            "nai-snapshot" => {
+                out.snapshot = Some(parse_directive_bool(val, &key, line_no)?);
+            }
+            "nai-capture-aux" => {
+                out.capture_aux = Some(parse_directive_bool(val, &key, line_no)?);
+            }
+            "nai-startup-manifest" => {
+                out.startup_manifest = Some(match val.to_ascii_lowercase().as_str() {
+                    "inherit" => StartupManifestMode::Inherit,
+                    "none" => StartupManifestMode::None,
+                    _ => bail!(
+                        "line {line_no}: invalid # nai-startup-manifest value '{val}' (expected inherit or none)"
+                    ),
+                });
+            }
+            "nai-build-cpus" => {
+                out.build_cpus =
+                    Some(parse_cpus_value(val).map_err(|e| anyhow!("line {line_no}: {e}"))?);
+            }
+            "nai-build-memory" => {
+                out.build_memory_mb = Some(
+                    parse_explicit_size_mib(val).map_err(|e| anyhow!("line {line_no}: {e}"))?,
+                );
+            }
+            "nai-build-network" => {
+                out.build_network = Some(
+                    parse_build_network_mode(val).map_err(|e| anyhow!("line {line_no}: {e}"))?,
+                );
+            }
+            "nai-build-timeout" => {
+                out.build_timeout_secs = Some(
+                    parse_duration_secs(val).map_err(|e| anyhow!("line {line_no}: {e}"))?,
+                );
+            }
+            _ => {
+                bail!("line {line_no}: unknown # {key} directive");
+            }
         }
     }
-    Ok(codec)
+
+    Ok(out)
+}
+
+/// Well-known runtime recommendation labels parsed from `org.nai-vm.*` OCI labels.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedRecommendLabels {
+    pub profile: Option<MachineProfile>,
+    pub recommend: ImageRecommendConfig,
+    /// `None` = not set (inherit from base); `Some(None)` = explicitly cleared (`""`); `Some(Some(s))` = overridden.
+    pub boot_args: Option<Option<String>>,
+}
+
+/// Parse and strictly validate well-known `org.nai-vm.*` runtime recommendation labels.
+pub fn parse_recommend_labels(labels: &BTreeMap<String, String>) -> Result<ParsedRecommendLabels> {
+    let mut parsed = ParsedRecommendLabels::default();
+
+    if let Some(v) = labels.get("org.nai-vm.recommend.profile") {
+        parsed.profile = Some(
+            parse_profile_value(v)
+                .map_err(|e| anyhow!("LABEL org.nai-vm.recommend.profile: {e}"))?,
+        );
+    }
+    if let Some(v) = labels.get("org.nai-vm.recommend.cpus") {
+        parsed.recommend.cpus = Some(
+            parse_cpus_value(v).map_err(|e| anyhow!("LABEL org.nai-vm.recommend.cpus: {e}"))?,
+        );
+    }
+    if let Some(v) = labels.get("org.nai-vm.recommend.memory") {
+        parsed.recommend.memory_mb = Some(
+            parse_explicit_size_mib(v)
+                .map_err(|e| anyhow!("LABEL org.nai-vm.recommend.memory: {e}"))?,
+        );
+    }
+    if let Some(v) = labels.get("org.nai-vm.recommend.display") {
+        parsed.recommend.display = Some(
+            parse_display_spec(v)
+                .map_err(|e| anyhow!("LABEL org.nai-vm.recommend.display: {e}"))?,
+        );
+    }
+    if let Some(v) = labels.get("org.nai-vm.boot-args") {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            parsed.boot_args = Some(None);
+        } else {
+            parsed.boot_args = Some(Some(trimmed.to_string()));
+        }
+    }
+
+    Ok(parsed)
 }
 
 /// Extract the first `# syntax=<ref>` parser directive from leading comment lines, if present.
@@ -506,7 +780,7 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
     };
 
     Ok(BuildPlan {
-        compression: compression_directive(input)?,
+        directives: parse_nai_directives(input)?,
         stages,
         target_stage,
         global_args,
@@ -1670,10 +1944,14 @@ IMPORT --from=builder disk=out kind=data-disk
 fn compression_is_a_leading_directive_only() {
     let parse = |text: &str| parse_dockerfile(text, &ParseOptions::default());
     let df = "# syntax=ghcr.io/nai-vm/syntax:1\n# nai-compression = LZ4\nFROM base\n";
-    assert_eq!(parse(df).unwrap().compression.as_deref(), Some("lz4"));
+    assert_eq!(
+        parse(df).unwrap().directives.compression.as_deref(),
+        Some("lz4")
+    );
     assert_eq!(
         parse("FROM base\n# nai-compression=raw\n")
             .unwrap()
+            .directives
             .compression,
         None
     );
@@ -1683,5 +1961,110 @@ fn compression_is_a_leading_directive_only() {
         "# nai-compression=raw\n# nai-compression=lz4",
     ] {
         assert!(parse(&format!("{bad}\nFROM base\n")).is_err());
+    }
+}
+
+#[test]
+fn parse_all_nai_directives_and_reject_invalid() {
+    let df = "\
+# syntax=ghcr.io/nai-vm/syntax:1
+# nai-vm macOS 26.5 base image (human comment without '=' must be ignored)
+
+# nai-compression = LZ4
+# nai-squash = yes
+# nai-snapshot = true
+# nai-capture-aux = 1
+# nai-startup-manifest = none
+# nai-build-cpus = 8
+# nai-build-memory = 16G
+# nai-build-network = none
+# nai-build-timeout = 30m
+
+FROM base
+# nai-unknown-after-from = ignored
+RUN echo ok
+";
+    let plan = parse_dockerfile(df, &ParseOptions::default()).unwrap();
+    let d = &plan.directives;
+    assert_eq!(d.compression.as_deref(), Some("lz4"));
+    assert_eq!(d.squash, Some(true));
+    assert_eq!(d.snapshot, Some(true));
+    assert_eq!(d.capture_aux, Some(true));
+    assert_eq!(d.startup_manifest, Some(StartupManifestMode::None));
+    assert_eq!(d.build_cpus, Some(8));
+    assert_eq!(d.build_memory_mb, Some(16 * 1024));
+    assert_eq!(d.build_network, Some(BuildNetworkMode::None));
+    assert_eq!(d.build_timeout_secs, Some(1800));
+
+    // Fail-fast cases: unknown directive, duplicate, empty, unitless memory, out-of-range
+    for bad in [
+        "# nai-compresion=lz4",
+        "# nai-squash=maybe",
+        "# nai-squash=",
+        "# nai-squash=true\n# nai-squash=false",
+        "# nai-startup-manifest=skip",
+        "# nai-build-cpus=0",
+        "# nai-build-cpus=65",
+        "# nai-build-memory=8",
+        "# nai-build-memory=256M",
+        "# nai-build-memory=256G",
+        "# nai-build-network=host",
+        "# nai-build-timeout=0s",
+        "# nai-build-timeout=25h",
+    ] {
+        let err = parse_dockerfile(&format!("{bad}\nFROM base\n"), &ParseOptions::default())
+            .expect_err(&format!("expected error for: {bad}"));
+        assert!(
+            err.to_string().contains("line "),
+            "error should report line number for '{bad}', got: {err}"
+        );
+    }
+}
+
+#[test]
+fn parse_recommend_labels_valid_and_invalid() {
+    let mut labels = BTreeMap::new();
+    labels.insert(
+        "org.nai-vm.recommend.profile".to_string(),
+        "gui".to_string(),
+    );
+    labels.insert("org.nai-vm.recommend.cpus".to_string(), "8".to_string());
+    labels.insert(
+        "org.nai-vm.recommend.memory".to_string(),
+        "16GiB".to_string(),
+    );
+    labels.insert(
+        "org.nai-vm.recommend.display".to_string(),
+        "1920x1080@2x".to_string(),
+    );
+    labels.insert("org.nai-vm.boot-args".to_string(), "-v".to_string());
+
+    let parsed = parse_recommend_labels(&labels).unwrap();
+    assert_eq!(parsed.profile, Some(MachineProfile::MacosGui));
+    assert_eq!(parsed.recommend.cpus, Some(8));
+    assert_eq!(parsed.recommend.memory_mb, Some(16 * 1024));
+    assert_eq!(parsed.recommend.display.as_deref(), Some("1920x1080@2x"));
+    assert_eq!(parsed.boot_args, Some(Some("-v".to_string())));
+
+    // Explicit empty boot-args clears inherited value
+    let mut clear_labels = BTreeMap::new();
+    clear_labels.insert("org.nai-vm.boot-args".to_string(), "   ".to_string());
+    let cleared = parse_recommend_labels(&clear_labels).unwrap();
+    assert_eq!(cleared.boot_args, Some(None));
+
+    // Invalid display / unitless memory / invalid profile must fail fast
+    for (k, v) in [
+        ("org.nai-vm.recommend.profile", "desktop"),
+        ("org.nai-vm.recommend.cpus", "128"),
+        ("org.nai-vm.recommend.memory", "16"),
+        ("org.nai-vm.recommend.display", "320x200"),
+        ("org.nai-vm.recommend.display", "1920x1080@4x"),
+    ] {
+        let mut bad = BTreeMap::new();
+        bad.insert(k.to_string(), v.to_string());
+        assert!(
+            parse_recommend_labels(&bad).is_err(),
+            "expected error for LABEL {k}={v}"
+        );
     }
 }

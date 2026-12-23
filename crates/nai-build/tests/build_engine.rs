@@ -674,6 +674,7 @@ fn hybrid_base_image() -> ResolvedBaseImage {
         boot_args: Some("-v".to_string()),
         ecid: Some(42),
         runtime_config: ImageRuntimeConfig::default(),
+        recommend: None,
         warm_snapshot_id: None,
     }
 }
@@ -832,7 +833,7 @@ CMD ["/bin/sh"]
                 request: BuildRequest {
                     dockerfile_inline: Some(df1.to_string()),
                     tags: vec!["myapp:squashed".to_string()],
-                    squash: true,
+                    squash: Some(true),
                     ..Default::default()
                 },
                 context_dir: Some(ctx_dir.path().to_path_buf()),
@@ -1211,7 +1212,7 @@ COPY --from=builder /dir_b/app.bin /out/beta/
                 request: BuildRequest {
                     dockerfile_inline: Some("FROM base:gui\nRUN nvram boot-args=-v\n".to_string()),
                     tags: vec!["gui-app:custom-nvram".to_string()],
-                    capture_aux: true,
+                    capture_aux: Some(true),
                     ..Default::default()
                 },
                 context_dir: None,
@@ -1286,7 +1287,7 @@ async fn default_build_saves_warm_snapshot_and_no_snapshot_opts_out() {
                 request: BuildRequest {
                     dockerfile_inline: Some("FROM base:26.5\nRUN echo hello-snap\n".to_string()),
                     tags: vec!["warm-app:snap".to_string()],
-                    save_warm_snapshot: true,
+                    save_warm_snapshot: Some(true),
                     ..Default::default()
                 },
                 context_dir: None,
@@ -1457,7 +1458,7 @@ RUN echo final
                 request: BuildRequest {
                     dockerfile_inline: Some("FROM base:26.5\nRUN echo optout\n".to_string()),
                     tags: vec!["derived:nosm".to_string()],
-                    no_startup_manifest: true,
+                    no_startup_manifest: Some(true),
                     ..Default::default()
                 },
                 context_dir: None,
@@ -2314,4 +2315,285 @@ async fn compression_precedence_aliases_and_cache_isolation() {
             );
         }
     }
+}
+
+#[test]
+fn effective_build_options_priority_and_clamp_warnings() {
+    use nai_build::{
+        resolve_effective_build_options, BuildDirectives, BuildNetworkMode, BuildResourceLimits,
+        StartupManifestMode,
+    };
+
+    let directives = BuildDirectives {
+        compression: Some("lz4".to_string()),
+        squash: Some(true),
+        snapshot: Some(true),
+        capture_aux: Some(true),
+        startup_manifest: Some(StartupManifestMode::None),
+        build_cpus: Some(16),
+        build_memory_mb: Some(32 * 1024),
+        build_network: Some(BuildNetworkMode::None),
+        build_timeout_secs: Some(7200),
+    };
+    let limits = BuildResourceLimits {
+        max_cpus: 8,
+        max_memory_mib: 16 * 1024,
+        max_timeout_secs: 3600,
+    };
+
+    // 1. CLI unset -> inherits directives and clamps resource directives with WARN messages
+    let (eff, warns) =
+        resolve_effective_build_options(&BuildRequest::default(), &directives, &limits).unwrap();
+    assert_eq!(eff.compression, "lz4");
+    assert!(eff.squash);
+    assert!(eff.save_warm_snapshot);
+    assert!(eff.capture_aux);
+    assert!(eff.no_startup_manifest);
+    assert_eq!(eff.build_network, BuildNetworkMode::None);
+    assert_eq!(eff.cpus, 8);
+    assert_eq!(eff.memory_mib, 16 * 1024);
+    assert_eq!(eff.step_timeout_secs, Some(3600));
+    assert_eq!(warns.len(), 3);
+    assert!(warns[0].contains("build-cpus=16") && warns[0].contains("clamped to 8"));
+    assert!(warns[1].contains("build-memory=32768MiB") && warns[1].contains("clamped to 16384MiB"));
+    assert!(warns[2].contains("build-timeout=7200s") && warns[2].contains("clamped to 3600s"));
+
+    // 2. Reverse CLI flags (`Some(false)`) override `true` directives cleanly
+    let req_override = BuildRequest {
+        compression: Some("raw".to_string()),
+        squash: Some(false),
+        save_warm_snapshot: Some(false),
+        capture_aux: Some(false),
+        no_startup_manifest: Some(false),
+        network_mode: Some("nat".to_string()),
+        cpus: Some(4),
+        memory_mib: Some(4096),
+        step_timeout_secs: Some(600),
+        profile: Some("gui".to_string()),
+        ..Default::default()
+    };
+    let (eff2, warns2) =
+        resolve_effective_build_options(&req_override, &directives, &limits).unwrap();
+    assert_eq!(eff2.compression, "raw");
+    assert!(!eff2.squash);
+    assert!(!eff2.save_warm_snapshot);
+    assert!(!eff2.capture_aux);
+    assert!(!eff2.no_startup_manifest);
+    assert_eq!(eff2.build_network, BuildNetworkMode::Nat);
+    assert_eq!(eff2.cpus, 4);
+    assert_eq!(eff2.memory_mib, 4096);
+    assert_eq!(eff2.step_timeout_secs, Some(600));
+    assert_eq!(eff2.profile_override, Some(MachineProfile::MacosGui));
+    assert!(warns2.is_empty());
+}
+
+#[tokio::test]
+async fn multistage_recommend_labels_inherit_override_and_persist_to_manifest() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let (executor, _state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(
+        Arc::new(MockResolver {
+            base: hybrid_base_image(),
+        }),
+        Arc::new(executor),
+    );
+
+    let df = "\
+FROM base:26.5 AS base
+RUN echo base
+LABEL org.nai-vm.recommend.profile=\"macos-headless\" \\
+      org.nai-vm.recommend.cpus=\"4\" \\
+      org.nai-vm.recommend.memory=\"8G\" \\
+      org.nai-vm.boot-args=\"-v keepsyms=1\"
+
+FROM base AS gui
+RUN echo gui
+LABEL org.nai-vm.recommend.profile=\"macos-gui\" \\
+      org.nai-vm.recommend.cpus=\"8\" \\
+      org.nai-vm.recommend.display=\"1920x1080@2x\" \\
+      org.nai-vm.boot-args=\"\"
+";
+
+    // Build `base` target -> gets 4c / 8G / headless / boot-args="-v keepsyms=1"
+    let out_base = orch
+        .execute(
+            BuildJob {
+                build_id: "b-rec-base".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    target: Some("base".to_string()),
+                    tags: vec!["rec:base".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_base.primary_image.profile, MachineProfile::MacosHeadless);
+    assert_eq!(
+        out_base.primary_image.boot_args.as_deref(),
+        Some("-v keepsyms=1")
+    );
+    let rec_base = out_base.primary_image.recommend.as_ref().unwrap();
+    assert_eq!(rec_base.cpus, Some(4));
+    assert_eq!(rec_base.memory_mb, Some(8192));
+    assert_eq!(rec_base.display, None);
+
+    // Build `gui` target -> inherits memory=8G, overrides cpus=8 & profile=gui, adds display, clears boot-args
+    let out_gui = orch
+        .execute(
+            BuildJob {
+                build_id: "b-rec-gui".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    target: Some("gui".to_string()),
+                    tags: vec!["rec:gui".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_gui.primary_image.profile, MachineProfile::MacosGui);
+    assert_eq!(out_gui.primary_image.boot_args, None);
+    let rec_gui = out_gui.primary_image.recommend.as_ref().unwrap();
+    assert_eq!(rec_gui.cpus, Some(8));
+    assert_eq!(rec_gui.memory_mb, Some(8192));
+    assert_eq!(rec_gui.display.as_deref(), Some("1920x1080@2x"));
+
+    // Verify OCI config.json on disk carries `nai.recommend`
+    let dir = out_gui.primary_image.layers[0].parent().unwrap();
+    let cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(cfg["nai"]["profile"], "macos-gui");
+    assert_eq!(cfg["nai"]["recommend"]["cpus"], 8);
+    assert_eq!(cfg["nai"]["recommend"]["memoryMb"], 8192);
+    assert_eq!(cfg["nai"]["recommend"]["display"], "1920x1080@2x");
+
+    // CLI `--profile headless` overrides `LABEL org.nai-vm.recommend.profile="macos-gui"`
+    let out_cli_override = orch
+        .execute(
+            BuildJob {
+                build_id: "b-rec-cli".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    target: Some("gui".to_string()),
+                    profile: Some("headless".to_string()),
+                    tags: vec!["rec:cli".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out_cli_override.primary_image.profile,
+        MachineProfile::MacosHeadless
+    );
+}
+
+#[tokio::test]
+async fn build_resource_directives_do_not_bust_cache_while_network_directive_does() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let (executor, _state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(
+        Arc::new(MockResolver {
+            base: hybrid_base_image(),
+        }),
+        Arc::new(executor),
+    );
+
+    // 1. Initial build with 4c/8G/10m
+    let out1 = orch
+        .execute(
+            BuildJob {
+                build_id: "b-cache-1".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(
+                        "# nai-build-cpus=4\n# nai-build-memory=8G\n# nai-build-timeout=10m\nFROM base:26.5\nRUN echo hello\n"
+                            .to_string(),
+                    ),
+                    tags: vec!["cache:v1".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out1.executed_steps, 1);
+
+    // 2. Changing only build-cpus / build-memory / build-timeout must 100% hit cache!
+    let out2 = orch
+        .execute(
+            BuildJob {
+                build_id: "b-cache-2".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(
+                        "# nai-build-cpus=8\n# nai-build-memory=16G\n# nai-build-timeout=30m\nFROM base:26.5\nRUN echo hello\n"
+                            .to_string(),
+                    ),
+                    tags: vec!["cache:v2".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out2.executed_steps, 0);
+    assert_eq!(out2.cached_steps, 1);
+
+    // 3. Changing `# nai-build-network=none` changes effective RunOp.network -> cache miss!
+    let out3 = orch
+        .execute(
+            BuildJob {
+                build_id: "b-cache-3".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(
+                        "# nai-build-network=none\nFROM base:26.5\nRUN echo hello\n".to_string(),
+                    ),
+                    tags: vec!["cache:v3".to_string()],
+                    ..Default::default()
+                },
+                context_dir: None,
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out3.executed_steps, 1);
+    assert_eq!(out3.cached_steps, 0);
 }

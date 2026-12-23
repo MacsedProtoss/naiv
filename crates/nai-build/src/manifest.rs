@@ -12,8 +12,8 @@ use nai_oci::{
     NAI_STARTUP_MANIFEST_MEDIA_TYPE,
 };
 use nai_protocol::{
-    BootContractKind, DiskBackendKind, ImageBuildProvenance, ImageKind, ImageLineage, ImageRecord,
-    ImageRuntimeConfig, LayerRef, MachineProfile, RootfsFsKind,
+    BootContractKind, DiskBackendKind, ImageBuildProvenance, ImageKind, ImageLineage,
+    ImageRecommendConfig, ImageRecord, ImageRuntimeConfig, LayerRef, MachineProfile, RootfsFsKind,
 };
 use oci_spec::image::{
     Arch, ConfigBuilder, Descriptor, DescriptorBuilder, Digest as OciDigest, History,
@@ -52,6 +52,8 @@ struct NaiConfigExtension {
     #[serde(skip_serializing_if = "Option::is_none")]
     ecid: Option<u64>,
     runtime_config: ImageRuntimeConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recommend: Option<ImageRecommendConfig>,
 }
 
 /// Standard `oci-spec` `ImageConfiguration` augmented with the `nai` extension block.
@@ -84,6 +86,7 @@ pub struct AssembleImageInput {
     pub boot_args: Option<String>,
     pub ecid: Option<u64>,
     pub runtime_config: ImageRuntimeConfig,
+    pub recommend: Option<ImageRecommendConfig>,
     pub history: Vec<OciHistoryEntry>,
     pub build_provenance: Option<ImageBuildProvenance>,
     pub warm_snapshot_id: Option<String>,
@@ -513,6 +516,7 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
             boot_args: input.boot_args.clone(),
             ecid: input.ecid,
             runtime_config: input.runtime_config.clone(),
+            recommend: input.recommend.clone().filter(|r| !r.is_empty()),
         },
     };
     let config_bytes = serde_json::to_vec_pretty(&full_config)?;
@@ -647,6 +651,7 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
         rootfs_fs: input.rootfs_fs,
         boot_contract: input.boot_contract,
         runtime_config: input.runtime_config,
+        recommend: input.recommend.filter(|r| !r.is_empty()),
         warm_snapshot_id: input.warm_snapshot_id,
         build_provenance: input.build_provenance,
         virtual_size: input.virtual_size,
