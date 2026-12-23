@@ -210,6 +210,33 @@ fn image_record_to_resolved_base(rec: nai_protocol::ImageRecord) -> ResolvedBase
 // VmRuntimeProvider backed by ManagerState + nai-vmm + OverlayBD cache volumes
 // =============================================================================
 
+/// Returns `true` if `snap_id` (or any ancestor in its snapshot chain) carries a non-empty disk
+/// artifact (`disk.obd`) that is NOT already included in `base_layers`. Forking a build VM from
+/// such a snapshot and sealing its upper directly onto `base_layers` would drop the intermediate
+/// APFS transaction delta and corrupt the built image.
+fn snapshot_has_unchained_disk_delta(
+    snapshots: &nai_snapshot::SnapshotStore,
+    snap_id: &str,
+    base_layers: &[nai_protocol::LayerRef],
+) -> bool {
+    let Ok(chain) = snapshots.resolve_ancestor_chain(snap_id) else {
+        return true;
+    };
+    chain.iter().any(|m| {
+        let disk_path = snapshots
+            .snapshot_dir(&m.snapshot_id)
+            .join(&m.disk_artifact.relative_path);
+        let non_empty = disk_path
+            .metadata()
+            .map(|md| md.len() > 0)
+            .unwrap_or(false);
+        non_empty
+            && !base_layers
+                .iter()
+                .any(|l| l.local_path().is_some_and(|p| p == disk_path.as_path()))
+    })
+}
+
 pub(crate) struct ManagerVmProvider {
     state: Arc<ManagerState>,
     network_mode: NetworkMode,
@@ -662,11 +689,19 @@ impl VmRuntimeProvider for ManagerVmProvider {
         let (disk_specs, disk_mounts_map) = Self::build_raw_disk_mount_specs(&req.disk_mounts);
         mounts.extend(disk_specs);
 
-        // 1. Prefer instant COW fork when a valid Warm Builder Snapshot exists in SnapshotStore!
-        // If the stage needs cache/bind disk mounts that the snapshot's fixed PCIe slots don't support,
-        // `fork_vm` returns an error and we cleanly fall through to cold boot with all mounts attached.
+        // 1. Prefer instant COW fork ONLY when the snapshot carries no un-chained `disk.obd`
+        // delta outside `req.base_layers`. Ordinary image warm snapshots (`warm-*`) record
+        // boot-time APFS writes into `snapshots/<id>/disk.obd` which is NOT part of
+        // `req.base_layers`; forking from them and sealing the builder upper directly onto
+        // `req.base_layers` omits that intermediate APFS xid delta and corrupts the output image.
         if let Some(ref snap_id) = req.warm_snapshot_id {
-            if self.state.snapshots.load_manifest(snap_id).is_ok() {
+            if snapshot_has_unchained_disk_delta(&self.state.snapshots, snap_id, &req.base_layers) {
+                tracing::info!(
+                    vm_id = %vm_id,
+                    snapshot_id = %snap_id,
+                    "skipping warm snapshot fork for build VM: snapshot carries un-chained disk delta outside base_layers; using clean cold boot"
+                );
+            } else if self.state.snapshots.load_manifest(snap_id).is_ok() {
                 let fork_res = self
                     .state
                     .dispatch_rpc(
@@ -1928,5 +1963,82 @@ mod tests {
         let mut orig_p1 = [0u8; 16];
         orig.read_at(1024, &mut orig_p1).unwrap();
         assert_eq!(&orig_p1, &GPT_GUID_APPLE_APFS_ISC);
+    }
+
+    #[test]
+    fn snapshot_has_unchained_disk_delta_blocks_warm_snapshot_with_boot_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = nai_snapshot::SnapshotStore::new(tmp.path().join("snapshots")).unwrap();
+        let snap_id = "warm-macos-test";
+        let snap_dir = store.snapshot_dir(snap_id);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        let disk_path = snap_dir.join("disk.obd");
+        std::fs::write(&disk_path, b"non-empty-apfs-boot-delta").unwrap();
+
+        let manifest = nai_protocol::SnapshotManifest {
+            schema_version: 1,
+            snapshot_id: snap_id.to_string(),
+            name: snap_id.to_string(),
+            parent_id: None,
+            layer_depth: 0,
+            commit_state: nai_protocol::SnapshotCommitMode::Sealed,
+            published: true,
+            durable: false,
+            boot_session_uuid: "boot-1".to_string(),
+            created_at_unix_ms: 1,
+            profile: nai_protocol::MachineProfile::MacosHeadless,
+            cpus: 4,
+            memory_bytes: 4096 * 1024 * 1024,
+            page_size: 16384,
+            ram_file: "ram.base".to_string(),
+            ranges_file: None,
+            aux_file: None,
+            vmstate_file: "vmstate.bin".to_string(),
+            disk_artifact: nai_protocol::DiskSnapshotArtifact {
+                backend: nai_protocol::DiskBackendKind::OverlayBd,
+                relative_path: "disk.obd".to_string(),
+                virtual_size: 64 * 1024 * 1024 * 1024,
+                logical_block_size: 512,
+                sha256: None,
+                base_lower_layers: vec![tmp.path().join("base0.obd")],
+            },
+            sha256_digests: Default::default(),
+            data_disks: vec![],
+            mount_slots: vec![],
+            host_abi: None,
+            kernel_digest: None,
+            tools_digest: None,
+            dax: None,
+        };
+        store
+            .publish_snapshot(&manifest, nai_protocol::SnapshotCommitMode::Sealed)
+            .unwrap();
+
+        let base_only = vec![nai_protocol::LayerRef::Local {
+            path: tmp.path().join("base0.obd"),
+            digest: Some("sha256:0000".to_string()),
+            size_bytes: Some(100),
+        }];
+        assert!(
+            snapshot_has_unchained_disk_delta(&store, snap_id, &base_only),
+            "warm snapshot with un-chained non-empty disk.obd must not be forked by nai build"
+        );
+
+        let with_snap_disk = vec![
+            base_only[0].clone(),
+            nai_protocol::LayerRef::Local {
+                path: disk_path.clone(),
+                digest: Some("sha256:1111".to_string()),
+                size_bytes: Some(25),
+            },
+        ];
+        assert!(
+            !snapshot_has_unchained_disk_delta(&store, snap_id, &with_snap_disk),
+            "snapshot whose disk.obd is already in base_layers is safe to fork"
+        );
+
+        // Empty disk.obd is also safe.
+        std::fs::write(&disk_path, b"").unwrap();
+        assert!(!snapshot_has_unchained_disk_delta(&store, snap_id, &base_only));
     }
 }
