@@ -1094,78 +1094,174 @@ impl ManagerState {
             let started: VmRecord = serde_json::from_value(started_val)?;
 
             let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-            let mut delay = Duration::from_millis(250);
-            loop {
-                match crate::mounts::push_agent_request(&started.dial_sock, json!({ "op": "ping" }))
+            let ready_log_marker = rec
+                .runtime_config
+                .labels
+                .get(WARM_READY_LOG_LABEL)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            // Phase 1 — Ready: either watch `serial.log` for an image-declared `ready_log` marker
+            // (zero guest perturbation, works even without `nai-agent`), or wait for `nai-agent`
+            // `ping` (plus `WindowServer` on GUI images).
+            if let Some(ref marker) = ready_log_marker {
+                loop {
+                    if serial_log_contains(&run_dir, marker) {
+                        break;
+                    }
+                    if !self.is_child_alive(&warm_vm_id) {
+                        bail!(
+                            "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited before ready_log marker '{marker}' appeared{}",
+                            serial_log_tail_hint(&run_dir)
+                        );
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        bail!(
+                            "warm-up VM '{warm_vm_id}' for image '{canonical_name}' did not emit ready_log marker '{marker}' within {timeout_secs}s"
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            } else {
+                let mut delay = Duration::from_millis(250);
+                loop {
+                    match crate::mounts::push_agent_request(
+                        &started.dial_sock,
+                        json!({ "op": "ping" }),
+                    )
                     .await
-                {
-                    Ok(_) => break,
-                    Err(e) => {
+                    {
+                        Ok(_) => break,
+                        Err(e) => {
+                            if !self.is_child_alive(&warm_vm_id) {
+                                bail!(
+                                    "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited before nai-agent became ready{}",
+                                    serial_log_tail_hint(&run_dir)
+                                );
+                            }
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(e).with_context(|| {
+                                    format!(
+                                        "warm-up VM '{warm_vm_id}' for image '{canonical_name}' did not reach nai-agent readiness within {timeout_secs}s"
+                                    )
+                                });
+                            }
+                            tokio::time::sleep(delay).await;
+                            delay = (delay * 2).min(Duration::from_secs(1));
+                        }
+                    }
+                }
+
+                // For GUI images, wait until `WindowServer` is running (using `/bin/ps`, which
+                // queries `sysctl` directly without needing `sysmond`, unlike `/usr/bin/pgrep`,
+                // and without coupling to optional apps like `Dock`).
+                if profile == MachineProfile::MacosGui {
+                    let gui_ready_deadline =
+                        (tokio::time::Instant::now() + Duration::from_secs(60)).min(deadline);
+                    loop {
                         if !self.is_child_alive(&warm_vm_id) {
-                            let serial_hint = std::fs::read_to_string(run_dir.join("serial.log"))
-                                .ok()
-                                .and_then(|s| {
-                                    let tail: Vec<&str> = s
-                                        .lines()
-                                        .rev()
-                                        .filter(|l| !l.trim().is_empty())
-                                        .take(6)
-                                        .collect();
-                                    if tail.is_empty() {
-                                        None
-                                    } else {
-                                        let mut ordered = tail;
-                                        ordered.reverse();
-                                        Some(ordered.join(" | "))
-                                    }
-                                })
-                                .unwrap_or_default();
                             bail!(
-                                "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited before nai-agent became ready{}",
-                                if serial_hint.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" (serial tail: {serial_hint})")
-                                }
+                                "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited before WindowServer became ready{}",
+                                serial_log_tail_hint(&run_dir)
                             );
                         }
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(e).with_context(|| {
-                                format!(
-                                    "warm-up VM '{warm_vm_id}' for image '{canonical_name}' did not reach nai-agent readiness within {timeout_secs}s"
-                                )
-                            });
+                        let check = crate::mounts::push_agent_request(
+                            &started.dial_sock,
+                            json!({
+                                "op": "exec",
+                                "cmd": "/bin/sh",
+                                "args": ["-c", "/bin/ps -ax -o comm= | /usr/bin/grep -q '/WindowServer$'"],
+                            }),
+                        )
+                        .await;
+                        let ready = check
+                            .ok()
+                            .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                            == Some(true);
+                        if ready {
+                            break;
                         }
-                        tokio::time::sleep(delay).await;
-                        delay = (delay * 2).min(Duration::from_secs(1));
+                        if tokio::time::Instant::now() >= gui_ready_deadline {
+                            tracing::warn!(
+                                vm_id = %warm_vm_id,
+                                image = %canonical_name,
+                                "WindowServer readiness check timed out; proceeding to quiescence"
+                            );
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
                     }
                 }
             }
 
-            // For GUI images, wait briefly (up to 30s) for WindowServer + Dock so both the
-            // Startup Manifest and the GUI Warm Snapshot capture the full logged-in desktop.
-            if profile == MachineProfile::MacosGui {
-                let gui_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-                while tokio::time::Instant::now() < gui_deadline {
-                    let check = crate::mounts::push_agent_request(
-                        &started.dial_sock,
-                        json!({
-                            "op": "exec",
-                            "cmd": "/bin/sh",
-                            "args": ["-c", "pgrep -x WindowServer >/dev/null && pgrep -x Dock >/dev/null"],
-                        }),
-                    )
-                    .await;
-                    let ready = check
-                        .ok()
-                        .and_then(|v| v.get("exit_code").and_then(|c| c.as_i64()))
-                        == Some(0);
-                    if ready {
-                        break;
+            // Phase 2 — Quiet: zero-perturbation host-side convergence via `proc_pid_rusage` on
+            // the VMM process. Waits until CPU < 5% and |Δphys_footprint| < 2 MiB/s for 3
+            // consecutive 1s intervals (adapting automatically to fast or slow host hardware),
+            // failing fast if the VM exits unexpectedly.
+            let settle_started = tokio::time::Instant::now();
+            let settle_max_secs = params
+                .get("settle_timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(WARM_QUIESCE_MAX_SECS)
+                .clamp(0, 300);
+            let settle_deadline =
+                (settle_started + Duration::from_secs(settle_max_secs)).min(deadline);
+            let mut settled = false;
+            if settle_max_secs > 0 {
+                if let Some(vmm_pid) = started.pid {
+                    if let Some(mut prev) = sample_process_rusage(vmm_pid) {
+                        let mut prev_at = tokio::time::Instant::now();
+                        let mut tracker = QuiesceTracker::new(WARM_QUIESCE_STREAK_SECS);
+                        let mut last_cpu_pct = 0.0f64;
+                        let mut last_delta_pf = 0u64;
+                        while tokio::time::Instant::now() < settle_deadline {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            if !self.is_child_alive(&warm_vm_id) {
+                                bail!(
+                                    "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited during quiescence settle{}",
+                                    serial_log_tail_hint(&run_dir)
+                                );
+                            }
+                            let now = tokio::time::Instant::now();
+                            let Some(cur) = sample_process_rusage(vmm_pid) else {
+                                break;
+                            };
+                            let dt_ns = now.duration_since(prev_at).as_nanos().max(1) as f64;
+                            let d_cpu_ns = cur.0.saturating_sub(prev.0) as f64;
+                            let cpu_pct = (d_cpu_ns / dt_ns) * 100.0;
+                            let delta_pf = cur.1.abs_diff(prev.1);
+                            last_cpu_pct = cpu_pct;
+                            last_delta_pf = delta_pf;
+                            prev = cur;
+                            prev_at = now;
+                            if tracker.record(cpu_pct, delta_pf) {
+                                settled = true;
+                                break;
+                            }
+                        }
+                        if !settled {
+                            tracing::warn!(
+                                vm_id = %warm_vm_id,
+                                image = %canonical_name,
+                                elapsed_ms = settle_started.elapsed().as_millis() as u64,
+                                last_cpu_pct = format!("{last_cpu_pct:.1}"),
+                                last_delta_footprint_kib = last_delta_pf / 1024,
+                                "warm-up VM did not reach full quiescence before cap; capturing snapshot anyway"
+                            );
+                        } else {
+                            tracing::info!(
+                                vm_id = %warm_vm_id,
+                                image = %canonical_name,
+                                elapsed_ms = settle_started.elapsed().as_millis() as u64,
+                                last_cpu_pct = format!("{last_cpu_pct:.1}"),
+                                "warm-up VM reached quiescence"
+                            );
+                        }
                     }
-                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
+            let settle_elapsed_ms = settle_started.elapsed().as_millis() as u64;
 
             // Export the cold-boot Startup Manifest BEFORE `reclaim_before_save` so memory reclaim
             // activity never pollutes the boot read trace.
@@ -1284,6 +1380,8 @@ impl ManagerState {
                 "startup_manifest_ranges": sm_recorded.as_ref().map(|(_, _, r, _)| *r),
                 "startup_manifest_covered_bytes": sm_recorded.as_ref().map(|(_, _, _, c)| *c),
                 "host_abi": local_abi,
+                "settled": settled,
+                "settle_elapsed_ms": settle_elapsed_ms,
                 "reused": false,
             }))
         }
@@ -1466,5 +1564,148 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<(PathBuf, u64, SystemTime)>
                 }
             }
         }
+    }
+}
+
+const WARM_READY_LOG_LABEL: &str = "org.naios.warm.ready_log";
+const WARM_QUIESCE_STREAK_SECS: u32 = 3;
+const WARM_QUIESCE_CPU_PCT_MAX: f64 = 5.0;
+const WARM_QUIESCE_FOOTPRINT_DELTA_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const WARM_QUIESCE_MAX_SECS: u64 = 60;
+
+fn serial_log_tail_hint(run_dir: &Path) -> String {
+    let serial_hint = std::fs::read_to_string(run_dir.join("serial.log"))
+        .ok()
+        .and_then(|s| {
+            let mut tail: Vec<&str> = s
+                .lines()
+                .rev()
+                .filter(|l| !l.trim().is_empty())
+                .take(6)
+                .collect();
+            if tail.is_empty() {
+                None
+            } else {
+                tail.reverse();
+                Some(tail.join(" | "))
+            }
+        })
+        .unwrap_or_default();
+    if serial_hint.is_empty() {
+        String::new()
+    } else {
+        format!(" (serial tail: {serial_hint})")
+    }
+}
+
+fn serial_log_contains(run_dir: &Path, needle: &str) -> bool {
+    std::fs::read(run_dir.join("serial.log"))
+        .ok()
+        .is_some_and(|bytes| String::from_utf8_lossy(&bytes).contains(needle))
+}
+
+struct QuiesceTracker {
+    streak: u32,
+    required_streak: u32,
+}
+
+impl QuiesceTracker {
+    fn new(required_streak: u32) -> Self {
+        Self {
+            streak: 0,
+            required_streak: required_streak.max(1),
+        }
+    }
+
+    fn record(&mut self, cpu_pct: f64, delta_footprint_bytes: u64) -> bool {
+        if cpu_pct < WARM_QUIESCE_CPU_PCT_MAX
+            && delta_footprint_bytes < WARM_QUIESCE_FOOTPRINT_DELTA_MAX_BYTES
+        {
+            self.streak += 1;
+            self.streak >= self.required_streak
+        } else {
+            self.streak = 0;
+            false
+        }
+    }
+}
+
+/// Zero-perturbation host-side sample of `(total_cpu_ns, phys_footprint_bytes)` for `pid` via
+/// macOS `proc_pid_rusage(RUSAGE_INFO_V4)`. Returns `None` on non-macOS or if the process exited.
+#[cfg(target_os = "macos")]
+fn sample_process_rusage(pid: u32) -> Option<(u64, u64)> {
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+    extern "C" {
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+    }
+
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V4,
+            (&mut info as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+
+    let mut tb = MachTimebaseInfo { numer: 1, denom: 1 };
+    unsafe {
+        let _ = mach_timebase_info(&mut tb);
+    }
+    let denom = (tb.denom.max(1)) as u128;
+    let total_ticks = (info.ri_user_time as u128).saturating_add(info.ri_system_time as u128);
+    let total_cpu_ns = ((total_ticks.saturating_mul(tb.numer as u128)) / denom) as u64;
+    Some((total_cpu_ns, info.ri_phys_footprint))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sample_process_rusage(_pid: u32) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(test)]
+mod warm_quiesce_tests {
+    use super::*;
+
+    #[test]
+    fn quiesce_tracker_requires_consecutive_quiet_samples() {
+        let mut t = QuiesceTracker::new(3);
+        assert!(!t.record(2.0, 0));
+        assert!(!t.record(1.5, 512 * 1024));
+        // Spike resets streak
+        assert!(!t.record(12.0, 0));
+        assert!(!t.record(1.0, 0));
+        assert!(!t.record(4.9, 1024 * 1024));
+        // Footprint jump resets streak
+        assert!(!t.record(1.0, 3 * 1024 * 1024));
+        // 3 consecutive quiet samples -> converged
+        assert!(!t.record(2.0, 0));
+        assert!(!t.record(1.8, 256 * 1024));
+        assert!(t.record(1.1, 0));
+    }
+
+    #[test]
+    fn serial_log_contains_matches_ready_log_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!serial_log_contains(tmp.path(), "NAI_READY"));
+        std::fs::write(tmp.path().join("serial.log"), b"booting...\nNAI_READY\n").unwrap();
+        assert!(serial_log_contains(tmp.path(), "NAI_READY"));
+        assert!(!serial_log_contains(tmp.path(), "OTHER_MARKER"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sample_process_rusage_reads_self_footprint_and_cpu() {
+        let (cpu_ns, pf) =
+            sample_process_rusage(std::process::id()).expect("proc_pid_rusage on self");
+        assert!(pf > 0, "expected non-zero phys_footprint, got {pf}");
+        assert!(cpu_ns > 0, "expected non-zero cpu_ns, got {cpu_ns}");
     }
 }
