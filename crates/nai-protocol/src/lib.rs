@@ -2,12 +2,14 @@
 
 mod agent;
 pub mod api;
+pub mod display_stream;
 mod mount_parse;
 mod mounts;
 pub mod network;
 
 pub use agent::*;
 pub use api::*;
+pub use display_stream::*;
 pub use mount_parse::*;
 pub use mounts::*;
 pub use network::*;

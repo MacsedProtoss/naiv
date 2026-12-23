@@ -8,6 +8,7 @@
 
 mod build;
 mod cluster;
+mod display_stream;
 mod events;
 mod http_api;
 mod metrics;

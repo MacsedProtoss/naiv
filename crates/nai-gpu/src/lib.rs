@@ -18,6 +18,7 @@
 
 pub(crate) mod boot_log;
 pub mod recorder;
+pub mod streamer;
 pub mod window;
 
 use anyhow::{bail, Result};

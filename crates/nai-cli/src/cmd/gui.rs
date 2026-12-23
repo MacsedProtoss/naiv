@@ -15,6 +15,18 @@ pub struct ViewArgs {
     /// Optional native window title.
     #[arg(long)]
     pub title: Option<String>,
+    /// Video codec for remote/WS display streaming (`hevc` or `h264`).
+    #[arg(long, default_value = "hevc")]
+    pub codec: String,
+    /// Target frame rate cap for remote/WS display streaming (`1..=60`).
+    #[arg(long, default_value_t = 60)]
+    pub fps: u32,
+    /// Client-side maximum bitrate in bits/sec for remote/WS streaming (clamped by node cap).
+    #[arg(long = "max-bitrate", default_value_t = 10_000_000)]
+    pub max_bitrate: u32,
+    /// Force WebSocket VideoToolbox streaming even when viewing a local macOS VM (debug/test).
+    #[arg(long)]
+    pub stream: bool,
     #[arg(long, hide = true)]
     pub ctrl_sock: Option<PathBuf>,
 }
@@ -236,7 +248,263 @@ pub fn run_view(
     _ctrl_sock: Option<&Path>,
     _title: Option<&str>,
 ) -> Result<()> {
-    bail!("`nai view` uses native macOS AppKit/Metal IOSurface rendering and is only supported on local Apple Silicon macOS hosts")
+    bail!("`nai view` uses native macOS AppKit/Metal rendering and is only supported on macOS clients (use `nai gui screenshot` or `nai gui record -d` on Linux)")
+}
+
+/// Remote (or `--stream`) display viewer over `WS /v1/vms/{id}/display/stream` using Apple Silicon
+/// VideoToolbox hardware decode -> global BGRA `IOSurface` -> existing `MetalWindow`.
+/// Must be called on the OS main thread (macOS AppKit requirement).
+#[cfg(target_os = "macos")]
+pub fn run_view_remote(client: NaiClient, args: &ViewArgs) -> Result<()> {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use futures_util::{SinkExt, StreamExt};
+    use nai_gpu::streamer::VtScreenDecoder;
+    use nai_gpu::window::{MetalWindow, WindowInputEvent};
+    use nai_gpu::CursorState;
+    use nai_protocol::{
+        unpack_display_binary_frame, DisplayInputEvent, DisplayStreamClientMsg,
+        DisplayStreamServerMsg, StreamVideoCodec,
+    };
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let codec = StreamVideoCodec::parse(&args.codec).map_err(|e| anyhow::anyhow!(e))?;
+    let fps = args.fps.clamp(1, 60);
+    let max_bitrate = args.max_bitrate.max(500_000);
+    let vm_id = args.vm_id.clone();
+    let title = args
+        .title
+        .clone()
+        .unwrap_or_else(|| format!("nai remote — {vm_id} ({})", codec.as_str()));
+
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<WindowInputEvent>();
+    let window = MetalWindow::create(&title, 1280, 800, 1, move |ev| {
+        let _ = input_tx.send(ev);
+    })?;
+    let handle = window.handle();
+    let handle_bg = handle.clone();
+    let err_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<anyhow::Error>));
+    let err_bg = std::sync::Arc::clone(&err_slot);
+
+    let worker = std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if let Ok(mut g) = err_bg.lock() {
+                    *g = Some(e.into());
+                }
+                handle_bg.close();
+                return;
+            }
+        };
+
+        let handle_close = handle_bg.clone();
+        let res: Result<()> = rt.block_on(async move {
+            let ws_path = format!("/v1/vms/{}/display/stream", percent_encode(&vm_id));
+            let ws = client.open_ws(&ws_path).await?;
+            let (mut ws_tx, mut ws_rx) = ws.split();
+
+            let init_cfg = DisplayStreamClientMsg::Config {
+                codec,
+                box_dims: [1920, 1200],
+                fps,
+                bitrate: max_bitrate,
+                key: true,
+            };
+            ws_tx
+                .send(WsMsg::Text(serde_json::to_string(&init_cfg)?.into()))
+                .await?;
+
+            let mut decoder = VtScreenDecoder::new()?;
+            let mut last_cursor_hash: u64 = 0;
+
+            loop {
+                tokio::select! {
+                    ws_item = ws_rx.next() => {
+                        let Some(item) = ws_item else { break };
+                        match item? {
+                            WsMsg::Binary(bin) => {
+                                let (hdr, payload): (DisplayStreamServerMsg, &[u8]) =
+                                    unpack_display_binary_frame(&bin)
+                                        .map_err(|e| anyhow::anyhow!(e))?;
+                                match hdr {
+                                    DisplayStreamServerMsg::Frame {
+                                        seq,
+                                        codec: frame_codec,
+                                        w,
+                                        h,
+                                        scale,
+                                        pts_us,
+                                        record,
+                                        ..
+                                    } => {
+                                        let rec_bytes = record
+                                            .as_deref()
+                                            .and_then(|s| B64.decode(s).ok());
+                                        let info = decoder.decode(
+                                            frame_codec,
+                                            w,
+                                            h,
+                                            scale,
+                                            rec_bytes.as_deref(),
+                                            payload,
+                                            pts_us,
+                                        )?;
+                                        handle_bg.update_frame(&info);
+                                        let ack = DisplayStreamClientMsg::Ack { seq, pts_us };
+                                        let _ = ws_tx
+                                            .send(WsMsg::Text(serde_json::to_string(&ack)?.into()))
+                                            .await;
+                                    }
+                                    DisplayStreamServerMsg::Cursor {
+                                        visible,
+                                        has_glyph,
+                                        non_premultiplied,
+                                        w,
+                                        h,
+                                        hot_x,
+                                        hot_y,
+                                        hash,
+                                    } => {
+                                        let rgba_b64 = if !payload.is_empty() {
+                                            last_cursor_hash = hash;
+                                            Some(B64.encode(payload))
+                                        } else if hash == last_cursor_hash {
+                                            None
+                                        } else {
+                                            None
+                                        };
+                                        let cur = CursorState {
+                                            seq: hash,
+                                            visible,
+                                            has_glyph,
+                                            non_premultiplied,
+                                            width: w,
+                                            height: h,
+                                            hot_x,
+                                            hot_y,
+                                            glyph_hash: hash,
+                                            rgba_b64: rgba_b64.unwrap_or_default(),
+                                        };
+                                        handle_bg.update_cursor(&cur);
+                                    }
+                                    DisplayStreamServerMsg::Error { code, message } => {
+                                        eprintln!("[nai view] server error ({code}): {message}");
+                                    }
+                                }
+                            }
+                            WsMsg::Text(txt) => {
+                                if let Ok(DisplayStreamServerMsg::Error { code, message }) =
+                                    serde_json::from_str(&txt)
+                                {
+                                    eprintln!("[nai view] server error ({code}): {message}");
+                                }
+                            }
+                            WsMsg::Close(_) => break,
+                            WsMsg::Ping(p) => {
+                                let _ = ws_tx.send(WsMsg::Pong(p)).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                    ev = input_rx.recv() => {
+                        let Some(ev) = ev else {
+                            let _ = ws_tx.send(WsMsg::Close(None)).await;
+                            break;
+                        };
+                        let msg = match ev {
+                            WindowInputEvent::MouseMove { x_norm, y_norm } => {
+                                Some(DisplayStreamClientMsg::Input(DisplayInputEvent::MouseMove {
+                                    x: (x_norm as f64) / 32767.0,
+                                    y: (y_norm as f64) / 32767.0,
+                                }))
+                            }
+                            WindowInputEvent::MouseButton { button, pressed, x_norm, y_norm } => {
+                                Some(DisplayStreamClientMsg::Input(DisplayInputEvent::MouseBtn {
+                                    button,
+                                    down: pressed,
+                                    x: (x_norm as f64) / 32767.0,
+                                    y: (y_norm as f64) / 32767.0,
+                                }))
+                            }
+                            WindowInputEvent::MouseScroll { dx, dy } => {
+                                Some(DisplayStreamClientMsg::Input(DisplayInputEvent::Scroll {
+                                    dx: dx as f64,
+                                    dy: dy as f64,
+                                }))
+                            }
+                            WindowInputEvent::ScrollPrecise { dx_lines, dy_lines, .. } => {
+                                Some(DisplayStreamClientMsg::Input(DisplayInputEvent::Scroll {
+                                    dx: dx_lines,
+                                    dy: dy_lines,
+                                }))
+                            }
+                            WindowInputEvent::Key { macos_vk, pressed } => {
+                                Some(DisplayStreamClientMsg::Input(DisplayInputEvent::Key {
+                                    vk: macos_vk,
+                                    down: pressed,
+                                    mods: 0,
+                                }))
+                            }
+                            WindowInputEvent::DisplayResize { width, height } => {
+                                let cfg = DisplayStreamClientMsg::Config {
+                                    codec,
+                                    box_dims: [width.saturating_mul(2).clamp(320, 3840), height.saturating_mul(2).clamp(240, 2400)],
+                                    fps,
+                                    bitrate: max_bitrate,
+                                    key: false,
+                                };
+                                let _ = ws_tx
+                                    .send(WsMsg::Text(serde_json::to_string(&cfg)?.into()))
+                                    .await;
+                                Some(DisplayStreamClientMsg::Input(DisplayInputEvent::Resize {
+                                    w: width,
+                                    h: height,
+                                }))
+                            }
+                            _ => None,
+                        };
+                        if let Some(m) = msg {
+                            if ws_tx
+                                .send(WsMsg::Text(serde_json::to_string(&m)?.into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        if let Err(e) = res {
+            if let Ok(mut g) = err_bg.lock() {
+                *g = Some(e);
+            }
+        }
+        handle_close.close();
+    });
+
+    // Run AppKit event loop on OS main thread until window closes or stream ends.
+    window.run();
+    let _ = worker.join();
+    if let Ok(mut g) = err_slot.lock() {
+        if let Some(err) = g.take() {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn run_view_remote(_client: NaiClient, _args: &ViewArgs) -> Result<()> {
+    bail!("`nai view` uses native macOS AppKit/Metal rendering and is only supported on macOS clients (use `nai gui screenshot`, `nai gui record -d`, or a WebCodecs browser client on Linux)")
 }
 
 /// Foreground VideoToolbox recorder — runs before Tokio starts for clean SIGINT/SIGTERM handling.

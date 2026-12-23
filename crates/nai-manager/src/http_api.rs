@@ -43,7 +43,7 @@ const MAX_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
 // Error & Response Helpers
 // =============================================================================
 
-struct ApiErr {
+pub(crate) struct ApiErr {
     status: StatusCode,
     body: ApiError,
 }
@@ -106,7 +106,7 @@ impl IntoResponse for ApiErr {
     }
 }
 
-type ApiResult<T> = std::result::Result<T, ApiErr>;
+pub(crate) type ApiResult<T> = std::result::Result<T, ApiErr>;
 
 fn json_status<T: Serialize>(status: StatusCode, value: &T) -> Response {
     (status, Json(value)).into_response()
@@ -339,6 +339,10 @@ fn build_router(state: Arc<ManagerState>) -> Router {
                 .put(vm_display_resize),
         )
         .route("/v1/vms/{id}/display/events", get(vm_display_events_sse))
+        .route(
+            "/v1/vms/{id}/display/stream",
+            get(crate::display_stream::vm_display_stream_ws),
+        )
         .route("/v1/vms/{id}/screenshot", get(vm_screenshot))
         .route("/v1/vms/{id}/input", post(vm_input))
         .route(

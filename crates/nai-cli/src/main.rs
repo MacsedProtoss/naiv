@@ -340,10 +340,17 @@ fn run_cli() -> Result<()> {
 
     // Native AppKit/Metal window MUST run on the OS main thread before Tokio starts.
     if let Cmd::View(args) = cli.cmd {
-        if resolved_conn.is_remote() {
-            bail!(
-                "`nai view` requires local macOS Metal IOSurface access and is not supported over a remote cluster endpoint/context (use `nai gui screenshot`, `nai gui record -d`, or `nai remote-view`)"
-            );
+        if resolved_conn.is_remote() || args.stream {
+            let client = match resolved_conn {
+                ResolvedConnection::Remote { endpoint, .. } => {
+                    NaiClient::with_remote_endpoint(data_dir.clone(), endpoint)
+                }
+                ResolvedConnection::Local {
+                    socket: Some(sock), ..
+                } => NaiClient::with_socket(data_dir.clone(), sock),
+                ResolvedConnection::Local { socket: None, .. } => NaiClient::new(data_dir.clone()),
+            };
+            return cmd::gui::run_view_remote(client, &args);
         }
         return cmd::gui::run_view(
             &data_dir,
