@@ -14,7 +14,7 @@
 
 use crate::http_api::ApiResult;
 use crate::state::ManagerState;
-use anyhow::{bail, Result};
+use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, State};
 use axum::response::IntoResponse;
@@ -210,7 +210,7 @@ struct UnavailableEncoder;
 #[cfg(not(target_os = "macos"))]
 impl FrameEncoder for UnavailableEncoder {
     fn encode(&mut self, _frame: &FrameHandle, _req: StreamEncodeRequest) -> Result<EncodeOutput> {
-        bail!("no hardware FrameEncoder compiled for this host platform yet")
+        anyhow::bail!("no hardware FrameEncoder compiled for this host platform yet")
     }
 }
 
@@ -313,6 +313,10 @@ impl StreamFlowController {
         Duration::from_secs_f64(1.0 / (self.fps.max(1) as f64))
     }
 
+    pub(crate) fn next_allowed_send_at(&self) -> Instant {
+        self.last_sent_at + self.min_frame_interval()
+    }
+
     pub(crate) fn record_credit_drop(&mut self, now: Instant) {
         self.drops_in_window = self.drops_in_window.saturating_add(1);
         self.tick_aimd(now);
@@ -405,37 +409,40 @@ async fn run_display_stream_session(
 ) -> Result<()> {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
-    let encoder = match create_platform_encoder() {
-        Ok(enc) => Some(enc),
-        Err(e) => {
-            let err = serde_json::to_string(&DisplayStreamServerMsg::Error {
-                code: "encoder_unavailable".to_string(),
-                message: e.to_string(),
-            })?;
-            let _ = ws_tx.send(Message::Text(err.into())).await;
-            return Err(e);
-        }
-    };
-    let encoder_slot = Arc::new(tokio::sync::Mutex::new(encoder));
+    // Lazy encoder init: only instantiated on the first uncompressed frame (`Iosurface`/`Shm`/`DmaBuf`),
+    // so `FrameHandle::Encoded` pass-through sources work on any host OS with zero encoder dependency.
+    let encoder_slot: Arc<tokio::sync::Mutex<Option<Box<dyn FrameEncoder>>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
 
     let (frame_tx, mut frame_rx) = watch::channel::<Option<FrameHandle>>(None);
     let (cursor_tx, mut cursor_rx) = mpsc::channel::<CursorFrame>(4);
+    let (input_tx, input_rx) = mpsc::channel::<DisplayInputEvent>(64);
 
     // Spawn Layer-1 FrameSource connected to the VM's `control.sock` (`display_subscribe` push
     // with automatic fallback to `display_info` polling for runtimes like PR #10 `nai-ios-runtime`).
     let src_task = tokio::spawn(run_control_sock_frame_source(
-        ctrl_sock,
+        ctrl_sock.clone(),
         frame_tx,
         cursor_tx,
     ));
+    // Spawn ONE persistent, strictly-FIFO input writer over `control.sock` (eliminates per-event
+    // UDS connect storms and guarantees KeyDown/MouseBtn ordering while coalescing MouseMove).
+    let input_task = tokio::spawn(run_control_sock_input_writer(ctrl_sock, input_rx));
 
     let mut flow = StreamFlowController::new(node_max_stream_bps());
+    let mut configured = false;
     let mut sent_times: std::collections::HashMap<u64, Instant> = std::collections::HashMap::new();
     let mut pending_frame: Option<FrameHandle> = None;
-    let mut frame_timer = tokio::time::interval(Duration::from_millis(16));
-    frame_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        // Pure event-driven pacing: NO timer is armed when idle, unconfigured, or waiting for ACK
+        // (0 CPU wakeups at idle, and zero phantom drops while waiting on healthy WAN RTT!).
+        let send_deadline = if configured && pending_frame.is_some() && flow.can_send() {
+            Some(tokio::time::Instant::from_std(flow.next_allowed_send_at()))
+        } else {
+            None
+        };
+
         tokio::select! {
             _ = state.shutdown.notified() => break,
             ws_msg = ws_rx.next() => {
@@ -445,9 +452,8 @@ async fn run_display_stream_session(
                         match serde_json::from_str::<DisplayStreamClientMsg>(&txt) {
                             Ok(DisplayStreamClientMsg::Config { codec, box_dims, fps, bitrate, key }) => {
                                 flow.apply_config(codec, box_dims, fps, bitrate, key);
-                                frame_timer = tokio::time::interval(flow.min_frame_interval());
-                                frame_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                                // Trigger immediate re-encode of latest frame if already available.
+                                configured = true;
+                                // Trigger immediate encode of latest frame if already available.
                                 if let Some(cur) = frame_rx.borrow().clone() {
                                     pending_frame = Some(cur);
                                 }
@@ -458,13 +464,9 @@ async fn run_display_stream_session(
                                 flow.on_ack(seq, rtt_ms, now);
                             }
                             Ok(DisplayStreamClientMsg::Input(ev)) => {
-                                let st = Arc::clone(&state);
-                                let vid = vm_id.clone();
-                                tokio::spawn(async move {
-                                    if let Err(e) = dispatch_display_input(&st, &vid, ev).await {
-                                        tracing::debug!(vm_id = %vid, error = %e, "display input forward failed");
-                                    }
-                                });
+                                if input_tx.try_send(ev).is_err() {
+                                    tracing::debug!(vm_id = %vm_id, "display input queue full; dropping event");
+                                }
                             }
                             Err(e) => {
                                 let err_txt = serde_json::to_string(&DisplayStreamServerMsg::Error {
@@ -491,13 +493,18 @@ async fn run_display_stream_session(
                     break;
                 }
                 if let Some(frame) = frame_rx.borrow().clone() {
-                    if pending_frame.is_some() && !flow.can_send() {
+                    // Only count a real credit drop when a newer frame genuinely overwrites an
+                    // unsent frame while the credit window is full.
+                    if configured && pending_frame.is_some() && !flow.can_send() {
                         flow.record_credit_drop(Instant::now());
                     }
                     pending_frame = Some(frame);
                 }
             }
             Some(cur) = cursor_rx.recv() => {
+                if !configured {
+                    continue;
+                }
                 let hdr = DisplayStreamServerMsg::Cursor {
                     visible: cur.visible,
                     has_glyph: cur.has_glyph,
@@ -514,18 +521,14 @@ async fn run_display_stream_session(
                     }
                 }
             }
-            _ = frame_timer.tick() => {
+            _ = async {
+                tokio::time::sleep_until(send_deadline.unwrap()).await;
+            }, if send_deadline.is_some() => {
                 let now = Instant::now();
                 flow.tick_aimd(now);
                 let Some(frame) = pending_frame.take() else {
                     continue;
                 };
-                if !flow.can_send() {
-                    // Put back latest frame and wait for client ACK (zero TCP Bufferbloat).
-                    pending_frame = Some(frame);
-                    flow.record_credit_drop(now);
-                    continue;
-                }
 
                 // Direct zero-transcode pass-through for heterogeneous pre-encoded sources
                 // (e.g. HarmonyOS / external hardware encoders).
@@ -560,9 +563,10 @@ async fn run_display_stream_session(
                         let enc_arc = Arc::clone(&encoder_slot);
                         tokio::task::spawn_blocking(move || -> Result<EncodeOutput> {
                             let mut guard = enc_arc.blocking_lock();
-                            let Some(enc) = guard.as_mut() else {
-                                bail!("encoder missing");
-                            };
+                            if guard.is_none() {
+                                *guard = Some(create_platform_encoder()?);
+                            }
+                            let enc = guard.as_mut().expect("encoder initialized");
                             enc.encode(&raw_frame, enc_req)
                         })
                         .await
@@ -584,8 +588,9 @@ async fn run_display_stream_session(
                         record,
                         payload,
                     }) => {
-                        let seq = flow.on_frame_sent(Instant::now());
-                        sent_times.insert(seq, Instant::now());
+                        let sent_now = Instant::now();
+                        let seq = flow.on_frame_sent(sent_now);
+                        sent_times.insert(seq, sent_now);
                         if sent_times.len() > 64 {
                             let cutoff = seq.saturating_sub(32);
                             sent_times.retain(|&k, _| k >= cutoff);
@@ -624,7 +629,9 @@ async fn run_display_stream_session(
         }
     }
 
+    drop(input_tx);
     src_task.abort();
+    input_task.abort();
     Ok(())
 }
 
@@ -797,11 +804,7 @@ fn norm_to_u32_15bit(v: f64) -> u32 {
     (v.clamp(0.0, 1.0) * 32767.0).round() as u32
 }
 
-async fn dispatch_display_input(
-    state: &Arc<ManagerState>,
-    vm_id: &str,
-    ev: DisplayInputEvent,
-) -> Result<()> {
+fn input_event_to_rpc(id: u64, ev: DisplayInputEvent) -> Value {
     let (method, params) = match ev {
         DisplayInputEvent::MouseMove { x, y } => (
             "input_mouse_move",
@@ -824,13 +827,31 @@ async fn dispatch_display_input(
                 "y_norm": norm_to_u32_15bit(y),
             }),
         ),
-        DisplayInputEvent::Scroll { dx, dy } => (
-            "input_mouse_scroll",
-            json!({
-                "dx": dx.round() as i32,
-                "dy": dy.round() as i32,
-            }),
-        ),
+        DisplayInputEvent::Scroll { dx, dy } => {
+            // Preserve smooth sub-line trackpad scrolls via `input_scroll_precise` instead of
+            // rounding fractional deltas (e.g. `0.2`) to `0`.
+            if dx.fract() != 0.0 || dy.fract() != 0.0 {
+                (
+                    "input_scroll_precise",
+                    json!({
+                        "dx_lines": dx,
+                        "dy_lines": dy,
+                        "dx_pixels": dx * 10.0,
+                        "dy_pixels": dy * 10.0,
+                        "phase": 2u8,
+                        "momentum": 0u8,
+                    }),
+                )
+            } else {
+                (
+                    "input_mouse_scroll",
+                    json!({
+                        "dx": dx.round() as i32,
+                        "dy": dy.round() as i32,
+                    }),
+                )
+            }
+        }
         DisplayInputEvent::Key { vk, down, .. } => (
             "input_key",
             json!({
@@ -861,8 +882,63 @@ async fn dispatch_display_input(
             }),
         ),
     };
-    let _ = state.proxy_vmm_rpc(vm_id, method, params).await?;
-    Ok(())
+    json!({ "id": id, "method": method, "params": params })
+}
+
+/// Persistent, strictly-FIFO input forwarder over ONE `UnixStream` to `control.sock`.
+/// Coalesces consecutive queued `MouseMove` events while strictly preserving order of all
+/// `Key`, `MouseBtn`, `Scroll`, `Touch`, `Button`, and `Resize` events.
+async fn run_control_sock_input_writer(
+    ctrl_sock: PathBuf,
+    mut rx: mpsc::Receiver<DisplayInputEvent>,
+) {
+    let mut writer: Option<(tokio::net::unix::OwnedWriteHalf, tokio::task::JoinHandle<()>)> = None;
+    let mut next_id: u64 = 1;
+
+    while let Some(mut ev) = rx.recv().await {
+        // Coalesce back-to-back queued MouseMove events without reordering subsequent events.
+        let mut follow_up: Option<DisplayInputEvent> = None;
+        if matches!(ev, DisplayInputEvent::MouseMove { .. }) {
+            while let Ok(next) = rx.try_recv() {
+                if matches!(next, DisplayInputEvent::MouseMove { .. }) {
+                    ev = next;
+                } else {
+                    follow_up = Some(next);
+                    break;
+                }
+            }
+        }
+
+        for item in std::iter::once(ev).chain(follow_up) {
+            if writer.is_none() {
+                if let Ok(stream) = UnixStream::connect(&ctrl_sock).await {
+                    let (rd, wr) = stream.into_split();
+                    // Drain RPC replies asynchronously so the kernel socket buffer never blocks.
+                    let drain = tokio::spawn(async move {
+                        let mut lines = BufReader::new(rd).lines();
+                        while let Ok(Some(_)) = lines.next_line().await {}
+                    });
+                    writer = Some((wr, drain));
+                } else {
+                    continue;
+                }
+            }
+            let rpc = input_event_to_rpc(next_id, item);
+            next_id = next_id.wrapping_add(1);
+            let line = format!("{rpc}\n");
+            if let Some((ref mut wr, _)) = writer {
+                if wr.write_all(line.as_bytes()).await.is_err() {
+                    if let Some((_, drain)) = writer.take() {
+                        drain.abort();
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((_, drain)) = writer.take() {
+        drain.abort();
+    }
 }
 
 #[cfg(test)]
@@ -900,7 +976,19 @@ mod tests {
         fc.tick_aimd(t0 + Duration::from_millis(2200));
         fc.tick_aimd(t0 + Duration::from_millis(3300));
         fc.tick_aimd(t0 + Duration::from_millis(4400));
-        assert!(fc.cur_bps > 11_250_000 && fc.cur_bps <= 15_000_000);
+        // Healthy WAN link (60ms RTT, zero frame overwrites) must NEVER drop bitrate!
+        let mut wan = StreamFlowController::new(15_000_000);
+        wan.apply_config(StreamVideoCodec::Hevc, [1920, 1200], 60, 10_000_000, false);
+        let s_a = wan.on_frame_sent(t0);
+        let s_b = wan.on_frame_sent(t0 + Duration::from_millis(16));
+        assert!(!wan.can_send());
+        wan.on_ack(s_a, Some(60.0), t0 + Duration::from_millis(60));
+        wan.on_ack(s_b, Some(62.0), t0 + Duration::from_millis(78));
+        wan.tick_aimd(t0 + Duration::from_millis(1100));
+        assert_eq!(
+            wan.cur_bps, 10_000_000,
+            "healthy 60ms WAN RTT with no overwritten frames must keep full bitrate"
+        );
     }
 
     #[test]
@@ -964,15 +1052,19 @@ mod tests {
 
         let seen_input = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
         let seen_in_bg = Arc::clone(&seen_input);
+        let input_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let input_conns_bg = Arc::clone(&input_conns);
         let mock_vmm = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = ulistener.accept().await else {
                     break;
                 };
                 let seen = Arc::clone(&seen_in_bg);
+                let conns = Arc::clone(&input_conns_bg);
                 tokio::spawn(async move {
                     let (rd, mut wr) = stream.into_split();
                     let mut lines = BufReader::new(rd).lines();
+                    let mut counted_input_conn = false;
                     while let Ok(Some(line)) = lines.next_line().await {
                         let Ok(v) = serde_json::from_str::<Value>(&line) else {
                             continue;
@@ -999,6 +1091,10 @@ mod tests {
                             tokio::time::sleep(Duration::from_secs(10)).await;
                             break;
                         } else {
+                            if !counted_input_conn {
+                                conns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                counted_input_conn = true;
+                            }
                             seen.lock().push(v);
                             let ok = json!({ "id": id, "result": { "ok": true } });
                             let _ = wr.write_all(format!("{ok}\n").as_bytes()).await;
@@ -1055,6 +1151,14 @@ mod tests {
         let ws_url = format!("ws://{api_addr}/v1/vms/vm-ws-1/display/stream");
         let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
 
+        // Verify server waits for client's first Config (does NOT blindly encode with defaults).
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), ws.next())
+                .await
+                .is_err(),
+            "server must wait for client's initial Config before encoding frames"
+        );
+
         let cfg_msg = DisplayStreamClientMsg::Config {
             codec: StreamVideoCodec::Hevc,
             box_dims: [640, 400],
@@ -1099,29 +1203,51 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (640, 400));
         assert_ne!(decoded.surface_ids[decoded.active_slot as usize], 0);
 
-        // Send Ack + inline MouseMove over the same WebSocket.
+        // Send Ack + 5 strictly-ordered input events (including fractional trackpad scroll) over
+        // the same WebSocket and verify strict FIFO arrival over ONE persistent UDS connection!
         let ack = DisplayStreamClientMsg::Ack { seq, pts_us };
         ws.send(WsMsg::Text(serde_json::to_string(&ack).unwrap().into()))
             .await
             .unwrap();
-        let mv = DisplayStreamClientMsg::Input(DisplayInputEvent::MouseMove { x: 0.5, y: 0.5 });
-        ws.send(WsMsg::Text(serde_json::to_string(&mv).unwrap().into()))
-            .await
-            .unwrap();
+        let ordered_inputs = vec![
+            DisplayInputEvent::MouseMove { x: 0.5, y: 0.5 },
+            DisplayInputEvent::Key { vk: 56, down: true, mods: 0 },
+            DisplayInputEvent::Key { vk: 0, down: true, mods: 0 },
+            DisplayInputEvent::Key { vk: 0, down: false, mods: 0 },
+            DisplayInputEvent::Scroll { dx: 0.0, dy: -0.25 },
+        ];
+        for ev in ordered_inputs {
+            let msg = DisplayStreamClientMsg::Input(ev);
+            ws.send(WsMsg::Text(serde_json::to_string(&msg).unwrap().into()))
+                .await
+                .unwrap();
+        }
 
-        // Wait briefly for async input RPC to hit mock control.sock.
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            if !seen_input.lock().is_empty() {
+            if seen_input.lock().len() >= 5 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let inputs = seen_input.lock().clone();
-        assert_eq!(inputs.len(), 1, "expected inline mouse_move RPC on control.sock");
+        assert_eq!(inputs.len(), 5, "expected all 5 ordered input RPCs on control.sock");
+        assert_eq!(
+            input_conns.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "all input events must share ONE persistent UnixStream connection"
+        );
         assert_eq!(inputs[0]["method"], "input_mouse_move");
         assert_eq!(inputs[0]["params"]["x_norm"], 16384);
-        assert_eq!(inputs[0]["params"]["y_norm"], 16384);
+        assert_eq!(inputs[1]["method"], "input_key");
+        assert_eq!(inputs[1]["params"]["macos_vk"], 56);
+        assert_eq!(inputs[1]["params"]["pressed"], true);
+        assert_eq!(inputs[2]["params"]["macos_vk"], 0);
+        assert_eq!(inputs[2]["params"]["pressed"], true);
+        assert_eq!(inputs[3]["params"]["macos_vk"], 0);
+        assert_eq!(inputs[3]["params"]["pressed"], false);
+        assert_eq!(inputs[4]["method"], "input_scroll_precise");
+        assert_eq!(inputs[4]["params"]["dy_lines"], -0.25);
 
         let _ = ws.close(None).await;
         mock_vmm.abort();

@@ -261,7 +261,6 @@ pub fn run_view_remote(client: NaiClient, args: &ViewArgs) -> Result<()> {
     use futures_util::{SinkExt, StreamExt};
     use nai_gpu::streamer::VtScreenDecoder;
     use nai_gpu::window::{MetalWindow, WindowInputEvent};
-    use nai_gpu::CursorState;
     use nai_protocol::{
         unpack_display_binary_frame, DisplayInputEvent, DisplayStreamClientMsg,
         DisplayStreamServerMsg, StreamVideoCodec,
@@ -308,9 +307,11 @@ pub fn run_view_remote(client: NaiClient, args: &ViewArgs) -> Result<()> {
             let ws = client.open_ws(&ws_path).await?;
             let (mut ws_tx, mut ws_rx) = ws.split();
 
+            let mut cur_box = [1920u32, 1200u32];
+            let mut last_scale: u32 = 1;
             let init_cfg = DisplayStreamClientMsg::Config {
                 codec,
-                box_dims: [1920, 1200],
+                box_dims: cur_box,
                 fps,
                 bitrate: max_bitrate,
                 key: true,
@@ -319,8 +320,7 @@ pub fn run_view_remote(client: NaiClient, args: &ViewArgs) -> Result<()> {
                 .send(WsMsg::Text(serde_json::to_string(&init_cfg)?.into()))
                 .await?;
 
-            let mut decoder = VtScreenDecoder::new()?;
-            let mut last_cursor_hash: u64 = 0;
+            let decoder = std::sync::Arc::new(tokio::sync::Mutex::new(VtScreenDecoder::new()?));
 
             loop {
                 tokio::select! {
@@ -342,23 +342,49 @@ pub fn run_view_remote(client: NaiClient, args: &ViewArgs) -> Result<()> {
                                         record,
                                         ..
                                     } => {
+                                        last_scale = scale.clamp(1, 3);
                                         let rec_bytes = record
                                             .as_deref()
                                             .and_then(|s| B64.decode(s).ok());
-                                        let info = decoder.decode(
-                                            frame_codec,
-                                            w,
-                                            h,
-                                            scale,
-                                            rec_bytes.as_deref(),
-                                            payload,
-                                            pts_us,
-                                        )?;
-                                        handle_bg.update_frame(&info);
+                                        let pay_owned = payload.to_vec();
+                                        let dec_arc = std::sync::Arc::clone(&decoder);
+                                        let decoded = tokio::task::spawn_blocking(move || {
+                                            let mut dec = dec_arc.blocking_lock();
+                                            dec.decode(
+                                                frame_codec,
+                                                w,
+                                                h,
+                                                scale,
+                                                rec_bytes.as_deref(),
+                                                &pay_owned,
+                                                pts_us,
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| Err(anyhow::anyhow!("decode join: {e}")));
+
                                         let ack = DisplayStreamClientMsg::Ack { seq, pts_us };
                                         let _ = ws_tx
                                             .send(WsMsg::Text(serde_json::to_string(&ack)?.into()))
                                             .await;
+
+                                        match decoded {
+                                            Ok(info) => handle_bg.update_frame(&info),
+                                            Err(e) => {
+                                                // Self-heal on decode glitch: request fresh IDR keyframe instead of killing window!
+                                                eprintln!("[nai view] decode error (requesting keyframe): {e}");
+                                                let recover = DisplayStreamClientMsg::Config {
+                                                    codec,
+                                                    box_dims: cur_box,
+                                                    fps,
+                                                    bitrate: max_bitrate,
+                                                    key: true,
+                                                };
+                                                let _ = ws_tx
+                                                    .send(WsMsg::Text(serde_json::to_string(&recover)?.into()))
+                                                    .await;
+                                            }
+                                        }
                                     }
                                     DisplayStreamServerMsg::Cursor {
                                         visible,
@@ -370,27 +396,17 @@ pub fn run_view_remote(client: NaiClient, args: &ViewArgs) -> Result<()> {
                                         hot_y,
                                         hash,
                                     } => {
-                                        let rgba_b64 = if !payload.is_empty() {
-                                            last_cursor_hash = hash;
-                                            Some(B64.encode(payload))
-                                        } else if hash == last_cursor_hash {
-                                            None
-                                        } else {
-                                            None
-                                        };
-                                        let cur = CursorState {
-                                            seq: hash,
+                                        handle_bg.update_cursor_raw(
                                             visible,
                                             has_glyph,
                                             non_premultiplied,
-                                            width: w,
-                                            height: h,
+                                            w,
+                                            h,
                                             hot_x,
                                             hot_y,
-                                            glyph_hash: hash,
-                                            rgba_b64: rgba_b64.unwrap_or_default(),
-                                        };
-                                        handle_bg.update_cursor(&cur);
+                                            hash,
+                                            payload,
+                                        );
                                     }
                                     DisplayStreamServerMsg::Error { code, message } => {
                                         eprintln!("[nai view] server error ({code}): {message}");
@@ -451,9 +467,13 @@ pub fn run_view_remote(client: NaiClient, args: &ViewArgs) -> Result<()> {
                                 }))
                             }
                             WindowInputEvent::DisplayResize { width, height } => {
+                                cur_box = [
+                                    width.saturating_mul(last_scale).clamp(320, 3840),
+                                    height.saturating_mul(last_scale).clamp(240, 2400),
+                                ];
                                 let cfg = DisplayStreamClientMsg::Config {
                                     codec,
-                                    box_dims: [width.saturating_mul(2).clamp(320, 3840), height.saturating_mul(2).clamp(240, 2400)],
+                                    box_dims: cur_box,
                                     fps,
                                     bitrate: max_bitrate,
                                     key: false,

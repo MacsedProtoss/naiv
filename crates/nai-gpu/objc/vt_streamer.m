@@ -457,6 +457,26 @@ int nai_vt_encoder_encode_shm(
     }
 
     @autoreleasepool {
+        bool need_reopen = (e->vt == NULL)
+            || (e->codec_tag != codec_tag)
+            || (e->src_w != src_w)
+            || (e->src_h != src_h)
+            || (e->box_w != box_w)
+            || (e->box_h != box_h);
+
+        if (!need_reopen && !force_key && e->sent_record
+            && e->last_surface_id == 0
+            && e->last_surface_seed == frame_seq) {
+            vt_encoder_ensure_session(e, src_w, src_h, codec_tag, box_w, box_h, fps, bitrate, err_buf, err_cap);
+            out->status = 1; /* unchanged */
+            out->session_seq = e->session_seq;
+            out->out_w = e->out_w;
+            out->out_h = e->out_h;
+            out->src_w = src_w;
+            out->src_h = src_h;
+            return 0;
+        }
+
         if (vt_encoder_ensure_session(e, src_w, src_h, codec_tag, box_w, box_h, fps, bitrate, err_buf, err_cap) != 0) {
             return -1;
         }
@@ -492,18 +512,87 @@ int nai_vt_encoder_encode_shm(
 
 struct nai_vt_screen_decoder {
     VTDecompressionSessionRef vt;
+    VTPixelTransferSessionRef transfer;
     CMVideoFormatDescriptionRef fmt;
     uint32_t codec_tag;
     uint32_t width;
     uint32_t height;
     uint8_t *last_record;
     size_t last_record_len;
+    /* Fixed 3-slot global BGRA IOSurface ring allocated ONCE per (ring_w, ring_h) so MetalWindow
+     * maps MTLTextures once per resolution epoch instead of rebuilding textures every frame! */
     CVPixelBufferRef ring_pbs[NAI_PVG_RING_SLOTS];
     uint32_t ring_ids[NAI_PVG_RING_SLOTS];
+    uint32_t ring_w;
+    uint32_t ring_h;
     uint32_t next_slot;
     uint64_t epoch;
     uint64_t frame_seq;
 };
+
+static void vt_decoder_free_ring(nai_vt_screen_decoder_t *d) {
+    for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
+        if (d->ring_pbs[i]) {
+            CFRelease(d->ring_pbs[i]);
+            d->ring_pbs[i] = NULL;
+        }
+        d->ring_ids[i] = 0;
+    }
+    d->ring_w = 0;
+    d->ring_h = 0;
+    d->next_slot = 0;
+}
+
+static int vt_decoder_ensure_ring(
+    nai_vt_screen_decoder_t *d,
+    uint32_t out_w,
+    uint32_t out_h,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (d->ring_w == out_w && d->ring_h == out_h && d->ring_pbs[0] != NULL) {
+        return 0;
+    }
+    vt_decoder_free_ring(d);
+    if (!d->transfer) {
+        OSStatus trc = VTPixelTransferSessionCreate(NULL, &d->transfer);
+        if (trc != noErr || !d->transfer) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "decoder VTPixelTransferSessionCreate failed: %d", (int)trc);
+            return -1;
+        }
+    }
+    NSDictionary *surfProps = @{
+        (__bridge NSString *)kIOSurfaceWidth: @(out_w),
+        (__bridge NSString *)kIOSurfaceHeight: @(out_h),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @(4),
+        (__bridge NSString *)kIOSurfacePixelFormat: @(kCVPixelFormatType_32BGRA),
+        (__bridge NSString *)kIOSurfaceIsGlobal: @YES,
+    };
+    for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
+        IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)surfProps);
+        if (!surf) {
+            vt_decoder_free_ring(d);
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "IOSurfaceCreate(%ux%u) failed", out_w, out_h);
+            return -1;
+        }
+        uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
+        CVPixelBufferRef pb = NULL;
+        CVReturn cvr = CVPixelBufferCreateWithIOSurface(NULL, surf, NULL, &pb);
+        CFRelease(surf);
+        if (cvr != kCVReturnSuccess || !pb || sid == 0) {
+            if (pb) CFRelease(pb);
+            vt_decoder_free_ring(d);
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "CVPixelBufferCreateWithIOSurface failed: %d", (int)cvr);
+            return -1;
+        }
+        d->ring_pbs[i] = pb;
+        d->ring_ids[i] = sid;
+    }
+    d->ring_w = out_w;
+    d->ring_h = out_h;
+    d->epoch += 1;
+    return 0;
+}
 
 static void vt_decoder_reset_session(nai_vt_screen_decoder_t *d) {
     if (d->vt) {
@@ -529,12 +618,12 @@ nai_vt_screen_decoder_t *nai_vt_decoder_create(void) {
 void nai_vt_decoder_destroy(nai_vt_screen_decoder_t *d) {
     if (!d) return;
     vt_decoder_reset_session(d);
-    for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
-        if (d->ring_pbs[i]) {
-            CFRelease(d->ring_pbs[i]);
-            d->ring_pbs[i] = NULL;
-        }
+    if (d->transfer) {
+        VTPixelTransferSessionInvalidate(d->transfer);
+        CFRelease(d->transfer);
+        d->transfer = NULL;
     }
+    vt_decoder_free_ring(d);
     free(d);
 }
 
@@ -575,13 +664,11 @@ static int vt_decoder_reconfigure(
         return -1;
     }
 
-    /* Hardware decode directly to a global BGRA IOSurface so MetalWindow renders zero-copy
-     * without any shader changes! */
+    /* Decode natively to hardware NV12 IOSurface, then hardware-blit via VTPixelTransferSession
+     * into our fixed 3-slot global BGRA IOSurface ring so epoch stays constant at steady state. */
     NSDictionary *dstAttrs = @{
-        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{
-            (__bridge NSString *)kIOSurfaceIsGlobal: @YES,
-        },
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
     };
     NSDictionary *decSpec = @{
         (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES,
@@ -716,38 +803,20 @@ int nai_vt_decoder_decode(
             return -1;
         }
 
-        IOSurfaceRef surf = CVPixelBufferGetIOSurface(decoded_pb);
-        if (!surf) {
+        uint32_t out_w = (uint32_t)CVPixelBufferGetWidth(decoded_pb);
+        uint32_t out_h = (uint32_t)CVPixelBufferGetHeight(decoded_pb);
+        if (vt_decoder_ensure_ring(d, out_w, out_h, err_buf, err_cap) != 0) {
             CFRelease(decoded_pb);
-            if (err_buf && err_cap) snprintf(err_buf, err_cap, "decoded CVPixelBuffer has no backing IOSurface");
-            return -1;
-        }
-        uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
-        uint32_t out_w = (uint32_t)IOSurfaceGetWidth(surf);
-        uint32_t out_h = (uint32_t)IOSurfaceGetHeight(surf);
-        if (sid == 0) {
-            CFRelease(decoded_pb);
-            if (err_buf && err_cap) snprintf(err_buf, err_cap, "decoded IOSurface has ID 0 (not global)");
             return -1;
         }
 
         uint32_t slot = d->next_slot % NAI_PVG_RING_SLOTS;
         d->next_slot = (slot + 1) % NAI_PVG_RING_SLOTS;
-        if (d->ring_pbs[slot]) {
-            CFRelease(d->ring_pbs[slot]);
-        }
-        d->ring_pbs[slot] = decoded_pb;
-
-        /* Whenever a slot's IOSurfaceID changes, bump epoch so MetalWindow remaps the ring cleanly. */
-        if (d->ring_ids[slot] != sid) {
-            d->ring_ids[slot] = sid;
-            d->epoch += 1;
-        }
-        /* Fill any uninitialized slots with the valid surface ID so ensure_mapped_ring succeeds on frame 1! */
-        for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
-            if (d->ring_ids[i] == 0) {
-                d->ring_ids[i] = sid;
-            }
+        OSStatus xfer = VTPixelTransferSessionTransferImage(d->transfer, decoded_pb, d->ring_pbs[slot]);
+        CFRelease(decoded_pb);
+        if (xfer != noErr) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "decoder VTPixelTransferSessionTransferImage failed: %d", (int)xfer);
+            return -1;
         }
 
         d->frame_seq += 1;

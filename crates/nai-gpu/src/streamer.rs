@@ -412,18 +412,59 @@ mod tests {
                 .unwrap();
             assert!(matches!(dup, EncodedFrameOutcome::Unchanged { .. }));
 
-            // Decode keyframe -> hardware BGRA global IOSurface ring ready for MetalWindow!
-            let info = dec
+            // Decode 4 consecutive frames of the same resolution -> fixed 3-slot global BGRA ring
+            // keeps `epoch` and `surface_ids` 100% constant (zero Metal texture rebuilds)!
+            let info1 = dec
                 .decode(codec, w, h, 1, record.as_deref(), &payload, pts_us)
                 .unwrap();
-            assert_eq!((info.width, info.height), (640, 400));
-            assert_ne!(info.surface_ids[info.active_slot as usize], 0);
-            assert!(info.epoch >= 2);
+            assert_eq!((info1.width, info1.height), (640, 400));
+            assert_ne!(info1.surface_ids[info1.active_slot as usize], 0);
+            for seq in 2..=4u64 {
+                let p_out = enc
+                    .encode_iosurface(
+                        sid,
+                        seq,
+                        EncodeParams {
+                            force_key: false,
+                            ..params
+                        },
+                    )
+                    .unwrap();
+                if let EncodedFrameOutcome::Frame {
+                    out_w,
+                    out_h,
+                    pts_us: p_pts,
+                    payload: p_pay,
+                    record: p_rec,
+                    ..
+                } = p_out
+                {
+                    let info_n = dec
+                        .decode(codec, out_w, out_h, 1, p_rec.as_deref(), &p_pay, p_pts)
+                        .unwrap();
+                    assert_eq!(
+                        info_n.epoch, info1.epoch,
+                        "steady-state decode must NOT bump epoch or force Metal texture rebuild"
+                    );
+                    assert_eq!(info_n.surface_ids, info1.surface_ids);
+                }
+            }
         }
 
-        // Cross-platform SHM BGRA8 buffer -> VideoToolbox hardware encode -> decode!
+        // Cross-platform SHM BGRA8 buffer -> VideoToolbox hardware encode -> decode + static-frame dedup!
         let shm = vec![0x66u8; 320 * 200 * 4];
+        let shm_params = EncodeParams {
+            codec: StreamVideoCodec::Hevc,
+            box_w: 320,
+            box_h: 200,
+            fps: 30,
+            bitrate: 2_000_000,
+            force_key: true,
+        };
         let shm_out = enc
+            .encode_shm(&shm, 320, 200, 320 * 4, StreamPixelFormat::Bgra8, 10, shm_params)
+            .unwrap();
+        let shm_dup = enc
             .encode_shm(
                 &shm,
                 320,
@@ -432,15 +473,15 @@ mod tests {
                 StreamPixelFormat::Bgra8,
                 10,
                 EncodeParams {
-                    codec: StreamVideoCodec::Hevc,
-                    box_w: 320,
-                    box_h: 200,
-                    fps: 30,
-                    bitrate: 2_000_000,
-                    force_key: true,
+                    force_key: false,
+                    ..shm_params
                 },
             )
             .unwrap();
+        assert!(
+            matches!(shm_dup, EncodedFrameOutcome::Unchanged { .. }),
+            "SHM encoder must skip duplicate frame_seq without re-encoding"
+        );
         match shm_out {
             EncodedFrameOutcome::Frame {
                 out_w,

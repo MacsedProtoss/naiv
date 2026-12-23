@@ -231,6 +231,46 @@ impl MetalWindowHandle {
         }
     }
 
+    /// Update hardware cursor directly from raw RGBA8888 pixels (zero Base64 round-trip for
+    /// binary WebSocket display streams).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_cursor_raw(
+        &self,
+        visible: bool,
+        has_glyph: bool,
+        non_premultiplied: bool,
+        width: u32,
+        height: u32,
+        hot_x: u32,
+        hot_y: u32,
+        glyph_hash: u64,
+        rgba: &[u8],
+    ) {
+        let g = self.inner.ptr.lock();
+        if !g.is_null() {
+            let has_glyph_bytes = has_glyph && !rgba.is_empty();
+            unsafe {
+                nai_metal_window_update_cursor(
+                    *g,
+                    visible,
+                    has_glyph_bytes,
+                    non_premultiplied,
+                    width,
+                    height,
+                    hot_x,
+                    hot_y,
+                    glyph_hash,
+                    if has_glyph_bytes {
+                        rgba.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    rgba.len(),
+                );
+            }
+        }
+    }
+
     pub fn set_title(&self, title: &str) {
         if let Ok(c) = CString::new(title) {
             let g = self.inner.ptr.lock();
