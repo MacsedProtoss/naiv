@@ -900,6 +900,39 @@ impl ImageRuntimeConfig {
     }
 }
 
+/// Recommended runtime VM hardware defaults embedded in OCI `config.json`'s `nai` extension
+/// (populated from `LABEL org.nai-vm.recommend.*` during `nai build` and consumed by `nai run`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageRecommendConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+}
+
+impl ImageRecommendConfig {
+    pub fn is_empty(&self) -> bool {
+        self.cpus.is_none() && self.memory_mb.is_none() && self.display.is_none()
+    }
+
+    /// Overlay `other`'s non-None fields onto `self`, returning `None` if all fields remain unset.
+    pub fn merged_with(&self, other: &Self) -> Option<Self> {
+        let merged = Self {
+            cpus: other.cpus.or(self.cpus),
+            memory_mb: other.memory_mb.or(self.memory_mb),
+            display: other.display.clone().or_else(|| self.display.clone()),
+        };
+        if merged.is_empty() {
+            None
+        } else {
+            Some(merged)
+        }
+    }
+}
+
 /// Provenance recorded when an image is produced by `nai build`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageBuildProvenance {
@@ -1005,6 +1038,9 @@ pub struct ImageRecord {
     pub boot_contract: BootContractKind,
     #[serde(default)]
     pub runtime_config: ImageRuntimeConfig,
+    /// Optional recommended runtime VM hardware defaults (`LABEL org.nai-vm.recommend.*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommend: Option<ImageRecommendConfig>,
     /// Optional warm snapshot id for instant fork-based startup (`--snapshot` during `nai build`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_snapshot_id: Option<String>,
@@ -1227,18 +1263,21 @@ mod tests {
         );
 
         let default_req = BuildRequest::default();
-        assert!(
-            !default_req.save_warm_snapshot,
-            "BuildRequest::default() should default save_warm_snapshot to false"
+        assert_eq!(
+            default_req.save_warm_snapshot, None,
+            "BuildRequest::default() should leave save_warm_snapshot unset (None)"
         );
         let from_empty_json: BuildRequest = serde_json::from_str("{}").unwrap();
-        assert!(
-            !from_empty_json.save_warm_snapshot,
-            "JSON without save_warm_snapshot must default to false"
+        assert_eq!(
+            from_empty_json.save_warm_snapshot, None,
+            "JSON without save_warm_snapshot must deserialize to None"
         );
         let opted_in: BuildRequest =
             serde_json::from_str(r#"{"save_warm_snapshot": true}"#).unwrap();
-        assert!(opted_in.save_warm_snapshot);
+        assert_eq!(opted_in.save_warm_snapshot, Some(true));
+        let opted_out: BuildRequest =
+            serde_json::from_str(r#"{"save_warm_snapshot": false}"#).unwrap();
+        assert_eq!(opted_out.save_warm_snapshot, Some(false));
     }
 
     #[test]
