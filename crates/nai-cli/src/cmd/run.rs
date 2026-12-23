@@ -186,9 +186,9 @@ pub struct RunArgs {
     /// Machine profile: `headless` (`macos-headless`) or `gui` (`macos-gui`; inherits image/snapshot profile if omitted).
     #[arg(long)]
     pub profile: Option<String>,
-    /// Virtual display logical size `WxH` when using `gui` profile (default `1280x800`).
-    #[arg(long, default_value = "1280x800")]
-    pub display: String,
+    /// Virtual display logical size `WxH` when using `gui` profile (inherits image recommend display, else `1280x800`).
+    #[arg(long)]
+    pub display: Option<String>,
     /// Enable 2x Retina HiDPI display scaling (`gui` profile).
     #[arg(long)]
     pub hidpi: bool,
@@ -881,12 +881,8 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
             decode_fork_vm_record(fork_val)?
         }
         ResolvedTarget::LocalImage(image_name) => {
-            let default_profile = img_details
-                .iter()
-                .find(|i| i.image_id == image_name)
-                .map(|i| i.profile.as_str().to_string());
-            create_and_start_from_image(client, &args, image_name, default_profile.as_deref())
-                .await?
+            let img_detail = img_details.iter().find(|i| i.image_id == image_name);
+            create_and_start_from_image(client, &args, image_name, img_detail).await?
         }
         ResolvedTarget::PullOciImage(reference) => {
             if !out.is_json() {
@@ -912,13 +908,11 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
                 .unwrap_or(reference);
-            let default_profile = client
+            let img_detail = client
                 .get_typed::<ImageDetail>(&format!("/v1/images/{}", percent_encode(&image_name)))
                 .await
-                .ok()
-                .map(|d| d.profile.as_str().to_string());
-            create_and_start_from_image(client, &args, image_name, default_profile.as_deref())
-                .await?
+                .ok();
+            create_and_start_from_image(client, &args, image_name, img_detail.as_ref()).await?
         }
     };
 
@@ -1071,9 +1065,13 @@ async fn create_and_start_from_image(
     client: &NaiClient,
     args: &RunArgs,
     image_name: String,
-    default_profile: Option<&str>,
+    image_detail: Option<&ImageDetail>,
 ) -> Result<VmRecord> {
     let vm_id = args.name.clone().unwrap_or_else(|| generate_id("nai"));
+    // Server (`POST /v1/vms`) is the single source of truth for inheriting `profile` and
+    // `recommend.{cpus, memory_mb, display}` when `explicit_*` flags are false; client still passes
+    // `image_detail.profile` so client-side mount-slot validation matches the target profile.
+    let default_profile = image_detail.map(|d| d.profile.as_str());
     let effective_profile = args
         .profile
         .as_deref()
@@ -1085,7 +1083,7 @@ async fn create_and_start_from_image(
         vm_id.clone(),
         image_name,
         effective_profile,
-        &args.display,
+        args.display.as_deref().unwrap_or("1280x800"),
         args.hidpi,
         args.cpus.unwrap_or(4),
         args.memory.as_deref().unwrap_or("4G"),
@@ -1116,6 +1114,7 @@ async fn create_and_start_from_image(
         "explicit_cpus": args.cpus.is_some(),
         "explicit_memory": args.memory.is_some(),
         "explicit_profile": args.profile.is_some(),
+        "explicit_display": args.display.is_some(),
         "pull_policy": args.pull.as_str(),
         "lazy": args.lazy || client.is_remote(),
     });

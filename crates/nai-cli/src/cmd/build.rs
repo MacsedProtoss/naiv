@@ -58,12 +58,15 @@ pub struct BuildArgs {
     #[arg(long)]
     pub pull: bool,
     /// Squash all changes relative to `FROM` into a single OverlayBD delta layer.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_squash")]
     pub squash: bool,
+    /// Disable squashing even if `# nai-squash=true` is declared in the Dockerfile.
+    #[arg(long = "no-squash", conflicts_with = "squash")]
+    pub no_squash: bool,
     /// Capture a clean standalone warm snapshot of the final output image after build completes.
     #[arg(long, conflicts_with = "no_snapshot")]
     pub snapshot: bool,
-    /// Skip saving a warm snapshot at build completion (default behavior; kept for compatibility).
+    /// Skip saving a warm snapshot even if `# nai-snapshot=true` is declared in the Dockerfile.
     #[arg(long, conflicts_with = "snapshot")]
     pub no_snapshot: bool,
     /// Type of progress output (`auto`, `plain`, `tty`, `json`).
@@ -100,10 +103,16 @@ pub struct BuildArgs {
     #[arg(long)]
     pub keep_failed_vm: bool,
     /// Explicitly capture modified `aux.img` instead of inheriting from `FROM`.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_capture_aux")]
     pub capture_aux: bool,
+    /// Do not capture `aux.img` even if `# nai-capture-aux=true` is declared in the Dockerfile.
+    #[arg(long = "no-capture-aux", conflicts_with = "capture_aux")]
+    pub no_capture_aux: bool,
+    /// Explicitly inherit the base image's Startup Manifest even if `# nai-startup-manifest=none` is set.
+    #[arg(long = "startup-manifest", conflicts_with = "no_startup_manifest")]
+    pub startup_manifest: bool,
     /// Disable automatically inheriting the base image's Startup Manifest into the built image.
-    #[arg(long = "no-startup-manifest")]
+    #[arg(long = "no-startup-manifest", conflicts_with = "startup_manifest")]
     pub no_startup_manifest: bool,
     /// Attach a custom kernelcache (registered kernel name like `naios` or path to `.im4p`) as a
     /// detached `kernel` OCI layer without invalidating upstream disk Stage BuildCache.
@@ -214,7 +223,7 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         .map(nai_build::dockerfile::normalize_compression)
         .transpose()?
         .map(str::to_owned)
-        .or_else(|| plan.compression.clone());
+        .or_else(|| plan.directives.compression.clone());
 
     let needs_context = plan.required_stages().into_iter().any(|idx| {
         plan.stages[idx].steps.iter().any(|s| match s {
@@ -307,6 +316,16 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         (None, None)
     };
 
+    let tri_bool = |yes: bool, no: bool| -> Option<bool> {
+        if yes {
+            Some(true)
+        } else if no {
+            Some(false)
+        } else {
+            None
+        }
+    };
+
     // Step 2: Invoke `POST /v1/build` and stream real-time SSE `BuildEvent`s!
     let req = BuildRequest {
         context_id,
@@ -321,13 +340,14 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
         cpus: args.cpus,
         memory_mib,
         compression,
-        save_warm_snapshot: args.snapshot && !args.no_snapshot,
+        profile: args.profile.clone(),
+        save_warm_snapshot: tri_bool(args.snapshot, args.no_snapshot),
         network_mode: args.network.clone(),
         step_timeout_secs: args.timeout,
-        squash: args.squash,
+        squash: tri_bool(args.squash, args.no_squash),
         keep_failed_vm: args.keep_failed_vm,
-        capture_aux: args.capture_aux,
-        no_startup_manifest: args.no_startup_manifest,
+        capture_aux: tri_bool(args.capture_aux, args.no_capture_aux),
+        no_startup_manifest: tri_bool(args.no_startup_manifest, args.startup_manifest),
         kernel: args.kernel.clone(),
         secrets,
         push: remote_push,

@@ -23,7 +23,9 @@ pub use cache::{
     CacheKeyInput,
 };
 pub use dockerfile::{
-    is_nai_dockerfile_name, parse_dockerfile, resolve_default_dockerfile, ParseOptions,
+    is_nai_dockerfile_name, parse_build_network_mode, parse_display_spec, parse_dockerfile,
+    parse_duration_secs, parse_explicit_size_mib, parse_nai_directives, parse_profile_value,
+    parse_recommend_labels, resolve_default_dockerfile, ParseOptions, ParsedRecommendLabels,
     DEFAULT_DOCKERFILE_NAMES, NAI_SYNTAX_HEADER,
 };
 pub use dockerignore::{
@@ -38,11 +40,14 @@ pub use executor::{
 #[cfg(feature = "engine")]
 pub use manifest::{assemble_image, safe_image_dir_name, AssembleImageInput, AssembledImage};
 #[cfg(feature = "engine")]
-pub use orchestrator::{BuildJob, BuildOrchestrator, BuildOutcome};
+pub use orchestrator::{
+    resolve_effective_build_options, BuildJob, BuildOrchestrator, BuildOutcome,
+    BuildResourceLimits, EffectiveBuildOptions,
+};
 pub use plan::{
-    BaseSource, BindSource, BuildPlan, BuildStage, BuildStep, CacheSharing, CopyOp, CopySource,
-    DiskMountAccess, DiskMountSource, ImportOp, ImportSource, MetaOp, RunCommand, RunMount,
-    RunNetworkMode, RunOp,
+    BaseSource, BindSource, BuildDirectives, BuildNetworkMode, BuildPlan, BuildStage, BuildStep,
+    CacheSharing, CopyOp, CopySource, DiskMountAccess, DiskMountSource, ImportOp, ImportSource,
+    MetaOp, RunCommand, RunMount, RunNetworkMode, RunOp, StartupManifestMode,
 };
 #[cfg(feature = "engine")]
 pub use vm_executor::{

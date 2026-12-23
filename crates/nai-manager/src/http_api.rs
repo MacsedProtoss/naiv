@@ -876,13 +876,17 @@ async fn vms_create(State(state): State<Arc<ManagerState>>, body: Bytes) -> ApiR
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
     };
+    let explicit_display = val
+        .get("explicit_display")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let pull_policy =
         crate::state::PullPolicyMode::parse_opt(val.get("pull_policy").and_then(|v| v.as_str()))?;
     let lazy_pull = val.get("lazy").and_then(|v| v.as_bool()).unwrap_or(true);
     let mut config_val = val.get("config").cloned().unwrap_or(val);
 
     // On-demand node-side OCI image resolution (single-flight `--lazy` pull by default) plus
-    // server-side profile inheritance when the remote CLI omitted `--profile`.
+    // server-side profile & recommend defaults inheritance when callers omit explicit overrides.
     if let Ok(mut cfg) = serde_json::from_value::<nai_protocol::VmConfig>(config_val.clone()) {
         if cfg.snapshot_parent_id.is_none() && cfg.restore_from.is_none() {
             if let Some(img_id) = cfg.image_id.clone() {
@@ -893,6 +897,44 @@ async fn vms_create(State(state): State<Arc<ManagerState>>, body: Bytes) -> ApiR
                     cfg.image_id = Some(img.name.clone());
                     if !warm_opts.explicit_profile {
                         cfg.profile = img.profile;
+                    }
+                    if let Some(ref rec) = img.recommend {
+                        if !warm_opts.explicit_cpus {
+                            if let Some(c) = rec.cpus {
+                                cfg.cpus = c;
+                            }
+                        }
+                        if !warm_opts.explicit_memory {
+                            if let Some(m) = rec.memory_mb {
+                                cfg.memory_mib = m;
+                            }
+                        }
+                        if !explicit_display {
+                            if let Some(ref disp) = rec.display {
+                                let (dims, scale) = match disp.split_once('@') {
+                                    Some((d, sc)) => (
+                                        d,
+                                        sc.trim_end_matches(['x', 'X'])
+                                            .parse::<u32>()
+                                            .unwrap_or(1),
+                                    ),
+                                    None => (disp.as_str(), 1),
+                                };
+                                if let Some((w_str, h_str)) =
+                                    dims.split_once('x').or_else(|| dims.split_once('X'))
+                                {
+                                    if let (Ok(w), Ok(h)) =
+                                        (w_str.parse::<u32>(), h_str.parse::<u32>())
+                                    {
+                                        cfg.display_width = Some(w);
+                                        cfg.display_height = Some(h);
+                                        if scale >= 2 {
+                                            cfg.display_hidpi = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     config_val = serde_json::to_value(&cfg).map_err(anyhow::Error::from)?;
                 }

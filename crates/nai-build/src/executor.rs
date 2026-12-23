@@ -67,6 +67,7 @@ pub struct ResolvedBaseImage {
     pub boot_args: Option<String>,
     pub ecid: Option<u64>,
     pub runtime_config: ImageRuntimeConfig,
+    pub recommend: Option<nai_protocol::ImageRecommendConfig>,
     pub warm_snapshot_id: Option<String>,
 }
 

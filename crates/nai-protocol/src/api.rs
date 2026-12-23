@@ -1,8 +1,8 @@
 //! Shared OpenAPI v1 (`~/.nai/nai.sock`) wire types for `nai-manager`, `nai-cli`, and Desktop GUI.
 
 use crate::{
-    BootContractKind, ImageKind, ImageLineage, ImageRuntimeConfig, LayerRef, MachineProfile,
-    RootfsFsKind, SnapshotCommitMode, VmState,
+    BootContractKind, ImageKind, ImageLineage, ImageRecommendConfig, ImageRuntimeConfig, LayerRef,
+    MachineProfile, RootfsFsKind, SnapshotCommitMode, VmState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -214,6 +214,8 @@ pub struct ImageDetail {
     #[serde(default)]
     pub runtime_config: ImageRuntimeConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommend: Option<ImageRecommendConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_snapshot_id: Option<String>,
     pub created_at_unix_ms: u64,
 }
@@ -348,31 +350,34 @@ pub struct BuildRequest {
     /// Override # nai-compression for new layers (zstd, lz4, raw; aliases compressed, none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compression: Option<String>,
+    /// Optional default machine profile override for the built image (`--profile`: `headless` or `gui`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// Capture a clean standalone warm snapshot of the final output image at build completion
-    /// (`--snapshot`; defaults to `false` so builds emit `.obd` disk layers only).
-    #[serde(default)]
-    pub save_warm_snapshot: bool,
+    /// (`--snapshot` / `--no-snapshot`; `None` defers to `# nai-snapshot` directive then `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_warm_snapshot: Option<bool>,
     /// Optional network mode for build VM (`--network`, default `"nat"`, or `"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_mode: Option<String>,
     /// Optional per-RUN step timeout in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_timeout_secs: Option<u64>,
-    /// Merge all newly built delta layers into a single clean layer (`--squash`).
-    #[serde(default)]
-    pub squash: bool,
+    /// Merge all newly built delta layers into a single clean layer (`--squash` / `--no-squash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squash: Option<bool>,
     /// Retain the temporary build VM on failure for debugging (`--keep-failed-vm`).
     #[serde(default)]
     pub keep_failed_vm: bool,
     /// Explicitly capture the build VM's modified `aux.raw` (NVRAM / LocalPolicy) into the output
-    /// image (`--capture-aux`). Defaults to `false` so derived images inherit and deduplicate
-    /// `FROM`'s `aux.img` blob cleanly.
-    #[serde(default)]
-    pub capture_aux: bool,
-    /// Explicitly disable inheriting the base image's Startup Manifest into the built image
-    /// (`--no-startup-manifest`). Defaults to `false` (inherits automatically).
-    #[serde(default)]
-    pub no_startup_manifest: bool,
+    /// image (`--capture-aux` / `--no-capture-aux`). `None` defers to `# nai-capture-aux` then `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_aux: Option<bool>,
+    /// Explicitly control inheriting the base image's Startup Manifest into the built image
+    /// (`--no-startup-manifest` -> `Some(true)`, `--startup-manifest` -> `Some(false)`).
+    /// `None` defers to `# nai-startup-manifest` then `false` (inherits automatically).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_startup_manifest: Option<bool>,
     /// Optional orthogonal custom kernel override (registered kernel name like `"naios"` or path to
     /// a `.im4p` kernelcache). Attached as a detached non-disk `kernel` OCI layer without
     /// invalidating upstream disk Stage BuildCache.

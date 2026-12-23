@@ -1336,6 +1336,7 @@ pub struct PushArgs {
     pub extra_tags: Vec<String>,
     pub profile: String,
     pub runtime_config: Option<ImageRuntimeConfig>,
+    pub recommend: Option<nai_protocol::ImageRecommendConfig>,
     pub image_kind: ImageKind,
     pub rootfs_fs: RootfsFsKind,
     pub boot_contract: BootContractKind,
@@ -1723,6 +1724,11 @@ pub async fn push_oci_image_with_progress(
             cfg["runtimeConfig"] = serde_json::to_value(rc)?;
         }
     }
+    if let Some(ref rec) = args.recommend {
+        if !rec.is_empty() {
+            cfg["recommend"] = serde_json::to_value(rec)?;
+        }
+    }
     let cfg_bytes = serde_json::to_vec_pretty(&cfg)?;
     let (cfg_digest, cfg_size) = client.upload_small_blob(&cfg_bytes, "config").await?;
 
@@ -1890,6 +1896,7 @@ pub async fn pull_oci_image_with_progress(
     let mut img_rootfs_fs = RootfsFsKind::default();
     let mut img_boot_contract = BootContractKind::default();
     let mut img_runtime_config = ImageRuntimeConfig::default();
+    let mut img_recommend: Option<nai_protocol::ImageRecommendConfig> = None;
     if let Ok(cfg_bytes) = client.get_blob_bytes(&manifest.config.digest).await {
         let _ = tokio::fs::write(img_dir.join("config.json"), &cfg_bytes).await;
         if let Ok(cfg_val) = serde_json::from_slice::<Value>(&cfg_bytes) {
@@ -1953,6 +1960,16 @@ pub async fn pull_oci_image_with_progress(
                 .and_then(|v| serde_json::from_value::<ImageRuntimeConfig>(v.clone()).ok())
             {
                 img_runtime_config = rc;
+            }
+            if let Some(rec) = nai_sec
+                .get("recommend")
+                .or_else(|| cfg_val.get("recommend"))
+                .and_then(|v| {
+                    serde_json::from_value::<nai_protocol::ImageRecommendConfig>(v.clone()).ok()
+                })
+                .filter(|r| !r.is_empty())
+            {
+                img_recommend = Some(rec);
             }
         }
     }
@@ -2303,6 +2320,7 @@ pub async fn pull_oci_image_with_progress(
         rootfs_fs: img_rootfs_fs,
         boot_contract: img_boot_contract,
         runtime_config: img_runtime_config,
+        recommend: img_recommend,
         warm_snapshot_id: None,
         build_provenance: None,
         virtual_size: total_size,
@@ -2753,6 +2771,11 @@ mod tests {
                 rootfs_fs: RootfsFsKind::Apfs,
                 boot_contract: BootContractKind::VmappleDirect,
                 runtime_config: Some(rc.clone()),
+                recommend: Some(nai_protocol::ImageRecommendConfig {
+                    cpus: Some(8),
+                    memory_mb: Some(16384),
+                    display: Some("1920x1080@2x".to_string()),
+                }),
                 block_size_hint: Some(262_144),
                 prefetch_hint: None,
                 startup_manifest_path: Some(sm_path),
@@ -2821,6 +2844,14 @@ mod tests {
         assert_eq!(pulled.layer_refs[0].digest(), Some(base_digest.as_str()));
         assert_eq!(pulled.layer_refs[1].digest(), Some(local_digest.as_str()));
         assert_eq!(pulled.runtime_config, rc);
+        assert_eq!(
+            pulled.recommend,
+            Some(nai_protocol::ImageRecommendConfig {
+                cpus: Some(8),
+                memory_mb: Some(16384),
+                display: Some("1920x1080@2x".to_string()),
+            })
+        );
         assert_eq!(pulled.ecid, Some(99));
         assert_eq!(pulled.boot_args.as_deref(), Some("-v"));
         assert_eq!(pulled.storage_block_size, Some(262_144));

@@ -6,12 +6,51 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
+/// Startup manifest inheritance mode declared via `# nai-startup-manifest=<inherit|none>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartupManifestMode {
+    Inherit,
+    None,
+}
+
+/// Default build-time VM network mode declared via `# nai-build-network=<nat|none>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BuildNetworkMode {
+    Nat,
+    None,
+}
+
+/// Leading `# nai-*` build-time directives parsed from the top comment block of a Dockerfile.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildDirectives {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squash: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_aux: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_manifest: Option<StartupManifestMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_memory_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_network: Option<BuildNetworkMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_timeout_secs: Option<u64>,
+}
+
 /// Complete parsed Dockerfile represented as a multi-stage DAG.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildPlan {
-    /// Leading # nai-compression directive for newly produced layers only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compression: Option<String>,
+    /// Leading `# nai-*` build-time directives.
+    #[serde(default)]
+    pub directives: BuildDirectives,
     pub stages: Vec<BuildStage>,
     /// Index into `stages` of the final target stage (defaults to the last stage; overridden by `--target`).
     pub target_stage: usize,

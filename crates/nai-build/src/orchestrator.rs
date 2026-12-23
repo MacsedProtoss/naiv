@@ -7,7 +7,10 @@ use crate::cache::{
     compute_copy_content_hash, compute_inline_content_hash, compute_step_cache_key, BuildCache,
     BuildLease, CacheEntry, CacheKeyInput,
 };
-use crate::dockerfile::{parse_dockerfile, ParseOptions};
+use crate::dockerfile::{
+    normalize_compression, parse_build_network_mode, parse_dockerfile, parse_profile_value,
+    parse_recommend_labels, ParseOptions,
+};
 use crate::dockerignore::{
     collect_context_entries, stage_entries_to_dir, ContextEntry, DockerIgnore,
 };
@@ -19,19 +22,187 @@ use crate::manifest::{
     assemble_image, utc_rfc3339_now, AssembleImageInput, AssembledImage, OciHistoryEntry,
 };
 use crate::plan::{
-    BaseSource, BindSource, BuildStep, CopySource, DiskMountAccess, DiskMountSource, ImportOp,
-    ImportSource, MetaOp, RunMount,
+    BaseSource, BindSource, BuildDirectives, BuildNetworkMode, BuildStep, CopySource,
+    DiskMountAccess, DiskMountSource, ImportOp, ImportSource, MetaOp, RunMount, RunNetworkMode,
+    StartupManifestMode,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use nai_protocol::{
     BootContractKind, BuildEvent, BuildRequest, BuildSummary, ImageBuildProvenance, ImageKind,
-    ImageLineage, ImageRecord, ImageRuntimeConfig, LayerRef, MachineProfile, RootfsFsKind,
+    ImageLineage, ImageRecommendConfig, ImageRecord, ImageRuntimeConfig, LayerRef, MachineProfile,
+    RootfsFsKind,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
+
+/// Node-side upper bounds for build VM resource clamping (`clamp + WARN`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuildResourceLimits {
+    pub max_cpus: u32,
+    pub max_memory_mib: u64,
+    pub max_timeout_secs: u64,
+}
+
+fn host_total_memory_mib() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+        let mut bytes: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                &mut bytes as *mut u64 as *mut libc::c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && bytes > 0 {
+            return Some(bytes / (1024 * 1024));
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+impl BuildResourceLimits {
+    /// Conservative host-derived resource limits when no explicit cluster quota is configured.
+    /// Caps build VM memory at 75% of real host physical RAM (clamped to `512 MiB ..= 128 GiB`).
+    pub fn host_default() -> Self {
+        let host_cpus = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(64)
+            .clamp(1, 64);
+        let max_memory_mib = host_total_memory_mib()
+            .map(|total| (total * 3 / 4).clamp(512, 128 * 1024))
+            .unwrap_or(128 * 1024);
+        Self {
+            max_cpus: host_cpus,
+            max_memory_mib,
+            max_timeout_secs: 24 * 3600,
+        }
+    }
+}
+
+/// Effective build-time options resolved via `CLI/API > Dockerfile # nai-* > System Default`,
+/// with node resource limits applied via `clamp + WARN`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveBuildOptions {
+    pub compression: String,
+    pub squash: bool,
+    pub save_warm_snapshot: bool,
+    pub capture_aux: bool,
+    pub no_startup_manifest: bool,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    pub build_network: BuildNetworkMode,
+    pub step_timeout_secs: Option<u64>,
+    pub profile_override: Option<MachineProfile>,
+}
+
+/// Resolve effective build options from `BuildRequest` (CLI/API) + `BuildDirectives` (`# nai-*`)
+/// + `BuildResourceLimits` (node clamp policy). Returns `(effective, clamp_warnings)`.
+pub fn resolve_effective_build_options(
+    req: &BuildRequest,
+    directives: &BuildDirectives,
+    limits: &BuildResourceLimits,
+) -> Result<(EffectiveBuildOptions, Vec<String>)> {
+    let mut warnings = Vec::new();
+
+    let compression = normalize_compression(
+        req.compression
+            .as_deref()
+            .or(directives.compression.as_deref())
+            .unwrap_or("zstd"),
+    )?
+    .to_owned();
+
+    let squash = req.squash.or(directives.squash).unwrap_or(false);
+    let save_warm_snapshot = req
+        .save_warm_snapshot
+        .or(directives.snapshot)
+        .unwrap_or(false);
+    let capture_aux = req.capture_aux.or(directives.capture_aux).unwrap_or(false);
+    let directive_no_sm = directives
+        .startup_manifest
+        .map(|m| m == StartupManifestMode::None);
+    let no_startup_manifest = req
+        .no_startup_manifest
+        .or(directive_no_sm)
+        .unwrap_or(false);
+
+    let build_network = match req.network_mode.as_deref() {
+        Some(raw) => parse_build_network_mode(raw)?,
+        None => directives.build_network.unwrap_or(BuildNetworkMode::Nat),
+    };
+
+    let raw_cpus = req.cpus.or(directives.build_cpus).unwrap_or(4).max(1);
+    let cpus = if raw_cpus > limits.max_cpus {
+        warnings.push(format!(
+            "WARN: build-cpus={raw_cpus} exceeds node limit ({}), clamped to {}",
+            limits.max_cpus, limits.max_cpus
+        ));
+        limits.max_cpus
+    } else {
+        raw_cpus
+    };
+
+    let raw_mem = req
+        .memory_mib
+        .or(directives.build_memory_mb)
+        .unwrap_or(4096)
+        .max(512);
+    let memory_mib = if raw_mem > limits.max_memory_mib {
+        warnings.push(format!(
+            "WARN: build-memory={raw_mem}MiB exceeds node limit ({}MiB), clamped to {}MiB",
+            limits.max_memory_mib, limits.max_memory_mib
+        ));
+        limits.max_memory_mib
+    } else {
+        raw_mem
+    };
+
+    let raw_timeout = req.step_timeout_secs.or(directives.build_timeout_secs);
+    let step_timeout_secs = match raw_timeout {
+        Some(t) if t > limits.max_timeout_secs => {
+            warnings.push(format!(
+                "WARN: build-timeout={t}s exceeds node limit ({}s), clamped to {}s",
+                limits.max_timeout_secs, limits.max_timeout_secs
+            ));
+            Some(limits.max_timeout_secs)
+        }
+        other => other,
+    };
+
+    let profile_override = match req.profile.as_deref() {
+        Some(raw) => Some(parse_profile_value(raw)?),
+        None => None,
+    };
+
+    Ok((
+        EffectiveBuildOptions {
+            compression,
+            squash,
+            save_warm_snapshot,
+            capture_aux,
+            no_startup_manifest,
+            cpus,
+            memory_mib,
+            build_network,
+            step_timeout_secs,
+            profile_override,
+        },
+        warnings,
+    ))
+}
 
 /// Completed build outcome returned by [`BuildOrchestrator::execute`].
 pub struct BuildOutcome {
@@ -42,6 +213,8 @@ pub struct BuildOutcome {
     pub cached_steps: usize,
     pub executed_steps: usize,
     pub total_duration_ms: u64,
+    /// Effective warm snapshot opt-in resolved from CLI/API and `# nai-snapshot`.
+    pub save_warm_snapshot: bool,
 }
 
 /// Inputs to [`BuildOrchestrator::execute`].
@@ -77,6 +250,7 @@ struct StageResult {
     boot_args: Option<String>,
     ecid: Option<u64>,
     runtime_config: ImageRuntimeConfig,
+    recommend: Option<ImageRecommendConfig>,
     history: Vec<OciHistoryEntry>,
     warm_snapshot_id: Option<String>,
     /// Exported directory on host containing isolated `p{idx}/` slots for downstream `COPY --from=<this_stage>`.
@@ -425,13 +599,21 @@ impl BuildOrchestrator {
         let mut cached_steps = 0usize;
         let mut executed_steps = 0usize;
         let host_abi = self.executor.host_abi();
-        let compression = crate::dockerfile::normalize_compression(
-            req.compression
-                .as_deref()
-                .or(plan.compression.as_deref())
-                .unwrap_or("zstd"),
-        )?
-        .to_owned();
+        let limits = BuildResourceLimits::host_default();
+        let (eff, clamp_warnings) =
+            resolve_effective_build_options(&req, &plan.directives, &limits)?;
+        for warn in clamp_warnings {
+            tracing::warn!(build_id = %job.build_id, "{warn}");
+            observer.on_event(BuildEvent::StepProgress {
+                step_index: 0,
+                phase: "config".to_string(),
+                message: warn,
+                bytes_done: None,
+                bytes_total: None,
+                done: true,
+            });
+        }
+        let compression = eff.compression.clone();
 
         // 3. Execute required stages in topological order
         for &stage_idx in &required_stages {
@@ -522,6 +704,7 @@ impl BuildOrchestrator {
                         boot_args: parent.boot_args.clone(),
                         ecid: parent.ecid,
                         runtime_config: parent.runtime_config.clone(),
+                        recommend: parent.recommend.clone(),
                         warm_snapshot_id: parent.warm_snapshot_id.clone(),
                     }
                 }
@@ -733,19 +916,32 @@ impl BuildOrchestrator {
                     _ => None,
                 };
 
+                let effective_step = match step {
+                    BuildStep::Run(run_op)
+                        if eff.build_network == BuildNetworkMode::None
+                            && run_op.network == RunNetworkMode::Default =>
+                    {
+                        let mut cloned = run_op.clone();
+                        cloned.network = RunNetworkMode::None;
+                        Some(BuildStep::Run(cloned))
+                    }
+                    _ => None,
+                };
+                let step_for_cache = effective_step.as_ref().unwrap_or(step);
+
                 let step_key = compute_step_cache_key(&CacheKeyInput {
                     parent_key: &parent_key,
                     compression: &compression,
                     arch: "arm64",
                     os_version: os_ver,
                     rootfs_fs: base.rootfs_fs,
-                    step,
+                    step: step_for_cache,
                     active_env: &active_env,
                     active_args: &active_args,
                     workdir: &cur_workdir,
                     user: cur_user.as_deref(),
                     copy_content_hash: copy_hash.as_deref(),
-                    capture_aux: req.capture_aux,
+                    capture_aux: eff.capture_aux,
                 });
 
                 // Execution env = in-scope ARG + ENV (ENV overrides ARG)
@@ -803,7 +999,7 @@ impl BuildOrchestrator {
             let mut unmaterialized_workdirs: Vec<(String, Option<String>, String)> = Vec::new();
 
             let root_disk_consumed = stage_root_disk_consumed.contains(&stage_idx);
-            if req.no_cache || req.squash {
+            if req.no_cache || eff.squash {
                 first_miss_idx = 0;
             } else {
                 for (i, step) in stage.steps.iter().enumerate() {
@@ -1232,8 +1428,8 @@ impl BuildOrchestrator {
                             ecid: base.ecid,
                             virtual_size: base.virtual_size,
                             profile: base.profile,
-                            cpus: req.cpus.unwrap_or(4),
-                            memory_mib: req.memory_mib.unwrap_or(4096),
+                            cpus: eff.cpus,
+                            memory_mib: eff.memory_mib,
                             warm_snapshot_id: warm_snapshot_candidate.clone(),
                             cache_mount_ids,
                             bind_mounts,
@@ -1432,7 +1628,12 @@ impl BuildOrchestrator {
                             BuildStep::Run(run_op) => {
                                 let mut eff_run = run_op.clone();
                                 if eff_run.timeout_secs.is_none() {
-                                    eff_run.timeout_secs = req.step_timeout_secs;
+                                    eff_run.timeout_secs = eff.step_timeout_secs;
+                                }
+                                if eff.build_network == BuildNetworkMode::None
+                                    && eff_run.network == RunNetworkMode::Default
+                                {
+                                    eff_run.network = RunNetworkMode::None;
                                 }
                                 match session
                                     .apply_run(&eff_run, &ctx, observer.as_ref(), cancel.clone())
@@ -1462,7 +1663,7 @@ impl BuildOrchestrator {
 
                         // Layer sealing decision
                         let is_last_disk = last_disk_idx == Some(i);
-                        let should_seal = is_last_disk || (!req.squash && root_disk_consumed);
+                        let should_seal = is_last_disk || (!eff.squash && root_disk_consumed);
 
                         // Materialize any trailing `WORKDIR` steps declared AFTER `last_disk_idx`
                         // before final clean Poweroff so they exist on disk in the sealed image!
@@ -1538,7 +1739,7 @@ impl BuildOrchestrator {
                                         final_clean: is_last_disk,
                                         skip_root_seal,
                                         save_builder_checkpoint: false,
-                                        capture_aux: req.capture_aux && is_last_disk,
+                                        capture_aux: eff.capture_aux && is_last_disk,
                                         compression: compression.clone(),
                                         checkpoint_tag: Some(tag_short),
                                     },
@@ -1586,7 +1787,7 @@ impl BuildOrchestrator {
                                 created_by: step.display_instruction(),
                                 empty_layer: committed.empty,
                             });
-                            if !req.squash {
+                            if !eff.squash {
                                 cache.put(CacheEntry {
                                     cache_key: prep.cache_key.clone(),
                                     layer_digest: committed.digest,
@@ -1607,7 +1808,7 @@ impl BuildOrchestrator {
                                 created_by: step.display_instruction(),
                                 empty_layer: true,
                             });
-                            if !req.squash && !root_disk_consumed {
+                            if !eff.squash && !root_disk_consumed {
                                 cache.put(CacheEntry {
                                     cache_key: prep.cache_key.clone(),
                                     layer_digest: None,
@@ -1712,6 +1913,19 @@ impl BuildOrchestrator {
                 .map(|p| p.cache_key.clone())
                 .unwrap_or_else(|| base.base_digest.clone());
 
+            let parsed_labels = parse_recommend_labels(&runtime_cfg.labels)?;
+            let stage_profile = parsed_labels.profile.unwrap_or(base.profile);
+            let stage_recommend = base
+                .recommend
+                .as_ref()
+                .cloned()
+                .unwrap_or_default()
+                .merged_with(&parsed_labels.recommend);
+            let stage_boot_args = match parsed_labels.boot_args {
+                Some(override_val) => override_val,
+                None => effective_boot_args,
+            };
+
             stage_results.insert(
                 stage_idx,
                 StageResult {
@@ -1720,7 +1934,7 @@ impl BuildOrchestrator {
                     image_kind: self.executor.image_kind(),
                     rootfs_fs: base.rootfs_fs,
                     boot_contract: base.boot_contract,
-                    profile: base.profile,
+                    profile: stage_profile,
                     os_version: base.os_version,
                     lineage: effective_lineage,
                     kernel_path: effective_kernel_path,
@@ -1732,9 +1946,10 @@ impl BuildOrchestrator {
                     storage_prefetch: base.storage_prefetch,
                     startup_manifest_path: base.startup_manifest_path,
                     startup_manifest_digest: base.startup_manifest_digest,
-                    boot_args: effective_boot_args,
+                    boot_args: stage_boot_args,
                     ecid: base.ecid,
                     runtime_config: runtime_cfg,
+                    recommend: stage_recommend,
                     history,
                     warm_snapshot_id: warm_snapshot_candidate,
                     exported_stage_dir,
@@ -1750,6 +1965,10 @@ impl BuildOrchestrator {
         let mut target_res = stage_results
             .remove(&plan.target_stage)
             .ok_or_else(|| anyhow!("target stage {} was not produced", plan.target_stage))?;
+
+        if let Some(p) = eff.profile_override {
+            target_res.profile = p;
+        }
 
         // Orthogonal CLI/API `--kernel <NAME|PATH>` override (never invalidates upstream disk Stage BuildCache!)
         if let Some(ref kspec) = req.kernel {
@@ -1809,7 +2028,7 @@ impl BuildOrchestrator {
                 aux_path: target_res.aux_path.clone(),
                 aux_digest: target_res.aux_digest.clone(),
                 storage_block_size: target_res.storage_block_size,
-                storage_prefetch: if req.no_startup_manifest {
+                storage_prefetch: if eff.no_startup_manifest {
                     target_res
                         .storage_prefetch
                         .clone()
@@ -1817,12 +2036,12 @@ impl BuildOrchestrator {
                 } else {
                     target_res.storage_prefetch.clone()
                 },
-                startup_manifest_path: if req.no_startup_manifest {
+                startup_manifest_path: if eff.no_startup_manifest {
                     None
                 } else {
                     target_res.startup_manifest_path.clone()
                 },
-                startup_manifest_digest: if req.no_startup_manifest {
+                startup_manifest_digest: if eff.no_startup_manifest {
                     None
                 } else {
                     target_res.startup_manifest_digest.clone()
@@ -1830,9 +2049,10 @@ impl BuildOrchestrator {
                 boot_args: target_res.boot_args.clone(),
                 ecid: target_res.ecid,
                 runtime_config: target_res.runtime_config.clone(),
+                recommend: target_res.recommend.clone(),
                 history: target_res.history.clone(),
                 build_provenance: Some(provenance.clone()),
-                warm_snapshot_id: if req.save_warm_snapshot {
+                warm_snapshot_id: if eff.save_warm_snapshot {
                     target_res.warm_snapshot_id.clone()
                 } else {
                     None
@@ -1868,6 +2088,7 @@ impl BuildOrchestrator {
             cached_steps,
             executed_steps,
             total_duration_ms,
+            save_warm_snapshot: eff.save_warm_snapshot,
         })
     }
 
@@ -2161,13 +2382,25 @@ impl BuildOrchestrator {
             .and_then(|l| l.digest().map(str::to_string))
             .unwrap_or_else(|| "scratch".to_string());
 
+        let parsed_labels = parse_recommend_labels(&runtime_cfg.labels)?;
+        let final_profile = parsed_labels.profile.unwrap_or(profile);
+        let final_boot_args = match parsed_labels.boot_args {
+            Some(override_val) => override_val,
+            None => boot_args,
+        };
+        let final_recommend = if parsed_labels.recommend.is_empty() {
+            None
+        } else {
+            Some(parsed_labels.recommend)
+        };
+
         Ok(StageResult {
             base_digest,
             last_cache_key,
             image_kind,
             rootfs_fs,
             boot_contract,
-            profile,
+            profile: final_profile,
             os_version,
             lineage,
             kernel_path,
@@ -2179,9 +2412,10 @@ impl BuildOrchestrator {
             storage_prefetch: None,
             startup_manifest_path: None,
             startup_manifest_digest: None,
-            boot_args,
+            boot_args: final_boot_args,
             ecid,
             runtime_config: runtime_cfg,
+            recommend: final_recommend,
             history,
             warm_snapshot_id: None,
             exported_stage_dir: None,

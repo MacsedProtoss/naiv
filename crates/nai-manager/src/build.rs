@@ -201,6 +201,7 @@ fn image_record_to_resolved_base(rec: nai_protocol::ImageRecord) -> ResolvedBase
         boot_args: rec.boot_args,
         ecid: rec.ecid,
         runtime_config: rec.runtime_config,
+        recommend: rec.recommend,
         warm_snapshot_id: rec.warm_snapshot_id,
     }
 }
@@ -1228,15 +1229,26 @@ pub(crate) async fn build_start(
     let state_bg = Arc::clone(&state);
     let build_id_bg = build_id.clone();
     let cancel_bg = cancel.clone();
-    let should_warm = req.save_warm_snapshot;
     let should_push = req.push;
     let push_username = req.push_username.clone();
     let push_password = req.push_password.clone();
     let network_mode = NetworkMode::DynamicProxy;
-    let base_airgapped = req
-        .network_mode
-        .as_deref()
-        .is_some_and(|m| m.trim().eq_ignore_ascii_case("none"));
+    let base_airgapped = if let Some(raw_net) = req.network_mode.as_deref() {
+        raw_net.trim().eq_ignore_ascii_case("none")
+    } else {
+        let df_src = req.dockerfile_inline.clone().or_else(|| {
+            let ctx = context_dir.as_deref()?;
+            let df_path = match req.dockerfile.as_deref() {
+                Some(rel) => ctx.join(rel),
+                None => nai_build::resolve_default_dockerfile(ctx),
+            };
+            std::fs::read_to_string(df_path).ok()
+        });
+        df_src
+            .as_deref()
+            .and_then(|s| nai_build::parse_nai_directives(s).ok())
+            .is_some_and(|d| d.build_network == Some(nai_build::BuildNetworkMode::None))
+    };
 
     tokio::spawn(async move {
         let resolver = Arc::new(ManagerBaseImageResolver::new(
@@ -1268,6 +1280,7 @@ pub(crate) async fn build_start(
 
         match res {
             Ok(outcome) => {
+                let should_warm = outcome.save_warm_snapshot;
                 let mut registered = Vec::with_capacity(outcome.tagged_images.len());
                 for rec in outcome.tagged_images {
                     if let Err(e) = state_bg.upsert_image(rec.clone()) {
@@ -1522,6 +1535,7 @@ async fn push_built_image_record(
             boot_args: rec.boot_args.clone(),
             profile: rec.profile.as_str().to_string(),
             runtime_config,
+            recommend: rec.recommend.clone().filter(|r| !r.is_empty()),
             image_kind: rec.kind,
             rootfs_fs: rec.rootfs_fs,
             boot_contract: rec.boot_contract,
