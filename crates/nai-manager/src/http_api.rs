@@ -862,6 +862,10 @@ async fn vms_create(State(state): State<Arc<ManagerState>>, body: Bytes) -> ApiR
     let val = parse_optional_json(&body)?;
     let start_after = val.get("start").and_then(|v| v.as_bool()).unwrap_or(false);
     let cold = val.get("cold").and_then(|v| v.as_bool()).unwrap_or(false);
+    let serial_boot_log = val
+        .get("serial_boot_log")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let prefer_warm = val
         .get("prefer_warm_snapshot")
         .and_then(|v| v.as_bool())
@@ -953,6 +957,39 @@ async fn vms_create(State(state): State<Arc<ManagerState>>, body: Bytes) -> ApiR
                 .await
             {
                 return Ok(json_status(StatusCode::CREATED, &forked));
+            }
+        }
+    }
+
+    // When falling through to a cold boot for `--verbose` / `--view`, ensure `serial=3` is
+    // present in Ambrosia `boot_args` (preserving the image's default `boot_args`!) so XNU &
+    // launchd logs stream to `serial.log`. Applied AFTER warm-snapshot matching so `--view`
+    // still hits instant COW fork.
+    if serial_boot_log {
+        if let Ok(mut cfg) = serde_json::from_value::<nai_protocol::VmConfig>(config_val.clone()) {
+            let img_boot_args = cfg
+                .image_id
+                .as_deref()
+                .and_then(|id| state.find_image_record(id))
+                .and_then(|img| img.boot_args);
+            if let nai_protocol::BootMode::Ambrosia {
+                ref mut boot_args, ..
+            } = cfg.boot_mode
+            {
+                let base = boot_args
+                    .as_deref()
+                    .or(img_boot_args.as_deref())
+                    .unwrap_or("")
+                    .trim();
+                let has_serial = base.split_whitespace().any(|t| t.starts_with("serial="));
+                if !has_serial {
+                    *boot_args = Some(if base.is_empty() {
+                        "serial=3".to_string()
+                    } else {
+                        format!("{base} serial=3")
+                    });
+                    config_val = serde_json::to_value(&cfg).map_err(anyhow::Error::from)?;
+                }
             }
         }
     }

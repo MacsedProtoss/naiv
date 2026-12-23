@@ -1111,6 +1111,7 @@ async fn create_and_start_from_image(
         "start": true,
         "cold": args.cold,
         "prefer_warm_snapshot": !args.cold,
+        "serial_boot_log": args.verbose || args.view,
         "explicit_cpus": args.cpus.is_some(),
         "explicit_memory": args.memory.is_some(),
         "explicit_profile": args.profile.is_some(),

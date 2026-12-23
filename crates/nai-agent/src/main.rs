@@ -215,8 +215,18 @@ async fn async_main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
     let listener = TcpListener::bind(args.listen).await?;
-    // Configure dual-stack guest IPv6 asynchronously so TCP `:9900` readiness suffers 0.0 ms latency.
-    std::thread::spawn(ensure_guest_dual_stack_network);
+    // Configure dual-stack guest IPv4/IPv6 routes asynchronously so TCP `:9900` readiness suffers
+    // 0.0 ms latency. On fast cold boots (`nai-netinit --exec-agent`), `configd` IPMonitor can
+    // finish initializing ~200–500 ms after `en0` comes up and flush the initial static default
+    // route; re-checking twice in the background (zero subprocesses when already intact) ensures
+    // outbound routing survives `configd` startup with zero boot-latency cost.
+    std::thread::spawn(|| {
+        ensure_guest_dual_stack_network();
+        for delay_ms in [500u64, 1500] {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            ensure_guest_dual_stack_network();
+        }
+    });
     tracing::info!(listen = %args.listen, "nai-agent listening");
     serve_listener(listener).await
 }
@@ -238,11 +248,19 @@ fn ensure_guest_dual_stack_network() {
         if !has_vm_v4 {
             return;
         }
+        let has_v4_default_route = has_kernel_ipv4_route();
         let has_v6_default_route = has_kernel_ipv6_route();
         let resolv_path = std::path::Path::new("/private/var/run/resolv.conf");
         let has_resolv = resolv_path.exists();
-        if has_vm_v6 && has_v6_default_route && has_resolv {
+        if has_v4_default_route && has_vm_v6 && has_v6_default_route && has_resolv {
             return;
+        }
+        if !has_v4_default_route {
+            let _ = Command::new("/sbin/route")
+                .args(["-n", "add", "default", "10.0.2.2"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
         if !has_vm_v6 {
             let _ = Command::new("/sbin/ifconfig")
@@ -313,6 +331,15 @@ fn inspect_en0_guest_ips() -> (bool, bool) {
 
 /// Low-cost heuristic in-kernel FIB probe via `UdpSocket::connect` (emits zero packets, spawns
 /// zero subprocesses): verifies the guest kernel has a routable path to an external IPv6 address.
+/// Pure in-process kernel FIB lookup via connected UDPv4 socket (no packet sent on the wire,
+/// zero subprocesses): verifies the guest kernel has a routable path to an external IPv4 address.
+#[cfg(target_os = "macos")]
+fn has_kernel_ipv4_route() -> bool {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("8.8.8.8:53"))
+        .is_ok()
+}
+
 #[cfg(target_os = "macos")]
 fn has_kernel_ipv6_route() -> bool {
     std::net::UdpSocket::bind("[::]:0")

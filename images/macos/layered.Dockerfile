@@ -104,7 +104,7 @@ IMPORT --from=l0-preboot disk=preboot lineage=/tmp/nai-out/lineage.json
 IMPORT --from=l1-core    disk=core    diff-base=l0-preboot:preboot
 LABEL org.naios.variant="minimal" \
       org.naios.profile="macos-headless" \
-      org.naios.boot_args="amfi_get_out_of_my_way=1 naios.unsealed_ssv=1 naios.free_page_report=1 naios.file_cache_max_mb=128 serial=3"
+      org.naios.boot_args="amfi_get_out_of_my_way=1 naios.unsealed_ssv=1 naios.free_page_report=1 naios.file_cache_max_mb=128"
 
 FROM scratch AS apfs-builder
 IMPORT --from=l0-preboot      disk=preboot lineage=/tmp/nai-out/lineage.json
@@ -112,7 +112,7 @@ IMPORT --from=l1-core         disk=core    diff-base=l0-preboot:preboot
 IMPORT --from=l1-apfs-builder disk=bldr    diff-base=l1-core:core
 LABEL org.naios.variant="minimal" \
       org.naios.profile="macos-headless" \
-      org.naios.boot_args="amfi_get_out_of_my_way=1 naios.unsealed_ssv=1 naios.free_page_report=1 naios.file_cache_max_mb=128 serial=3"
+      org.naios.boot_args="amfi_get_out_of_my_way=1 naios.unsealed_ssv=1 naios.free_page_report=1 naios.file_cache_max_mb=128"
 
 FROM scratch AS gui-base
 IMPORT --from=l0-preboot  disk=preboot lineage=/tmp/nai-out/lineage.json
@@ -120,7 +120,7 @@ IMPORT --from=l1-core     disk=core    diff-base=l0-preboot:preboot
 IMPORT --from=l2-gui-base disk=gui     diff-base=l1-core:core
 LABEL org.naios.variant="minimal" \
       org.naios.profile="macos-gui" \
-      org.naios.boot_args="amfi_get_out_of_my_way=1 naios.unsealed_ssv=1 naios.free_page_report=1 naios.file_cache_max_mb=128 serial=3"
+      org.naios.boot_args="amfi_get_out_of_my_way=1 naios.unsealed_ssv=1 naios.free_page_report=1 naios.file_cache_max_mb=128"
 
 FROM scratch AS desktop-minimal
 IMPORT --from=l0-preboot         disk=preboot lineage=/tmp/nai-out/lineage.json
@@ -128,4 +128,4 @@ IMPORT --from=l1-core            disk=core    diff-base=l0-preboot:preboot
 IMPORT --from=l2-desktop-minimal disk=desktop diff-base=l1-core:core
 LABEL org.naios.variant="minimal" \
       org.naios.profile="macos-gui" \
-      org.naios.boot_args="amfi_get_out_of_my_way=1 naios.unsealed_ssv=1 naios.free_page_report=1 naios.file_cache_max_mb=128 serial=3"
+      org.naios.boot_args="amfi_get_out_of_my_way=1 naios.unsealed_ssv=1 naios.free_page_report=1 naios.file_cache_max_mb=128"
