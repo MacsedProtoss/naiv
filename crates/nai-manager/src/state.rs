@@ -19,7 +19,7 @@ use nai_storage::import_raw_to_layer;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -86,6 +86,8 @@ pub(crate) struct ManagerState {
     pub(crate) images: Mutex<HashMap<String, ImageRecord>>,
     /// Per-reference single-flight locks serializing concurrent on-demand OCI pulls on this node.
     pub(crate) pull_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Single-flight set of canonical image names currently undergoing background warm-snapshot refresh.
+    pub(crate) rewarm_in_flight: Mutex<HashSet<String>>,
     pub(crate) vms: Mutex<HashMap<String, PersistedVm>>,
     pub(crate) volumes: Mutex<HashMap<String, VolumeRecord>>,
     pub(crate) children: Mutex<HashMap<String, Child>>,
@@ -167,6 +169,7 @@ impl ManagerState {
             network_update_lock: tokio::sync::Mutex::new(()),
             images: Mutex::new(images),
             pull_locks: Mutex::new(HashMap::new()),
+            rewarm_in_flight: Mutex::new(HashSet::new()),
             vms: Mutex::new(vms),
             volumes: Mutex::new(volumes),
             children: Mutex::new(HashMap::new()),
@@ -2044,11 +2047,64 @@ impl ManagerState {
         Ok(Some(pulled))
     }
 
+    /// Trigger a single-flight background `warm_image` refresh when an image's warm snapshot is
+    /// stale (e.g. `tools_digest`, `kernel_digest`, or `host_abi` drift, or missing files).
+    /// Returns `true` if a new background task was scheduled, or `false` if one is already running.
+    pub(crate) fn spawn_background_rewarm(
+        self: &Arc<Self>,
+        image_name: String,
+        reason: &str,
+    ) -> bool {
+        if !self.rewarm_in_flight.lock().insert(image_name.clone()) {
+            return false;
+        }
+        let state = Arc::clone(self);
+        let reason_owned = reason.to_string();
+        tracing::info!(
+            image = %image_name,
+            reason = %reason_owned,
+            "scheduling background warm snapshot refresh"
+        );
+        tokio::spawn(async move {
+            struct RewarmGuard {
+                state: Arc<ManagerState>,
+                image: String,
+            }
+            impl Drop for RewarmGuard {
+                fn drop(&mut self) {
+                    self.state.rewarm_in_flight.lock().remove(&self.image);
+                }
+            }
+            let _guard = RewarmGuard {
+                state: Arc::clone(&state),
+                image: image_name.clone(),
+            };
+            match state.warm_image(&image_name, json!({ "force": false })).await {
+                Ok(res) => {
+                    tracing::info!(
+                        image = %image_name,
+                        warm_snapshot_id = %res.get("warm_snapshot_id").and_then(|v| v.as_str()).unwrap_or(""),
+                        reused = res.get("reused").and_then(|v| v.as_bool()).unwrap_or(false),
+                        "background warm snapshot refresh finished"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        image = %image_name,
+                        error = %e,
+                        "background warm snapshot refresh failed"
+                    );
+                }
+            }
+        });
+        true
+    }
+
     /// Attempt to start a VM via its image's local APFS Warm Snapshot (`Template = Warm Snapshot
     /// COW Fork`). Returns `Some(VmRecord JSON)` on instant COW fork hit, or `None` (with a clear
     /// structured log message) whenever cold boot should be used instead.
     pub(crate) async fn try_start_from_image_warm_snapshot(
-        &self,
+        self: &Arc<Self>,
         config: &VmConfig,
         opts: WarmForkOptions,
     ) -> Option<Value> {
@@ -2067,6 +2123,7 @@ impl ManagerState {
                     error = %e,
                     "warm snapshot manifest unavailable; falling back to cold boot"
                 );
+                self.spawn_background_rewarm(img.name.clone(), "manifest unavailable");
                 return None;
             }
         };
@@ -2079,6 +2136,7 @@ impl ManagerState {
                 snapshot_id = %snap_id,
                 "warm snapshot files missing on disk; falling back to cold boot"
             );
+            self.spawn_background_rewarm(img.name.clone(), "snapshot files missing");
             return None;
         }
 
@@ -2096,6 +2154,9 @@ impl ManagerState {
                 reason = %reason,
                 "skipping image warm snapshot; falling back to cold boot"
             );
+            if should_auto_rewarm(&reason) {
+                self.spawn_background_rewarm(img.name.clone(), &reason);
+            }
             return None;
         }
 
@@ -2767,6 +2828,15 @@ pub(crate) struct WarmForkOptions {
     pub explicit_cpus: bool,
     pub explicit_memory: bool,
     pub explicit_profile: bool,
+}
+
+/// Returns `true` when a warm snapshot eligibility rejection indicates the stored snapshot itself
+/// is stale relative to the current host/runtime (as opposed to per-VM user overrides such as
+/// `--cpus`, `--memory`, `--no-dax`, or custom `--boot-args`), so a background refresh is warranted.
+pub(crate) fn should_auto_rewarm(reason: &str) -> bool {
+    reason.starts_with("tools_digest mismatch")
+        || reason.starts_with("kernel_digest mismatch")
+        || reason.starts_with("host_abi mismatch")
 }
 
 /// Pure compatibility gate checking whether `manifest` can safely satisfy `config` via COW fork.
@@ -3908,6 +3978,40 @@ mod tests {
             after_swap.warm_snapshot_id.is_none(),
             "upsert_image must invalidate warm_snapshot_id when kernel_digest changes"
         );
+    }
+
+    #[tokio::test]
+    async fn auto_rewarm_triggers_only_on_stale_snapshot_and_deduplicates() {
+        assert!(should_auto_rewarm("tools_digest mismatch (snapshot=a, current=b)"));
+        assert!(should_auto_rewarm("kernel_digest mismatch (snapshot=a, effective=b)"));
+        assert!(should_auto_rewarm("host_abi mismatch (snapshot=a, local=b)"));
+        assert!(!should_auto_rewarm("cpus mismatch (requested=8, snapshot=4)"));
+        assert!(!should_auto_rewarm("custom kernel_override requested"));
+        assert!(!should_auto_rewarm(
+            "warm snapshot requires Split-Mapping DAX, but --no-dax was requested"
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let st = test_state(&tmp);
+        // Simulate an already in-flight refresh for the image: second call must deduplicate.
+        st.rewarm_in_flight.lock().insert("macos:26.5-headless".to_string());
+        assert!(!st.spawn_background_rewarm(
+            "macos:26.5-headless".to_string(),
+            "tools_digest mismatch"
+        ));
+        st.rewarm_in_flight.lock().remove("macos:26.5-headless");
+        assert!(st.spawn_background_rewarm(
+            "macos:26.5-headless".to_string(),
+            "tools_digest mismatch"
+        ));
+        // Wait briefly for the spawned task (unknown image) to finish and release the guard.
+        for _ in 0..50 {
+            if !st.rewarm_in_flight.lock().contains("macos:26.5-headless") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!st.rewarm_in_flight.lock().contains("macos:26.5-headless"));
     }
 
     #[tokio::test]
