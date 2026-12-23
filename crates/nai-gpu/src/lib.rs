@@ -873,22 +873,27 @@ mod tests {
         )
         .expect("create PGDevice + PGIOSurfaceHostDevice");
 
-        // Verify triple-buffered zero-copy IOSurface ring allocated immediately.
+        // Verify triple-buffered zero-copy IOSurface ring is deferred while no viewer is attached.
         let dinfo = gpu.display_info().expect("display_info");
         assert_eq!(dinfo.width, 1280);
         assert_eq!(dinfo.height, 800);
         assert_eq!(dinfo.scale_factor, 1);
-        assert!(dinfo.epoch >= 1);
-        assert!(dinfo.surface_ids.iter().all(|&id| id != 0));
+        assert_eq!(dinfo.epoch, 0);
+        assert!(dinfo.surface_ids.iter().all(|&id| id == 0));
 
-        // Verify viewer attach/detach RAII guard and dynamic display mode update.
+        // Verify viewer attach allocates the 3-slot ring on demand, and detach releases it back.
         {
             let _viewer = gpu.attach_viewer();
+            let active_info = gpu.display_info().expect("display_info while attached");
+            assert!(active_info.epoch >= 1);
+            assert!(active_info.surface_ids.iter().all(|&id| id != 0));
             gpu.set_display_mode(1440, 900, 60)
                 .expect("set_display_mode");
             let cursor_rx = gpu.subscribe_cursor();
             assert!(cursor_rx.borrow().visible);
         }
+        let detached_info = gpu.display_info().expect("display_info after detach");
+        assert!(detached_info.surface_ids.iter().all(|&id| id == 0));
 
         // Live suspend + recreate (source VM stays alive after snapshot)
         let saved = gpu.suspend_and_save(true).expect("live suspend_and_save");
@@ -921,7 +926,18 @@ mod tests {
         assert_eq!(child_info.width, 1440);
         assert_eq!(child_info.height, 900);
         assert_eq!(child_info.scale_factor, 1);
-        assert!(child_info.surface_ids.iter().all(|&id| id != 0));
+        assert!(child_info.surface_ids.iter().all(|&id| id == 0));
+        {
+            let _child_viewer = gpu_child.attach_viewer();
+            let active_child = gpu_child
+                .display_info()
+                .expect("child display_info while attached");
+            assert!(active_child.surface_ids.iter().all(|&id| id != 0));
+        }
+        let detached_child = gpu_child
+            .display_info()
+            .expect("child display_info after detach");
+        assert!(detached_child.surface_ids.iter().all(|&id| id == 0));
 
         drop(gpu_child);
         unsafe {

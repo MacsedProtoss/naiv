@@ -564,6 +564,25 @@ static void handle_cursor_show(NaiPvgHandle *h, BOOL show) {
     os_unfair_lock_unlock(&h->cursor_lock);
 }
 
+static void detach_ring_locked(NaiPvgHandle *h, IOSurfaceRef out_surfaces[NAI_PVG_RING_SLOTS]) {
+    bool had_any = false;
+    for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
+        h->ring_textures[i] = nil;
+        out_surfaces[i] = h->ring_surfaces[i];
+        if (h->ring_surfaces[i]) {
+            had_any = true;
+            h->ring_surfaces[i] = NULL;
+        }
+        h->ring_surface_ids[i] = 0;
+    }
+    h->ring_width = 0;
+    h->ring_height = 0;
+    if (had_any) {
+        /* Advance epoch so any in-flight Metal completion handler from before detach is ignored. */
+        h->ring_epoch += 1;
+    }
+}
+
 static void release_ring_locked(NaiPvgHandle *h) {
     for (int i = 0; i < NAI_PVG_RING_SLOTS; i++) {
         h->ring_textures[i] = nil;
@@ -690,7 +709,7 @@ static void fill_frame_info_locked(NaiPvgHandle *h, NaiDisplayFrameInfo *out) {
 
 static void encode_latest_frame_async(NaiPvgHandle *h, bool force) {
     if (!atomic_load_explicit(&h->alive, memory_order_acquire)) return;
-    if (!force && atomic_load_explicit(&h->active_viewers, memory_order_acquire) <= 0) {
+    if (atomic_load_explicit(&h->active_viewers, memory_order_acquire) <= 0) {
         return;
     }
     if (!force) {
@@ -728,6 +747,11 @@ static void encode_latest_frame_async(NaiPvgHandle *h, bool force) {
     }
 
     os_unfair_lock_lock(&h->frame_lock);
+    if (atomic_load_explicit(&h->active_viewers, memory_order_acquire) <= 0) {
+        os_unfair_lock_unlock(&h->frame_lock);
+        atomic_store_explicit(&h->frame_in_flight, false, memory_order_release);
+        return;
+    }
     uint32_t w = h->cur_width;
     uint32_t hp = h->cur_height;
     if (!ensure_ring_locked(h, w, hp, disp.minimumTextureUsage)) {
@@ -1177,11 +1201,12 @@ NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_
             return NULL;
         }
 
-        if (disp) {
-            os_unfair_lock_lock(&h->frame_lock);
-            ensure_ring_locked(h, h->cur_width, h->cur_height, disp.minimumTextureUsage);
-            os_unfair_lock_unlock(&h->frame_lock);
-        }
+        /*
+         * Defer allocating the 3-slot global IOSurface export ring until an external viewer
+         * or recorder actually attaches (`nai_pvg_viewer_attach`), saving ~12 MB (1280x800)
+         * to ~48 MB (2560x1600 HiDPI) per headless/unviewed GUI VM.
+         */
+        (void)disp;
         return h;
     }
 }
@@ -1399,14 +1424,17 @@ bool nai_pvg_get_display_info(NaiPvgHandle *h, NaiDisplayFrameInfo *out_info) {
         os_unfair_lock_unlock(&h->lock);
         if (!disp) return false;
 
+        bool has_viewers = atomic_load_explicit(&h->active_viewers, memory_order_acquire) > 0;
         bool kick_encode = false;
         os_unfair_lock_lock(&h->frame_lock);
-        if (!ensure_ring_locked(h, h->cur_width, h->cur_height, disp.minimumTextureUsage)) {
-            os_unfair_lock_unlock(&h->frame_lock);
-            return false;
+        if (has_viewers) {
+            if (!ensure_ring_locked(h, h->cur_width, h->cur_height, disp.minimumTextureUsage)) {
+                os_unfair_lock_unlock(&h->frame_lock);
+                return false;
+            }
+            kick_encode = (h->frame_seq == 0 && disp.guestPresentCount > 0);
         }
         fill_frame_info_locked(h, out_info);
-        kick_encode = (h->frame_seq == 0 && disp.guestPresentCount > 0);
         os_unfair_lock_unlock(&h->frame_lock);
 
         if (kick_encode) {
@@ -1421,6 +1449,16 @@ bool nai_pvg_get_display_info(NaiPvgHandle *h, NaiDisplayFrameInfo *out_info) {
 void nai_pvg_viewer_attach(NaiPvgHandle *h) {
     if (!h || !atomic_load_explicit(&h->alive, memory_order_acquire)) return;
     atomic_fetch_add_explicit(&h->active_viewers, 1, memory_order_acq_rel);
+    @autoreleasepool {
+        os_unfair_lock_lock(&h->lock);
+        id<PGDisplay> disp = h->display;
+        os_unfair_lock_unlock(&h->lock);
+        if (disp) {
+            os_unfair_lock_lock(&h->frame_lock);
+            (void)ensure_ring_locked(h, h->cur_width, h->cur_height, disp.minimumTextureUsage);
+            os_unfair_lock_unlock(&h->frame_lock);
+        }
+    }
     dispatch_async(h->disp_queue, ^{
         encode_latest_frame_async(h, true);
     });
@@ -1429,11 +1467,24 @@ void nai_pvg_viewer_attach(NaiPvgHandle *h) {
 void nai_pvg_viewer_detach(NaiPvgHandle *h) {
     if (!h) return;
     int prev = atomic_load_explicit(&h->active_viewers, memory_order_acquire);
+    int next = prev;
     while (prev > 0) {
+        next = prev - 1;
         if (atomic_compare_exchange_weak_explicit(
-                &h->active_viewers, &prev, prev - 1,
+                &h->active_viewers, &prev, next,
                 memory_order_acq_rel, memory_order_acquire)) {
             break;
+        }
+    }
+    if (prev == 1 && next == 0) {
+        @autoreleasepool {
+            IOSurfaceRef old_surfaces[NAI_PVG_RING_SLOTS] = { NULL };
+            os_unfair_lock_lock(&h->frame_lock);
+            if (atomic_load_explicit(&h->active_viewers, memory_order_acquire) == 0) {
+                detach_ring_locked(h, old_surfaces);
+            }
+            os_unfair_lock_unlock(&h->frame_lock);
+            retire_surfaces_delayed(old_surfaces);
         }
     }
 }
@@ -1571,16 +1622,38 @@ bool nai_pvg_capture_png(
         os_unfair_lock_lock(&h->frame_lock);
         uint32_t w = h->cur_width;
         uint32_t hp = h->cur_height;
-        if (!ensure_ring_locked(h, w, hp, disp.minimumTextureUsage)) {
-            os_unfair_lock_unlock(&h->frame_lock);
-            write_err(err_buf, err_buf_len, @"failed to allocate IOSurface ring");
-            return false;
+        bool use_ring = (atomic_load_explicit(&h->active_viewers, memory_order_acquire) > 0);
+        uint32_t slot = 0;
+        uint64_t encode_epoch = 0;
+        id<MTLTexture> tex = nil;
+        if (use_ring) {
+            if (!ensure_ring_locked(h, w, hp, disp.minimumTextureUsage)) {
+                os_unfair_lock_unlock(&h->frame_lock);
+                write_err(err_buf, err_buf_len, @"failed to allocate IOSurface ring");
+                return false;
+            }
+            slot = h->next_write_slot % NAI_PVG_RING_SLOTS;
+            h->next_write_slot = (slot + 1) % NAI_PVG_RING_SLOTS;
+            encode_epoch = h->ring_epoch;
+            tex = h->ring_textures[slot];
         }
-        uint32_t slot = h->next_write_slot % NAI_PVG_RING_SLOTS;
-        h->next_write_slot = (slot + 1) % NAI_PVG_RING_SLOTS;
-        uint64_t encode_epoch = h->ring_epoch;
-        id<MTLTexture> tex = h->ring_textures[slot];
         os_unfair_lock_unlock(&h->frame_lock);
+
+        if (!use_ring && w > 0 && hp > 0) {
+            /*
+             * One-shot screenshot with no live viewer attached: use a single ephemeral
+             * Metal texture instead of allocating a persistent 3-slot global IOSurface ring,
+             * so ARC reclaims the texture immediately before returning.
+             */
+            MTLTextureDescriptor *td = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                             width:w
+                                            height:hp
+                                         mipmapped:NO];
+            td.storageMode = MTLStorageModeShared;
+            td.usage = disp.minimumTextureUsage | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            tex = [h->mtl_device newTextureWithDescriptor:td];
+        }
 
         if (!tex || w == 0 || hp == 0) {
             write_err(err_buf, err_buf_len, @"failed to allocate frame texture");
@@ -1593,12 +1666,14 @@ bool nai_pvg_capture_png(
         if (encoded) {
             [cb commit];
             [cb waitUntilCompleted];
-            os_unfair_lock_lock(&h->frame_lock);
-            if (h->ring_epoch == encode_epoch) {
-                h->active_slot = slot;
-                h->frame_seq += 1;
+            if (use_ring) {
+                os_unfair_lock_lock(&h->frame_lock);
+                if (h->ring_epoch == encode_epoch) {
+                    h->active_slot = slot;
+                    h->frame_seq += 1;
+                }
+                os_unfair_lock_unlock(&h->frame_lock);
             }
-            os_unfair_lock_unlock(&h->frame_lock);
         }
 
         size_t bytes_per_row = (size_t)w * 4;

@@ -480,7 +480,7 @@ pub fn run_viewer_on_ctrl_sock(
     )?;
     let handle = window.handle();
     let live_lazy_rate_bps = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    if initial.epoch > 0 && initial.frame_seq > 0 {
+    if initial.epoch > 0 && initial.frame_seq > 0 && initial.surface_ids[0] != 0 {
         handle.update_frame(&initial);
     }
 
