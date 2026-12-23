@@ -381,6 +381,7 @@ impl ManagerState {
             boot_contract: rec.boot_contract,
             layer_refs: effective_refs,
             runtime_config: rec.runtime_config.clone(),
+            recommend: rec.recommend.clone(),
             warm_snapshot_id: rec.warm_snapshot_id.clone(),
             created_at_unix_ms: rec.created_at_unix_ms,
         }
@@ -695,6 +696,7 @@ impl ManagerState {
                     rootfs_fs: Default::default(),
                     boot_contract: Default::default(),
                     runtime_config: Default::default(),
+                    recommend: None,
                     warm_snapshot_id: None,
                     build_provenance: None,
                     virtual_size,

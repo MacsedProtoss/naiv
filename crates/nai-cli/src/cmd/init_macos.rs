@@ -903,6 +903,7 @@ async fn register_image_tags(
             rootfs_fs: RootfsFsKind::Apfs,
             boot_contract: BootContractKind::VmappleDirect,
             runtime_config: Default::default(),
+            recommend: None,
             warm_snapshot_id: None,
             build_provenance: None,
             virtual_size,
