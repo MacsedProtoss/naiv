@@ -552,6 +552,9 @@ pub fn run_recorder_on_ctrl_sock(
     let mut last_submit_wall: Option<Instant> = None;
     let mut last_submit_pts_ns: Option<u64> = None;
     let mut pending_frame: Option<DisplayFrameInfo> = None;
+    let mut audio_start_wall: Option<Instant> = None;
+    let mut audio_frames_fed: u64 = 0;
+    let silence_chunk = vec![0i16; 960 * 2]; // 20ms @ 48kHz stereo
 
     loop {
         if should_stop(stop_ref, deadline) {
@@ -574,7 +577,25 @@ pub fn run_recorder_on_ctrl_sock(
         }
 
         if let Some(ref mut ar) = audio_reader {
-            ar.drain_into(&mut recorder);
+            if audio_start_wall.is_none() && last_submit_wall.is_some() {
+                audio_start_wall = last_submit_wall;
+            }
+            let (_n, real_frames) = ar.drain_into(&mut recorder);
+            if real_frames > 0 {
+                audio_frames_fed = audio_frames_fed.saturating_add(real_frames);
+            } else if let Some(t0) = audio_start_wall {
+                // Strictly pace silence fill 1:1 against wall clock (48kHz) so AVAssetWriter
+                // never stalls video frames AND real virtio-snd audio stays lip-synced.
+                let target_frames = (t0.elapsed().as_nanos() as u128 * 48_000u128 / 1_000_000_000u128) as u64;
+                if target_frames > audio_frames_fed + 4_800 {
+                    let mut deficit = (target_frames - audio_frames_fed).min(9_600);
+                    while deficit >= 960 {
+                        let _ = recorder.submit_audio_pcm(&silence_chunk, 960, 0);
+                        audio_frames_fed = audio_frames_fed.saturating_add(960);
+                        deficit -= 960;
+                    }
+                }
+            }
         }
         let mut timeout = if audio_reader.is_some() {
             Duration::from_millis(20)
@@ -677,7 +698,7 @@ pub fn run_recorder_on_ctrl_sock(
     }
 
     if let Some(ref mut ar) = audio_reader {
-        ar.drain_into(&mut recorder);
+        let _ = ar.drain_into(&mut recorder);
     }
     recorder.finish()
 }
@@ -764,11 +785,12 @@ impl AudioShmReader {
     }
 
     /// Drains any newly published PCM slots and feeds them to `recorder`.
-    fn drain_into(&mut self, recorder: &mut VideoRecorder) -> usize {
+    /// Returns `(drained_slots, drained_frames)`.
+    fn drain_into(&mut self, recorder: &mut VideoRecorder) -> (usize, u64) {
         let hdr = unsafe { &*(self.ptr.as_ptr() as *const AudioShmHeader) };
         let head = hdr.write_seq.load(Ordering::Acquire);
         if head <= self.last_seq {
-            return 0;
+            return (0, 0);
         }
         let mut next = if head - self.last_seq > self.slot_count as u64 {
             head - self.slot_count as u64 + 1
@@ -776,6 +798,7 @@ impl AudioShmReader {
             self.last_seq + 1
         };
         let mut drained = 0usize;
+        let mut drained_frames = 0u64;
         let mut pcm_buf: Vec<i16> = Vec::new();
         while next <= head {
             let slot_idx = ((next - 1) as usize) % self.slot_count;
@@ -800,6 +823,7 @@ impl AudioShmReader {
                     let seq_after = sh.seq.load(Ordering::Acquire);
                     if seq_after == next && num_frames > 0 {
                         let _ = recorder.submit_audio_pcm(&pcm_buf, num_frames, pts_ns);
+                        drained_frames = drained_frames.saturating_add(u64::from(num_frames));
                         drained += 1;
                     }
                 }
@@ -807,7 +831,7 @@ impl AudioShmReader {
             next += 1;
         }
         self.last_seq = head;
-        drained
+        (drained, drained_frames)
     }
 }
 
