@@ -1263,6 +1263,11 @@ async fn handle_control_rpc(
                 .or_else(|| req.params.get("duration_secs"))
                 .and_then(|v| v.as_u64())
                 .filter(|&d| d > 0);
+            let faststart = req
+                .params
+                .get("faststart")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let params = StartRecordingParams {
                 output: PathBuf::from(output_str),
                 codec,
@@ -1271,6 +1276,7 @@ async fn handle_control_rpc(
                 width,
                 height,
                 max_duration_secs,
+                faststart,
             };
             let sup = Arc::clone(recorder);
             match tokio::task::spawn_blocking(move || sup.start(params)).await {

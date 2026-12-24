@@ -41,7 +41,13 @@ struct NaiVideoRecorder {
     /* Pass-through AVAssetWriter (fMP4) serialized on writer_queue. */
     dispatch_queue_t     writer_queue;
     AVAssetWriter       *writer;
-    AVAssetWriterInput  *writer_input;
+    AVAssetWriterInput      *writer_input;
+    AVAssetWriterInput      *audio_input;
+    CMAudioFormatDescriptionRef audio_fmt_desc;
+    uint32_t                 audio_sample_rate;
+    uint32_t                 audio_channels;
+    int64_t                  last_audio_pts_samples;
+    bool                     has_audio_sample;
     bool                 writer_started;
     bool                 writer_failed;
     CMTime               first_sample_pts;
@@ -64,6 +70,7 @@ struct NaiVideoRecorder {
     atomic_uint_fast64_t frames_dropped_backpressure;
     atomic_uint_fast64_t frames_dropped_encoder;
     atomic_uint_fast64_t frames_dropped_writer;
+    atomic_uint_fast64_t audio_frames_written;
     os_unfair_lock       err_lock;
     char                 last_error[512];
     bool                 finished;
@@ -262,6 +269,46 @@ static void vt_output_callback(
                     return;
                 }
                 [r->writer addInput:input];
+                if (r->cfg.enable_audio) {
+                    uint32_t sr = r->cfg.audio_sample_rate ? r->cfg.audio_sample_rate : 48000;
+                    uint32_t ch = r->cfg.audio_channels ? r->cfg.audio_channels : 2;
+                    uint32_t br = r->cfg.audio_bitrate_bps ? r->cfg.audio_bitrate_bps : 128000;
+                    AudioStreamBasicDescription asbd;
+                    memset(&asbd, 0, sizeof(asbd));
+                    asbd.mSampleRate = (Float64)sr;
+                    asbd.mFormatID = kAudioFormatLinearPCM;
+                    asbd.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+                    asbd.mBitsPerChannel = 16;
+                    asbd.mChannelsPerFrame = ch;
+                    asbd.mBytesPerFrame = ch * 2;
+                    asbd.mFramesPerPacket = 1;
+                    asbd.mBytesPerPacket = asbd.mBytesPerFrame;
+                    CMAudioFormatDescriptionRef afmt = NULL;
+                    OSStatus afst = CMAudioFormatDescriptionCreate(
+                        kCFAllocatorDefault, &asbd, 0, NULL, 0, NULL, NULL, &afmt);
+                    if (afst == noErr && afmt) {
+                        NSDictionary *audioSettings = @{
+                            AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+                            AVSampleRateKey: @(sr),
+                            AVNumberOfChannelsKey: @(ch),
+                            AVEncoderBitRateKey: @(br),
+                        };
+                        AVAssetWriterInput *ain = [[AVAssetWriterInput alloc]
+                            initWithMediaType:AVMediaTypeAudio
+                               outputSettings:audioSettings
+                             sourceFormatHint:afmt];
+                        ain.expectsMediaDataInRealTime = r->cfg.realtime ? YES : NO;
+                        if ([r->writer canAddInput:ain]) {
+                            [r->writer addInput:ain];
+                            r->audio_input = ain;
+                            r->audio_fmt_desc = afmt;
+                            r->audio_sample_rate = sr;
+                            r->audio_channels = ch;
+                        } else {
+                            CFRelease(afmt);
+                        }
+                    }
+                }
                 if (![r->writer startWriting]) {
                     r->writer_failed = true;
                     record_error(r,
@@ -497,9 +544,11 @@ static bool init_pipeline(
             [NSString stringWithFormat:@"AVAssetWriter init failed: %@", writerErr]);
         return false;
     }
-    writer.shouldOptimizeForNetworkUse = NO;
     if (frag_sec > 0) {
+        writer.shouldOptimizeForNetworkUse = NO;
         writer.movieFragmentInterval = CMTimeMakeWithSeconds((double)frag_sec, 600);
+    } else {
+        writer.shouldOptimizeForNetworkUse = YES;
     }
 
     r->xfer_session = xfer;
@@ -551,6 +600,7 @@ NaiVideoRecorder *nai_recorder_create(
         atomic_init(&r->frames_dropped_backpressure, 0);
         atomic_init(&r->frames_dropped_encoder, 0);
         atomic_init(&r->frames_dropped_writer, 0);
+        atomic_init(&r->audio_frames_written, 0);
 
         if (cfg->width > 0 && cfg->height > 0) {
             if (!init_pipeline(r, cfg->width, cfg->height, err_buf, err_buf_len)) {
@@ -630,15 +680,20 @@ bool nai_recorder_submit_frame(
             return false;
         }
 
-        uint64_t pts_ns = info->pts_ns ? info->pts_ns : clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t pts_ns = info->pts_ns ? info->pts_ns : now_ns;
         int64_t pts_ticks;
         if (!r->has_submitted_frame) {
+            /* Anchor recording timeline to wall-clock start if first frame is a cached stale boot frame (>250ms old). */
+            if (now_ns > pts_ns && (now_ns - pts_ns) > 250000000ULL) {
+                pts_ns = now_ns;
+            }
             r->base_pts_ns = pts_ns;
             r->last_frame_pts_ns = pts_ns;
             pts_ticks = 0;
         } else {
             if (pts_ns < r->base_pts_ns) {
-                pts_ns = r->last_frame_pts_ns + 1000000ULL;
+                pts_ns = now_ns > r->last_frame_pts_ns ? now_ns : (r->last_frame_pts_ns + 1000000ULL);
             }
             pts_ticks = ns_to_ticks(pts_ns - r->base_pts_ns);
             if (pts_ticks <= r->last_pts_ticks) {
@@ -696,6 +751,8 @@ static void fill_stats(NaiVideoRecorder *r, NaiRecorderStats *out) {
     out->frames_dropped_encoder = atomic_load_explicit(&r->frames_dropped_encoder, memory_order_relaxed);
     out->frames_dropped_writer = atomic_load_explicit(&r->frames_dropped_writer, memory_order_relaxed);
     out->hardware_accelerated = r->hardware_accelerated;
+    out->audio_frames_written = atomic_load_explicit(&r->audio_frames_written, memory_order_relaxed);
+    out->has_audio_track = (r->audio_input != nil);
     if (CMTIME_IS_VALID(r->first_sample_pts) && CMTIME_IS_VALID(r->last_sample_end_pts)) {
         CMTime diff = CMTimeSubtract(r->last_sample_end_pts, r->first_sample_pts);
         double secs = CMTimeGetSeconds(diff);
@@ -703,6 +760,93 @@ static void fill_stats(NaiVideoRecorder *r, NaiRecorderStats *out) {
             out->duration_ms = (uint64_t)(secs * 1000.0 + 0.5);
         }
     }
+}
+
+bool nai_recorder_submit_audio_pcm(
+    NaiVideoRecorder *r,
+    const int16_t    *pcm,
+    uint32_t          num_frames,
+    uint64_t          pts_ns,
+    char             *err_buf,
+    size_t            err_buf_len
+) {
+    if (!r || !pcm || num_frames == 0 || r->finished) {
+        return true;
+    }
+    size_t byte_len = (size_t)num_frames * (size_t)(r->cfg.audio_channels ? r->cfg.audio_channels : 2) * sizeof(int16_t);
+    void *copy_buf = malloc(byte_len);
+    if (!copy_buf) {
+        write_err(err_buf, err_buf_len, @"out of memory copying PCM audio");
+        return false;
+    }
+    memcpy(copy_buf, pcm, byte_len);
+
+    __block bool ok = true;
+    dispatch_sync(r->writer_queue, ^{
+        @autoreleasepool {
+            if (r->writer_failed || !r->writer_started || !r->audio_input || !r->audio_fmt_desc) {
+                free(copy_buf);
+                return;
+            }
+            uint32_t sr = r->audio_sample_rate ? r->audio_sample_rate : 48000;
+            int64_t sample_pts = 0;
+            if (r->has_audio_sample) {
+                sample_pts = r->last_audio_pts_samples;
+            } else if (pts_ns > r->base_pts_ns && r->base_pts_ns > 0) {
+                uint64_t delta_ns = pts_ns - r->base_pts_ns;
+                sample_pts = (int64_t)((delta_ns * (uint64_t)sr) / 1000000000ULL);
+            }
+            CMTime pts = CMTimeMake(sample_pts, (int32_t)sr);
+
+            CMBlockBufferRef block = NULL;
+            OSStatus st = CMBlockBufferCreateWithMemoryBlock(
+                kCFAllocatorDefault,
+                copy_buf,
+                byte_len,
+                kCFAllocatorMalloc,
+                NULL,
+                0,
+                byte_len,
+                0,
+                &block);
+            if (st != kCMBlockBufferNoErr || !block) {
+                free(copy_buf);
+                return;
+            }
+
+            CMSampleBufferRef sbuf = NULL;
+            st = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                kCFAllocatorDefault,
+                block,
+                r->audio_fmt_desc,
+                (CMItemCount)num_frames,
+                pts,
+                NULL,
+                &sbuf);
+            CFRelease(block);
+            if (st != noErr || !sbuf) {
+                return;
+            }
+
+            if (!r->audio_input.isReadyForMoreMediaData) {
+                for (int tries = 0; tries < 25 && !r->audio_input.isReadyForMoreMediaData; tries++) {
+                    usleep(1000);
+                }
+            }
+            if (r->audio_input.isReadyForMoreMediaData) {
+                if ([r->audio_input appendSampleBuffer:sbuf]) {
+                    r->has_audio_sample = true;
+                    r->last_audio_pts_samples = sample_pts + (int64_t)num_frames;
+                    atomic_fetch_add_explicit(&r->audio_frames_written, (uint64_t)num_frames, memory_order_relaxed);
+                } else {
+                    record_error(r, [NSString stringWithFormat:@"audio appendSampleBuffer failed: %@", r->writer.error]);
+                    ok = false;
+                }
+            }
+            CFRelease(sbuf);
+        }
+    });
+    return ok;
 }
 
 void nai_recorder_get_stats(NaiVideoRecorder *r, NaiRecorderStats *out_stats) {
@@ -801,6 +945,7 @@ bool nai_recorder_finish(
                             [r->writer endSessionAtSourceTime:r->last_sample_end_pts];
                         }
                         [r->writer_input markAsFinished];
+                        if (r->audio_input) [r->audio_input markAsFinished];
                         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
                         [r->writer finishWritingWithCompletionHandler:^{
                             dispatch_semaphore_signal(sem);
@@ -850,6 +995,11 @@ void nai_recorder_destroy(NaiVideoRecorder *r) {
             r->nv12_pool = NULL;
         }
         release_mapped_ring(r);
+        if (r->audio_fmt_desc) {
+            CFRelease(r->audio_fmt_desc);
+            r->audio_fmt_desc = NULL;
+        }
+        r->audio_input = nil;
         r->writer_input = nil;
         r->writer = nil;
         r->writer_queue = nil;

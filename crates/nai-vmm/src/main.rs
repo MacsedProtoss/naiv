@@ -131,6 +131,10 @@ struct Args {
     #[arg(long)]
     record_max_duration: Option<u64>,
 
+    /// Emit single-moov faststart MP4 (`shouldOptimizeForNetworkUse=YES`, no fMP4 fragments).
+    #[arg(long, default_value_t = false)]
+    record_faststart: bool,
+
     /// Internal: write final `RecorderStats` JSON to this path when `--recorder-for` finishes.
     #[arg(long, hide = true)]
     record_stats_json: Option<PathBuf>,
@@ -158,6 +162,24 @@ struct Args {
 }
 
 fn main() -> Result<()> {
+    // Raise RLIMIT_NOFILE above macOS default (256) so virtio-fs mounts (e.g. Electron .app
+    // bundles opening hundreds of resources) never starve overlaybd upper-layer flush/open.
+    #[cfg(unix)]
+    unsafe {
+        let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+            let target: libc::rlim_t = 65536;
+            let desired = if rl.rlim_max == libc::RLIM_INFINITY {
+                target
+            } else {
+                target.min(rl.rlim_max)
+            };
+            if rl.rlim_cur < desired {
+                rl.rlim_cur = desired;
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+            }
+        }
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -183,6 +205,7 @@ fn main() -> Result<()> {
             args.record_width,
             args.record_height,
             args.record_max_duration,
+            args.record_faststart,
             args.record_stats_json.as_deref(),
         );
     }
@@ -657,6 +680,16 @@ async fn async_main(args: Args) -> Result<()> {
         }));
     }
 
+    // Attach lock-free shared-memory PCM ring (`audio.shm`) for host A/V recording.
+    if let Some(ref snd) = machine.snd_backend {
+        let audio_shm_path = run_dir.join("audio.shm");
+        if let Err(err) = snd.attach_audio_shm(&audio_shm_path) {
+            tracing::warn!(path = %audio_shm_path.display(), error = %err, "failed to attach audio.shm");
+        } else {
+            tracing::info!(path = %audio_shm_path.display(), "attached virtio-snd audio.shm ring");
+        }
+    }
+
     // Always populate firmware & config block (Ambrosia/macOS expects config block readable)
     let _ = machine.load_boot_payload();
 
@@ -828,6 +861,7 @@ async fn async_main(args: Args) -> Result<()> {
                 width: args.record_width,
                 height: args.record_height,
                 max_duration_secs: args.record_max_duration,
+                faststart: args.record_faststart,
             };
             let sup = Arc::clone(&recorder_supervisor);
             tokio::task::spawn_blocking(move || sup.start(params))
@@ -946,6 +980,7 @@ fn run_standalone_recorder(
     width: u32,
     height: u32,
     max_duration_secs: Option<u64>,
+    faststart: bool,
     stats_json_path: Option<&std::path::Path>,
 ) -> Result<()> {
     let output_path = output.context("--record <output.mp4> is required with --recorder-for")?;
@@ -967,8 +1002,12 @@ fn run_standalone_recorder(
             Some(bitrate_bps)
         },
         keyframe_interval_sec: 2,
-        fragment_interval_sec: 2,
+        fragment_interval_sec: if faststart { 0 } else { 2 },
         realtime: true,
+        enable_audio: true,
+        audio_sample_rate: 48_000,
+        audio_channels: 2,
+        audio_bitrate_bps: 128_000,
     };
     let max_duration = max_duration_secs
         .filter(|&s| s > 0)
