@@ -544,9 +544,11 @@ static bool init_pipeline(
             [NSString stringWithFormat:@"AVAssetWriter init failed: %@", writerErr]);
         return false;
     }
-    writer.shouldOptimizeForNetworkUse = NO;
     if (frag_sec > 0) {
+        writer.shouldOptimizeForNetworkUse = NO;
         writer.movieFragmentInterval = CMTimeMakeWithSeconds((double)frag_sec, 600);
+    } else {
+        writer.shouldOptimizeForNetworkUse = YES;
     }
 
     r->xfer_session = xfer;

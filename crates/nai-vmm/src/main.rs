@@ -131,6 +131,10 @@ struct Args {
     #[arg(long)]
     record_max_duration: Option<u64>,
 
+    /// Emit single-moov faststart MP4 (`shouldOptimizeForNetworkUse=YES`, no fMP4 fragments).
+    #[arg(long, default_value_t = false)]
+    record_faststart: bool,
+
     /// Internal: write final `RecorderStats` JSON to this path when `--recorder-for` finishes.
     #[arg(long, hide = true)]
     record_stats_json: Option<PathBuf>,
@@ -201,6 +205,7 @@ fn main() -> Result<()> {
             args.record_width,
             args.record_height,
             args.record_max_duration,
+            args.record_faststart,
             args.record_stats_json.as_deref(),
         );
     }
@@ -856,6 +861,7 @@ async fn async_main(args: Args) -> Result<()> {
                 width: args.record_width,
                 height: args.record_height,
                 max_duration_secs: args.record_max_duration,
+                faststart: args.record_faststart,
             };
             let sup = Arc::clone(&recorder_supervisor);
             tokio::task::spawn_blocking(move || sup.start(params))
@@ -974,6 +980,7 @@ fn run_standalone_recorder(
     width: u32,
     height: u32,
     max_duration_secs: Option<u64>,
+    faststart: bool,
     stats_json_path: Option<&std::path::Path>,
 ) -> Result<()> {
     let output_path = output.context("--record <output.mp4> is required with --recorder-for")?;
@@ -995,7 +1002,7 @@ fn run_standalone_recorder(
             Some(bitrate_bps)
         },
         keyframe_interval_sec: 2,
-        fragment_interval_sec: 2,
+        fragment_interval_sec: if faststart { 0 } else { 2 },
         realtime: true,
         enable_audio: true,
         audio_sample_rate: 48_000,

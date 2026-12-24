@@ -36,6 +36,7 @@ pub(crate) struct StartRecordingParams {
     /// `0` follows the first guest frame's native height.
     pub height: u32,
     pub max_duration_secs: Option<u64>,
+    pub faststart: bool,
 }
 
 struct ActiveRecorder {
@@ -176,6 +177,9 @@ impl RecorderSupervisor {
         if let Some(secs) = params.max_duration_secs {
             cmd.arg("--record-max-duration").arg(secs.to_string());
         }
+        if params.faststart {
+            cmd.arg("--record-faststart");
+        }
 
         let mut child = cmd
             .spawn()
@@ -206,6 +210,7 @@ impl RecorderSupervisor {
             "bitrate_bps": params.bitrate_bps,
             "width": params.width,
             "height": params.height,
+            "faststart": params.faststart,
             "log_path": log_path,
         });
 

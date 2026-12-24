@@ -116,6 +116,9 @@ pub struct RecordArgs {
     /// Optional maximum recording duration in seconds.
     #[arg(long)]
     pub duration: Option<u64>,
+    /// Write a single-moov faststart MP4 (`shouldOptimizeForNetworkUse=YES`, no fMP4 fragments) playable everywhere without remuxing.
+    #[arg(long, default_value_t = false)]
+    pub faststart: bool,
     #[arg(long, hide = true)]
     pub ctrl_sock: Option<PathBuf>,
 }
@@ -568,7 +571,7 @@ pub fn run_record_foreground(data_dir: &Path, args: &RecordArgs, out: OutputCtx)
             Some(args.bitrate)
         },
         keyframe_interval_sec: 2,
-        fragment_interval_sec: 2,
+        fragment_interval_sec: if args.faststart { 0 } else { 2 },
         realtime: true,
         enable_audio: true,
         audio_sample_rate: 48_000,
@@ -713,6 +716,7 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
                     "bitrate_bps": args.bitrate,
                     "width": args.width,
                     "height": args.height,
+                    "faststart": args.faststart,
                 });
                 if let Some(secs) = args.duration.filter(|&s| s > 0) {
                     params["max_duration_secs"] = json!(secs);
