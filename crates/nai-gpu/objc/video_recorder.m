@@ -549,6 +549,7 @@ static bool init_pipeline(
         writer.movieFragmentInterval = CMTimeMakeWithSeconds((double)frag_sec, 600);
     } else {
         writer.shouldOptimizeForNetworkUse = YES;
+        writer.directoryForTemporaryFiles = [writer.outputURL URLByDeletingLastPathComponent];
     }
 
     r->xfer_session = xfer;
