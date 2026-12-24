@@ -158,6 +158,24 @@ struct Args {
 }
 
 fn main() -> Result<()> {
+    // Raise RLIMIT_NOFILE above macOS default (256) so virtio-fs mounts (e.g. Electron .app
+    // bundles opening hundreds of resources) never starve overlaybd upper-layer flush/open.
+    #[cfg(unix)]
+    unsafe {
+        let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+            let target: libc::rlim_t = 65536;
+            let desired = if rl.rlim_max == libc::RLIM_INFINITY {
+                target
+            } else {
+                target.min(rl.rlim_max)
+            };
+            if rl.rlim_cur < desired {
+                rl.rlim_cur = desired;
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+            }
+        }
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
