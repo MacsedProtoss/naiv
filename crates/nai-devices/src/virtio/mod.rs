@@ -15,6 +15,7 @@ mod blk;
 mod net;
 mod pci;
 mod rng;
+mod snd;
 mod vsock;
 
 pub use balloon::*;
@@ -22,6 +23,7 @@ pub use blk::*;
 pub use net::*;
 pub use pci::*;
 pub use rng::*;
+pub use snd::*;
 pub use vsock::*;
 
 use crate::bus::GuestMemory;
@@ -38,6 +40,7 @@ pub const VIRTIO_PCI_DEVICE_APPLE_HID: u16 = 0x1a04;
 pub const VIRTIO_PCI_DEVICE_RNG: u16 = 0x1044;
 pub const VIRTIO_PCI_DEVICE_BALLOON: u16 = 0x1045;
 pub const VIRTIO_PCI_DEVICE_VSOCK: u16 = 0x1053;
+pub const VIRTIO_PCI_DEVICE_SND: u16 = 0x1059;
 pub const VIRTIO_PCI_DEVICE_FS: u16 = 0x105a;
 
 pub const VIRTIO_BALLOON_F_MUST_TELL_HOST: u64 = 1 << 0;

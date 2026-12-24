@@ -23,6 +23,10 @@ struct NaiRecorderConfig {
     keyframe_interval_sec: u32,
     fragment_interval_sec: u32,
     realtime: bool,
+    enable_audio: bool,
+    audio_sample_rate: u32,
+    audio_channels: u32,
+    audio_bitrate_bps: u32,
 }
 
 #[repr(C)]
@@ -38,6 +42,8 @@ struct NaiRecorderStatsC {
     frames_dropped_writer: u64,
     duration_ms: u64,
     hardware_accelerated: bool,
+    audio_frames_written: u64,
+    has_audio_track: bool,
 }
 
 #[repr(C)]
@@ -66,6 +72,14 @@ extern "C" {
     fn nai_recorder_submit_frame(
         r: *mut NaiVideoRecorder,
         info: *const DisplayFrameInfo,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> bool;
+    fn nai_recorder_submit_audio_pcm(
+        r: *mut NaiVideoRecorder,
+        pcm: *const i16,
+        num_frames: u32,
+        pts_ns: u64,
         err_buf: *mut c_char,
         err_buf_len: usize,
     ) -> bool;
@@ -160,7 +174,19 @@ pub struct RecorderConfig {
     pub fragment_interval_sec: u32,
     #[serde(default = "default_realtime")]
     pub realtime: bool,
+    /// Mux guest `virtio-snd` audio (`audio.shm`) into an AAC track alongside video.
+    #[serde(default)]
+    pub enable_audio: bool,
+    #[serde(default = "default_audio_sample_rate")]
+    pub audio_sample_rate: u32,
+    #[serde(default = "default_audio_channels")]
+    pub audio_channels: u32,
+    #[serde(default = "default_audio_bitrate_bps")]
+    pub audio_bitrate_bps: u32,
 }
+fn default_audio_sample_rate() -> u32 { 48_000 }
+fn default_audio_channels() -> u32 { 2 }
+fn default_audio_bitrate_bps() -> u32 { 128_000 }
 
 fn default_max_fps() -> Option<u32> {
     Some(30)
@@ -187,6 +213,10 @@ impl RecorderConfig {
             keyframe_interval_sec: 2,
             fragment_interval_sec: 2,
             realtime: true,
+            enable_audio: false,
+            audio_sample_rate: 48_000,
+            audio_channels: 2,
+            audio_bitrate_bps: 128_000,
         }
     }
 }
@@ -204,6 +234,10 @@ pub struct RecorderStats {
     pub frames_dropped_writer: u64,
     pub duration_ms: u64,
     pub hardware_accelerated: bool,
+    #[serde(default)]
+    pub audio_frames_written: u64,
+    #[serde(default)]
+    pub has_audio_track: bool,
 }
 
 impl RecorderStats {
@@ -220,6 +254,8 @@ impl RecorderStats {
             frames_dropped_writer: c.frames_dropped_writer,
             duration_ms: c.duration_ms,
             hardware_accelerated: c.hardware_accelerated,
+            audio_frames_written: c.audio_frames_written,
+            has_audio_track: c.has_audio_track,
         }
     }
 }
@@ -249,6 +285,10 @@ impl VideoRecorder {
             keyframe_interval_sec: cfg.keyframe_interval_sec,
             fragment_interval_sec: cfg.fragment_interval_sec,
             realtime: cfg.realtime,
+            enable_audio: cfg.enable_audio,
+            audio_sample_rate: cfg.audio_sample_rate,
+            audio_channels: cfg.audio_channels,
+            audio_bitrate_bps: cfg.audio_bitrate_bps,
         };
         let mut err_buf = [0 as c_char; 512];
         let handle = unsafe { nai_recorder_create(&c_cfg, err_buf.as_mut_ptr(), err_buf.len()) };
@@ -274,6 +314,30 @@ impl VideoRecorder {
                 .to_string_lossy()
                 .into_owned();
             bail!("failed to encode frame seq {}: {msg}", info.frame_seq);
+        }
+        Ok(())
+    }
+
+    pub fn submit_audio_pcm(&mut self, pcm: &[i16], num_frames: u32, pts_ns: u64) -> Result<()> {
+        if pcm.is_empty() || num_frames == 0 {
+            return Ok(());
+        }
+        let mut err_buf = [0 as c_char; 512];
+        let ok = unsafe {
+            nai_recorder_submit_audio_pcm(
+                self.handle,
+                pcm.as_ptr(),
+                num_frames,
+                pts_ns,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if !ok {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            bail!("submit_audio_pcm failed: {msg}");
         }
         Ok(())
     }
@@ -467,7 +531,13 @@ pub fn run_recorder_on_ctrl_sock(
         .context("failed to send display_subscribe request")?;
     stream.flush()?;
 
-    let mut recorder = VideoRecorder::create(cfg)?;
+    let audio_shm_path = ctrl_sock.parent().map(|d| d.join("audio.shm"));
+    let mut audio_reader = audio_shm_path.as_deref().and_then(AudioShmReader::open);
+    let mut effective_cfg = cfg.clone();
+    if audio_reader.is_some() {
+        effective_cfg.enable_audio = true;
+    }
+    let mut recorder = VideoRecorder::create(&effective_cfg)?;
     let deadline = max_duration.map(|d| Instant::now() + d);
     let min_interval = cfg
         .max_fps
@@ -503,7 +573,14 @@ pub fn run_recorder_on_ctrl_sock(
             }
         }
 
-        let mut timeout = Duration::from_millis(100);
+        if let Some(ref mut ar) = audio_reader {
+            ar.drain_into(&mut recorder);
+        }
+        let mut timeout = if audio_reader.is_some() {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(100)
+        };
         if let (Some(interval), Some(last_at)) = (min_interval, last_submit_wall) {
             if pending_frame.is_some() {
                 let rem = interval.saturating_sub(last_at.elapsed());
@@ -599,7 +676,145 @@ pub fn run_recorder_on_ctrl_sock(
         let _ = recorder.submit_frame(&frame);
     }
 
+    if let Some(ref mut ar) = audio_reader {
+        ar.drain_into(&mut recorder);
+    }
     recorder.finish()
+}
+
+
+// Lock-free reader for `<run_dir>/audio.shm` (`NAIAUD01`) written by `VirtioSndBackend`.
+const AUDIO_SHM_MAGIC: [u8; 8] = *b"NAIAUD01";
+const AUDIO_SHM_HEADER_SIZE: usize = 64;
+const AUDIO_SHM_SLOT_HEADER_SIZE: usize = 32;
+
+#[repr(C)]
+struct AudioShmHeader {
+    magic: [u8; 8],
+    version: u32,
+    sample_rate: u32,
+    channels: u32,
+    slot_count: u32,
+    slot_stride: u32,
+    max_pcm_bytes: u32,
+    write_seq: std::sync::atomic::AtomicU64,
+    total_frames: std::sync::atomic::AtomicU64,
+    active_streams: std::sync::atomic::AtomicU32,
+    _pad: [u32; 3],
+}
+
+#[repr(C)]
+struct AudioShmSlotHeader {
+    seq: std::sync::atomic::AtomicU64,
+    pts_ns: u64,
+    sample_rate: u32,
+    channels: u16,
+    _pad: u16,
+    num_frames: u32,
+    byte_len: u32,
+}
+
+struct AudioShmReader {
+    _file: std::fs::File,
+    ptr: std::ptr::NonNull<u8>,
+    map_len: usize,
+    slot_count: usize,
+    slot_stride: usize,
+    max_pcm_bytes: usize,
+    last_seq: u64,
+}
+
+impl AudioShmReader {
+    fn open(path: &Path) -> Option<Self> {
+        let file = std::fs::OpenOptions::new().read(true).open(path).ok()?;
+        let map_len = file.metadata().ok()?.len() as usize;
+        if map_len < AUDIO_SHM_HEADER_SIZE {
+            return None;
+        }
+        use std::os::unix::io::AsRawFd;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        let nn = std::ptr::NonNull::new(ptr as *mut u8)?;
+        let hdr = unsafe { &*(nn.as_ptr() as *const AudioShmHeader) };
+        if hdr.magic != AUDIO_SHM_MAGIC || hdr.version != 1 || hdr.slot_count == 0 {
+            unsafe { libc::munmap(ptr, map_len) };
+            return None;
+        }
+        let last_seq = hdr.write_seq.load(Ordering::Acquire);
+        Some(Self {
+            _file: file,
+            ptr: nn,
+            map_len,
+            slot_count: hdr.slot_count as usize,
+            slot_stride: hdr.slot_stride as usize,
+            max_pcm_bytes: hdr.max_pcm_bytes as usize,
+            last_seq,
+        })
+    }
+
+    /// Drains any newly published PCM slots and feeds them to `recorder`.
+    fn drain_into(&mut self, recorder: &mut VideoRecorder) -> usize {
+        let hdr = unsafe { &*(self.ptr.as_ptr() as *const AudioShmHeader) };
+        let head = hdr.write_seq.load(Ordering::Acquire);
+        if head <= self.last_seq {
+            return 0;
+        }
+        let mut next = if head - self.last_seq > self.slot_count as u64 {
+            head - self.slot_count as u64 + 1
+        } else {
+            self.last_seq + 1
+        };
+        let mut drained = 0usize;
+        let mut pcm_buf: Vec<i16> = Vec::new();
+        while next <= head {
+            let slot_idx = ((next - 1) as usize) % self.slot_count;
+            let off = AUDIO_SHM_HEADER_SIZE + slot_idx * self.slot_stride;
+            if off + AUDIO_SHM_SLOT_HEADER_SIZE <= self.map_len {
+                let slot_ptr = unsafe { self.ptr.as_ptr().add(off) };
+                let sh = unsafe { &*(slot_ptr as *const AudioShmSlotHeader) };
+                let seq_before = sh.seq.load(Ordering::Acquire);
+                if seq_before == next {
+                    let byte_len = (sh.byte_len as usize).min(self.max_pcm_bytes);
+                    let num_frames = sh.num_frames;
+                    let pts_ns = sh.pts_ns;
+                    let sample_count = byte_len / 2;
+                    pcm_buf.resize(sample_count, 0);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            slot_ptr.add(AUDIO_SHM_SLOT_HEADER_SIZE),
+                            pcm_buf.as_mut_ptr() as *mut u8,
+                            sample_count * 2,
+                        );
+                    }
+                    let seq_after = sh.seq.load(Ordering::Acquire);
+                    if seq_after == next && num_frames > 0 {
+                        let _ = recorder.submit_audio_pcm(&pcm_buf, num_frames, pts_ns);
+                        drained += 1;
+                    }
+                }
+            }
+            next += 1;
+        }
+        self.last_seq = head;
+        drained
+    }
+}
+
+impl Drop for AudioShmReader {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.ptr.as_ptr() as *mut libc::c_void, self.map_len) };
+    }
 }
 
 /// Test helper that allocates a real triple-buffered global BGRA `IOSurface` ring

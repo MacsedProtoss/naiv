@@ -20,7 +20,7 @@ use nai_devices::{
     BdifDevice, DeviceStates, DmaConfigDoorbell, GicV2m, GpioDevice, IrqSink, MemoryDiscardSink,
     MmioBus, NetFrameChannel, PciDevice, PciEcam, PciMmioWindow, Pl011Uart, Pl031Rtc, PvPanic,
     VirtioBalloonBackend, VirtioBlkBackend, VirtioFsBackend, VirtioInputBackend, VirtioInputHandle,
-    VirtioInputKind, VirtioNetBackend, VirtioPciDevice, VirtioVsockBackend, XhciPciDevice,
+    VirtioInputKind, VirtioNetBackend, VirtioPciDevice, VirtioSndBackend, VirtioVsockBackend, XhciPciDevice,
     XHCI_BAR0_SIZE,
 };
 use nai_gpu::{GpuDisplayStats, ParavirtGpuSubsystem};
@@ -131,6 +131,7 @@ pub struct VmMachine {
     pub mount_slots_meta: Vec<SnapshotMountSlot>,
     pub pci_devices: Vec<Arc<VirtioPciDevice>>,
     pub xhci: Option<Arc<XhciPciDevice>>,
+    pub snd_backend: Option<Arc<VirtioSndBackend>>,
     pub shutdown_flag: Arc<AtomicBool>,
     pub control: Arc<LiveControl>,
     vcpu_states: Arc<Mutex<Vec<Option<VcpuState>>>>,
@@ -375,6 +376,20 @@ impl VmMachine {
             (Some(backend), Some(dev))
         } else {
             (None, None)
+        };
+
+        // 4b. Standard 4-queue virtio-snd audio output device (0x1af4:0x1059, Subsystem 0x0019)
+        //     for macOS `AppleVirtIOSound` + host A/V MP4 recording (`macos-gui` profile).
+        let snd_backend = if config.profile == MachineProfile::MacosGui && restored_devices.is_none() {
+            let backend = Arc::new(VirtioSndBackend::new());
+            let dev = add_virtio(backend.clone());
+            tracing::info!(
+                snd_slot = dev.dev_index,
+                "registered 4-queue virtio-snd audio output device (0x1af4:0x1059)"
+            );
+            Some(backend)
+        } else {
+            None
         };
 
         // 4. Guest HID input for `macos-gui`:
@@ -630,6 +645,7 @@ impl VmMachine {
             mount_slots_meta,
             pci_devices,
             xhci,
+            snd_backend,
             shutdown_flag,
             control,
             vcpu_states: Arc::new(Mutex::new(vec![None; vcpu_count])),

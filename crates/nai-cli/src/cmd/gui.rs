@@ -570,6 +570,10 @@ pub fn run_record_foreground(data_dir: &Path, args: &RecordArgs, out: OutputCtx)
         keyframe_interval_sec: 2,
         fragment_interval_sec: 2,
         realtime: true,
+        enable_audio: true,
+        audio_sample_rate: 48_000,
+        audio_channels: 2,
+        audio_bitrate_bps: 128_000,
     };
     let sock_path = resolve_ctrl_sock(data_dir, vm_id, args.ctrl_sock.as_deref());
     let max_duration = args

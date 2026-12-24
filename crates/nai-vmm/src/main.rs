@@ -657,6 +657,16 @@ async fn async_main(args: Args) -> Result<()> {
         }));
     }
 
+    // Attach lock-free shared-memory PCM ring (`audio.shm`) for host A/V recording.
+    if let Some(ref snd) = machine.snd_backend {
+        let audio_shm_path = run_dir.join("audio.shm");
+        if let Err(err) = snd.attach_audio_shm(&audio_shm_path) {
+            tracing::warn!(path = %audio_shm_path.display(), error = %err, "failed to attach audio.shm");
+        } else {
+            tracing::info!(path = %audio_shm_path.display(), "attached virtio-snd audio.shm ring");
+        }
+    }
+
     // Always populate firmware & config block (Ambrosia/macOS expects config block readable)
     let _ = machine.load_boot_payload();
 
@@ -969,6 +979,10 @@ fn run_standalone_recorder(
         keyframe_interval_sec: 2,
         fragment_interval_sec: 2,
         realtime: true,
+        enable_audio: true,
+        audio_sample_rate: 48_000,
+        audio_channels: 2,
+        audio_bitrate_bps: 128_000,
     };
     let max_duration = max_duration_secs
         .filter(|&s| s > 0)

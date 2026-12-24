@@ -26,6 +26,10 @@ typedef struct NaiRecorderConfig {
     uint32_t    keyframe_interval_sec; /* 0 = default 2s */
     uint32_t    fragment_interval_sec; /* 0 = default 2s (crash-safe fMP4) */
     bool        realtime;              /* true for live recording */
+    bool        enable_audio;          /* true to mux AAC audio track into the same MP4 */
+    uint32_t    audio_sample_rate;     /* 0 = default 48000 Hz */
+    uint32_t    audio_channels;        /* 0 = default 2 (stereo) */
+    uint32_t    audio_bitrate_bps;     /* 0 = default 128000 bps */
 } NaiRecorderConfig;
 
 typedef struct NaiRecorderStats {
@@ -39,6 +43,8 @@ typedef struct NaiRecorderStats {
     uint64_t frames_dropped_writer;
     uint64_t duration_ms;
     bool     hardware_accelerated;
+    uint64_t audio_frames_written;
+    bool     has_audio_track;
 } NaiRecorderStats;
 
 typedef struct NaiVideoRecorder NaiVideoRecorder;
@@ -59,6 +65,16 @@ bool nai_recorder_submit_frame(
     const NaiDisplayFrameInfo *info,
     char                      *err_buf,
     size_t                     err_buf_len
+);
+
+/* Submits interleaved S16_LE PCM audio frames aligned with the monotonic video clock. */
+bool nai_recorder_submit_audio_pcm(
+    NaiVideoRecorder *r,
+    const int16_t    *pcm,
+    uint32_t          num_frames,
+    uint64_t          pts_ns,
+    char             *err_buf,
+    size_t            err_buf_len
 );
 
 /* Returns live statistics without stopping the recorder. */
