@@ -814,6 +814,11 @@ impl ManagerState {
         let clean = status.success()
             || (forced
                 && std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL));
+        if clean {
+            tracing::info!(vm_id = %vm_id, exit_status = %status, forced, "nai-vmm exited cleanly");
+        } else {
+            tracing::warn!(vm_id = %vm_id, exit_status = %status, forced, "nai-vmm exited with error");
+        }
         if let Some(run_dir) = safe_child_path(&self.data_dir.join("run"), vm_id) {
             cleanup_short_socket_dirs(&run_dir);
         }
@@ -2297,6 +2302,13 @@ impl ManagerState {
             .with_context(|| format!("spawn nai-vmm ({})", vmm_exe.display()))?;
         drop(cmd);
         let pid = child.id();
+        tracing::info!(
+            vm_id = %vm_id,
+            pid,
+            vmm_bin = %vmm_exe.display(),
+            tools_dir = ?persisted.config.runtime.tools_dir,
+            "spawned nai-vmm"
+        );
         let mut released = false;
         let handshake = async {
             let mut msg = [0; 5];
@@ -5567,6 +5579,48 @@ exit 1
             .unwrap_err();
         assert!(error.to_string().contains("writeback"));
         assert_eq!(st.vms.lock()["vp-bs-test"].record.state, VmState::Failed);
+    }
+
+    #[tokio::test]
+    async fn reap_exited_children_transitions_nonzero_exit_to_failed_and_zero_to_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = test_state(&tmp);
+
+        for (vm_id, bin) in [
+            ("vm-clean-exit", "/usr/bin/true"),
+            ("vm-crash-exit", "/usr/bin/false"),
+        ] {
+            let cfg = dummy_launch_config(tmp.path(), vm_id, "img-test");
+            st.dispatch_rpc("create_vm", json!({ "config": cfg }))
+                .await
+                .unwrap();
+            let child = std::process::Command::new(bin).spawn().unwrap();
+            let pid = child.id();
+            {
+                let mut vms = st.vms.lock();
+                let entry = vms.get_mut(vm_id).unwrap();
+                entry.record.state = VmState::Running;
+                entry.record.pid = Some(pid);
+            }
+            st.children.lock().insert(vm_id.to_string(), child);
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            st.reap_exited_children();
+            if st.children.lock().is_empty() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let vms = st.vms.lock();
+        let clean = &vms["vm-clean-exit"].record;
+        let crash = &vms["vm-crash-exit"].record;
+        assert_eq!(clean.state, VmState::Stopped);
+        assert_eq!(clean.pid, None);
+        assert_eq!(crash.state, VmState::Failed);
+        assert_eq!(crash.pid, None);
     }
 }
 

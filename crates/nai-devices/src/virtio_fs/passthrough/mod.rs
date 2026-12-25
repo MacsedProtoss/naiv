@@ -153,6 +153,7 @@ struct FsState {
     cache_mode: FsCacheMode,
     xattr_mode: FsXattrMode,
     initialized: bool,
+    logged_statfs: bool,
     active_minor: u32,
     negotiated_flags: u32,
     inodes: HashMap<u64, InodeData>,
@@ -186,6 +187,7 @@ impl PassthroughFs {
                 cache_mode,
                 xattr_mode,
                 initialized: false,
+                logged_statfs: false,
                 active_minor: FUSE_KERNEL_MINOR_VERSION,
                 negotiated_flags: 0,
                 inodes: HashMap::new(),
@@ -259,6 +261,7 @@ impl PassthroughFs {
         g.cache_mode = cache_mode;
         g.xattr_mode = xattr_mode;
         g.initialized = false;
+        g.logged_statfs = false;
 
         if let Some((canon, fd, key)) = opened {
             g.host_path = Some(canon);
@@ -288,6 +291,7 @@ impl PassthroughFs {
     pub fn reset_session(&self) {
         let mut g = self.state.write();
         g.initialized = false;
+        g.logged_statfs = false;
         g.file_handles.clear();
         g.dir_handles.clear();
         if let Some(root) = g.inodes.remove(&FUSE_ROOT_ID) {
@@ -439,6 +443,11 @@ impl PassthroughFs {
         let mut writer = DescWriter::new(chain, mem);
 
         let Some(in_hdr) = reader.read_struct::<FuseInHeader>() else {
+            tracing::warn!(
+                tag = %self.tag,
+                chain_len = chain.len(),
+                "virtio-fs: failed to read FuseInHeader from descriptor chain"
+            );
             return 0;
         };
 
@@ -517,7 +526,19 @@ impl PassthroughFs {
 
         match res {
             Ok(body) => write_fuse_reply(&mut writer, in_hdr.unique, 0, &body),
-            Err(neg_errno) => write_fuse_reply(&mut writer, in_hdr.unique, neg_errno, &[]),
+            Err(neg_errno) => {
+                if neg_errno != -LINUX_ENOENT && neg_errno != -LINUX_ENODATA {
+                    tracing::debug!(
+                        tag = %self.tag,
+                        opcode = in_hdr.opcode,
+                        unique = in_hdr.unique,
+                        nodeid = in_hdr.nodeid,
+                        error = neg_errno,
+                        "virtio-fs fuse error reply"
+                    );
+                }
+                write_fuse_reply(&mut writer, in_hdr.unique, neg_errno, &[])
+            }
         }
     }
 
@@ -663,6 +684,7 @@ impl PassthroughFs {
         {
             let mut g = self.state.write();
             g.initialized = true;
+            g.logged_statfs = false;
             g.active_minor = minor;
             g.negotiated_flags = negotiated;
         }
@@ -681,6 +703,18 @@ impl PassthroughFs {
             flags2: 0,
             unused: [0; 7],
         };
+        tracing::info!(
+            tag = %self.tag,
+            in_major = arg.major,
+            in_minor = arg.minor,
+            in_max_readahead = arg.max_readahead,
+            in_flags = format_args!("{:#x}", arg.flags),
+            out_minor = minor,
+            out_flags = format_args!("{:#x}", negotiated),
+            out_max_write = out.max_write,
+            out_max_pages = out.max_pages,
+            "virtio-fs FUSE_INIT negotiated"
+        );
         Ok(struct_as_bytes(&out).to_vec())
     }
 
@@ -707,6 +741,31 @@ impl PassthroughFs {
                 spare: [0; 6],
             },
         };
+        let first_statfs = {
+            let mut g = self.state.write();
+            if g.logged_statfs {
+                false
+            } else {
+                g.logged_statfs = true;
+                true
+            }
+        };
+        if first_statfs {
+            tracing::info!(
+                tag = %self.tag,
+                bsize = out.st.bsize,
+                iosize = st.f_iosize,
+                blocks = out.st.blocks,
+                "virtio-fs FUSE_STATFS geometry"
+            );
+        } else {
+            tracing::debug!(
+                tag = %self.tag,
+                bsize = out.st.bsize,
+                blocks = out.st.blocks,
+                "virtio-fs FUSE_STATFS"
+            );
+        }
         Ok(struct_as_bytes(&out).to_vec())
     }
 }

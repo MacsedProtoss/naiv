@@ -266,17 +266,29 @@ pub const COM_NAIOS_AGENT_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?
 /// never embed a `nai-agent` binary.
 pub const STOCK_NAI_AGENT_BOOTSTRAP_SH: &str = r#"#!/bin/sh
 /bin/mkdir -p /opt/nai
+last_err=""
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
   if [ -x /opt/nai/bin/nai-agent ]; then
     exec /opt/nai/bin/nai-agent --listen 0.0.0.0:9900
   fi
-  /sbin/mount_virtiofs -r nai-tools /opt/nai 2>/dev/null || true
+  mount_err="$(/sbin/mount_virtiofs -r nai-tools /opt/nai 2>&1)"
+  mount_rc=$?
   if [ -x /opt/nai/bin/nai-agent ]; then
     exec /opt/nai/bin/nai-agent --listen 0.0.0.0:9900
   fi
+  if [ "${mount_rc}" -eq 0 ]; then
+    probe_err="$(/bin/ls -la /opt/nai /opt/nai/bin 2>&1 | /usr/bin/tr '\n' '; ')"
+    cur_err="mount_rc=0 but /opt/nai/bin/nai-agent is not executable (${probe_err})"
+  else
+    cur_err="mount_rc=${mount_rc} ${mount_err}"
+  fi
+  if [ "${cur_err}" != "${last_err}" ]; then
+    echo "[nai-agent-boot] attempt ${i}: ${cur_err}" >&2
+    last_err="${cur_err}"
+  fi
   /bin/sleep 0.2
 done
-echo "[nai] ERROR: /opt/nai/bin/nai-agent not found (nai-tools virtio-fs share missing?)" >&2
+echo "[nai-agent-boot] ERROR: /opt/nai/bin/nai-agent not found (last=${last_err})" >&2
 exit 1
 "#;
 
@@ -392,4 +404,25 @@ echo "[nai-firstboot] convergence complete"
 
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stock_agent_bootstrap_script_includes_mount_diagnostics_and_preserves_defaults() {
+        assert!(STOCK_NAI_AGENT_BOOTSTRAP_SH.contains("[nai-agent-boot]"));
+        assert!(STOCK_NAI_AGENT_BOOTSTRAP_SH
+            .contains("mount_rc=0 but /opt/nai/bin/nai-agent is not executable"));
+        assert!(STOCK_NAI_AGENT_BOOTSTRAP_SH.contains("mount_rc=${mount_rc} ${mount_err}"));
+        // Preserve retry budget (15 * 0.2s = 3s), log destination, and caller RUST_LOG.
+        assert!(STOCK_NAI_AGENT_BOOTSTRAP_SH
+            .contains("for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do"));
+        assert!(STOCK_NAI_AGENT_BOOTSTRAP_SH.contains("/bin/sleep 0.2"));
+        assert!(!STOCK_NAI_AGENT_BOOTSTRAP_SH.contains("RUST_LOG="));
+        assert!(!STOCK_NAI_AGENT_BOOTSTRAP_SH.contains("/dev/console"));
+        assert!(!STOCK_NAI_AGENT_BOOTSTRAP_SH.contains("ifconfig"));
+        assert!(!STOCK_NAI_AGENT_BOOTSTRAP_SH.contains("com.apple.TCC"));
+    }
 }
