@@ -171,6 +171,36 @@ impl BlockBackend for TracingBlockBackend {
     }
 }
 
+impl nai_nbd::NbdBackend for OverlayBdBackend {
+    fn capacity_bytes(&self) -> u64 {
+        BlockBackend::capacity_bytes(self)
+    }
+
+    fn is_read_only(&self) -> bool {
+        BlockBackend::is_read_only(self)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        BlockBackend::read_at(self, offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<()> {
+        BlockBackend::write_at(self, offset, data)
+    }
+
+    fn flush(&self) -> Result<()> {
+        BlockBackend::flush(self)
+    }
+
+    fn discard(&self, offset: u64, len: usize) -> Result<()> {
+        BlockBackend::discard(self, offset, len)
+    }
+
+    fn write_zeroes(&self, offset: u64, len: usize) -> Result<()> {
+        BlockBackend::write_zeroes(self, offset, len)
+    }
+}
+
 /// Issue macOS `F_FULLFSYNC` hardware flush barrier on a file descriptor.
 pub fn full_fsync(file: &File) -> Result<()> {
     file.sync_all()?;

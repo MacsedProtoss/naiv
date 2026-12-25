@@ -1,0 +1,16 @@
+[package]
+name = "nai-nbd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal fixed-newstyle (NBD_OPT_GO) Unix-domain-socket NBD server"
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+percent-encoding.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

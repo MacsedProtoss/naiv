@@ -4,6 +4,7 @@ members = [
     "crates/nai-protocol",
     "crates/nai-hvf",
     "crates/nai-storage",
+    "crates/nai-nbd",
     "crates/nai-devices",
     "crates/nai-gpu",
     "crates/nai-net",
@@ -24,6 +25,7 @@ default-members = [
     "crates/nai-protocol",
     "crates/nai-hvf",
     "crates/nai-storage",
+    "crates/nai-nbd",
     "crates/nai-devices",
     "crates/nai-gpu",
     "crates/nai-net",
@@ -107,6 +109,7 @@ webpki-roots = "1"
 nai-protocol = { path = "crates/nai-protocol" }
 nai-hvf = { path = "crates/nai-hvf" }
 nai-storage = { path = "crates/nai-storage" }
+nai-nbd = { path = "crates/nai-nbd" }
 nai-devices = { path = "crates/nai-devices" }
 nai-gpu = { path = "crates/nai-gpu" }
 nai-net = { path = "crates/nai-net" }

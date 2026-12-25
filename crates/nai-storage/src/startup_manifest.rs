@@ -201,6 +201,22 @@ impl StartupManifestV1 {
                 "startup manifest digest mismatch: expected {exp}, got {actual}"
             );
         }
+        if bytes.starts_with(b"AENVMF01") {
+            let decoded = ::overlaybd::startup_manifest::decode_manifest(bytes)
+                .context("decode AENVMF01 binary startup manifest")?;
+            let ranges = decoded
+                .ranges
+                .into_iter()
+                .map(|(off, len)| [off, len])
+                .collect();
+            return Ok(Self {
+                schema_version: 1,
+                virtual_size: decoded.mem_virtual_size,
+                block_size_hint: None,
+                layer_digests: Vec::new(),
+                ranges,
+            });
+        }
         let manifest: Self =
             serde_json::from_slice(bytes).context("parse StartupManifestV1 JSON")?;
         ensure!(
