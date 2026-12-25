@@ -1,0 +1,267 @@
+//! Safe RAII Rust wrappers around `objc/shim.m` (`libvphone_hv` and global `IOSurface` export).
+
+use anyhow::{bail, Result};
+use std::ffi::{c_void, CStr, CString};
+use std::os::raw::{c_char, c_int};
+use std::path::Path;
+
+#[repr(C)]
+pub struct VphoneHvWrapOpaque {
+    _priv: [u8; 0],
+}
+
+pub type VphoneExitCb =
+    Option<unsafe extern "C" fn(exit_code: c_int, reason: *const c_char, ctx: *mut c_void)>;
+
+#[repr(C)]
+pub struct NaiVphoneHvParams {
+    pub fw_dir: *const c_char,
+    pub disk_path: *const c_char,
+    pub nvram_path: *const c_char,
+    pub sep_rom_path: *const c_char,
+    pub sep_storage_path: *const c_char,
+    pub vsock_control_sock: *const c_char,
+    pub mac_address: *const c_char,
+    pub boot_args: *const c_char,
+    pub ecid: u64,
+    pub cpu_count: u32,
+    pub memory_bytes: u64,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub screen_ppi: u32,
+    pub screen_scale: u32,
+    pub net_fd: c_int,
+    pub headless: bool,
+    pub on_exit: VphoneExitCb,
+    pub on_exit_ctx: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExportedFrameInfo {
+    pub iosurface_id: u32,
+    pub active_slot: u32,
+    pub surface_ids: [u32; 3],
+    pub width: u32,
+    pub height: u32,
+    pub frame_seq: u64,
+    pub epoch: u64,
+}
+
+extern "C" {
+    pub fn nai_vphone_sep_worker_entry(argc: c_int, argv: *mut *mut c_char) -> c_int;
+    pub fn nai_vphone_hv_create(
+        params: *const NaiVphoneHvParams,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut VphoneHvWrapOpaque;
+    pub fn nai_vphone_hv_start(s: *mut VphoneHvWrapOpaque) -> c_int;
+    pub fn nai_vphone_hv_stop(s: *mut VphoneHvWrapOpaque);
+    pub fn nai_vphone_hv_destroy(s: *mut VphoneHvWrapOpaque);
+    pub fn nai_vphone_hv_pause(s: *mut VphoneHvWrapOpaque) -> c_int;
+    pub fn nai_vphone_hv_resume(s: *mut VphoneHvWrapOpaque) -> c_int;
+    pub fn nai_vphone_hv_is_paused(s: *mut VphoneHvWrapOpaque) -> bool;
+    pub fn nai_vphone_hv_export_frame(
+        s: *mut VphoneHvWrapOpaque,
+        out: *mut ExportedFrameInfo,
+    ) -> c_int;
+    pub fn nai_vphone_hv_get_display_size(s: *mut VphoneHvWrapOpaque, w: *mut u32, h: *mut u32);
+    pub fn nai_vphone_hv_get_frame_count(s: *mut VphoneHvWrapOpaque) -> u64;
+    pub fn nai_vphone_hv_balloon_configure(
+        s: *mut VphoneHvWrapOpaque,
+        target_mb: i64,
+        min_mb: i64,
+        auto_mode: c_int,
+    ) -> c_int;
+    pub fn nai_vphone_hv_balloon_query(
+        s: *mut VphoneHvWrapOpaque,
+        cur_mb: *mut u64,
+        tgt_mb: *mut u64,
+        min_mb: *mut u64,
+        reclaimed_16k: *mut u64,
+    );
+    pub fn nai_vphone_run_main_runloop();
+    pub fn nai_vphone_stop_main_runloop();
+    pub fn nai_vphone_self_phys_footprint() -> u64;
+    pub fn nai_vphone_save_surface_png(
+        surface_id: u32,
+        out_path: *const c_char,
+        out_w: *mut u32,
+        out_h: *mut u32,
+    ) -> c_int;
+    pub fn nai_vphone_test_create_global_surface(
+        width: u32,
+        height: u32,
+        fill_byte: u8,
+        out_sid: *mut u32,
+    ) -> *mut c_void;
+    pub fn nai_vphone_release_iosurface(sfc: *mut c_void);
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct BalloonStats {
+    pub current_mb: u64,
+    pub target_mb: u64,
+    pub min_mb: u64,
+    pub reclaimed_16k_pages: u64,
+}
+
+/// Safe RAII handle owning a running `vphone_hv_session_t` and its global `IOSurface` export ring.
+pub struct HvSession {
+    ptr: *mut VphoneHvWrapOpaque,
+}
+
+unsafe impl Send for HvSession {}
+unsafe impl Sync for HvSession {}
+
+impl HvSession {
+    pub fn create_and_start(params: &NaiVphoneHvParams) -> Result<Self> {
+        let mut err_buf = vec![0 as c_char; 512];
+        let raw = unsafe { nai_vphone_hv_create(params, err_buf.as_mut_ptr(), err_buf.len()) };
+        if raw.is_null() {
+            let msg = unsafe {
+                CStr::from_ptr(err_buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            bail!("nai_vphone_hv_create failed: {msg}");
+        }
+        let rc = unsafe { nai_vphone_hv_start(raw) };
+        if rc != 0 {
+            unsafe { nai_vphone_hv_destroy(raw) };
+            bail!("nai_vphone_hv_start failed with rc={rc}");
+        }
+        Ok(Self { ptr: raw })
+    }
+
+    pub fn stop(&self) {
+        if !self.ptr.is_null() {
+            unsafe { nai_vphone_hv_stop(self.ptr) };
+        }
+    }
+
+    pub fn pause(&self) -> Result<()> {
+        let rc = unsafe { nai_vphone_hv_pause(self.ptr) };
+        if rc != 0 {
+            bail!("nai_vphone_hv_pause failed (rc={rc})");
+        }
+        Ok(())
+    }
+
+    pub fn resume(&self) -> Result<()> {
+        let rc = unsafe { nai_vphone_hv_resume(self.ptr) };
+        if rc != 0 {
+            bail!("nai_vphone_hv_resume failed (rc={rc})");
+        }
+        Ok(())
+    }
+
+    pub fn is_paused(&self) -> bool {
+        unsafe { nai_vphone_hv_is_paused(self.ptr) }
+    }
+
+    pub fn export_frame(&self) -> Option<ExportedFrameInfo> {
+        let mut out = ExportedFrameInfo::default();
+        let rc = unsafe { nai_vphone_hv_export_frame(self.ptr, &mut out) };
+        if rc == 0 && out.iosurface_id != 0 {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    pub fn display_size(&self, default_w: u32, default_h: u32) -> (u32, u32) {
+        let (mut w, mut h) = (default_w, default_h);
+        unsafe { nai_vphone_hv_get_display_size(self.ptr, &mut w, &mut h) };
+        if w > 0 && h > 0 {
+            (w, h)
+        } else {
+            (default_w.max(1), default_h.max(1))
+        }
+    }
+
+    pub fn frame_count(&self) -> u64 {
+        unsafe { nai_vphone_hv_get_frame_count(self.ptr) }
+    }
+
+    pub fn balloon_configure(&self, target_mb: i64, min_mb: i64, auto_mode: i32) -> bool {
+        unsafe { nai_vphone_hv_balloon_configure(self.ptr, target_mb, min_mb, auto_mode) == 0 }
+    }
+
+    pub fn balloon_query(&self) -> BalloonStats {
+        let mut s = BalloonStats::default();
+        unsafe {
+            nai_vphone_hv_balloon_query(
+                self.ptr,
+                &mut s.current_mb,
+                &mut s.target_mb,
+                &mut s.min_mb,
+                &mut s.reclaimed_16k_pages,
+            );
+        }
+        s
+    }
+}
+
+impl Drop for HvSession {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                nai_vphone_hv_stop(self.ptr);
+                nai_vphone_hv_destroy(self.ptr);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+pub fn save_surface_png(surface_id: u32, path: &Path) -> Result<(u32, u32)> {
+    if surface_id == 0 {
+        bail!("display_unavailable");
+    }
+    let c_path = CString::new(path.to_string_lossy().as_bytes())?;
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let rc = unsafe { nai_vphone_save_surface_png(surface_id, c_path.as_ptr(), &mut w, &mut h) };
+    if rc != 0 {
+        bail!("failed to capture PNG from IOSurface {surface_id}");
+    }
+    Ok((w, h))
+}
+
+pub struct RetainedIoSurface(pub *mut c_void);
+unsafe impl Send for RetainedIoSurface {}
+unsafe impl Sync for RetainedIoSurface {}
+
+impl RetainedIoSurface {
+    pub fn create_test_global_bgra(width: u32, height: u32, fill_byte: u8) -> Result<(Self, u32)> {
+        let mut sid = 0u32;
+        let ptr =
+            unsafe { nai_vphone_test_create_global_surface(width, height, fill_byte, &mut sid) };
+        if ptr.is_null() || sid == 0 {
+            bail!("IOSurfaceCreate(global) failed");
+        }
+        Ok((Self(ptr), sid))
+    }
+}
+
+impl Drop for RetainedIoSurface {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { nai_vphone_release_iosurface(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+pub fn self_phys_footprint() -> u64 {
+    unsafe { nai_vphone_self_phys_footprint() }
+}
+
+pub fn run_main_runloop() {
+    unsafe { nai_vphone_run_main_runloop() };
+}
+
+pub fn stop_main_runloop() {
+    unsafe { nai_vphone_stop_main_runloop() };
+}

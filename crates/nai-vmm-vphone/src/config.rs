@@ -1,0 +1,512 @@
+//! `nai-manager` `VmConfig` (`--config`) configuration loader,
+//! automatic `aux.img` firmware bundle extractor, `config.plist` defaults reader,
+//! and macOS `SUN_LEN`-safe (`<= 104` bytes) Unix Domain Socket binder.
+
+use anyhow::{bail, ensure, Context, Result};
+use clap::Parser;
+use nai_protocol::{BootMode, MachineProfile, PortMapping, VmConfig};
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use tokio::net::UnixListener;
+
+/// Maximum safe `sockaddr_un.sun_path` byte length on macOS (`SUN_LEN` is 104 including NUL).
+pub const MACOS_SAFE_SUN_PATH_LEN: usize = 98;
+
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "nai-vmm-vphone",
+    about = "Apple Silicon iOS / iPadOS per-VM Hypervisor.framework child VMM for nai"
+)]
+pub struct CliArgs {
+    /// Path to JSON-serialized `nai_protocol::VmConfig` written by `nai-manager`.
+    #[arg(long)]
+    pub config: PathBuf,
+
+    /// `SnapshotStore` root directory (defaults to `<run_dir>/snapshots` if omitted).
+    #[arg(long)]
+    pub snapshots_dir: Option<PathBuf>,
+
+    /// Per-instance writable runtime directory (`vsock.sock`, `control.sock`, `dial.sock`, `nvram.bin`, `SEPStorage`, `obd_upper`).
+    #[arg(long)]
+    pub run_dir: PathBuf,
+
+    /// Optional root disk layer or OCI URI passed by `nai-manager`.
+    #[arg(long)]
+    pub root_disk: Option<PathBuf>,
+
+    /// Optional `aux.img` (`zstd` tar archive or unpacked directory) passed by `nai-manager`.
+    #[arg(long)]
+    pub aux_disk: Option<PathBuf>,
+
+    /// Optional `nai-storaged` Unix socket for shared RO OverlayBD caching (`NAI_STORAGED_SOCK`).
+    #[arg(
+        long = "storage-sock",
+        visible_alias = "storaged-sock",
+        env = "NAI_STORAGED_SOCK"
+    )]
+    pub storage_sock: Option<PathBuf>,
+
+    /// Optional logical block size (in bytes, e.g. 512 or 4096) forwarded by `nai-manager`.
+    #[arg(long)]
+    pub storage_block_size: Option<u32>,
+
+    /// Optional `AENVMF01` startup manifest path passed to `nai-storaged` for deterministic prefetch.
+    #[arg(long, env = "NAI_STARTUP_MANIFEST")]
+    pub startup_manifest: Option<PathBuf>,
+
+    /// Open an interactive host Metal display window attached to this VM.
+    #[arg(long, default_value_t = false)]
+    pub window: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct TemplateDefaults {
+    pub cpus: Option<u32>,
+    pub memory_mb: Option<u64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub ppi: Option<u32>,
+    pub scale: Option<u32>,
+    pub ecid: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedRuntimeConfig {
+    pub vm_id: String,
+    pub profile: MachineProfile,
+    pub template_dir: PathBuf,
+    pub run_dir: PathBuf,
+    pub layers: Vec<String>,
+    pub obd_upper_dir: PathBuf,
+    pub vsock_sock_requested: PathBuf,
+    pub control_sock_requested: PathBuf,
+    pub dial_sock_requested: PathBuf,
+    pub storaged_sock: Option<PathBuf>,
+    pub storage_block_size: u32,
+    pub startup_manifest: Option<PathBuf>,
+    pub ports: Vec<PortMapping>,
+    pub cpus: u32,
+    pub memory_mb: u64,
+    pub width: u32,
+    pub height: u32,
+    pub ppi: u32,
+    pub scale: u32,
+    pub mac_address: String,
+    pub boot_args: Option<String>,
+    pub ecid: u64,
+    pub headless: bool,
+}
+
+pub fn parse_ecid_str(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+fn plist_u64(val: &plist::Value) -> Option<u64> {
+    val.as_unsigned_integer()
+        .or_else(|| val.as_signed_integer().and_then(|v| u64::try_from(v).ok()))
+}
+
+pub fn read_template_defaults(template_dir: &Path) -> TemplateDefaults {
+    let mut out = TemplateDefaults::default();
+    if let Ok(raw_ecid) = std::fs::read_to_string(template_dir.join("ecid")) {
+        out.ecid = parse_ecid_str(&raw_ecid);
+    }
+
+    let plist_path = template_dir.join("config.plist");
+    if let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_file(&plist_path) {
+        out.cpus = dict.get("cpuCount").and_then(plist_u64).map(|x| x as u32);
+        if let Some(mem_val) = dict.get("memorySize").and_then(plist_u64) {
+            out.memory_mb = Some(if mem_val > 1024 * 1024 {
+                mem_val / (1024 * 1024)
+            } else {
+                mem_val
+            });
+        }
+        let screen = dict
+            .get("screenConfig")
+            .and_then(plist::Value::as_dictionary);
+        out.width = screen
+            .and_then(|s| s.get("width"))
+            .or_else(|| dict.get("screenWidth"))
+            .and_then(plist_u64)
+            .map(|x| x as u32);
+        out.height = screen
+            .and_then(|s| s.get("height"))
+            .or_else(|| dict.get("screenHeight"))
+            .and_then(plist_u64)
+            .map(|x| x as u32);
+        out.ppi = screen
+            .and_then(|s| s.get("pixelsPerInch"))
+            .or_else(|| dict.get("screenPPI"))
+            .and_then(plist_u64)
+            .map(|x| x as u32);
+        out.scale = screen
+            .and_then(|s| s.get("scale"))
+            .or_else(|| dict.get("screenScale"))
+            .and_then(plist_u64)
+            .map(|x| x as u32);
+        if out.ecid.is_none() {
+            out.ecid = dict
+                .get("ecid")
+                .and_then(|v| plist_u64(v).or_else(|| v.as_string().and_then(parse_ecid_str)))
+                .or_else(|| {
+                    let data = dict.get("machineIdentifier")?.as_data()?;
+                    let mid = plist::from_bytes::<plist::Dictionary>(data).ok()?;
+                    mid.get("ECID").and_then(plist_u64)
+                });
+        }
+    }
+    out
+}
+
+fn unpack_aux_archive(archive_path: &Path, dst: &Path) -> Result<()> {
+    let file = std::fs::File::open(archive_path)
+        .with_context(|| format!("open aux archive {}", archive_path.display()))?;
+    let mut reader = BufReader::new(file);
+    let head = reader
+        .fill_buf()
+        .with_context(|| format!("peek aux archive {}", archive_path.display()))?;
+    if head.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        let decoder = zstd::stream::read::Decoder::new(reader)
+            .with_context(|| format!("init zstd decoder for {}", archive_path.display()))?;
+        tar::Archive::new(decoder)
+            .unpack(dst)
+            .with_context(|| format!("unpack zstd aux archive {}", archive_path.display()))?;
+    } else {
+        tar::Archive::new(reader)
+            .unpack(dst)
+            .with_context(|| format!("unpack tar aux archive {}", archive_path.display()))?;
+    }
+    Ok(())
+}
+
+/// Unpacks an OCI `aux.img` (`tar` or `zstd`-compressed `tar` containing `hv-fw/`, `OpenSEP.bin`, etc.)
+/// into a cached directory keyed by `(ino, size, mtime)` so concurrent VMs share the extracted assets safely.
+pub fn ensure_unpacked_aux_bundle(
+    aux_path: &Path,
+    fallback_cache_parent: &Path,
+) -> Result<PathBuf> {
+    if aux_path.is_dir() {
+        return Ok(aux_path.to_path_buf());
+    }
+    ensure!(
+        aux_path.is_file(),
+        "aux_disk path does not exist: {}",
+        aux_path.display()
+    );
+    let canon = std::fs::canonicalize(aux_path).unwrap_or_else(|_| aux_path.to_path_buf());
+    let meta =
+        std::fs::metadata(&canon).with_context(|| format!("stat aux_disk {}", canon.display()))?;
+    let cache_key = format!(
+        ".nai-aux-{:x}-{:x}-{:x}-{:x}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime() as u64
+    );
+    let cache_base = fallback_cache_parent
+        .parent()
+        .unwrap_or(fallback_cache_parent)
+        .join(".aux-cache");
+    let target_dir = cache_base.join(&cache_key);
+    let ready_marker = target_dir.join(".nai-unpacked.ok");
+    if ready_marker.is_file() && target_dir.join("hv-fw").is_dir() {
+        return Ok(target_dir);
+    }
+
+    std::fs::create_dir_all(&cache_base)?;
+    let _ = std::fs::set_permissions(&cache_base, std::fs::Permissions::from_mode(0o700));
+    let staging = cache_base.join(format!(
+        ".{cache_key}.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&staging)?;
+
+    if let Err(e) = unpack_aux_archive(&canon, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    std::fs::write(staging.join(".nai-unpacked.ok"), b"ok\n")?;
+    match std::fs::rename(&staging, &target_dir) {
+        Ok(()) => Ok(target_dir),
+        Err(_) if ready_marker.is_file() => {
+            let _ = std::fs::remove_dir_all(&staging);
+            Ok(target_dir)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            Err(e).with_context(|| format!("publish unpacked aux dir {}", target_dir.display()))
+        }
+    }
+}
+
+impl ResolvedRuntimeConfig {
+    pub fn from_cli(args: CliArgs) -> Result<Self> {
+        std::fs::create_dir_all(&args.run_dir)?;
+        let raw_cfg = std::fs::read(&args.config)
+            .with_context(|| format!("read --config {}", args.config.display()))?;
+        let vm_cfg: VmConfig = serde_json::from_slice(&raw_cfg)
+            .with_context(|| format!("parse VmConfig JSON {}", args.config.display()))?;
+
+        let restore_snapshot = vm_cfg
+            .restore_from
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .or_else(|| vm_cfg.snapshot_parent_id.clone());
+        ensure!(
+            restore_snapshot.is_none(),
+            "vphone snapshot restore is not supported yet"
+        );
+
+        let (boot_tpl, boot_ecid, boot_args_cfg, boot_ppi, boot_scale, boot_mac) =
+            match &vm_cfg.boot_mode {
+                BootMode::Vphone {
+                    template_dir,
+                    ecid,
+                    boot_args,
+                    screen_ppi,
+                    screen_scale,
+                    mac_address,
+                } => (
+                    template_dir.clone(),
+                    *ecid,
+                    boot_args.clone(),
+                    *screen_ppi,
+                    *screen_scale,
+                    mac_address.clone(),
+                ),
+                BootMode::Ambrosia {
+                    boot_args, ecid, ..
+                } => (None, *ecid, boot_args.clone(), None, None, None),
+                BootMode::DirectKernel { .. } => (None, None, None, None, None, None),
+            };
+
+        let aux_candidate = args
+            .aux_disk
+            .clone()
+            .or_else(|| vm_cfg.aux_disk.clone())
+            .or_else(|| {
+                boot_tpl
+                    .as_ref()
+                    .map(|d| d.join("aux.img"))
+                    .filter(|p| p.is_file())
+            });
+
+        let template_dir = if let Some(ref tpl) = boot_tpl {
+            if tpl.join("hv-fw").is_dir() {
+                tpl.clone()
+            } else if let Some(ref aux) = aux_candidate {
+                ensure_unpacked_aux_bundle(aux, &args.run_dir)?
+            } else {
+                tpl.clone()
+            }
+        } else if let Some(ref aux) = aux_candidate {
+            ensure_unpacked_aux_bundle(aux, &args.run_dir)?
+        } else if args.run_dir.join("hv-fw").is_dir() {
+            args.run_dir.clone()
+        } else {
+            bail!(
+                "missing vphone firmware template: provide BootMode::Vphone.template_dir or --aux-disk <aux.img>"
+            );
+        };
+
+        let tpl_defaults = read_template_defaults(&template_dir);
+
+        let mut layers: Vec<String> = vm_cfg
+            .overlaybd_lower_layers
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+
+        if layers.is_empty() {
+            let tpl_disk_obd = template_dir.join("Disk.obd");
+            let base_obd = template_dir.join("base.obd");
+            if tpl_disk_obd.is_file() {
+                layers = parse_disk_obd_pointer(&tpl_disk_obd)?;
+            } else if base_obd.is_file() {
+                layers = vec![base_obd.display().to_string()];
+            } else if let Some(ref rd) = args.root_disk.or_else(|| Some(vm_cfg.root_disk.clone())) {
+                let s = rd.display().to_string();
+                if s.contains("://") || rd.is_file() {
+                    layers = vec![s];
+                }
+            }
+        }
+
+        let obd_upper_dir = vm_cfg
+            .overlaybd_upper_dir
+            .clone()
+            .unwrap_or_else(|| args.run_dir.join("obd_upper"));
+
+        let vsock_sock_requested = vm_cfg
+            .vsock_sock
+            .clone()
+            .unwrap_or_else(|| args.run_dir.join("vsock.sock"));
+        let control_sock_requested = vm_cfg.control_sock.clone();
+        let dial_sock_requested = vm_cfg.dial_sock.clone();
+
+        let storaged_sock = args.storage_sock.filter(|p| !p.as_os_str().is_empty());
+        let storage_block_size = args.storage_block_size.unwrap_or(4096);
+        ensure!(
+            storage_block_size >= 512 && storage_block_size.is_power_of_two(),
+            "invalid --storage-block-size {storage_block_size}: must be a power of two >= 512"
+        );
+        let startup_manifest = args.startup_manifest.filter(|p| !p.as_os_str().is_empty());
+
+        let cpus = (if vm_cfg.cpus > 0 {
+            Some(vm_cfg.cpus)
+        } else {
+            None
+        })
+        .or(tpl_defaults.cpus)
+        .unwrap_or(2)
+        .clamp(1, 8);
+
+        let memory_mb = (if vm_cfg.memory_mib > 0 {
+            Some(vm_cfg.memory_mib)
+        } else {
+            None
+        })
+        .or(tpl_defaults.memory_mb)
+        .unwrap_or(6144);
+
+        let width = vm_cfg.display_width.or(tpl_defaults.width).unwrap_or(1398);
+        let height = vm_cfg
+            .display_height
+            .or(tpl_defaults.height)
+            .unwrap_or(2034);
+        let ppi = boot_ppi.or(tpl_defaults.ppi).unwrap_or(460);
+        let scale = boot_scale.or(tpl_defaults.scale).unwrap_or(3).max(1);
+        let mac_address = boot_mac.unwrap_or_else(|| "52:54:00:12:34:56".to_string());
+        let ecid = boot_ecid.or(tpl_defaults.ecid).unwrap_or(0);
+
+        Ok(Self {
+            vm_id: vm_cfg.vm_id,
+            profile: vm_cfg.profile,
+            template_dir,
+            run_dir: args.run_dir,
+            layers,
+            obd_upper_dir,
+            vsock_sock_requested,
+            control_sock_requested,
+            dial_sock_requested,
+            storaged_sock,
+            storage_block_size,
+            startup_manifest,
+            ports: vm_cfg.ports,
+            cpus,
+            memory_mb,
+            width,
+            height,
+            ppi,
+            scale,
+            mac_address,
+            boot_args: boot_args_cfg,
+            ecid,
+            headless: !args.window,
+        })
+    }
+}
+
+pub fn parse_disk_obd_pointer(path: &Path) -> Result<Vec<String>> {
+    let raw_ptr = std::fs::read_to_string(path)
+        .with_context(|| format!("read Disk.obd pointer {}", path.display()))?;
+    let trimmed = raw_ptr.trim();
+    let sep: &[char] = if trimmed.contains([',', '\n']) {
+        &[',', '\n']
+    } else {
+        &[':']
+    };
+    Ok(trimmed
+        .split(sep)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+/// Resolves a requested Unix Domain Socket path so it never exceeds macOS `sockaddr_un.sun_path` (`104` bytes).
+///
+/// - When `requested` is `< 98` bytes, removes any stale file and returns `requested` directly.
+/// - When `requested` is `>= 98` bytes, binds inside `short_dir/<short_name>` and creates a symlink
+///   at `requested -> short_dir/<short_name>`, returning the connectable short path.
+pub fn prepare_sun_safe_path(
+    requested: &Path,
+    short_dir: &Path,
+    short_name: &str,
+) -> Result<PathBuf> {
+    if let Some(parent) = requested.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _ = std::fs::remove_file(requested);
+    if requested.as_os_str().len() < MACOS_SAFE_SUN_PATH_LEN {
+        return Ok(requested.to_path_buf());
+    }
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(short_dir)?;
+    }
+    let actual = short_dir.join(short_name);
+    let _ = std::fs::remove_file(&actual);
+    std::os::unix::fs::symlink(&actual, requested).with_context(|| {
+        format!(
+            "symlink long UDS path {} -> {}",
+            requested.display(),
+            actual.display()
+        )
+    })?;
+    Ok(actual)
+}
+
+/// Binds a `tokio::net::UnixListener` safely (respecting macOS `SUN_LEN`, setting permissions
+/// `mode`, and publishing any long-path symlink only AFTER the listener is bound and chmodded).
+pub fn bind_unix_listener_safe(
+    requested: &Path,
+    short_dir: &Path,
+    short_name: &str,
+    mode: u32,
+) -> Result<(UnixListener, PathBuf)> {
+    if let Some(parent) = requested.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let actual = if requested.as_os_str().len() < MACOS_SAFE_SUN_PATH_LEN {
+        let _ = std::fs::remove_file(requested);
+        requested.to_path_buf()
+    } else {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(short_dir)?;
+        let p = short_dir.join(short_name);
+        let _ = std::fs::remove_file(&p);
+        p
+    };
+    let listener = UnixListener::bind(&actual)
+        .with_context(|| format!("bind UnixListener {}", actual.display()))?;
+    std::fs::set_permissions(&actual, std::fs::Permissions::from_mode(mode))?;
+    if actual != requested {
+        let _ = std::fs::remove_file(requested);
+        std::os::unix::fs::symlink(&actual, requested).with_context(|| {
+            format!(
+                "symlink long UDS path {} -> {}",
+                requested.display(),
+                actual.display()
+            )
+        })?;
+    }
+    Ok((listener, actual))
+}

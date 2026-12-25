@@ -1,0 +1,336 @@
+//! Line-delimited JSON-RPC 2.0 server over `control.sock` aligned with `nai-vmm`
+//! (`status`, `display_info`, `display_subscribe`, `screenshot`,
+//! `balloon_set_target`, `pause`, `resume`, `input_*`, and `shutdown`).
+
+use crate::ffi::{save_surface_png, stop_main_runloop};
+use crate::input::{dispatch_host_input, macos_vk_to_key_name, resolve_norm_coords};
+use crate::state::RuntimeState;
+use nai_protocol::{RpcRequest, RpcResponse};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+
+fn build_display_frame_info(state: &RuntimeState) -> Value {
+    let fi = state.current_frame_info();
+    let slots = if fi.surface_ids.iter().any(|&s| s != 0) {
+        fi.surface_ids
+    } else {
+        [fi.iosurface_id, 0, 0]
+    };
+    json!({
+        "iosurface_id": fi.iosurface_id,
+        "width": fi.width,
+        "height": fi.height,
+        "scale": state.screen_scale,
+        "scale_factor": state.screen_scale,
+        "frame_seq": fi.frame_seq,
+        "epoch": u64::from(fi.iosurface_id != 0),
+        "pts_ns": SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0),
+        "active_slot": fi.active_slot,
+        "surface_ids": slots,
+    })
+}
+
+fn build_status_json(state: &RuntimeState) -> Value {
+    let fi = state.current_frame_info();
+    let (running, paused, balloon) = match state.session.lock().as_ref() {
+        Some(s) => (
+            true,
+            s.is_paused(),
+            serde_json::to_value(s.balloon_query()).unwrap_or_default(),
+        ),
+        None => (fi.iosurface_id != 0, false, json!({})),
+    };
+    json!({
+        "vm_id": state.vm_id,
+        "profile": state.profile,
+        "running": running,
+        "paused": paused,
+        "state": "running",
+        "pid": std::process::id(),
+        "engine": "nai-vmm-vphone",
+        "cpus": state.cpus,
+        "memory_mib": state.memory_mib,
+        "screen_width": fi.width,
+        "screen_height": fi.height,
+        "screen_scale": state.screen_scale,
+        "screen_ppi": state.screen_ppi,
+        "iosurface_id": fi.iosurface_id,
+        "frame_seq": fi.frame_seq,
+        "vmm_init_ms": state.vmm_init_ms,
+        "uptime_ms": state.started_at.elapsed().as_secs_f64() * 1000.0,
+        "balloon": balloon,
+    })
+}
+
+async fn stream_display_subscribe(
+    mut wr: tokio::net::unix::OwnedWriteHalf,
+    state: Arc<RuntimeState>,
+    req: RpcRequest,
+) {
+    let max_fps = req
+        .params
+        .get("max_fps")
+        .and_then(Value::as_u64)
+        .unwrap_or(60)
+        .clamp(1, 120);
+    let tick = Duration::from_micros(1_000_000 / max_fps);
+
+    let init = build_display_frame_info(&state);
+    let mut last_seq = init.get("frame_seq").and_then(Value::as_u64).unwrap_or(0);
+    let mut ack = serde_json::to_vec(&RpcResponse::ok(req.id, init)).unwrap_or_default();
+    ack.push(b'\n');
+    if wr.write_all(&ack).await.is_err() {
+        return;
+    }
+
+    if last_seq > 0 {
+        let mut ev = serde_json::to_vec(&json!({
+            "event": "frame",
+            "frame": build_display_frame_info(&state),
+        }))
+        .unwrap_or_default();
+        ev.push(b'\n');
+        if wr.write_all(&ev).await.is_err() {
+            return;
+        }
+    }
+
+    loop {
+        tokio::time::sleep(tick).await;
+        let info = build_display_frame_info(&state);
+        let seq = info.get("frame_seq").and_then(Value::as_u64).unwrap_or(0);
+        if seq == 0 || seq == last_seq {
+            continue;
+        }
+        last_seq = seq;
+        let mut ev = serde_json::to_vec(&json!({
+            "event": "frame",
+            "frame": info,
+        }))
+        .unwrap_or_default();
+        ev.push(b'\n');
+        if wr.write_all(&ev).await.is_err() {
+            break;
+        }
+    }
+}
+
+pub async fn serve_nai_control_sock(listener: UnixListener, state: Arc<RuntimeState>) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            break;
+        };
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let (rd, mut wr) = stream.into_split();
+            let mut lines = BufReader::new(rd).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(req) = serde_json::from_str::<RpcRequest>(trimmed) else {
+                    let _ = wr
+                        .write_all(b"{\"id\":0,\"result\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}\n")
+                        .await;
+                    continue;
+                };
+                if req.method == "display_subscribe" {
+                    stream_display_subscribe(wr, st, req).await;
+                    return;
+                }
+                let resp = handle_nai_rpc(&st, req).await;
+                if let Ok(mut raw) = serde_json::to_vec(&resp) {
+                    raw.push(b'\n');
+                    if wr.write_all(&raw).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn ok_or_rpc_err(id: u64, res: anyhow::Result<()>) -> RpcResponse {
+    match res {
+        Ok(()) => RpcResponse::ok(id, json!({ "ok": true })),
+        Err(e) => RpcResponse::err(id, -32000, format!("{e:#}")),
+    }
+}
+
+async fn handle_nai_rpc(state: &Arc<RuntimeState>, req: RpcRequest) -> RpcResponse {
+    match req.method.as_str() {
+        "status" => RpcResponse::ok(req.id, build_status_json(state)),
+        "display_info" => RpcResponse::ok(req.id, build_display_frame_info(state)),
+        "screenshot" => {
+            let out_path = req
+                .params
+                .get("path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state.run_dir.join("screenshot.png"));
+            let sid = state.current_frame_info().iosurface_id;
+            let path_for_task = out_path.clone();
+            match tokio::task::spawn_blocking(move || save_surface_png(sid, &path_for_task)).await {
+                Ok(Ok((w, h))) => RpcResponse::ok(
+                    req.id,
+                    json!({
+                        "ok": true,
+                        "path": out_path.display().to_string(),
+                        "width": w,
+                        "height": h,
+                    }),
+                ),
+                Ok(Err(e)) => RpcResponse::err(req.id, -32000, format!("screenshot failed: {e:#}")),
+                Err(e) => RpcResponse::err(req.id, -32000, format!("screenshot join failed: {e}")),
+            }
+        }
+        "pause" => match state.session.lock().as_ref().map(|s| s.pause()) {
+            Some(Ok(())) => RpcResponse::ok(req.id, json!({ "paused": true })),
+            Some(Err(e)) => RpcResponse::err(req.id, -32000, format!("{e:#}")),
+            None => RpcResponse::err(req.id, -32000, "VMM session not active"),
+        },
+        "resume" => match state.session.lock().as_ref().map(|s| s.resume()) {
+            Some(Ok(())) => RpcResponse::ok(req.id, json!({ "paused": false })),
+            Some(Err(e)) => RpcResponse::err(req.id, -32000, format!("{e:#}")),
+            None => RpcResponse::err(req.id, -32000, "VMM session not active"),
+        },
+        "balloon_set_target" => {
+            let target_mb = req
+                .params
+                .get("target_mb")
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    req.params
+                        .get("target_bytes")
+                        .and_then(Value::as_i64)
+                        .map(|b| b / (1024 * 1024))
+                })
+                .unwrap_or(0);
+            let min_mb = req
+                .params
+                .get("min_mb")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            let auto_mode = req
+                .params
+                .get("auto")
+                .and_then(Value::as_bool)
+                .map(i32::from)
+                .unwrap_or(0);
+            let ok = state
+                .session
+                .lock()
+                .as_ref()
+                .is_some_and(|s| s.balloon_configure(target_mb, min_mb, auto_mode));
+            if ok {
+                RpcResponse::ok(req.id, json!({ "ok": true, "target_mb": target_mb }))
+            } else {
+                RpcResponse::err(req.id, -32000, "balloon_set_target failed")
+            }
+        }
+        "snapshot" => RpcResponse::err(req.id, -32000, "vphone snapshot is not supported yet"),
+        "input_mouse_button" => {
+            let (nx, ny) = resolve_norm_coords(state, &req.params);
+            let p = match req
+                .params
+                .get("pressed")
+                .or_else(|| req.params.get("down"))
+                .and_then(Value::as_bool)
+            {
+                Some(down) => {
+                    state.mouse_dragging.store(down, Ordering::Relaxed);
+                    json!({ "type": "touch", "phase": if down { "down" } else { "up" }, "x": nx, "y": ny })
+                }
+                None => json!({ "type": "tap", "x": nx, "y": ny }),
+            };
+            ok_or_rpc_err(req.id, dispatch_host_input(state, &p).await)
+        }
+        "input_mouse_move" => {
+            if !state.mouse_dragging.load(Ordering::Relaxed)
+                && req.params.get("down").and_then(Value::as_bool) != Some(true)
+            {
+                return RpcResponse::ok(req.id, json!({ "ok": true, "ignored": true }));
+            }
+            let (nx, ny) = resolve_norm_coords(state, &req.params);
+            let p = json!({ "type": "touch", "phase": "move", "x": nx, "y": ny });
+            ok_or_rpc_err(req.id, dispatch_host_input(state, &p).await)
+        }
+        "input_mouse_scroll" | "input_scroll_precise" => {
+            let dy = req
+                .params
+                .get("dy_lines")
+                .or_else(|| req.params.get("dy"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            if dy.abs() < 0.05 {
+                return RpcResponse::ok(req.id, json!({ "ok": true }));
+            }
+            let dir = if dy < 0.0 { "up" } else { "down" };
+            let p = json!({ "type": "swipe", "direction": dir, "duration_ms": 120 });
+            ok_or_rpc_err(req.id, dispatch_host_input(state, &p).await)
+        }
+        "input_key" => {
+            if req
+                .params
+                .get("pressed")
+                .or_else(|| req.params.get("down"))
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                return RpcResponse::ok(req.id, json!({ "ok": true }));
+            }
+            if let Some(vk) = req.params.get("macos_vk").and_then(Value::as_u64) {
+                let Some(name) = macos_vk_to_key_name(vk as u16) else {
+                    return RpcResponse::ok(req.id, json!({ "ok": true, "ignored": true }));
+                };
+                return ok_or_rpc_err(
+                    req.id,
+                    dispatch_host_input(state, &json!({ "type": "key", "name": name })).await,
+                );
+            }
+            let mut p = req.params;
+            if let Some(obj) = p.as_object_mut() {
+                obj.insert("type".to_string(), json!("key"));
+            }
+            ok_or_rpc_err(req.id, dispatch_host_input(state, &p).await)
+        }
+        m @ ("input" | "input_touch" | "input_tap" | "input_click" | "input_swipe"
+        | "input_button" | "input_text") => {
+            let mut p = req.params;
+            if m != "input" {
+                let kind = match m {
+                    "input_touch" => "touch",
+                    "input_swipe" => "swipe",
+                    "input_button" => "button",
+                    "input_text" => "text",
+                    _ => "tap",
+                };
+                if let Some(obj) = p.as_object_mut() {
+                    obj.insert("type".to_string(), json!(kind));
+                }
+            }
+            ok_or_rpc_err(req.id, dispatch_host_input(state, &p).await)
+        }
+        "shutdown" => {
+            let st_c = Arc::clone(state);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if let Some(s) = st_c.session.lock().take() {
+                    s.stop();
+                }
+                stop_main_runloop();
+            });
+            RpcResponse::ok(req.id, json!({ "shutting_down": true }))
+        }
+        other => RpcResponse::err(req.id, -32601, format!("method not found: {other}")),
+    }
+}

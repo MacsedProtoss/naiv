@@ -37,7 +37,8 @@
       "inputs": {
         "ambrosia": "ambrosia",
         "nixpkgs": "nixpkgs",
-        "rust-overlay": "rust-overlay"
+        "rust-overlay": "rust-overlay",
+        "vphone-cli": "vphone-cli"
       }
     },
     "rust-overlay": {
@@ -57,6 +58,23 @@
       "original": {
         "owner": "oxalica",
         "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "vphone-cli": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798094047,
+        "narHash": "sha256-wyvmZh0Ljo65KBIN9WUUcXMOYtV34SVe3bcq72EP0dw=",
+        "owner": "Lakr233",
+        "repo": "vphone-cli",
+        "rev": "c06e81be81f3f4cad35484814f3a6f033be6b706",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Lakr233",
+        "repo": "vphone-cli",
+        "rev": "c06e81be81f3f4cad35484814f3a6f033be6b706",
         "type": "github"
       }
     }

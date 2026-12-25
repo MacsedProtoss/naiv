@@ -11,9 +11,13 @@
       url = "github:nai-vm/ambrosia/ae3790ad7de461ca9632ed5557c090ff19a8cec3";
       flake = false;
     };
+    vphone-cli = {
+      url = "github:Lakr233/vphone-cli/c06e81be81f3f4cad35484814f3a6f033be6b706";
+      flake = false;
+    };
   };
 
-  outputs = { self, nixpkgs, rust-overlay, ambrosia }:
+  outputs = { self, nixpkgs, rust-overlay, ambrosia, vphone-cli }:
     let
       systems = [ "aarch64-darwin" ];
       eachSystem = nixpkgs.lib.genAttrs systems;
@@ -69,6 +73,37 @@
           '';
         };
 
+      vphoneHvFor = system:
+        let
+          pkgs = pkgsFor system;
+        in
+        pkgs.stdenvNoCC.mkDerivation {
+          pname = "nai-vphone-hv";
+          version = "0.1.0";
+          src = "${vphone-cli}/VPhoneHypervisor";
+          dontFixup = true;
+
+          buildPhase = ''
+            runHook preBuild
+            mkdir -p build
+            make CC=/usr/bin/clang AR=/usr/bin/ar OUT=build CODESIGN=0 build/libvphone_hv.a
+            runHook postBuild
+          '';
+
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out/build"
+            install -m 644 build/libvphone_hv.a "$out/build/libvphone_hv.a"
+            install -m 644 vphone_hv*.h "$out/"
+            runHook postInstall
+          '';
+
+          meta = {
+            description = "Pinned libvphone_hv static library and headers for nai-vmm-vphone";
+            platforms = [ "aarch64-darwin" ];
+          };
+        };
+
       runtimeFor = system:
         let
           pkgs = pkgsFor system;
@@ -89,7 +124,7 @@
           mkdir -p $out/bin $out/libexec/nai $out/share/nai $out/share/doc/nai
 
           install -m 755 ${rust}/bin/nai $out/bin/nai
-          for binary in nai-manager nai-vmm nai-storaged nai-mkrootfs nai-agent; do
+          for binary in nai-manager nai-vmm nai-vmm-vphone nai-storaged nai-mkrootfs nai-agent; do
             install -m 755 ${rust}/bin/$binary $out/libexec/nai/$binary
           done
           install -m 755 ${helpers.nai-ipsw-helper}/bin/nai-ipsw-helper $out/libexec/nai/nai-ipsw-helper
@@ -105,8 +140,10 @@
           install -m 644 ${./THIRD-PARTY-AMBROSIA.md} $out/share/doc/nai/THIRD-PARTY-AMBROSIA.md
           cp -R ${firmware}/share/doc/ambrosia $out/share/doc/nai/ambrosia
 
-          /usr/bin/codesign --sign -             --entitlements ${./entitlements/nai-vmm.entitlements}             --force $out/libexec/nai/nai-vmm
+          /usr/bin/codesign --sign - --entitlements ${./entitlements/nai-vmm.entitlements} --force $out/libexec/nai/nai-vmm
           /usr/bin/codesign -d --entitlements :- $out/libexec/nai/nai-vmm >/dev/null 2>&1
+          /usr/bin/codesign --sign - --entitlements ${./entitlements/nai-vmm.entitlements} --force $out/libexec/nai/nai-vmm-vphone
+          /usr/bin/codesign -d --entitlements :- $out/libexec/nai/nai-vmm-vphone >/dev/null 2>&1
         '';
 
       helpersFor = system:
@@ -170,6 +207,7 @@
           env = {
             CC = "/usr/bin/clang";
             AR = "/usr/bin/ar";
+            NAI_VPHONE_HV_DIR = "${vphoneHvFor system}";
           };
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = [ pkgs.aws-lc pkgs.zstd ];
@@ -187,6 +225,7 @@
         nai = runtimeFor system;
         nai-rust = rustPackageFor system;
         nai-ambrosia = ambrosiaFirmwareFor system;
+        nai-vphone-hv = vphoneHvFor system;
         nai-services = goServicesFor system;
         nai-ipsw-helper = (helpersFor system).nai-ipsw-helper;
         nai-netinit = (helpersFor system).nai-netinit;
@@ -210,12 +249,14 @@
           default = pkgs.runCommand "nai-runtime-check" { } ''
             test -x ${runtime}/bin/nai
             test -x ${runtime}/libexec/nai/nai-vmm
+            test -x ${runtime}/libexec/nai/nai-vmm-vphone
             test -x ${runtime}/libexec/nai/nai-ipsw-helper
             test -x ${runtime}/libexec/nai/nai-netinit
             test -f ${runtime}/share/nai/ambrosia.bin
             test -f ${runtime}/share/doc/nai/LICENSE
             ${runtime}/bin/nai --version > $out
             /usr/bin/codesign -d --entitlements :- ${runtime}/libexec/nai/nai-vmm 2>&1 | grep -q com.apple.security.hypervisor
+            /usr/bin/codesign -d --entitlements :- ${runtime}/libexec/nai/nai-vmm-vphone 2>&1 | grep -q com.apple.security.hypervisor
           '';
         });
 
