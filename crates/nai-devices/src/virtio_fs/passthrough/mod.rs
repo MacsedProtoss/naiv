@@ -57,11 +57,11 @@ pub(crate) fn normalize_statfs_geometry(
     bfree: u64,
     bavail: u64,
 ) -> (u32, u64, u64, u64) {
-    let hb = u64::from(host_bsize).max(512);
-    let bsize = hb.max(u64::from(MIN_FUSE_BLOCK_SIZE));
-    let scale =
-        |count: u64| -> u64 { ((u128::from(count) * u128::from(hb)) / u128::from(bsize)) as u64 };
-    (bsize as u32, scale(blocks), scale(bfree), scale(bavail))
+    let bsize = host_bsize.max(MIN_FUSE_BLOCK_SIZE);
+    let scale = |count: u64| -> u64 {
+        ((u128::from(count) * u128::from(host_bsize)) / u128::from(bsize)) as u64
+    };
+    (bsize, scale(blocks), scale(bfree), scale(bavail))
 }
 
 /// Snapshot of one active inode mapping (for same-directory snapshot restore).

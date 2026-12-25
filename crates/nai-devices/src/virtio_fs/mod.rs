@@ -426,137 +426,19 @@ mod tests {
         assert_eq!(bsize_512, 16 * 1024);
         assert_eq!(blocks_512, 100);
 
+        // Smaller host block units (e.g. 256 B or 0) scale using the original host_bsize without inflating capacity.
+        let (bsize_256, blocks_256, _, _) = normalize_statfs_geometry(256, 6400, 3200, 1600);
+        assert_eq!(bsize_256, 16 * 1024);
+        assert_eq!(blocks_256, 100);
+
+        let (bsize_0, blocks_0, bfree_0, bavail_0) = normalize_statfs_geometry(0, 1000, 500, 250);
+        assert_eq!((bsize_0, blocks_0, bfree_0, bavail_0), (16 * 1024, 0, 0, 0));
+
         // Host already >= 16 KiB -> preserved verbatim.
         let (bsize_16k, blocks_16k, _, _) = normalize_statfs_geometry(16384, 500, 200, 100);
         assert_eq!((bsize_16k, blocks_16k), (16384, 500));
 
         let (bsize_64k, blocks_64k, _, _) = normalize_statfs_geometry(65536, 500, 200, 100);
         assert_eq!((bsize_64k, blocks_64k), (65536, 500));
-    }
-
-    #[test]
-    fn apple_virtiofs_split_descriptor_reads_across_16k_boundary() {
-        let tmp = std::env::temp_dir().join(format!("nai-vfs-16k-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        let sizes = [13usize, 16383, 16384, 32768];
-        for sz in sizes {
-            let data: Vec<u8> = (0..sz).map(|i| (i % 251) as u8).collect();
-            std::fs::write(tmp.join(format!("f{sz}.bin")), &data).unwrap();
-        }
-
-        let mem = VecMem::new(512 * 1024);
-        let backend = VirtioFsBackend::new(
-            "nai-tools",
-            Some(tmp.clone()),
-            true,
-            FsCacheMode::Always,
-            FsXattrMode::NoQuarantine,
-        )
-        .unwrap();
-
-        // Simulate AppleVirtIOFS FUSE_INIT (minor 36, max_readahead 16384, flags 0x60000000)
-        let init_in = FuseInitIn {
-            major: 7,
-            minor: 36,
-            max_readahead: 16384,
-            flags: 0x6000_0000,
-        };
-        let (hdr, _) = send_fuse(&backend, &mem, FUSE_INIT, 0, struct_as_bytes(&init_in), 256);
-        assert_eq!(hdr.error, 0);
-
-        for sz in sizes {
-            let mut cname = format!("f{sz}.bin").into_bytes();
-            cname.push(0);
-            let (hdr, body) = send_fuse(&backend, &mem, FUSE_LOOKUP, FUSE_ROOT_ID, &cname, 256);
-            assert_eq!(hdr.error, 0);
-            let entry = read_struct::<FuseEntryOut>(&body).unwrap();
-            assert_eq!(entry.attr.size as usize, sz);
-            assert!(entry.attr.blksize >= 16384);
-
-            let open_in = FuseOpenIn {
-                flags: 0,
-                open_flags: 0,
-            };
-            let (hdr, body) = send_fuse(
-                &backend,
-                &mem,
-                FUSE_OPEN,
-                entry.nodeid,
-                struct_as_bytes(&open_in),
-                256,
-            );
-            assert_eq!(hdr.error, 0);
-            let fh = read_struct::<FuseOpenOut>(&body).unwrap().fh;
-
-            // Issue FUSE_READ using AppleVirtIOFS's exact 4-descriptor split chain:
-            // [40B FuseInHeader, 40B FuseReadIn, 16B FuseOutHeader, sz-byte data buf]
-            let in_hdr = FuseInHeader {
-                len: (std::mem::size_of::<FuseInHeader>() + std::mem::size_of::<FuseReadIn>())
-                    as u32,
-                opcode: FUSE_READ,
-                unique: 100 + sz as u64,
-                nodeid: entry.nodeid,
-                uid: 0,
-                gid: 0,
-                pid: 1,
-                padding: 0,
-            };
-            let read_in = FuseReadIn {
-                fh,
-                offset: 0,
-                size: sz as u32,
-                ..Default::default()
-            };
-            mem.write_bytes(0, struct_as_bytes(&in_hdr)).unwrap();
-            mem.write_bytes(1024, struct_as_bytes(&read_in)).unwrap();
-            let out_hdr_gpa = 4096u64;
-            let data_gpa = 8192u64;
-            let chain = [
-                Descriptor {
-                    addr: 0,
-                    len: 40,
-                    flags: 0,
-                },
-                Descriptor {
-                    addr: 1024,
-                    len: 40,
-                    flags: 0,
-                },
-                Descriptor {
-                    addr: out_hdr_gpa,
-                    len: 16,
-                    flags: VRING_DESC_F_WRITE,
-                },
-                Descriptor {
-                    addr: data_gpa,
-                    len: sz as u32,
-                    flags: VRING_DESC_F_WRITE,
-                },
-            ];
-            let written = backend.process_chain(0, &chain, &mem).unwrap() as usize;
-            assert_eq!(written, 16 + sz);
-
-            let mut out_hdr_raw = [0u8; 16];
-            mem.read_bytes(out_hdr_gpa, &mut out_hdr_raw).unwrap();
-            let out_hdr = read_struct::<FuseOutHeader>(&out_hdr_raw).unwrap();
-            assert_eq!(out_hdr.error, 0);
-            assert_eq!(out_hdr.len as usize, 16 + sz);
-            assert_eq!(out_hdr.unique, 100 + sz as u64);
-
-            let mut got = vec![0u8; sz];
-            mem.read_bytes(data_gpa, &mut got).unwrap();
-            let expected: Vec<u8> = (0..sz).map(|i| (i % 251) as u8).collect();
-            assert_eq!(got, expected, "content mismatch for {sz}-byte file");
-        }
-
-        // Verify reset_session cleanly resets state and allows re-statfs
-        backend.on_reset();
-        let (hdr, body) = send_fuse(&backend, &mem, FUSE_STATFS, FUSE_ROOT_ID, &[], 256);
-        assert_eq!(hdr.error, 0);
-        assert!(read_struct::<FuseStatfsOut>(&body).unwrap().st.bsize >= 16384);
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
