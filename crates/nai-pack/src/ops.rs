@@ -103,7 +103,11 @@ pub fn normalize_disk_path(raw: &str) -> Result<String> {
 /// Guard against Zip-Slip / path traversal when unpacking untrusted filesystem directory entries.
 pub fn validate_entry_name(name: &str) -> Result<()> {
     ensure!(
-        !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0'),
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.contains('\0'),
         "refusing unsafe directory entry name '{name}'"
     );
     Ok(())
@@ -145,7 +149,9 @@ pub fn scan_host_dir(src_root: &Path, excludes: &GlobSet) -> Result<BTreeMap<Str
         src_root.display()
     );
     let mut out = BTreeMap::new();
-    let iter = WalkDir::new(src_root).follow_links(false).sort_by_file_name();
+    let iter = WalkDir::new(src_root)
+        .follow_links(false)
+        .sort_by_file_name();
     for entry in iter {
         let entry = entry.with_context(|| format!("walk {}", src_root.display()))?;
         let path = entry.path();
@@ -159,7 +165,9 @@ pub fn scan_host_dir(src_root: &Path, excludes: &GlobSet) -> Result<BTreeMap<Str
         if excludes.is_match(rel_str) {
             continue;
         }
-        let meta = entry.metadata().with_context(|| format!("lstat {}", path.display()))?;
+        let meta = entry
+            .metadata()
+            .with_context(|| format!("lstat {}", path.display()))?;
         let ft = meta.file_type();
         let mode = (meta.mode() & 0o777) as u16;
         let mtime_sec = meta.mtime().max(0) as u64;
@@ -178,8 +186,8 @@ pub fn scan_host_dir(src_root: &Path, excludes: &GlobSet) -> Result<BTreeMap<Str
                 },
             );
         } else if ft.is_symlink() {
-            let tgt = std::fs::read_link(path)
-                .with_context(|| format!("readlink {}", path.display()))?;
+            let tgt =
+                std::fs::read_link(path).with_context(|| format!("readlink {}", path.display()))?;
             let tgt_str = tgt
                 .to_str()
                 .with_context(|| format!("non-UTF-8 symlink target at {}", path.display()))?

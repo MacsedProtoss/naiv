@@ -171,11 +171,7 @@ extern "C" {
         path: *const c_char,
         out: *mut ApfsrwFileStat,
     ) -> c_int;
-    fn apfsrw_stat_inode(
-        fs: *mut ApfsrwHandle,
-        file_id: u64,
-        out: *mut ApfsrwInodeInfo,
-    ) -> c_int;
+    fn apfsrw_stat_inode(fs: *mut ApfsrwHandle, file_id: u64, out: *mut ApfsrwInodeInfo) -> c_int;
     fn apfsrw_list_dir_by_id(
         fs: *mut ApfsrwHandle,
         dir_id: u64,
@@ -215,11 +211,8 @@ extern "C" {
         uid: u32,
         gid: u32,
     ) -> c_int;
-    fn apfsrw_setattr(
-        fs: *mut ApfsrwHandle,
-        path: *const c_char,
-        attr: *const ApfsrwAttr,
-    ) -> c_int;
+    fn apfsrw_setattr(fs: *mut ApfsrwHandle, path: *const c_char, attr: *const ApfsrwAttr)
+        -> c_int;
     fn apfsrw_read_file(
         fs: *mut ApfsrwHandle,
         path: *const c_char,
@@ -502,8 +495,8 @@ fn put_file_optimized(
         }
     }
 
-    let mut f = File::open(host_path)
-        .with_context(|| format!("open host file {}", host_path.display()))?;
+    let mut f =
+        File::open(host_path).with_context(|| format!("open host file {}", host_path.display()))?;
     let file_len = f.metadata()?.len();
     let full_mode = S_IFREG | (mode & 0o777);
 
@@ -517,15 +510,22 @@ fn put_file_optimized(
             scratch_buf.as_ptr() as *const c_void
         };
         let rc = unsafe {
-            apfsrw_create_file(fs, cpath.as_ptr(), data_ptr, scratch_buf.len(), full_mode, 0, 0)
+            apfsrw_create_file(
+                fs,
+                cpath.as_ptr(),
+                data_ptr,
+                scratch_buf.len(),
+                full_mode,
+                0,
+                0,
+            )
         };
         if rc != APFSRW_OK {
             return Err(apfs_err("create_file", fs_path, rc));
         }
     } else {
-        let rc = unsafe {
-            apfsrw_create_file(fs, cpath.as_ptr(), std::ptr::null(), 0, full_mode, 0, 0)
-        };
+        let rc =
+            unsafe { apfsrw_create_file(fs, cpath.as_ptr(), std::ptr::null(), 0, full_mode, 0, 0) };
         if rc != APFSRW_OK {
             return Err(apfs_err("create_file(large)", fs_path, rc));
         }
@@ -679,9 +679,8 @@ pub fn init_apfs_on_backend(
     let ctx_ptr = (&mut io_ctx as *mut ObdIoCtx<'_>) as *mut c_void;
 
     let cuuid = *uuid::Uuid::new_v4().as_bytes();
-    let rc = unsafe {
-        apfsrw_mkcontainer_io(&OBD_IO_OPS, ctx_ptr, layout.apfs_blocks, cuuid.as_ptr())
-    };
+    let rc =
+        unsafe { apfsrw_mkcontainer_io(&OBD_IO_OPS, ctx_ptr, layout.apfs_blocks, cuuid.as_ptr()) };
     if rc != APFSRW_OK {
         return Err(apfs_err("mkcontainer_io", vol_name, rc));
     }
@@ -720,7 +719,17 @@ pub fn init_apfs_on_backend(
     }
 
     let mut fs: *mut ApfsrwHandle = std::ptr::null_mut();
-    let orc = unsafe { apfsrw_open_io(&OBD_IO_OPS, ctx_ptr, layout.apfs_blocks, 1, 0, slot, &mut fs) };
+    let orc = unsafe {
+        apfsrw_open_io(
+            &OBD_IO_OPS,
+            ctx_ptr,
+            layout.apfs_blocks,
+            1,
+            0,
+            slot,
+            &mut fs,
+        )
+    };
     if orc != APFSRW_OK {
         return Err(apfs_err("open_io(vol)", vol_name, orc));
     }
@@ -1252,14 +1261,13 @@ fn apply_tar_entries_in_batch<R: Read>(
                             .link_name()?
                             .context("tar symlink missing link target")?
                             .into_owned();
-                        let tgt_str = link_tgt
-                            .to_str()
-                            .context("non-UTF-8 tar symlink target")?;
+                        let tgt_str = link_tgt.to_str().context("non-UTF-8 tar symlink target")?;
                         ensure_parent_dirs(fs, &fs_path, &mut known_dirs)?;
                         let cpath = CString::new(fs_path.as_str())?;
                         if replace_existing {
                             let mut st = ApfsrwFileStat::default();
-                            if unsafe { apfsrw_stat_file(fs, cpath.as_ptr(), &mut st) } == APFSRW_OK {
+                            if unsafe { apfsrw_stat_file(fs, cpath.as_ptr(), &mut st) } == APFSRW_OK
+                            {
                                 let _ = unsafe { apfsrw_unlink(fs, cpath.as_ptr()) };
                             }
                         }
@@ -1276,7 +1284,8 @@ fn apply_tar_entries_in_batch<R: Read>(
                         let cpath = CString::new(fs_path.as_str())?;
                         if replace_existing {
                             let mut st = ApfsrwFileStat::default();
-                            if unsafe { apfsrw_stat_file(fs, cpath.as_ptr(), &mut st) } == APFSRW_OK {
+                            if unsafe { apfsrw_stat_file(fs, cpath.as_ptr(), &mut st) } == APFSRW_OK
+                            {
                                 let rc = unsafe { apfsrw_unlink(fs, cpath.as_ptr()) };
                                 if rc != APFSRW_OK {
                                     return Err(apfs_err("unlink(tar-replace)", &fs_path, rc));
@@ -1391,9 +1400,8 @@ pub fn init_apfs_tar_on_backend<R: Read>(
     let ctx_ptr = (&mut io_ctx as *mut ObdIoCtx<'_>) as *mut c_void;
 
     let cuuid = *uuid::Uuid::new_v4().as_bytes();
-    let rc = unsafe {
-        apfsrw_mkcontainer_io(&OBD_IO_OPS, ctx_ptr, layout.apfs_blocks, cuuid.as_ptr())
-    };
+    let rc =
+        unsafe { apfsrw_mkcontainer_io(&OBD_IO_OPS, ctx_ptr, layout.apfs_blocks, cuuid.as_ptr()) };
     if rc != APFSRW_OK {
         return Err(apfs_err("mkcontainer_io", vol_name, rc));
     }
@@ -1432,7 +1440,17 @@ pub fn init_apfs_tar_on_backend<R: Read>(
     }
 
     let mut fs: *mut ApfsrwHandle = std::ptr::null_mut();
-    let orc = unsafe { apfsrw_open_io(&OBD_IO_OPS, ctx_ptr, layout.apfs_blocks, 1, 0, slot, &mut fs) };
+    let orc = unsafe {
+        apfsrw_open_io(
+            &OBD_IO_OPS,
+            ctx_ptr,
+            layout.apfs_blocks,
+            1,
+            0,
+            slot,
+            &mut fs,
+        )
+    };
     if orc != APFSRW_OK {
         return Err(apfs_err("open_io(vol)", vol_name, orc));
     }

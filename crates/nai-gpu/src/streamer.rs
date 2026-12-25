@@ -208,7 +208,9 @@ impl VtScreenEncoder {
         let fmt_tag = match format {
             StreamPixelFormat::Bgra8 => 0,
             StreamPixelFormat::Rgba8 => 1,
-            StreamPixelFormat::Nv12 => bail!("NV12 SHM input not yet supported on VideoToolbox path"),
+            StreamPixelFormat::Nv12 => {
+                bail!("NV12 SHM input not yet supported on VideoToolbox path")
+            }
         };
         let mut guard = EncodeOutGuard(NaiVtEncodeOut::default());
         let mut err_buf = [0 as c_char; 256];
@@ -462,7 +464,15 @@ mod tests {
             force_key: true,
         };
         let shm_out = enc
-            .encode_shm(&shm, 320, 200, 320 * 4, StreamPixelFormat::Bgra8, 10, shm_params)
+            .encode_shm(
+                &shm,
+                320,
+                200,
+                320 * 4,
+                StreamPixelFormat::Bgra8,
+                10,
+                shm_params,
+            )
             .unwrap();
         let shm_dup = enc
             .encode_shm(

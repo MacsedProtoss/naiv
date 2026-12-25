@@ -17,13 +17,13 @@ import (
 
 func main() {
 	var (
-		listenAddr    = flag.String("listen", envOr("NAI_GATEWAY_LISTEN", ":8080"), "HTTP listen address")
-		metricsListen = flag.String("metrics-listen", os.Getenv("NAI_GATEWAY_METRICS_LISTEN"), "Optional dedicated Prometheus /metrics listen address (e.g. :9102; /metrics is always also served on --listen)")
-		schedulerURL  = flag.String("scheduler-url", os.Getenv("NAI_SCHEDULER_URL"), "External nai-scheduler HTTP URL (empty uses embedded scheduler)")
-		embedded     = flag.Bool("embedded-scheduler", false, "Run an embedded in-process nai-scheduler (auto-enabled when --scheduler-url is empty)")
-		joinToken    = flag.String("join-token", os.Getenv("NAI_JOIN_TOKEN"), "Cluster join token")
-		apiToken     = flag.String("api-token", envFirst("NAI_API_TOKEN", "NAI_API_KEY"), "Shared API key required on control-plane requests (X-API-Key or Bearer; empty disables in dev mode)")
-		nodeAPIToken = flag.String("node-api-token", os.Getenv("NAI_NODE_API_TOKEN"), "API key forwarded to nai-manager nodes (defaults to --api-token when set)")
+		listenAddr       = flag.String("listen", envOr("NAI_GATEWAY_LISTEN", ":8080"), "HTTP listen address")
+		metricsListen    = flag.String("metrics-listen", os.Getenv("NAI_GATEWAY_METRICS_LISTEN"), "Optional dedicated Prometheus /metrics listen address (e.g. :9102; /metrics is always also served on --listen)")
+		schedulerURL     = flag.String("scheduler-url", os.Getenv("NAI_SCHEDULER_URL"), "External nai-scheduler HTTP URL (empty uses embedded scheduler)")
+		embedded         = flag.Bool("embedded-scheduler", false, "Run an embedded in-process nai-scheduler (auto-enabled when --scheduler-url is empty)")
+		joinToken        = flag.String("join-token", os.Getenv("NAI_JOIN_TOKEN"), "Cluster join token")
+		apiToken         = flag.String("api-token", envFirst("NAI_API_TOKEN", "NAI_API_KEY"), "Shared API key required on control-plane requests (X-API-Key or Bearer; empty disables in dev mode)")
+		nodeAPIToken     = flag.String("node-api-token", os.Getenv("NAI_NODE_API_TOKEN"), "API key forwarded to nai-manager nodes (defaults to --api-token when set)")
 		proxyDomains     = flag.String("proxy-domains", envOr("NAI_PROXY_DOMAINS", "vm.nai.local"), "Comma-separated Mode A wildcard proxy domains (<port>-<vm_id>.<domain>)")
 		strategyName     = flag.String("strategy", envOr("NAI_SCHEDULER_STRATEGY", "cache-affinity"), "Embedded scheduler strategy: cache-affinity | least-loaded")
 		relayPublicURLs  = flag.String("relay-public-urls", os.Getenv("NAI_RELAY_PUBLIC_URLS"), "Optional comma-separated public nai-relay URLs advertised to Mac nodes that fail direct reachability probe")

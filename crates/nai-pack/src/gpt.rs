@@ -107,7 +107,10 @@ pub fn write_apfs_gpt(backend: &dyn BlockBackend, part_name: &str) -> Result<Apf
     let usable_last = gpt.header.last_usable_lba;
     let max_sectors = usable_last.saturating_sub(PART_START_LBA) + 1;
     let apfs_blocks = (max_sectors * SECTOR_SIZE) / APFS_BLOCK_SIZE;
-    ensure!(apfs_blocks >= 4096, "APFS partition too small ({apfs_blocks} blocks)");
+    ensure!(
+        apfs_blocks >= 4096,
+        "APFS partition too small ({apfs_blocks} blocks)"
+    );
     let part_sectors = (apfs_blocks * APFS_BLOCK_SIZE) / SECTOR_SIZE;
     let last_lba = PART_START_LBA + part_sectors - 1;
 
@@ -162,7 +165,8 @@ mod tests {
     fn gptman_roundtrip_apfs_partition_on_obd() {
         let dir = tempfile::tempdir().unwrap();
         let size = 128 * 1024 * 1024;
-        let obd = OverlayBdBackend::create_and_open(dir.path(), &[], size, 512, "zstd", None).unwrap();
+        let obd =
+            OverlayBdBackend::create_and_open(dir.path(), &[], size, 512, "zstd", None).unwrap();
         let wrote = write_apfs_gpt(&obd, "NAI_DATA").unwrap();
         let found = find_apfs_partition(&obd).unwrap();
         assert_eq!(wrote, found);

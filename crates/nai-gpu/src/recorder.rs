@@ -184,9 +184,15 @@ pub struct RecorderConfig {
     #[serde(default = "default_audio_bitrate_bps")]
     pub audio_bitrate_bps: u32,
 }
-fn default_audio_sample_rate() -> u32 { 48_000 }
-fn default_audio_channels() -> u32 { 2 }
-fn default_audio_bitrate_bps() -> u32 { 128_000 }
+fn default_audio_sample_rate() -> u32 {
+    48_000
+}
+fn default_audio_channels() -> u32 {
+    2
+}
+fn default_audio_bitrate_bps() -> u32 {
+    128_000
+}
 
 fn default_max_fps() -> Option<u32> {
     Some(30)
@@ -586,7 +592,8 @@ pub fn run_recorder_on_ctrl_sock(
             } else if let Some(t0) = audio_start_wall {
                 // Strictly pace silence fill 1:1 against wall clock (48kHz) so AVAssetWriter
                 // never stalls video frames AND real virtio-snd audio stays lip-synced.
-                let target_frames = (t0.elapsed().as_nanos() as u128 * 48_000u128 / 1_000_000_000u128) as u64;
+                let target_frames =
+                    (t0.elapsed().as_nanos() as u128 * 48_000u128 / 1_000_000_000u128) as u64;
                 if target_frames > audio_frames_fed + 4_800 {
                     let mut deficit = (target_frames - audio_frames_fed).min(9_600);
                     while deficit >= 960 {
@@ -702,7 +709,6 @@ pub fn run_recorder_on_ctrl_sock(
     }
     recorder.finish()
 }
-
 
 // Lock-free reader for `<run_dir>/audio.shm` (`NAIAUD01`) written by `VirtioSndBackend`.
 const AUDIO_SHM_MAGIC: [u8; 8] = *b"NAIAUD01";

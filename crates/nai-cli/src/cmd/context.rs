@@ -726,7 +726,10 @@ mod tests {
 
         // Verify OCI auths survived untouched and `prod` became active automatically.
         let reloaded = load_nai_config(tmp.path());
-        assert_eq!(reloaded.default_registry.as_deref(), Some("registry.example.com"));
+        assert_eq!(
+            reloaded.default_registry.as_deref(),
+            Some("registry.example.com")
+        );
         assert_eq!(
             reloaded.auths["registry.example.com"].username.as_deref(),
             Some("alice")

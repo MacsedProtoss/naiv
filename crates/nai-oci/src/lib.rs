@@ -2370,8 +2370,7 @@ mod tests {
         assert_eq!(r2.reference, "sha256:abcdef0123456789");
         assert_eq!(r2.default_local_name(), "app-abcdef012345");
 
-        let r3 =
-            ImageRef::parse("oci+http://192.0.2.10:15000/nai/macos:26.5-headless").unwrap();
+        let r3 = ImageRef::parse("oci+http://192.0.2.10:15000/nai/macos:26.5-headless").unwrap();
         assert_eq!(r3.scheme, "http");
         assert_eq!(r3.host, "192.0.2.10:15000");
         assert_eq!(r3.repo, "nai/macos");

@@ -1150,7 +1150,8 @@ mod tests {
     #[test]
     fn parse_direct_oci_blob_uri_parses_https_and_http_variants() {
         let dig = format!("sha256:{}", "b".repeat(64));
-        let https_uri = format!("oci://registry.example.com/demo/nai-macos/blobs/{dig}?size=123456");
+        let https_uri =
+            format!("oci://registry.example.com/demo/nai-macos/blobs/{dig}?size=123456");
         let parsed = parse_direct_oci_blob_uri(&https_uri).expect("should parse https direct blob");
         assert_eq!(parsed.registry, "registry.example.com");
         assert_eq!(
@@ -1168,7 +1169,9 @@ mod tests {
             format!("http://127.0.0.1:5000/v2/org/app/blobs/{dig}")
         );
 
-        assert!(parse_direct_oci_blob_uri("oci://registry.example.com/demo/nai-macos:26.5").is_none());
+        assert!(
+            parse_direct_oci_blob_uri("oci://registry.example.com/demo/nai-macos:26.5").is_none()
+        );
         assert!(parse_direct_oci_blob_uri(&format!(
             "oci://registry.example.com/demo/nai-macos/blobs/{dig}?size=0"
         ))

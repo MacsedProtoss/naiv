@@ -226,10 +226,7 @@ fn snapshot_has_unchained_disk_delta(
         let disk_path = snapshots
             .snapshot_dir(&m.snapshot_id)
             .join(&m.disk_artifact.relative_path);
-        let non_empty = disk_path
-            .metadata()
-            .map(|md| md.len() > 0)
-            .unwrap_or(false);
+        let non_empty = disk_path.metadata().map(|md| md.len() > 0).unwrap_or(false);
         non_empty
             && !base_layers
                 .iter()
@@ -2039,6 +2036,8 @@ mod tests {
 
         // Empty disk.obd is also safe.
         std::fs::write(&disk_path, b"").unwrap();
-        assert!(!snapshot_has_unchained_disk_delta(&store, snap_id, &base_only));
+        assert!(!snapshot_has_unchained_disk_delta(
+            &store, snap_id, &base_only
+        ));
     }
 }

@@ -846,8 +846,8 @@ mod tests {
         ));
         let c = Cli::try_parse_from(["nai", "logout", "registry.example.com"]).unwrap();
         assert!(matches!(c.cmd, Cmd::Logout(_)));
-        let c =
-            Cli::try_parse_from(["nai", "tag", "base:v1", "registry.example.com/nai/base:v1"]).unwrap();
+        let c = Cli::try_parse_from(["nai", "tag", "base:v1", "registry.example.com/nai/base:v1"])
+            .unwrap();
         assert!(matches!(c.cmd, Cmd::Tag(_)));
         let c = Cli::try_parse_from(["nai", "image", "tag", "base:v1", "alias:v1"]).unwrap();
         assert!(matches!(

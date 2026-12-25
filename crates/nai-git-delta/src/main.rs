@@ -61,7 +61,12 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let branch = match cli.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let branch = match cli
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(b) => b.to_string(),
         None => match detect_local_branch(&cli.repo) {
             Some(b) => b,

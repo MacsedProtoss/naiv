@@ -7,9 +7,7 @@
 use anyhow::{ensure, Result};
 use clap::Parser;
 use nai_pack::ops::read_ops_jsonl;
-use nai_pack::pack::{
-    parse_size_bytes, run_inspect, run_pack, DiskFs, PackInput, PackOpts,
-};
+use nai_pack::pack::{parse_size_bytes, run_inspect, run_pack, DiskFs, PackInput, PackOpts};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
@@ -190,12 +188,17 @@ async fn main() -> Result<()> {
             excludes: cli.exclude,
         },
         (None, None, None) => {
-            anyhow::bail!("provide <src> directory, --tar <path|->, --apply <path|->, or --inspect <ref>")
+            anyhow::bail!(
+                "provide <src> directory, --tar <path|->, --apply <path|->, or --inspect <ref>"
+            )
         }
         _ => anyhow::bail!("specify only one of <src>, --tar, or --apply"),
     };
 
-    ensure!(!cli.outputs.is_empty(), "-o/--output <ref-or-path> is required");
+    ensure!(
+        !cli.outputs.is_empty(),
+        "-o/--output <ref-or-path> is required"
+    );
 
     let fs = match cli.fs.as_deref() {
         Some(s) => Some(DiskFs::parse(s)?),

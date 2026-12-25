@@ -253,7 +253,9 @@ mod tests {
 
     #[test]
     fn looks_like_oci_ref_detects_remote_refs() {
-        assert!(looks_like_oci_ref("registry.example.com/nai/naios:26.5-core"));
+        assert!(looks_like_oci_ref(
+            "registry.example.com/nai/naios:26.5-core"
+        ));
         assert!(looks_like_oci_ref("ghcr.io/org/img@sha256:abcd"));
         assert!(!looks_like_oci_ref("my-local-snap"));
         assert!(!looks_like_oci_ref("naios:26.5-core"));

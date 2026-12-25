@@ -2435,7 +2435,10 @@ LABEL org.nai-vm.recommend.profile=\"macos-gui\" \\
         )
         .await
         .unwrap();
-    assert_eq!(out_base.primary_image.profile, MachineProfile::MacosHeadless);
+    assert_eq!(
+        out_base.primary_image.profile,
+        MachineProfile::MacosHeadless
+    );
     assert_eq!(
         out_base.primary_image.boot_args.as_deref(),
         Some("-v keepsyms=1")

@@ -34,10 +34,10 @@ type PlacementStore interface {
 
 // NodeRecord is the persisted registry representation of a Mac worker node.
 type NodeRecord struct {
-	Info          model.NodeInfo `json:"info"`
-	NodeToken     string         `json:"node_token"`
-	Draining      bool           `json:"draining"`
-	LastHBUnixNs  int64          `json:"last_hb_unix_ns"`
+	Info         model.NodeInfo `json:"info"`
+	NodeToken    string         `json:"node_token"`
+	Draining     bool           `json:"draining"`
+	LastHBUnixNs int64          `json:"last_hb_unix_ns"`
 }
 
 // ClusterStore is the unified HA backing store for nai-scheduler (MemoryStore or RedisStore).
@@ -179,11 +179,11 @@ func (s *MemoryPlacementStore) ReconcileNodeVms(
 type MemoryClusterStore struct {
 	placements PlacementStore
 
-	mu          sync.RWMutex
-	nodes       map[string]NodeRecord
-	affinities  map[string]model.BuildAffinity
-	pendingRes  map[string]map[string]model.PendingReservation // nodeID -> resID -> PendingReservation
-	scheduleMu  sync.Mutex
+	mu         sync.RWMutex
+	nodes      map[string]NodeRecord
+	affinities map[string]model.BuildAffinity
+	pendingRes map[string]map[string]model.PendingReservation // nodeID -> resID -> PendingReservation
+	scheduleMu sync.Mutex
 }
 
 func NewMemoryClusterStore(placements PlacementStore) *MemoryClusterStore {

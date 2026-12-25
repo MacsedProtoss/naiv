@@ -166,7 +166,10 @@ fn main() -> Result<()> {
     // bundles opening hundreds of resources) never starve overlaybd upper-layer flush/open.
     #[cfg(unix)]
     unsafe {
-        let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
             let target: libc::rlim_t = 65536;
             let desired = if rl.rlim_max == libc::RLIM_INFINITY {

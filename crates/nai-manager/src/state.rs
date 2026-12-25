@@ -2079,7 +2079,10 @@ impl ManagerState {
                 state: Arc::clone(&state),
                 image: image_name.clone(),
             };
-            match state.warm_image(&image_name, json!({ "force": false })).await {
+            match state
+                .warm_image(&image_name, json!({ "force": false }))
+                .await
+            {
                 Ok(res) => {
                     tracing::info!(
                         image = %image_name,
@@ -3982,10 +3985,18 @@ mod tests {
 
     #[tokio::test]
     async fn auto_rewarm_triggers_only_on_stale_snapshot_and_deduplicates() {
-        assert!(should_auto_rewarm("tools_digest mismatch (snapshot=a, current=b)"));
-        assert!(should_auto_rewarm("kernel_digest mismatch (snapshot=a, effective=b)"));
-        assert!(should_auto_rewarm("host_abi mismatch (snapshot=a, local=b)"));
-        assert!(!should_auto_rewarm("cpus mismatch (requested=8, snapshot=4)"));
+        assert!(should_auto_rewarm(
+            "tools_digest mismatch (snapshot=a, current=b)"
+        ));
+        assert!(should_auto_rewarm(
+            "kernel_digest mismatch (snapshot=a, effective=b)"
+        ));
+        assert!(should_auto_rewarm(
+            "host_abi mismatch (snapshot=a, local=b)"
+        ));
+        assert!(!should_auto_rewarm(
+            "cpus mismatch (requested=8, snapshot=4)"
+        ));
         assert!(!should_auto_rewarm("custom kernel_override requested"));
         assert!(!should_auto_rewarm(
             "warm snapshot requires Split-Mapping DAX, but --no-dax was requested"
@@ -3994,16 +4005,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let st = test_state(&tmp);
         // Simulate an already in-flight refresh for the image: second call must deduplicate.
-        st.rewarm_in_flight.lock().insert("macos:26.5-headless".to_string());
-        assert!(!st.spawn_background_rewarm(
-            "macos:26.5-headless".to_string(),
-            "tools_digest mismatch"
-        ));
+        st.rewarm_in_flight
+            .lock()
+            .insert("macos:26.5-headless".to_string());
+        assert!(
+            !st.spawn_background_rewarm("macos:26.5-headless".to_string(), "tools_digest mismatch")
+        );
         st.rewarm_in_flight.lock().remove("macos:26.5-headless");
-        assert!(st.spawn_background_rewarm(
-            "macos:26.5-headless".to_string(),
-            "tools_digest mismatch"
-        ));
+        assert!(
+            st.spawn_background_rewarm("macos:26.5-headless".to_string(), "tools_digest mismatch")
+        );
         // Wait briefly for the spawned task (unknown image) to finish and release the guard.
         for _ in 0..50 {
             if !st.rewarm_in_flight.lock().contains("macos:26.5-headless") {

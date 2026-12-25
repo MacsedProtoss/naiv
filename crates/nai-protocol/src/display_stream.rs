@@ -200,7 +200,10 @@ pub fn pack_display_binary_frame<T: Serialize>(
 /// Unpack `[u32_le json_len][UTF-8 JSON header][raw payload]` from a Binary WebSocket frame.
 pub fn unpack_display_binary_frame<T: DeserializeOwned>(raw: &[u8]) -> Result<(T, &[u8]), String> {
     if raw.len() < 4 {
-        return Err(format!("display binary frame too short ({} bytes)", raw.len()));
+        return Err(format!(
+            "display binary frame too short ({} bytes)",
+            raw.len()
+        ));
     }
     let json_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
     if raw.len() < 4 + json_len {

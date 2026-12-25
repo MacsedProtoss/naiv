@@ -922,9 +922,7 @@ async fn vms_create(State(state): State<Arc<ManagerState>>, body: Bytes) -> ApiR
                                 let (dims, scale) = match disp.split_once('@') {
                                     Some((d, sc)) => (
                                         d,
-                                        sc.trim_end_matches(['x', 'X'])
-                                            .parse::<u32>()
-                                            .unwrap_or(1),
+                                        sc.trim_end_matches(['x', 'X']).parse::<u32>().unwrap_or(1),
                                     ),
                                     None => (disp.as_str(), 1),
                                 };

@@ -1273,7 +1273,10 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
     register_mock_image(&data_dir.join("manager.sock"), "demo:v1", &base_obd);
 
     // 3. `nai tag` & `nai image tag`
-    let tag1 = run_nai(&data_dir, &["tag", "demo:v1", "registry.example.com/nai/demo:v1"]);
+    let tag1 = run_nai(
+        &data_dir,
+        &["tag", "demo:v1", "registry.example.com/nai/demo:v1"],
+    );
     assert!(
         tag1.status.success(),
         "tag stderr: {}",
@@ -1931,7 +1934,10 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         String::from_utf8_lossy(&img_insp.stderr)
     );
     let img_insp_json: Value = serde_json::from_slice(&img_insp.stdout).unwrap();
-    assert_eq!(img_insp_json["image_id"], "registry.example.com/nai/demo:v1");
+    assert_eq!(
+        img_insp_json["image_id"],
+        "registry.example.com/nai/demo:v1"
+    );
 
     // 6. Async background task + SSE (`nai image import-raw` -> 202 TaskAccepted -> SSE -> Completed -> `nai task ls`).
     let raw_file = tmp.path().join("tiny.raw");

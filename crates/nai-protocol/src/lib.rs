@@ -899,7 +899,9 @@ impl LayerRef {
                         repo_and_ref
                     };
                     if !registry.is_empty() && !repo.is_empty() {
-                        return format!("{scheme}://{registry}/{repo}/blobs/{digest}?size={size_bytes}");
+                        return format!(
+                            "{scheme}://{registry}/{repo}/blobs/{digest}?size={size_bytes}"
+                        );
                     }
                 }
             }
@@ -1305,7 +1307,10 @@ mod tests {
         assert_eq!(dec, layers);
         assert!(dec[0].is_external());
         assert!(!dec[1].is_external());
-        assert_eq!(dec[0].storage_spec(), "oci://registry.example.com/nai/macos:26.5");
+        assert_eq!(
+            dec[0].storage_spec(),
+            "oci://registry.example.com/nai/macos:26.5"
+        );
         assert_eq!(dec[1].storage_spec(), "/tmp/step1.obd");
 
         let ev = BuildEvent::StepSeal {

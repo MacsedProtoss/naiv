@@ -13,9 +13,9 @@ import (
 )
 
 var (
-	ErrNoEligibleNode      = errors.New("no eligible mac node satisfies scheduling constraints")
-	ErrSourceVmNotFound    = errors.New("source vm placement not found for fork")
-	ErrSourceNodeNotReady  = errors.New("source vm node is unavailable for local fork")
+	ErrNoEligibleNode     = errors.New("no eligible mac node satisfies scheduling constraints")
+	ErrSourceVmNotFound   = errors.New("source vm placement not found for fork")
+	ErrSourceNodeNotReady = errors.New("source vm node is unavailable for local fork")
 )
 
 // Strategy selects the winning Mac node from the filtered eligible candidates.
@@ -248,13 +248,14 @@ func (e *Engine) rejectReason(n model.NodeInfo, req model.ScheduleRequest) strin
 // CacheAffinityStrategy is nai's default cluster placement strategy.
 //
 // Weights:
-//   +40 : local snapshot hit (instant APFS COW clone)
-//   +35 : average nai-storaged layer cache fill ratio across requested layer digests / image
-//   +15 : DC match (+10 for region match)
-//   +20 : soft prefer_node_id affinity
-//   +10 : Apple Silicon memory + VM slot headroom
-//   -25 : UMA memory_pressure == "warn"
-//   -5 * vm_starting_count : cold-boot concurrency throttle
+//
+//	+40 : local snapshot hit (instant APFS COW clone)
+//	+35 : average nai-storaged layer cache fill ratio across requested layer digests / image
+//	+15 : DC match (+10 for region match)
+//	+20 : soft prefer_node_id affinity
+//	+10 : Apple Silicon memory + VM slot headroom
+//	-25 : UMA memory_pressure == "warn"
+//	-5 * vm_starting_count : cold-boot concurrency throttle
 type CacheAffinityStrategy struct{}
 
 func NewCacheAffinityStrategy() *CacheAffinityStrategy { return &CacheAffinityStrategy{} }

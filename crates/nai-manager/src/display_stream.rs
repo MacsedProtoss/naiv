@@ -153,9 +153,9 @@ impl FrameEncoder for MacVtFrameEncoder {
             force_key: req.force_key,
         };
         let (scale, outcome) = match frame {
-            FrameHandle::Iosurface {
-                id, scale, seq, ..
-            } => (*scale, self.inner.encode_iosurface(*id, *seq, params)?),
+            FrameHandle::Iosurface { id, scale, seq, .. } => {
+                (*scale, self.inner.encode_iosurface(*id, *seq, params)?)
+            }
             FrameHandle::Shm {
                 pixels,
                 width,
@@ -296,8 +296,7 @@ impl StreamFlowController {
             self.box_h = box_dims[1].clamp(64, 8192);
         }
         self.fps = fps.clamp(1, 60);
-        let clamped = client_bitrate
-            .clamp(MIN_ADAPTIVE_BITRATE_BPS, self.node_cap_bps);
+        let clamped = client_bitrate.clamp(MIN_ADAPTIVE_BITRATE_BPS, self.node_cap_bps);
         self.ceiling_bps = clamped;
         self.cur_bps = clamped;
         if request_key {
@@ -370,14 +369,14 @@ impl StreamFlowController {
             _ => false,
         };
         if self.drops_in_window >= 3 || rtt_congested {
-            self.cur_bps = ((self.cur_bps as u64 * 3) / 4)
-                .max(MIN_ADAPTIVE_BITRATE_BPS as u64) as u32;
+            self.cur_bps =
+                ((self.cur_bps as u64 * 3) / 4).max(MIN_ADAPTIVE_BITRATE_BPS as u64) as u32;
             self.clean_secs = 0;
         } else if self.drops_in_window == 0 {
             self.clean_secs = self.clean_secs.saturating_add(1);
             if self.clean_secs >= 3 && self.cur_bps < self.ceiling_bps {
-                self.cur_bps = (((self.cur_bps as u64) * 115) / 100)
-                    .min(self.ceiling_bps as u64) as u32;
+                self.cur_bps =
+                    (((self.cur_bps as u64) * 115) / 100).min(self.ceiling_bps as u64) as u32;
                 self.clean_secs = 0;
             }
         }
@@ -686,7 +685,8 @@ async fn run_control_sock_frame_source(
         if fallback_poll {
             let mut poll_id: u64 = 2;
             loop {
-                let req = format!("{{\"id\":{poll_id},\"method\":\"display_info\",\"params\":{{}}}}\n");
+                let req =
+                    format!("{{\"id\":{poll_id},\"method\":\"display_info\",\"params\":{{}}}}\n");
                 poll_id = poll_id.wrapping_add(1);
                 if wr.write_all(req.as_bytes()).await.is_err() {
                     break;
@@ -733,10 +733,7 @@ fn parse_display_frame_handle(val: &Value) -> Option<FrameHandle> {
 
         // Shape A: `nai-vmm` DisplayFrameInfo (`surface_ids` ring + `active_slot`).
         if let Some(ids) = val.get("surface_ids").and_then(|v| v.as_array()) {
-            let slot = val
-                .get("active_slot")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
+            let slot = val.get("active_slot").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let sid = ids
                 .get(slot % ids.len().max(1))
                 .and_then(|v| v.as_u64())
@@ -770,8 +767,14 @@ fn parse_display_frame_handle(val: &Value) -> Option<FrameHandle> {
 }
 
 fn parse_cursor_frame(val: &Value) -> Option<CursorFrame> {
-    let visible = val.get("visible").and_then(|v| v.as_bool()).unwrap_or(false);
-    let has_glyph = val.get("has_glyph").and_then(|v| v.as_bool()).unwrap_or(false);
+    let visible = val
+        .get("visible")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let has_glyph = val
+        .get("has_glyph")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let non_premultiplied = val
         .get("non_premultiplied")
         .and_then(|v| v.as_bool())
@@ -813,12 +816,7 @@ fn input_event_to_rpc(id: u64, ev: DisplayInputEvent) -> Value {
                 "y_norm": norm_to_u32_15bit(y),
             }),
         ),
-        DisplayInputEvent::MouseBtn {
-            button,
-            down,
-            x,
-            y,
-        } => (
+        DisplayInputEvent::MouseBtn { button, down, x, y } => (
             "input_mouse_button",
             json!({
                 "button": button,
@@ -892,7 +890,10 @@ async fn run_control_sock_input_writer(
     ctrl_sock: PathBuf,
     mut rx: mpsc::Receiver<DisplayInputEvent>,
 ) {
-    let mut writer: Option<(tokio::net::unix::OwnedWriteHalf, tokio::task::JoinHandle<()>)> = None;
+    let mut writer: Option<(
+        tokio::net::unix::OwnedWriteHalf,
+        tokio::task::JoinHandle<()>,
+    )> = None;
     let mut next_id: u64 = 1;
 
     while let Some(mut ev) = rx.recv().await {
@@ -1004,7 +1005,13 @@ mod tests {
                 "surface_ids": [10, 20, 30]
             });
             match parse_display_frame_handle(&vmm_val) {
-                Some(FrameHandle::Iosurface { id, width, height, scale, seq }) => {
+                Some(FrameHandle::Iosurface {
+                    id,
+                    width,
+                    height,
+                    scale,
+                    seq,
+                }) => {
                     assert_eq!((id, width, height, scale, seq), (20, 1280, 800, 2, 42));
                 }
                 other => panic!("unexpected vmm handle: {other:?}"),
@@ -1018,7 +1025,13 @@ mod tests {
                 "frame_seq": 99
             });
             match parse_display_frame_handle(&ios_val) {
-                Some(FrameHandle::Iosurface { id, width, height, scale, seq }) => {
+                Some(FrameHandle::Iosurface {
+                    id,
+                    width,
+                    height,
+                    scale,
+                    seq,
+                }) => {
                     assert_eq!((id, width, height, scale, seq), (77, 1179, 2556, 3, 99));
                 }
                 other => panic!("unexpected ios handle: {other:?}"),
@@ -1084,9 +1097,7 @@ mod tests {
                                     "scale_factor": 1
                                 }
                             });
-                            let _ = wr
-                                .write_all(format!("{frame_msg}\n").as_bytes())
-                                .await;
+                            let _ = wr.write_all(format!("{frame_msg}\n").as_bytes()).await;
                             // Keep subscription open.
                             tokio::time::sleep(Duration::from_secs(10)).await;
                             break;
@@ -1195,10 +1206,20 @@ mod tests {
             }
             other => panic!("expected Frame header, got {other:?}"),
         };
-        let rec_bytes = B64.decode(record.expect("keyframe must carry hvcC record")).unwrap();
+        let rec_bytes = B64
+            .decode(record.expect("keyframe must carry hvcC record"))
+            .unwrap();
         let mut dec = nai_gpu::streamer::VtScreenDecoder::new().unwrap();
         let decoded = dec
-            .decode(StreamVideoCodec::Hevc, w, h, 1, Some(&rec_bytes), payload, pts_us)
+            .decode(
+                StreamVideoCodec::Hevc,
+                w,
+                h,
+                1,
+                Some(&rec_bytes),
+                payload,
+                pts_us,
+            )
             .unwrap();
         assert_eq!((decoded.width, decoded.height), (640, 400));
         assert_ne!(decoded.surface_ids[decoded.active_slot as usize], 0);
@@ -1211,9 +1232,21 @@ mod tests {
             .unwrap();
         let ordered_inputs = vec![
             DisplayInputEvent::MouseMove { x: 0.5, y: 0.5 },
-            DisplayInputEvent::Key { vk: 56, down: true, mods: 0 },
-            DisplayInputEvent::Key { vk: 0, down: true, mods: 0 },
-            DisplayInputEvent::Key { vk: 0, down: false, mods: 0 },
+            DisplayInputEvent::Key {
+                vk: 56,
+                down: true,
+                mods: 0,
+            },
+            DisplayInputEvent::Key {
+                vk: 0,
+                down: true,
+                mods: 0,
+            },
+            DisplayInputEvent::Key {
+                vk: 0,
+                down: false,
+                mods: 0,
+            },
             DisplayInputEvent::Scroll { dx: 0.0, dy: -0.25 },
         ];
         for ev in ordered_inputs {
@@ -1231,7 +1264,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let inputs = seen_input.lock().clone();
-        assert_eq!(inputs.len(), 5, "expected all 5 ordered input RPCs on control.sock");
+        assert_eq!(
+            inputs.len(),
+            5,
+            "expected all 5 ordered input RPCs on control.sock"
+        );
         assert_eq!(
             input_conns.load(std::sync::atomic::Ordering::SeqCst),
             1,

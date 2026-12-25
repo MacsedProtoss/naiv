@@ -166,11 +166,7 @@ mod ffi {
             mode: u16,
             mtime_sec: u64,
         ) -> c_int;
-        fn obd_ext4_unlink(
-            h: *mut ObdExt4Handle,
-            abs_path: *const c_char,
-            now_sec: u64,
-        ) -> c_int;
+        fn obd_ext4_unlink(h: *mut ObdExt4Handle, abs_path: *const c_char, now_sec: u64) -> c_int;
         fn obd_ext4_put_file(
             h: *mut ObdExt4Handle,
             abs_path: *const c_char,
@@ -194,11 +190,7 @@ mod ffi {
             abs_path: *const c_char,
             out: *mut ObdExt4StatOut,
         ) -> c_int;
-        fn obd_ext4_stat_ino(
-            h: *mut ObdExt4Handle,
-            ino: u32,
-            out: *mut ObdExt4StatOut,
-        ) -> c_int;
+        fn obd_ext4_stat_ino(h: *mut ObdExt4Handle, ino: u32, out: *mut ObdExt4StatOut) -> c_int;
         fn obd_ext4_list_dir_by_ino(
             h: *mut ObdExt4Handle,
             dir_ino: u32,
@@ -299,16 +291,16 @@ mod ffi {
 
     extern "C" fn list_ino_cb(name: *const c_char, ino: u32, ctx: *mut c_void) -> c_int {
         let entries = unsafe { &mut *(ctx as *mut Vec<(String, u32)>) };
-        let s = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+        let s = unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned();
         entries.push((s, ino));
         0
     }
 
     fn readlink_ino(h: *mut ObdExt4Handle, ino: u32, path_hint: &str) -> Result<String> {
         let mut buf = vec![0u8; 4096];
-        let rrc = unsafe {
-            obd_ext4_readlink(h, ino, buf.as_mut_ptr() as *mut c_char, buf.len())
-        };
+        let rrc = unsafe { obd_ext4_readlink(h, ino, buf.as_mut_ptr() as *mut c_char, buf.len()) };
         if rrc != 0 {
             return Err(ext4_err("readlink", path_hint, rrc));
         }
@@ -356,9 +348,8 @@ mod ffi {
                         let cp = CString::new(path.as_str())?;
                         let hp = CString::new(src.to_str().context("non-UTF-8 host file path")?)?;
                         let ts = if *mtime_sec > 0 { *mtime_sec } else { now_sec };
-                        let r = unsafe {
-                            obd_ext4_put_file(h, cp.as_ptr(), hp.as_ptr(), *mode, ts)
-                        };
+                        let r =
+                            unsafe { obd_ext4_put_file(h, cp.as_ptr(), hp.as_ptr(), *mode, ts) };
                         if r != 0 {
                             return Err(ext4_err("put_file", path, r));
                         }
@@ -591,7 +582,12 @@ mod ffi {
                 err: None,
             };
             let erc = unsafe {
-                obd_ext4_stream_file(h, st.ino, chunk_cb, (&mut wc as *mut WriteCtx<'_>) as *mut c_void)
+                obd_ext4_stream_file(
+                    h,
+                    st.ino,
+                    chunk_cb,
+                    (&mut wc as *mut WriteCtx<'_>) as *mut c_void,
+                )
             };
             if let Some(e) = wc.err {
                 return Err(e.into());
@@ -662,7 +658,14 @@ mod ffi {
                     } else {
                         format!("{path_hint}/{name}")
                     };
-                    extract_ino(h, child_ino, &cst, &child_hint, &dst_path.join(&name), stats)?;
+                    extract_ino(
+                        h,
+                        child_ino,
+                        &cst,
+                        &child_hint,
+                        &dst_path.join(&name),
+                        stats,
+                    )?;
                 }
             } else if ftype == S_IFLNK {
                 let target = readlink_ino(h, ino, path_hint)?;
@@ -678,7 +681,8 @@ mod ffi {
                 if let Some(p) = dst_path.parent() {
                     std::fs::create_dir_all(p)?;
                 }
-                let host_c = CString::new(dst_path.to_str().context("non-UTF-8 output file path")?)?;
+                let host_c =
+                    CString::new(dst_path.to_str().context("non-UTF-8 output file path")?)?;
                 let erc = unsafe { obd_ext4_extract_file(h, ino, host_c.as_ptr()) };
                 if erc != 0 {
                     return Err(ext4_err("unpack extract_file", path_hint, erc));
@@ -732,11 +736,7 @@ mod ffi {
             mtime_sec: u64,
             out: *mut *mut ObdExt4StreamWriter,
         ) -> c_int;
-        fn obd_ext4_stream_write(
-            w: *mut ObdExt4StreamWriter,
-            buf: *const u8,
-            len: usize,
-        ) -> c_int;
+        fn obd_ext4_stream_write(w: *mut ObdExt4StreamWriter, buf: *const u8, len: usize) -> c_int;
         fn obd_ext4_stream_finish(w: *mut ObdExt4StreamWriter) -> c_int;
     }
 
@@ -795,7 +795,8 @@ mod ffi {
                     TarPathAction::Normal(fs_path) => match entry_type {
                         EntryType::Directory => {
                             let cp = CString::new(fs_path.as_str())?;
-                            let r = unsafe { obd_ext4_mkdir(h, cp.as_ptr(), mode & 0o777, mtime_sec) };
+                            let r =
+                                unsafe { obd_ext4_mkdir(h, cp.as_ptr(), mode & 0o777, mtime_sec) };
                             if r != 0 {
                                 return Err(ext4_err("mkdir(tar)", &fs_path, r));
                             }
@@ -806,14 +807,12 @@ mod ffi {
                                 .link_name()?
                                 .context("tar symlink missing link target")?
                                 .into_owned();
-                            let tgt_str = link_tgt
-                                .to_str()
-                                .context("non-UTF-8 tar symlink target")?;
+                            let tgt_str =
+                                link_tgt.to_str().context("non-UTF-8 tar symlink target")?;
                             let cp = CString::new(fs_path.as_str())?;
                             let ct = CString::new(tgt_str)?;
-                            let r = unsafe {
-                                obd_ext4_symlink(h, cp.as_ptr(), ct.as_ptr(), mtime_sec)
-                            };
+                            let r =
+                                unsafe { obd_ext4_symlink(h, cp.as_ptr(), ct.as_ptr(), mtime_sec) };
                             if r != 0 {
                                 return Err(ext4_err("symlink(tar)", &fs_path, r));
                             }
@@ -823,7 +822,13 @@ mod ffi {
                             let cp = CString::new(fs_path.as_str())?;
                             let mut w: *mut ObdExt4StreamWriter = std::ptr::null_mut();
                             let brc = unsafe {
-                                obd_ext4_stream_begin(h, cp.as_ptr(), mode & 0o777, mtime_sec, &mut w)
+                                obd_ext4_stream_begin(
+                                    h,
+                                    cp.as_ptr(),
+                                    mode & 0o777,
+                                    mtime_sec,
+                                    &mut w,
+                                )
                             };
                             if brc != 0 {
                                 return Err(ext4_err("stream_begin(tar)", &fs_path, brc));
@@ -834,9 +839,7 @@ mod ffi {
                                     if n == 0 {
                                         break;
                                     }
-                                    let wrc = unsafe {
-                                        obd_ext4_stream_write(w, buf.as_ptr(), n)
-                                    };
+                                    let wrc = unsafe { obd_ext4_stream_write(w, buf.as_ptr(), n) };
                                     if wrc != 0 {
                                         return Err(ext4_err("stream_write(tar)", &fs_path, wrc));
                                     }

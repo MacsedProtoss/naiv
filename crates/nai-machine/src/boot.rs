@@ -497,7 +497,10 @@ fn encode_der_len(out: &mut Vec<u8>, len: usize) {
         out.push(len as u8);
     } else {
         let bytes = len.to_be_bytes();
-        let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len() - 1);
+        let first_nz = bytes
+            .iter()
+            .position(|&b| b != 0)
+            .unwrap_or(bytes.len() - 1);
         let slice = &bytes[first_nz..];
         out.push(0x80 | (slice.len() as u8));
         out.extend_from_slice(slice);
@@ -635,7 +638,9 @@ fn write_ambrosia_bundle_cpio_to_ram(
 ) -> Result<()> {
     let ram_base_off = (bundle_gpa - ram.guest_base()) as usize;
     ensure!(
-        ram_base_off.checked_add(cap).is_some_and(|e| e as u64 <= ram.size()),
+        ram_base_off
+            .checked_add(cap)
+            .is_some_and(|e| e as u64 <= ram.size()),
         "bundle.cpio target range exceeds guest RAM"
     );
     let mut pos = 0usize;
@@ -670,7 +675,8 @@ fn write_ambrosia_bundle_cpio_to_ram(
         let mut wrote_raw = false;
         #[cfg(target_os = "macos")]
         if let Some(parsed) = parse_lzfse_im4p(kc_bytes) {
-            let prefix = build_raw_im4p_prefix(&parsed.kind, parsed.description, parsed.unpacked_size);
+            let prefix =
+                build_raw_im4p_prefix(&parsed.kind, parsed.description, parsed.unpacked_size);
             let total_im4p_len = prefix.len() + parsed.unpacked_size;
             let hdr = cpio_newc_header("override-kernelcache.im4p", 0o100644, total_im4p_len);
             let payload_pos = pos + hdr.len() + prefix.len();

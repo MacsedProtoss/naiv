@@ -96,7 +96,10 @@ fn join_disk_path(prefix: &str, rel: &str) -> String {
 }
 
 fn validate_rel_path(rel: &str) -> Result<()> {
-    ensure!(!rel.is_empty() && !rel.starts_with('/'), "invalid relative path: {rel}");
+    ensure!(
+        !rel.is_empty() && !rel.starts_with('/'),
+        "invalid relative path: {rel}"
+    );
     for seg in rel.split('/') {
         ensure!(
             !seg.is_empty() && seg != "." && seg != ".." && !seg.contains('\0'),
@@ -156,7 +159,10 @@ pub fn git_head_info(
     rev: &str,
     remote_url_override: Option<&str>,
 ) -> Result<(String, u64, Option<String>)> {
-    let sha = run_git_str(repo, &["rev-parse", "--verify", &format!("{rev}^{{commit}}")])?;
+    let sha = run_git_str(
+        repo,
+        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+    )?;
     let ts_str = run_git_str(repo, &["show", "-s", "--format=%ct", &sha])?;
     let ts: u64 = ts_str.parse().unwrap_or(1_700_000_000);
     let url = match remote_url_override.map(str::trim).filter(|s| !s.is_empty()) {
@@ -257,7 +263,10 @@ fn batch_read_blobs(repo: &Path, shas: &[String]) -> Result<Vec<Vec<u8>>> {
     for expected_sha in shas {
         header.clear();
         let n = reader.read_line(&mut header)?;
-        ensure!(n > 0, "unexpected EOF from git cat-file --batch for {expected_sha}");
+        ensure!(
+            n > 0,
+            "unexpected EOF from git cat-file --batch for {expected_sha}"
+        );
         let parts: Vec<&str> = header.trim_end().split_whitespace().collect();
         ensure!(
             parts.len() >= 3 && parts[1] != "missing",
@@ -278,7 +287,10 @@ fn batch_read_blobs(repo: &Path, shas: &[String]) -> Result<Vec<Vec<u8>>> {
         .join()
         .map_err(|_| anyhow::anyhow!("cat-file stdin writer panicked"))??;
     let status = child.wait()?;
-    ensure!(status.success(), "git cat-file --batch exited with {status}");
+    ensure!(
+        status.success(),
+        "git cat-file --batch exited with {status}"
+    );
     Ok(results)
 }
 
@@ -302,24 +314,38 @@ pub fn produce_full_git_ops(
     run_git(&stage, &["init", "--quiet"])?;
     normalize_git_config(&stage)?;
     let src_str = src_repo.display().to_string();
-    run_git(&stage, &["fetch", "--quiet", "--no-tags", &src_str, &new_commit])?;
+    run_git(
+        &stage,
+        &["fetch", "--quiet", "--no-tags", &src_str, &new_commit],
+    )?;
     run_git(&stage, &["checkout", "--quiet", "-B", branch, "FETCH_HEAD"])?;
     if let Some(ref url) = repo_url {
         run_git(&stage, &["remote", "add", "origin", url])?;
         run_git(
             &stage,
-            &["update-ref", &format!("refs/remotes/origin/{branch}"), &new_commit],
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/{branch}"),
+                &new_commit,
+            ],
         )?;
         let _ = run_git(
             &stage,
-            &["branch", &format!("--set-upstream-to=origin/{branch}"), branch],
+            &[
+                "branch",
+                &format!("--set-upstream-to=origin/{branch}"),
+                branch,
+            ],
         );
     }
     let fetch_head = stage.join(".git/FETCH_HEAD");
     if fetch_head.exists() {
         let _ = std::fs::remove_file(&fetch_head);
     }
-    run_git(&stage, &["repack", "-a", "-d", "-q", "--write-bitmap-index"])?;
+    run_git(
+        &stage,
+        &["repack", "-a", "-d", "-q", "--write-bitmap-index"],
+    )?;
     let logs_dir = stage.join(".git/logs");
     if logs_dir.exists() {
         let _ = std::fs::remove_dir_all(&logs_dir);
@@ -481,8 +507,10 @@ pub fn produce_incremental_git_ops(
 
     let mut empty_dirs_to_delete: Vec<String> = Vec::new();
     if !del_candidate_dirs.is_empty() {
-        let new_tree_out =
-            run_git(src_repo, &["ls-tree", "-r", "-d", "--name-only", "-z", &new_commit])?;
+        let new_tree_out = run_git(
+            src_repo,
+            &["ls-tree", "-r", "-d", "--name-only", "-z", &new_commit],
+        )?;
         let live_dirs: HashSet<&str> = new_tree_out
             .split(|&b| b == 0)
             .filter_map(|s| std::str::from_utf8(s).ok())
@@ -773,7 +801,14 @@ pub fn stream_full_git_tar<W: Write>(
 ) -> Result<usize> {
     let dest = normalize_disk_path(dest_raw)?;
     let tmp = tempfile::tempdir().context("create temp stage dir for full git tar")?;
-    let ops = produce_full_git_ops(src_repo, branch, rev, &dest, remote_url_override, tmp.path())?;
+    let ops = produce_full_git_ops(
+        src_repo,
+        branch,
+        rev,
+        &dest,
+        remote_url_override,
+        tmp.path(),
+    )?;
     let mut tb = tar::Builder::new(writer);
     let mut count = 0usize;
     for op in &ops {
@@ -906,8 +941,10 @@ pub fn stream_incremental_git_tar<W: Write>(
 
     let mut empty_dirs_to_delete: Vec<String> = Vec::new();
     if !del_candidate_dirs.is_empty() {
-        let new_tree_out =
-            run_git(src_repo, &["ls-tree", "-r", "-d", "--name-only", "-z", &new_commit])?;
+        let new_tree_out = run_git(
+            src_repo,
+            &["ls-tree", "-r", "-d", "--name-only", "-z", &new_commit],
+        )?;
         let live_dirs: HashSet<&str> = new_tree_out
             .split(|&b| b == 0)
             .filter_map(|s| std::str::from_utf8(s).ok())
@@ -934,11 +971,23 @@ pub fn stream_incremental_git_tar<W: Write>(
 
     // 1. OCI `.wh.` whiteouts first (deleted files, then deepest-first emptied dirs).
     for rel in del_files {
-        tar_append_bytes(&mut tb, &tar_whiteout_path(&dest, &rel), &[], 0o644, commit_ts)?;
+        tar_append_bytes(
+            &mut tb,
+            &tar_whiteout_path(&dest, &rel),
+            &[],
+            0o644,
+            commit_ts,
+        )?;
         count += 1;
     }
     for dir in empty_dirs_to_delete {
-        tar_append_bytes(&mut tb, &tar_whiteout_path(&dest, &dir), &[], 0o644, commit_ts)?;
+        tar_append_bytes(
+            &mut tb,
+            &tar_whiteout_path(&dest, &dir),
+            &[],
+            0o644,
+            commit_ts,
+        )?;
         count += 1;
     }
 
@@ -1121,7 +1170,9 @@ mod tests {
     #[test]
     fn jsonl_wire_format_matches_nai_pack_contract() {
         let ops = vec![
-            FsOp::Delete { path: "/old".into() },
+            FsOp::Delete {
+                path: "/old".into(),
+            },
             FsOp::Mkdir {
                 path: "/dir".into(),
                 mode: 0o755,

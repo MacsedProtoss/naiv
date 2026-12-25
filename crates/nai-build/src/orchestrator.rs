@@ -134,10 +134,7 @@ pub fn resolve_effective_build_options(
     let directive_no_sm = directives
         .startup_manifest
         .map(|m| m == StartupManifestMode::None);
-    let no_startup_manifest = req
-        .no_startup_manifest
-        .or(directive_no_sm)
-        .unwrap_or(false);
+    let no_startup_manifest = req.no_startup_manifest.or(directive_no_sm).unwrap_or(false);
 
     let build_network = match req.network_mode.as_deref() {
         Some(raw) => parse_build_network_mode(raw)?,

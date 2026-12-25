@@ -99,7 +99,10 @@ fn monotonic_uptime_ns() -> u64 {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
         (ts.tv_sec as u64)
             .saturating_mul(1_000_000_000)
@@ -329,8 +332,8 @@ impl VirtioSndBackend {
             VIRTIO_SND_PCM_FMT_S32 => {
                 let mut out = Vec::with_capacity((raw.len() / (4 * ch)) * 4);
                 for frame in raw.chunks_exact(4 * ch) {
-                    let l = (i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) >> 16)
-                        as i16;
+                    let l =
+                        (i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) >> 16) as i16;
                     let r = if ch >= 2 {
                         (i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) >> 16) as i16
                     } else {
@@ -644,14 +647,25 @@ mod tests {
         req[12..16].copy_from_slice(&32u32.to_le_bytes());
         mem.write_bytes(0, &req).unwrap();
         let chain = [
-            Descriptor { addr: 0, len: 16, flags: 0 },
-            Descriptor { addr: 256, len: 64, flags: super::super::VRING_DESC_F_WRITE },
+            Descriptor {
+                addr: 0,
+                len: 16,
+                flags: 0,
+            },
+            Descriptor {
+                addr: 256,
+                len: 64,
+                flags: super::super::VRING_DESC_F_WRITE,
+            },
         ];
         let written = snd.process_chain(0, &chain, &mem).unwrap();
         assert_eq!(written, 36);
         let mut resp = [0u8; 36];
         mem.read_bytes(256, &mut resp).unwrap();
-        assert_eq!(u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]), VIRTIO_SND_S_OK);
+        assert_eq!(
+            u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]),
+            VIRTIO_SND_S_OK
+        );
 
         // TX PCM packet (8-byte header + 16 bytes stereo S16 = 4 frames)
         let mut tx = [0u8; 24];
@@ -659,8 +673,16 @@ mod tests {
         tx[10..12].copy_from_slice(&(-1000i16).to_le_bytes());
         mem.write_bytes(512, &tx).unwrap();
         let tx_chain = [
-            Descriptor { addr: 512, len: 24, flags: 0 },
-            Descriptor { addr: 1024, len: 8, flags: super::super::VRING_DESC_F_WRITE },
+            Descriptor {
+                addr: 512,
+                len: 24,
+                flags: 0,
+            },
+            Descriptor {
+                addr: 1024,
+                len: 8,
+                flags: super::super::VRING_DESC_F_WRITE,
+            },
         ];
         assert_eq!(snd.process_chain(2, &tx_chain, &mem), Some(8));
         let _ = std::fs::remove_file(&tmp);

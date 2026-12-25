@@ -604,7 +604,8 @@ pub fn run_viewer_on_ctrl_sock(
                 let first_seen = status_handle.is_boot_overlay_dismissed();
                 if !first_seen {
                     if let Some(ref log_path) = serial_log_path {
-                        if let Some(new_bytes) = read_serial_incremental(log_path, &mut serial_offset)
+                        if let Some(new_bytes) =
+                            read_serial_incremental(log_path, &mut serial_offset)
                         {
                             for chunk in log_parser.feed(&new_bytes) {
                                 status_handle.append_boot_log(
@@ -850,7 +851,9 @@ fn query_manager_storage_bytes(api_sock: &std::path::Path) -> Option<u64> {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
     stream
-        .write_all(b"GET /v1/storage/cached HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(
+            b"GET /v1/storage/cached HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
         .ok()?;
     let mut buf = Vec::with_capacity(2048);
     let _ = stream.read_to_end(&mut buf);
@@ -868,9 +871,7 @@ fn parse_http_storage_bytes(raw_http: &[u8]) -> Option<u64> {
     {
         return None;
     }
-    val.get("stats")?
-        .get("bytes_used")
-        .and_then(|v| v.as_u64())
+    val.get("stats")?.get("bytes_used").and_then(|v| v.as_u64())
 }
 
 fn read_serial_incremental(path: &std::path::Path, offset: &mut u64) -> Option<Vec<u8>> {

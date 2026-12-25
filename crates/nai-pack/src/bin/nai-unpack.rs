@@ -111,7 +111,12 @@ async fn main() -> Result<()> {
         if json_mode {
             println!("{}", serde_json::to_string_pretty(&entries)?);
         } else {
-            eprintln!("[{}] {} ({} entries)", fs.as_str(), cli.subpath, entries.len());
+            eprintln!(
+                "[{}] {} ({} entries)",
+                fs.as_str(),
+                cli.subpath,
+                entries.len()
+            );
             for (rel, st) in &entries {
                 println!("{:?}\t{:04o}\t{}\t{}", st.kind, st.mode, st.size, rel);
             }
@@ -119,10 +124,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let out_str = cli
-        .out
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("-o/--output is required (pass a path or `-` for stdout)"))?;
+    let out_str = cli.out.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("-o/--output is required (pass a path or `-` for stdout)")
+    })?;
 
     if cli.raw {
         ensure!(out_str != "-", "--raw requires a file path, not `-`");

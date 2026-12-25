@@ -25,20 +25,20 @@ import (
 )
 
 const (
-	HeaderNodeID                 = "X-Nai-Node-Id"
-	HeaderPreferRegion           = "X-Nai-Prefer-Region"
-	HeaderPreferDC               = "X-Nai-Prefer-DC"
-	HeaderPreferNode             = "X-Nai-Prefer-Node"
-	HeaderLayerDigests           = "X-Nai-Layer-Digests"
-	HeaderTargetPort             = "X-Nai-Target-Port"
-	HeaderAPIKey                 = "X-API-Key"
-	HeaderAllowPartial           = "X-Nai-Allow-Partial"
-	HeaderUnreachableNodeCount   = "X-Nai-Unreachable-Node-Count"
-	HeaderUnreachableNodes       = "X-Nai-Unreachable-Nodes"
-	maxHintBodyBytes             = 64 * 1024
-	maxAssignmentResponseBytes   = 4 * 1024 * 1024
-	defaultClusterListTimeout    = 5 * time.Second
-	defaultConnectSetupTimeout   = 10 * time.Second
+	HeaderNodeID               = "X-Nai-Node-Id"
+	HeaderPreferRegion         = "X-Nai-Prefer-Region"
+	HeaderPreferDC             = "X-Nai-Prefer-DC"
+	HeaderPreferNode           = "X-Nai-Prefer-Node"
+	HeaderLayerDigests         = "X-Nai-Layer-Digests"
+	HeaderTargetPort           = "X-Nai-Target-Port"
+	HeaderAPIKey               = "X-API-Key"
+	HeaderAllowPartial         = "X-Nai-Allow-Partial"
+	HeaderUnreachableNodeCount = "X-Nai-Unreachable-Node-Count"
+	HeaderUnreachableNodes     = "X-Nai-Unreachable-Nodes"
+	maxHintBodyBytes           = 64 * 1024
+	maxAssignmentResponseBytes = 4 * 1024 * 1024
+	defaultClusterListTimeout  = 5 * time.Second
+	defaultConnectSetupTimeout = 10 * time.Second
 )
 
 // ServerConfig configures nai-gateway.

@@ -25,12 +25,12 @@ type LoadOptions struct {
 
 // ServiceNaiExt holds macOS VM-specific options declared under `services.<svc>.x-nai`.
 type ServiceNaiExt struct {
-	Profile     string `json:"profile,omitempty"`      // "headless" (default) | "gui"
-	Display     string `json:"display,omitempty"`      // e.g. "1920x1080"
+	Profile     string `json:"profile,omitempty"` // "headless" (default) | "gui"
+	Display     string `json:"display,omitempty"` // e.g. "1920x1080"
 	HiDPI       bool   `json:"hidpi,omitempty"`
 	Camera      string `json:"camera,omitempty"`
 	CameraLabel string `json:"camera_label,omitempty"`
-	Snapshot    string `json:"snapshot,omitempty"`     // COW fork from snapshot instead of cold boot
+	Snapshot    string `json:"snapshot,omitempty"` // COW fork from snapshot instead of cold boot
 	MountSlots  uint8  `json:"mount_slots,omitempty"`
 	BootArgs    string `json:"boot_args,omitempty"`
 	DiskBackend string `json:"disk_backend,omitempty"` // "overlaybd" (default) | "raw"

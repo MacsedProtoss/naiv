@@ -686,9 +686,7 @@ pub fn infer_boot_stage(serial_tail: &str) -> &'static str {
         || lower.contains("xnu-")
     {
         "Booting XNU kernel…"
-    } else if lower.contains("ambrosia")
-        || lower.contains("iboot")
-        || lower.contains("kernelcache")
+    } else if lower.contains("ambrosia") || lower.contains("iboot") || lower.contains("kernelcache")
     {
         "Booting firmware…"
     } else {
@@ -802,9 +800,9 @@ impl BootProgressGuard {
                                 let step_bytes = cur_bytes.saturating_sub(last_reported_bytes);
                                 let dt = last_tick.elapsed().as_secs_f64().max(0.01);
                                 if step_bytes >= 512 * 1024 {
-                                    let total_delta_mib =
-                                        cur_bytes.saturating_sub(base_bytes) as f64
-                                            / (1024.0 * 1024.0);
+                                    let total_delta_mib = cur_bytes.saturating_sub(base_bytes)
+                                        as f64
+                                        / (1024.0 * 1024.0);
                                     let rate_mib = (step_bytes as f64 / dt) / (1024.0 * 1024.0);
                                     eprintln!(
                                         "[lazy] pulled +{total_delta_mib:.1} MiB ({rate_mib:.1} MiB/s, misses={misses}, refills={refills})"
@@ -833,11 +831,8 @@ impl BootProgressGuard {
                 }
                 if let Some(mut stream) = sse {
                     while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
-                        match tokio::time::timeout(
-                            Duration::from_millis(250),
-                            stream.next_event(),
-                        )
-                        .await
+                        match tokio::time::timeout(Duration::from_millis(250), stream.next_event())
+                            .await
                         {
                             Ok(Ok(Some(ev))) if ev.event == "log" => {
                                 if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
@@ -913,11 +908,7 @@ impl BootProgressGuard {
                     Err(_) => (0, 0.0),
                 };
                 let msg = format_boot_status_line(stage, started.elapsed(), delta_bytes, rate_bps);
-                if let Some(pb) = bar_bg
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                {
+                if let Some(pb) = bar_bg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     if !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
                         pb.set_message(msg);
                     }
@@ -935,14 +926,8 @@ impl BootProgressGuard {
 
     /// Synchronously stop monitoring and clear the spinner line from stderr.
     pub fn stop(&mut self) {
-        self.stop
-            .store(true, std::sync::atomic::Ordering::Release);
-        if let Some(pb) = self
-            .bar
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(pb) = self.bar.lock().unwrap_or_else(|e| e.into_inner()).take() {
             pb.finish_and_clear();
         }
         if let Some(handle) = self.task.take() {

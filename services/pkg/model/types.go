@@ -270,13 +270,13 @@ type BuildAffinity struct {
 // PendingReservation tracks short-lived tentative capacity reserved during Engine.Schedule
 // so concurrent schedulers cannot double-book GUI slots or RAM before the next node heartbeat.
 type PendingReservation struct {
-	ID         string    `json:"id"`
-	NodeID     string    `json:"node_id"`
-	VmID       string    `json:"vm_id,omitempty"`
-	Vcpus      int       `json:"vcpus,omitempty"`
-	MemoryMB   int       `json:"memory_mb,omitempty"`
-	GuiSlot    bool      `json:"gui_slot,omitempty"`
-	ExpiresAt  time.Time `json:"expires_at"`
+	ID        string    `json:"id"`
+	NodeID    string    `json:"node_id"`
+	VmID      string    `json:"vm_id,omitempty"`
+	Vcpus     int       `json:"vcpus,omitempty"`
+	MemoryMB  int       `json:"memory_mb,omitempty"`
+	GuiSlot   bool      `json:"gui_slot,omitempty"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 // DrainNodeRequest toggles draining state for maintenance or graceful eviction.

@@ -238,18 +238,17 @@ pub async fn run_unpack_dir(
     let out_owned = out_dir.to_path_buf();
     let sub_owned = norm_sub.clone();
 
-    let (fs, stats) =
-        tokio::task::spawn_blocking(move || -> Result<(DiskFs, UnpackStats)> {
-            let ro = open_ro_backend(&ref_owned, local_layers.as_deref(), &cache, lazy_block_size)?;
-            let fs = detect_fs_on_backend(&ro)?;
-            let st = match fs {
-                DiskFs::Apfs => unpack_apfs_from_backend(&ro, &sub_owned, &out_owned)?,
-                DiskFs::Ext4 => unpack_ext4_from_backend(&ro, &sub_owned, &out_owned)?,
-            };
-            Ok((fs, st))
-        })
-        .await
-        .context("join unpack dir worker")??;
+    let (fs, stats) = tokio::task::spawn_blocking(move || -> Result<(DiskFs, UnpackStats)> {
+        let ro = open_ro_backend(&ref_owned, local_layers.as_deref(), &cache, lazy_block_size)?;
+        let fs = detect_fs_on_backend(&ro)?;
+        let st = match fs {
+            DiskFs::Apfs => unpack_apfs_from_backend(&ro, &sub_owned, &out_owned)?,
+            DiskFs::Ext4 => unpack_ext4_from_backend(&ro, &sub_owned, &out_owned)?,
+        };
+        Ok((fs, st))
+    })
+    .await
+    .context("join unpack dir worker")??;
 
     Ok(UnpackOutcome {
         reference: reference.to_string(),
@@ -295,30 +294,32 @@ pub async fn run_unpack_tar(
     let sub_owned = norm_sub.clone();
     let out_owned = out_target.to_string();
 
-    let (fs, stats) =
-        tokio::task::spawn_blocking(move || -> Result<(DiskFs, UnpackStats)> {
-            let ro = open_ro_backend(&ref_owned, local_layers.as_deref(), &cache, lazy_block_size)?;
-            let fs = detect_fs_on_backend(&ro)?;
-            let writer: Box<dyn Write> = if out_owned == "-" {
-                Box::new(std::io::BufWriter::with_capacity(256 * 1024, std::io::stdout()))
-            } else {
-                let p = PathBuf::from(&out_owned);
-                if let Some(parent) = p.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                Box::new(std::io::BufWriter::with_capacity(
-                    256 * 1024,
-                    std::fs::File::create(&p)?,
-                ))
-            };
-            let st = match fs {
-                DiskFs::Apfs => unpack_apfs_to_tar(&ro, &sub_owned, writer)?,
-                DiskFs::Ext4 => unpack_ext4_to_tar(&ro, &sub_owned, writer)?,
-            };
-            Ok((fs, st))
-        })
-        .await
-        .context("join unpack tar worker")??;
+    let (fs, stats) = tokio::task::spawn_blocking(move || -> Result<(DiskFs, UnpackStats)> {
+        let ro = open_ro_backend(&ref_owned, local_layers.as_deref(), &cache, lazy_block_size)?;
+        let fs = detect_fs_on_backend(&ro)?;
+        let writer: Box<dyn Write> = if out_owned == "-" {
+            Box::new(std::io::BufWriter::with_capacity(
+                256 * 1024,
+                std::io::stdout(),
+            ))
+        } else {
+            let p = PathBuf::from(&out_owned);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            Box::new(std::io::BufWriter::with_capacity(
+                256 * 1024,
+                std::fs::File::create(&p)?,
+            ))
+        };
+        let st = match fs {
+            DiskFs::Apfs => unpack_apfs_to_tar(&ro, &sub_owned, writer)?,
+            DiskFs::Ext4 => unpack_ext4_to_tar(&ro, &sub_owned, writer)?,
+        };
+        Ok((fs, st))
+    })
+    .await
+    .context("join unpack tar worker")??;
 
     Ok(UnpackOutcome {
         reference: reference.to_string(),

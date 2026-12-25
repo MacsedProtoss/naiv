@@ -77,10 +77,7 @@ pub enum PackInput {
     },
     /// Streaming PAX/USTAR `tar` archive (`source == "-"` reads stdin, else opens local `.tar`).
     /// Supports OCI `.wh.<name>` whiteouts for zero-`/tmp` deletions.
-    Tar {
-        source: String,
-        dest: String,
-    },
+    Tar { source: String, dest: String },
 }
 
 pub struct PackOpts {
@@ -229,7 +226,11 @@ fn now_unix_sec() -> u64 {
 
 fn auto_disk_size_for_dir(dir: &Path) -> u64 {
     let mut used = 0u64;
-    for entry in walkdir::WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+    for entry in walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
         if let Ok(m) = entry.metadata() {
             if !m.is_dir() {
                 used = used.saturating_add(m.len());
@@ -315,7 +316,10 @@ fn cleanup_paths(paths: &[PathBuf]) {
 /// diff, `--apply` JSONL pipe, `--from` chaining, stateless `--max-layers` compaction, and rebase).
 pub async fn run_pack(opts: PackOpts, input: PackInput) -> Result<PackOutcome> {
     let t0 = Instant::now();
-    ensure!(!opts.outputs.is_empty(), "at least one -o/--output is required");
+    ensure!(
+        !opts.outputs.is_empty(),
+        "at least one -o/--output is required"
+    );
 
     let cleanup_dirs = match &input {
         PackInput::ApplyOps { cleanup_dirs, .. } => cleanup_dirs.clone(),
@@ -387,7 +391,10 @@ async fn run_pack_inner(opts: &PackOpts, input: PackInput, t0: Instant) -> Resul
     let mut triggered_rebase = opts.rebase;
     if opts.rebase_if_needed {
         if let Some((_, ref m, _, _)) = base_oci_state {
-            let sizes: Vec<u64> = disk_layers_from_manifest(m).iter().map(|d| d.size).collect();
+            let sizes: Vec<u64> = disk_layers_from_manifest(m)
+                .iter()
+                .map(|d| d.size)
+                .collect();
             if let Some(reason) = needs_l0_rebase(&sizes, opts.max_layers, opts.max_delta_ratio) {
                 tracing::info!(reason, "rebase-if-needed triggered full L0 rebuild");
                 base_oci_state = None;
@@ -418,11 +425,17 @@ async fn run_pack_inner(opts: &PackOpts, input: PackInput, t0: Instant) -> Resul
 
         let ops_applied: usize = match &input {
             PackInput::Tar { source, dest } => {
-                ensure!(!opts.dry_run, "--dry-run is not supported with streaming --tar");
+                ensure!(
+                    !opts.dry_run,
+                    "--dry-run is not supported with streaming --tar"
+                );
                 let norm_dest = normalize_disk_path(dest)?;
                 let disk_size = opts.size_bytes.unwrap_or(1024 * 1024 * 1024);
                 let reader: Box<dyn std::io::Read + Send> = if source == "-" {
-                    Box::new(std::io::BufReader::with_capacity(256 * 1024, std::io::stdin()))
+                    Box::new(std::io::BufReader::with_capacity(
+                        256 * 1024,
+                        std::io::stdin(),
+                    ))
                 } else {
                     Box::new(std::io::BufReader::with_capacity(
                         256 * 1024,
@@ -490,7 +503,8 @@ async fn run_pack_inner(opts: &PackOpts, input: PackInput, t0: Instant) -> Resul
                         let delta_obd = work.path().join("ext4-pop.zstd.obd");
                         seal_upper_offline(&upper_dir, &delta_obd, "zstd")?;
                         flatten_layers_to_layer(&[base_obd, delta_obd], &layer0_path, "zstd")?;
-                        let ro = OverlayBdBackend::open_read_only(&[layer0_path.clone()], 512, None)?;
+                        let ro =
+                            OverlayBdBackend::open_read_only(&[layer0_path.clone()], 512, None)?;
                         let _ = verify_ext4_on_backend(&ro)?;
                         tracing::info!(
                             fs = "ext4",
@@ -610,7 +624,8 @@ async fn run_pack_inner(opts: &PackOpts, input: PackInput, t0: Instant) -> Resul
                             seal_upper_offline(&upper_dir, &delta_obd, "zstd")?;
                             flatten_layers_to_layer(&[base_obd, delta_obd], &layer0_path, "zstd")?;
                         }
-                        let ro = OverlayBdBackend::open_read_only(&[layer0_path.clone()], 512, None)?;
+                        let ro =
+                            OverlayBdBackend::open_read_only(&[layer0_path.clone()], 512, None)?;
                         let inodes = verify_ext4_on_backend(&ro)?;
                         tracing::info!(
                             fs = "ext4",
@@ -696,9 +711,7 @@ async fn run_pack_inner(opts: &PackOpts, input: PackInput, t0: Instant) -> Resul
 
     // Open base (lazy OCI or local `.obd`), auto-detect FS, compute ops (if `Dir`, reading the
     // disk's ACTUAL filesystem tree directly — single source of truth!), and apply in-place!
-    let base_oci_uri = base_oci_state
-        .as_ref()
-        .map(|(r, ..)| to_lazy_oci_uri(r));
+    let base_oci_uri = base_oci_state.as_ref().map(|(r, ..)| to_lazy_oci_uri(r));
     let base_local_clone = base_local_path.clone();
     let cache_dir_clone = opts.cache_dir.clone();
     let upper_clone = upper_dir.clone();
@@ -710,8 +723,8 @@ async fn run_pack_inner(opts: &PackOpts, input: PackInput, t0: Instant) -> Resul
     let (detected_fs, ops_count, dry_ops): (DiskFs, usize, Option<Vec<FsOp>>) =
         tokio::task::spawn_blocking(move || -> Result<(DiskFs, usize, Option<Vec<FsOp>>)> {
             let backend = if let Some(ref oci_uri) = base_oci_uri {
-                let cfg = LazyOciConfig::new(oci_uri.clone(), cache_dir_clone)
-                    .with_block_size(lazy_bs);
+                let cfg =
+                    LazyOciConfig::new(oci_uri.clone(), cache_dir_clone).with_block_size(lazy_bs);
                 OverlayBdBackend::open_oci(cfg, Some(&upper_clone), false, 512, None)
                     .with_context(|| format!("open lazy OCI '{oci_uri}'"))?
             } else {
@@ -736,7 +749,10 @@ async fn run_pack_inner(opts: &PackOpts, input: PackInput, t0: Instant) -> Resul
                 ensure!(!dry_run, "--dry-run is not supported with streaming --tar");
                 let norm_dest = normalize_disk_path(&dest)?;
                 let reader: Box<dyn std::io::Read + Send> = if source == "-" {
-                    Box::new(std::io::BufReader::with_capacity(256 * 1024, std::io::stdin()))
+                    Box::new(std::io::BufReader::with_capacity(
+                        256 * 1024,
+                        std::io::stdin(),
+                    ))
                 } else {
                     Box::new(std::io::BufReader::with_capacity(
                         256 * 1024,
@@ -881,7 +897,11 @@ async fn run_pack_inner(opts: &PackOpts, input: PackInput, t0: Instant) -> Resul
         return Ok(PackOutcome {
             action: "noop".to_string(),
             fs: detected_fs.as_str().to_string(),
-            output: if is_local_out { primary_out } else { primary_oci },
+            output: if is_local_out {
+                primary_out
+            } else {
+                primary_oci
+            },
             extra_tags,
             ops_applied: 0,
             layer_count: lcount,
@@ -921,62 +941,66 @@ async fn run_pack_inner(opts: &PackOpts, input: PackInput, t0: Instant) -> Resul
     let base_layers = disk_layers_from_manifest(&base_manifest);
     let base_sizes: Vec<u64> = base_layers.iter().map(|d| d.size).collect();
 
-    let (action, final_layer_refs, uploaded_bytes) =
-        if let Some(keep_prefix) = plan_suffix_compaction(&base_sizes, delta_bytes, opts.max_layers)
-        {
-            let mut suffix_paths = Vec::with_capacity(base_layers.len() - keep_prefix + 1);
-            for (i, desc) in base_layers.iter().enumerate().skip(keep_prefix) {
-                let p = download_layer_blob(
-                    &opts.data_dir,
-                    &base_ref,
-                    &desc.digest,
-                    desc.size,
-                    &format!("compact-{i}"),
-                    opts.username.clone(),
-                    opts.password.clone(),
-                )
-                .await?;
-                suffix_paths.push(p);
-            }
-            suffix_paths.push(delta_obd.clone());
-            let compacted = work.path().join("compacted-suffix.zstd.obd");
-            let sp = suffix_paths.clone();
-            let cp = compacted.clone();
-            tokio::task::spawn_blocking(move || flatten_layers_to_layer(&sp, &cp, "zstd"))
-                .await
-                .context("join suffix compaction worker")??;
-            let sz = std::fs::metadata(&compacted)?.len();
-            tracing::info!(
-                fs = detected_fs.as_str(),
-                kept_prefix = keep_prefix,
-                merged_inputs = suffix_paths.len(),
-                merged_kib = sz / 1024,
-                "stateless size-tiered suffix compaction complete (L0 untouched)"
-            );
-            let mut refs: Vec<LayerRef> = base_layers[..keep_prefix]
-                .iter()
-                .enumerate()
-                .map(|(i, d)| parse_external_ref(&base_ref, d, i))
-                .collect();
-            refs.push(LayerRef::Local {
-                path: compacted,
-                digest: None,
-                size_bytes: Some(sz),
-            });
-            ("compact", refs, sz)
-        } else {
-            let mut refs: Vec<LayerRef> = base_layers
-                .iter()
-                .enumerate()
-                .map(|(i, d)| parse_external_ref(&base_ref, d, i))
-                .collect();
-            refs.push(LayerRef::Local {
-                path: delta_obd,
-                digest: None,
-                size_bytes: Some(delta_bytes),
-            });
-            (if is_inplace { "update" } else { "layer" }, refs, delta_bytes)
-        };
+    let (action, final_layer_refs, uploaded_bytes) = if let Some(keep_prefix) =
+        plan_suffix_compaction(&base_sizes, delta_bytes, opts.max_layers)
+    {
+        let mut suffix_paths = Vec::with_capacity(base_layers.len() - keep_prefix + 1);
+        for (i, desc) in base_layers.iter().enumerate().skip(keep_prefix) {
+            let p = download_layer_blob(
+                &opts.data_dir,
+                &base_ref,
+                &desc.digest,
+                desc.size,
+                &format!("compact-{i}"),
+                opts.username.clone(),
+                opts.password.clone(),
+            )
+            .await?;
+            suffix_paths.push(p);
+        }
+        suffix_paths.push(delta_obd.clone());
+        let compacted = work.path().join("compacted-suffix.zstd.obd");
+        let sp = suffix_paths.clone();
+        let cp = compacted.clone();
+        tokio::task::spawn_blocking(move || flatten_layers_to_layer(&sp, &cp, "zstd"))
+            .await
+            .context("join suffix compaction worker")??;
+        let sz = std::fs::metadata(&compacted)?.len();
+        tracing::info!(
+            fs = detected_fs.as_str(),
+            kept_prefix = keep_prefix,
+            merged_inputs = suffix_paths.len(),
+            merged_kib = sz / 1024,
+            "stateless size-tiered suffix compaction complete (L0 untouched)"
+        );
+        let mut refs: Vec<LayerRef> = base_layers[..keep_prefix]
+            .iter()
+            .enumerate()
+            .map(|(i, d)| parse_external_ref(&base_ref, d, i))
+            .collect();
+        refs.push(LayerRef::Local {
+            path: compacted,
+            digest: None,
+            size_bytes: Some(sz),
+        });
+        ("compact", refs, sz)
+    } else {
+        let mut refs: Vec<LayerRef> = base_layers
+            .iter()
+            .enumerate()
+            .map(|(i, d)| parse_external_ref(&base_ref, d, i))
+            .collect();
+        refs.push(LayerRef::Local {
+            path: delta_obd,
+            digest: None,
+            size_bytes: Some(delta_bytes),
+        });
+        (
+            if is_inplace { "update" } else { "layer" },
+            refs,
+            delta_bytes,
+        )
+    };
 
     // CAS check before moving in-place tag so concurrent writers never silently clobber each other.
     if is_inplace {

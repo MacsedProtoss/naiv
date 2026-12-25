@@ -1517,8 +1517,7 @@ mod tests {
         let imgs = vec![detail];
 
         assert_eq!(
-            find_local_image_detail(&imgs, "nai-macos-26.5-gui-base")
-                .map(|d| d.image_id.as_str()),
+            find_local_image_detail(&imgs, "nai-macos-26.5-gui-base").map(|d| d.image_id.as_str()),
             Some("nai-macos-26.5-gui-base")
         );
         assert_eq!(
@@ -1527,10 +1526,15 @@ mod tests {
             Some("nai-macos-26.5-gui-base")
         );
         assert_eq!(
-            find_local_image_detail(&imgs, "oci://registry.example.com/demo/nai-macos:26.5-gui-base")
-                .map(|d| d.image_id.as_str()),
+            find_local_image_detail(
+                &imgs,
+                "oci://registry.example.com/demo/nai-macos:26.5-gui-base"
+            )
+            .map(|d| d.image_id.as_str()),
             Some("nai-macos-26.5-gui-base")
         );
-        assert!(find_local_image_detail(&imgs, "registry.example.com/demo/nai-macos:other").is_none());
+        assert!(
+            find_local_image_detail(&imgs, "registry.example.com/demo/nai-macos:other").is_none()
+        );
     }
 }

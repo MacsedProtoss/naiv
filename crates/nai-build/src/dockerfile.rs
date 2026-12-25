@@ -111,9 +111,7 @@ pub fn parse_explicit_size_mib(value: &str) -> Result<u64> {
         "g" | "gb" | "gib" => num
             .checked_mul(1024)
             .ok_or_else(|| anyhow!("memory size '{value}' overflows"))?,
-        _ => bail!(
-            "invalid memory size unit in '{value}' (expected M, MB, MiB, G, GB, or GiB)"
-        ),
+        _ => bail!("invalid memory size unit in '{value}' (expected M, MB, MiB, G, GB, or GiB)"),
     };
     if !(MIN_MIB..=MAX_MIB).contains(&mib) {
         bail!("memory size '{value}' ({mib} MiB) out of range (expected 512M..=128G)");
@@ -162,15 +160,11 @@ pub fn parse_display_spec(value: &str) -> Result<String> {
             let sc_num = sc_lower
                 .strip_suffix('x')
                 .ok_or_else(|| {
-                    anyhow!(
-                        "invalid display spec '{value}' (expected <W>x<H> or <W>x<H>@<1-3>x)"
-                    )
+                    anyhow!("invalid display spec '{value}' (expected <W>x<H> or <W>x<H>@<1-3>x)")
                 })?
                 .parse::<u32>()
                 .map_err(|_| {
-                    anyhow!(
-                        "invalid display scale in '{value}' (expected @1x, @2x, or @3x)"
-                    )
+                    anyhow!("invalid display scale in '{value}' (expected @1x, @2x, or @3x)")
                 })?;
             if !(1..=3).contains(&sc_num) {
                 bail!("display scale in '{value}' out of range (expected 1..=3)");
@@ -192,9 +186,7 @@ pub fn parse_display_spec(value: &str) -> Result<String> {
         .parse()
         .map_err(|_| anyhow!("invalid display height in '{value}'"))?;
     if !(640..=7680).contains(&w) || !(480..=4320).contains(&h) {
-        bail!(
-            "display resolution '{w}x{h}' out of range (expected 640..=7680 x 480..=4320)"
-        );
+        bail!("display resolution '{w}x{h}' out of range (expected 640..=7680 x 480..=4320)");
     }
     Ok(match scale {
         Some(sc) => format!("{w}x{h}@{sc}x"),
@@ -242,10 +234,7 @@ pub fn parse_nai_directives(input: &str) -> Result<BuildDirectives> {
             continue;
         };
         let key = raw_key.trim().to_ascii_lowercase();
-        if !key.starts_with("nai-")
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        if !key.starts_with("nai-") || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
             continue;
         }
@@ -288,9 +277,8 @@ pub fn parse_nai_directives(input: &str) -> Result<BuildDirectives> {
                     Some(parse_cpus_value(val).map_err(|e| anyhow!("line {line_no}: {e}"))?);
             }
             "nai-build-memory" => {
-                out.build_memory_mb = Some(
-                    parse_explicit_size_mib(val).map_err(|e| anyhow!("line {line_no}: {e}"))?,
-                );
+                out.build_memory_mb =
+                    Some(parse_explicit_size_mib(val).map_err(|e| anyhow!("line {line_no}: {e}"))?);
             }
             "nai-build-network" => {
                 out.build_network = Some(
@@ -298,9 +286,8 @@ pub fn parse_nai_directives(input: &str) -> Result<BuildDirectives> {
                 );
             }
             "nai-build-timeout" => {
-                out.build_timeout_secs = Some(
-                    parse_duration_secs(val).map_err(|e| anyhow!("line {line_no}: {e}"))?,
-                );
+                out.build_timeout_secs =
+                    Some(parse_duration_secs(val).map_err(|e| anyhow!("line {line_no}: {e}"))?);
             }
             _ => {
                 bail!("line {line_no}: unknown # {key} directive");
@@ -331,9 +318,8 @@ pub fn parse_recommend_labels(labels: &BTreeMap<String, String>) -> Result<Parse
         );
     }
     if let Some(v) = labels.get("org.nai-vm.recommend.cpus") {
-        parsed.recommend.cpus = Some(
-            parse_cpus_value(v).map_err(|e| anyhow!("LABEL org.nai-vm.recommend.cpus: {e}"))?,
-        );
+        parsed.recommend.cpus =
+            Some(parse_cpus_value(v).map_err(|e| anyhow!("LABEL org.nai-vm.recommend.cpus: {e}"))?);
     }
     if let Some(v) = labels.get("org.nai-vm.recommend.memory") {
         parsed.recommend.memory_mb = Some(
