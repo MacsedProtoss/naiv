@@ -39,6 +39,30 @@ use std::sync::Arc;
 const QUARANTINE_XATTR: &[u8] = b"com.apple.quarantine";
 const MAX_WRITE_SIZE: u32 = 1024 * 1024; // 1 MiB
 const MAX_PAGES: u16 = 256; // 1 MiB / 4 KiB
+/// Minimum block size reported in `FUSE_STATFS` / `FuseAttr.blksize`.
+///
+/// Apple Silicon ARM64 macOS guests use a 16 KiB `PAGE_SIZE`. On macOS 26/27,
+/// `AppleVirtIOFS`'s `cluster_io` / `virtiofs_vnop_strategy` breaks when
+/// `FUSE_STATFS` reports a 4 KiB `bsize` (host APFS default): reads on files
+/// `< 16 KiB` fail with `EIO` (driver over-requests 16 KiB and rejects the
+/// short EOF reply) and reads on files `>= 16 KiB` spin forever inside
+/// `virtiofs_vnop_strategy -> buf_biodone` without ever issuing `FUSE_READ`.
+pub(super) const MIN_FUSE_BLOCK_SIZE: u32 = 16 * 1024;
+
+/// Normalize host `fstatfs` block size and block counts to at least `MIN_FUSE_BLOCK_SIZE`
+/// (16 KiB) for Apple Silicon `AppleVirtIOFS` compatibility while preserving reported byte capacity.
+pub(crate) fn normalize_statfs_geometry(
+    host_bsize: u32,
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+) -> (u32, u64, u64, u64) {
+    let hb = u64::from(host_bsize).max(512);
+    let bsize = hb.max(u64::from(MIN_FUSE_BLOCK_SIZE));
+    let scale =
+        |count: u64| -> u64 { ((u128::from(count) * u128::from(hb)) / u128::from(bsize)) as u64 };
+    (bsize as u32, scale(blocks), scale(bfree), scale(bavail))
+}
 
 /// Snapshot of one active inode mapping (for same-directory snapshot restore).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -667,16 +691,18 @@ impl PassthroughFs {
         if ret != 0 {
             return Err(last_os_error_fuse());
         }
+        let (bsize, blocks, bfree, bavail) =
+            normalize_statfs_geometry(st.f_bsize, st.f_blocks, st.f_bfree, st.f_bavail);
         let out = FuseStatfsOut {
             st: FuseKstatfs {
-                blocks: st.f_blocks,
-                bfree: st.f_bfree,
-                bavail: st.f_bavail,
+                blocks,
+                bfree,
+                bavail,
                 files: st.f_files,
                 ffree: st.f_ffree,
-                bsize: st.f_bsize,
+                bsize,
                 namelen: 255,
-                frsize: st.f_bsize,
+                frsize: bsize,
                 padding: 0,
                 spare: [0; 6],
             },
