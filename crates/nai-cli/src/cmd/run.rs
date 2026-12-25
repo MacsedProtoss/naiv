@@ -277,9 +277,9 @@ pub struct CreateArgs {
     /// Machine profile: `headless` (`macos-headless`) or `gui` (`macos-gui`).
     #[arg(long, default_value = "headless")]
     pub profile: String,
-    /// Virtual display logical size `WxH` when using `gui` profile.
-    #[arg(long, default_value = "1280x800")]
-    pub display: String,
+    /// Virtual display logical size `WxH` (defaults to `1280x800` on macOS; template default on `vphone`).
+    #[arg(long)]
+    pub display: Option<String>,
     /// Enable 2x Retina HiDPI display scaling (`gui` profile).
     #[arg(long)]
     pub hidpi: bool,
@@ -574,7 +574,7 @@ fn build_vm_config(
     vm_id: String,
     image: String,
     profile_str: &str,
-    display_str: &str,
+    display_str: Option<&str>,
     hidpi: bool,
     cpus: u32,
     memory_str: &str,
@@ -618,10 +618,29 @@ fn build_vm_config(
         }
     }
     let profile = parse_profile(profile_str)?;
-    let (display_width, display_height) = parse_display(display_str)?;
+    let (display_width, display_height) = match display_str {
+        Some(spec) => {
+            let (w, h) = parse_display(spec)?;
+            (Some(w), Some(h))
+        }
+        None if profile == nai_protocol::MachineProfile::Vphone => (None, None),
+        None => {
+            let (w, h) = parse_display("1280x800")?;
+            (Some(w), Some(h))
+        }
+    };
     let memory_mib = parse_memory_mib(memory_str)?;
     let disk_backend = parse_disk_backend(disk_backend_str)?;
-    let boot_mode = if let Some(k) = kernel {
+    let boot_mode = if profile == nai_protocol::MachineProfile::Vphone {
+        BootMode::Vphone {
+            template_dir: firmware,
+            ecid: None,
+            boot_args,
+            screen_ppi: None,
+            screen_scale: None,
+            mac_address: None,
+        }
+    } else if let Some(k) = kernel {
         BootMode::DirectKernel {
             kernel_path: k,
             dtb_path: None,
@@ -682,8 +701,8 @@ fn build_vm_config(
         dial_sock,
         vsock_sock: None,
         inherited_lease_fds: vec![],
-        display_width: Some(display_width),
-        display_height: Some(display_height),
+        display_width,
+        display_height,
         display_hidpi: hidpi,
         mounts: parsed_mounts,
         reserved_fs_slots: mount_slots,
@@ -705,6 +724,7 @@ fn build_vm_config(
         },
         dax_file: None,
         labels: std::collections::BTreeMap::new(),
+        api_sock: None,
     })
 }
 
@@ -716,7 +736,7 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
         vm_id,
         args.image,
         &args.profile,
-        &args.display,
+        args.display.as_deref(),
         args.hidpi,
         args.cpus,
         &args.memory,
@@ -1072,6 +1092,7 @@ async fn create_and_start_from_image(
     // `recommend.{cpus, memory_mb, display}` when `explicit_*` flags are false; client still passes
     // `image_detail.profile` so client-side mount-slot validation matches the target profile.
     let default_profile = image_detail.map(|d| d.profile.as_str());
+    let profile_known = args.profile.is_some() || default_profile.is_some();
     let effective_profile = args
         .profile
         .as_deref()
@@ -1083,7 +1104,7 @@ async fn create_and_start_from_image(
         vm_id.clone(),
         image_name,
         effective_profile,
-        args.display.as_deref().unwrap_or("1280x800"),
+        args.display.as_deref(),
         args.hidpi,
         args.cpus.unwrap_or(4),
         args.memory.as_deref().unwrap_or("4G"),
@@ -1105,6 +1126,13 @@ async fn create_and_start_from_image(
         args.no_dax,
         &args.network,
     )?;
+    // Preserve omitted display dimensions when neither `--profile` nor local image metadata is
+    // known (e.g. first remote pull of a vphone OCI image), so the node can apply profile-specific
+    // defaults after resolving the image rather than inheriting macOS 1280x800 dimensions.
+    if args.display.is_none() && !profile_known {
+        cfg.display_width = None;
+        cfg.display_height = None;
+    }
     cfg.vcpu_scheduling = args.scheduling.config();
     let mut req_body = json!({
         "config": cfg,
@@ -1358,7 +1386,7 @@ mod tests {
             "vm-remote-1".to_string(),
             "macos:26.5-headless".to_string(),
             "headless",
-            "1280x800",
+            Some("1280x800"),
             false,
             4,
             "4G",
@@ -1432,7 +1460,7 @@ mod tests {
                 "vm-remote-bad".to_string(),
                 "macos:26.5-headless".to_string(),
                 "headless",
-                "1280x800",
+                Some("1280x800"),
                 false,
                 4,
                 "4G",
@@ -1536,5 +1564,205 @@ mod tests {
         assert!(
             find_local_image_detail(&imgs, "registry.example.com/demo/nai-macos:other").is_none()
         );
+    }
+
+    #[test]
+    fn build_vm_config_preserves_explicit_vphone_display_spellings() {
+        let dir = PathBuf::from("/tmp/nai-cli-display-test");
+        let net = NetworkCliArgs::default();
+        let build = |profile: &str, disp: Option<&str>| {
+            build_vm_config(
+                &dir,
+                false,
+                "vm-disp".into(),
+                "img".into(),
+                profile,
+                disp,
+                false,
+                2,
+                "4g",
+                "overlaybd",
+                None,
+                None,
+                None,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                0,
+                &[],
+                None,
+                None,
+                "off",
+                None,
+                false,
+                &net,
+            )
+            .unwrap()
+        };
+
+        let omitted = build("vphone", None);
+        assert_eq!(omitted.display_width, None);
+        assert_eq!(omitted.display_height, None);
+
+        let lower = build("vphone", Some("1280x800"));
+        assert_eq!(lower.display_width, Some(1280));
+        assert_eq!(lower.display_height, Some(800));
+
+        let upper = build("vphone", Some("1280X800"));
+        assert_eq!(upper.display_width, Some(1280));
+        assert_eq!(upper.display_height, Some(800));
+
+        let mac_default = build("headless", None);
+        assert_eq!(mac_default.display_width, Some(1280));
+        assert_eq!(mac_default.display_height, Some(800));
+    }
+
+    #[tokio::test]
+    async fn first_remote_run_omits_display_defaults_when_profile_unknown_and_keeps_explicit_display(
+    ) {
+        use clap::Parser;
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::{Bytes, Incoming};
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_srv = Arc::clone(&captured);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured_conn = Arc::clone(&captured_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let captured_req = Arc::clone(&captured_conn);
+                        async move {
+                            let method = req.method().as_str().to_string();
+                            let path = req.uri().path().to_string();
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|b| b.to_bytes())
+                                .unwrap_or_default();
+                            let (status, val) = match (method.as_str(), path.as_str()) {
+                                ("GET", "/v1/images") | ("GET", "/v1/snapshots") => {
+                                    (StatusCode::OK, json!([]))
+                                }
+                                ("POST", "/v1/vms") => {
+                                    let parsed: serde_json::Value =
+                                        serde_json::from_slice(&body_bytes).unwrap_or(json!({}));
+                                    let vm_id = parsed["config"]["vm_id"]
+                                        .as_str()
+                                        .unwrap_or("vm-test")
+                                        .to_string();
+                                    captured_req.lock().unwrap().push(parsed);
+                                    (
+                                        StatusCode::CREATED,
+                                        json!({
+                                            "vm_id": vm_id,
+                                            "name": vm_id,
+                                            "profile": "vphone",
+                                            "state": "running",
+                                            "pid": 42,
+                                            "cpus": 4,
+                                            "memory_mib": 4096,
+                                            "dial_sock": "/tmp/dial.sock",
+                                            "control_sock": "/tmp/ctrl.sock",
+                                            "network_mode": nai_protocol::NetworkMode::DynamicProxy,
+                                            "image_id": "registry.example.com/team/phone:v1",
+                                            "parent_snapshot": null,
+                                            "ports": [],
+                                            "labels": {},
+                                            "created_at_unix_ms": 1700000000000u64
+                                        }),
+                                    )
+                                }
+                                _ => (StatusCode::NOT_FOUND, json!({"error": "not found"})),
+                            };
+                            let resp = Response::builder()
+                                .status(status)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(val.to_string())))
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let client = NaiClient::with_endpoint(
+            PathBuf::from("/tmp/nai-cli-first-remote-run"),
+            &format!("http://{addr}"),
+            None,
+        )
+        .unwrap();
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            run: RunArgs,
+        }
+
+        // Case 1: unknown first-pull OCI image without --profile or --display -> omit display dims.
+        let cli1 =
+            TestCli::try_parse_from(["run", "registry.example.com/team/phone:v1", "--cold", "-d"])
+                .unwrap();
+        handle_run(
+            &client,
+            cli1.run,
+            OutputCtx {
+                mode: crate::output::OutputMode::Json,
+                quiet: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Case 2: explicit --display 1280x800 without --profile -> preserve explicit dimensions.
+        let cli2 = TestCli::try_parse_from([
+            "run",
+            "registry.example.com/team/phone:v1",
+            "--cold",
+            "-d",
+            "--display",
+            "1280x800",
+        ])
+        .unwrap();
+        handle_run(
+            &client,
+            cli2.run,
+            OutputCtx {
+                mode: crate::output::OutputMode::Json,
+                quiet: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        srv.abort();
+
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+
+        assert!(bodies[0]["config"]["display_width"].is_null());
+        assert!(bodies[0]["config"]["display_height"].is_null());
+        assert_eq!(bodies[0]["explicit_display"], json!(false));
+
+        assert_eq!(bodies[1]["config"]["display_width"], json!(1280));
+        assert_eq!(bodies[1]["config"]["display_height"], json!(800));
+        assert_eq!(bodies[1]["explicit_display"], json!(true));
     }
 }

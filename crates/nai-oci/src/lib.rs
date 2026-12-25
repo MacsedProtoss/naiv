@@ -1702,6 +1702,7 @@ pub async fn push_oci_image_with_progress(
             ImageKind::Macos => "macos",
             ImageKind::Linux => "linux",
             ImageKind::DataDisk => "data-disk",
+            ImageKind::Ios => "ios",
         },
         "architecture": "arm64",
         "profile": args.profile,

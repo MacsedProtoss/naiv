@@ -123,6 +123,14 @@ pub enum MachineProfile {
     MacosHeadless,
     /// GUI macOS VM with upstream `reims-vgpu` acceleration (M2).
     MacosGui,
+    /// Virtualized Apple Silicon iPhone / iPad (`vresearch1` / `vphone600ap`) via `nai-vmm-vphone`.
+    #[serde(
+        alias = "ios",
+        alias = "ipados",
+        alias = "iphone",
+        alias = "iphone-duo"
+    )]
+    Vphone,
 }
 
 impl MachineProfile {
@@ -130,6 +138,18 @@ impl MachineProfile {
         match self {
             Self::MacosHeadless => "macos-headless",
             Self::MacosGui => "macos-gui",
+            Self::Vphone => "vphone",
+        }
+    }
+
+    /// Parse canonical profile names and common aliases (case-insensitive, trimmed).
+    /// Covers every serde wire name/alias plus the CLI shorthand labels (`headless`, `gui`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "macos-headless" | "headless" => Some(Self::MacosHeadless),
+            "macos-gui" | "gui" => Some(Self::MacosGui),
+            "vphone" | "ios" | "ipados" | "iphone" | "iphone-duo" => Some(Self::Vphone),
+            _ => None,
         }
     }
 }
@@ -161,6 +181,21 @@ pub enum BootMode {
         initrd_path: Option<PathBuf>,
         #[serde(default)]
         boot_args: Option<String>,
+    },
+    /// `vresearch1` / `vphone600ap` IMG4 + SPTM/TXM + OpenSEP dual-VM boot (`nai-vmm-vphone`).
+    Vphone {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template_dir: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ecid: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot_args: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen_ppi: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen_scale: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mac_address: Option<String>,
     },
 }
 
@@ -523,6 +558,9 @@ pub struct VmConfig {
     /// `com.docker.compose.service`, `com.docker.compose.config-hash`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    /// Optional Unix domain socket path for `nai-vmm-vphone` HTTP/WS host API (`<run_dir>/api.sock`, `0600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_sock: Option<PathBuf>,
 }
 
 impl VmConfig {
@@ -788,6 +826,8 @@ pub enum ImageKind {
     Macos,
     Linux,
     DataDisk,
+    #[serde(alias = "vphone")]
+    Ios,
 }
 
 /// Guest rootfs filesystem type.
@@ -806,6 +846,7 @@ pub enum BootContractKind {
     #[default]
     VmappleDirect,
     DirectKernel,
+    VphoneImg4,
 }
 
 /// Single OverlayBD read-only layer reference in an image stack (bottom-to-top).
@@ -1413,5 +1454,44 @@ mod tests {
             fallback.direct_storage_spec(),
             "oci://registry.example.com/demo/nai-macos:26.5-headless"
         );
+    }
+}
+
+#[cfg(test)]
+mod profile_parse_tests {
+    use super::MachineProfile;
+
+    #[test]
+    fn machine_profile_parse_matches_serde_aliases() {
+        let serde_wire_cases = [
+            ("macos-headless", MachineProfile::MacosHeadless),
+            ("macos-gui", MachineProfile::MacosGui),
+            ("vphone", MachineProfile::Vphone),
+            ("ios", MachineProfile::Vphone),
+            ("ipados", MachineProfile::Vphone),
+            ("iphone", MachineProfile::Vphone),
+            ("iphone-duo", MachineProfile::Vphone),
+        ];
+        for (wire, expected) in serde_wire_cases {
+            let from_serde: MachineProfile =
+                serde_json::from_str(&format!("\"{wire}\"")).expect("serde deserialize");
+            assert_eq!(from_serde, expected, "serde alias {wire}");
+            assert_eq!(
+                MachineProfile::parse(wire),
+                Some(expected),
+                "parse wire {wire}"
+            );
+            assert_eq!(
+                MachineProfile::parse(&wire.to_ascii_uppercase()),
+                Some(expected),
+                "parse uppercase {wire}"
+            );
+        }
+        assert_eq!(
+            MachineProfile::parse("headless"),
+            Some(MachineProfile::MacosHeadless)
+        );
+        assert_eq!(MachineProfile::parse("gui"), Some(MachineProfile::MacosGui));
+        assert_eq!(MachineProfile::parse("unknown"), None);
     }
 }

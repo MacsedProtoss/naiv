@@ -947,6 +947,7 @@ impl ManagerState {
         let profile = match params.get("profile").and_then(|v| v.as_str()) {
             Some("gui" | "macos-gui") => MachineProfile::MacosGui,
             Some("headless" | "macos-headless") => MachineProfile::MacosHeadless,
+            Some("vphone" | "ios" | "ipados" | "iphone" | "iphone-duo") => MachineProfile::Vphone,
             Some(other) => bail!("unsupported profile '{other}'"),
             None => rec.profile,
         };
@@ -1081,6 +1082,7 @@ impl ManagerState {
             dax_mode: nai_protocol::DaxMode::Auto,
             dax_file: None,
             labels: warm_labels,
+            api_sock: None,
         };
 
         let _ = self

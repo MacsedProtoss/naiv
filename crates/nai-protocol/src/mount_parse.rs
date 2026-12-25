@@ -1048,6 +1048,7 @@ pub fn max_mount_slots_for_profile(profile: MachineProfile, has_aux: bool) -> us
         + match profile {
             MachineProfile::MacosHeadless => 0,
             MachineProfile::MacosGui => 3, // avp-hid + virtio-input + xhci
+            MachineProfile::Vphone => 4,   // vsock + input + snd + balloon
         };
     // Each VirtIO/xHCI PCI device uses up to 4 MSI-X vectors; 128 vectors cover all 31 Bus-0 slots.
     let max_by_msix = (128usize.saturating_sub(base_devices * 4)) / 4;

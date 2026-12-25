@@ -208,6 +208,7 @@ impl ImportOp {
                 ImageKind::Macos => "macos",
                 ImageKind::Linux => "linux",
                 ImageKind::DataDisk => "data-disk",
+                ImageKind::Ios => "ios",
             };
             parts.push(format!("kind={ks}"));
         }

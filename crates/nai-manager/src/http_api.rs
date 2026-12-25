@@ -3129,6 +3129,7 @@ mod tests {
                 dax_mode: nai_protocol::DaxMode::Auto,
                 dax_file: None,
                 labels: std::collections::BTreeMap::new(),
+                api_sock: None,
             };
             state.vms.lock().insert(
                 vm_id.clone(),
@@ -3375,6 +3376,7 @@ mod tests {
                 dax_mode: nai_protocol::DaxMode::Auto,
                 dax_file: None,
                 labels: Default::default(),
+                api_sock: None,
             };
             state.vms.lock().insert(
                 vm_id.clone(),

@@ -249,6 +249,19 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
         false
     };
 
+    let vmm_vphone_path = find_internal_bin("nai-vmm-vphone");
+    let vmm_vphone_exists = vmm_vphone_path.is_file();
+    let vmm_vphone_has_hv = if vmm_vphone_exists {
+        Command::new("codesign")
+            .args(["-d", "--entitlements", ":-"])
+            .arg(&vmm_vphone_path)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("com.apple.security.hypervisor"))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
     let helper_path = find_internal_bin("nai-ipsw-helper");
     let helper_exists = helper_path.is_file();
     let helper_has_vz = if helper_exists {
@@ -286,6 +299,8 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
             "sip_status": sip,
             "vmm_binary": if vmm_exists { Some(&vmm_path) } else { None },
             "vmm_hypervisor_entitlement": vmm_has_hv,
+            "vmm_vphone_binary": if vmm_vphone_exists { Some(&vmm_vphone_path) } else { None },
+            "vmm_vphone_hypervisor_entitlement": vmm_vphone_has_hv,
             "ipsw_helper_binary": if helper_exists { Some(&helper_path) } else { None },
             "ipsw_helper_vz_entitlement": helper_has_vz,
             "ambrosia_firmware": if ambrosia_exists { Some(&ambrosia_path) } else { None },
@@ -331,6 +346,19 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
         );
     } else {
         println!("nai-vmm binary   : not found beside nai CLI or in ../libexec/nai/");
+    }
+    if vmm_vphone_exists {
+        println!(
+            "nai-vmm-vphone   : {} (hypervisor entitlement: {})",
+            vmm_vphone_path.display(),
+            if vmm_vphone_has_hv {
+                "OK"
+            } else {
+                "MISSING — codesign with com.apple.security.hypervisor"
+            }
+        );
+    } else {
+        println!("nai-vmm-vphone   : not found beside nai CLI or in ../libexec/nai/");
     }
     if helper_exists {
         println!(

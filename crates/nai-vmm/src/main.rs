@@ -720,6 +720,9 @@ async fn async_main(args: Args) -> Result<()> {
     let entry_pc = match config.boot_mode {
         BootMode::Ambrosia { .. } => FIRMWARE_BASE,
         BootMode::DirectKernel { .. } => RAM_BASE_GPA,
+        BootMode::Vphone { .. } => {
+            anyhow::bail!("MachineProfile::Vphone / BootMode::Vphone requires nai-vmm-vphone")
+        }
     };
 
     // 6. Background event-driven RX pump delivering host->guest Ethernet frames into virtio-net

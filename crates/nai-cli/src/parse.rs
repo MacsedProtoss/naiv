@@ -137,11 +137,12 @@ pub fn parse_display(s: &str) -> Result<(u32, u32)> {
 }
 
 pub fn parse_profile(s: &str) -> Result<MachineProfile> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "macos-gui" | "gui" => Ok(MachineProfile::MacosGui),
-        "macos-headless" | "headless" => Ok(MachineProfile::MacosHeadless),
-        other => bail!("unknown --profile '{other}' (expected headless or gui)"),
-    }
+    MachineProfile::parse(s).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown --profile '{}' (expected headless, gui, or vphone)",
+            s.trim()
+        )
+    })
 }
 
 pub fn parse_disk_backend(s: &str) -> Result<DiskBackendKind> {

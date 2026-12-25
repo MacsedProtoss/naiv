@@ -92,6 +92,7 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         dax_mode: nai_protocol::DaxMode::Auto,
         dax_file: None,
         labels: std::collections::BTreeMap::new(),
+        api_sock: None,
     };
 
     let t0 = std::time::Instant::now();

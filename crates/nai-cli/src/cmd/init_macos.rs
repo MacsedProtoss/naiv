@@ -713,6 +713,7 @@ async fn converge_stock_firstboot(
         dax_mode: nai_protocol::DaxMode::Auto,
         dax_file: None,
         labels: Default::default(),
+        api_sock: None,
     };
 
     eprintln!("[init] running Stock headless first-boot convergence ({vm_id})...");
@@ -1430,6 +1431,7 @@ async fn run_shell_in_builder_vm(
         dax_mode: nai_protocol::DaxMode::Auto,
         dax_file: None,
         labels: Default::default(),
+        api_sock: None,
     };
 
     let t_bvm_boot = std::time::Instant::now();

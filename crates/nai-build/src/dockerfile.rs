@@ -63,15 +63,13 @@ pub fn normalize_compression(value: &str) -> Result<&'static str> {
     }
 }
 
-/// Normalize a machine profile string (`macos-headless`, `headless`, `macos-gui`, `gui`).
+/// Normalize a machine profile string (`macos-headless`, `headless`, `macos-gui`, `gui`, `vphone`).
 pub fn parse_profile_value(value: &str) -> Result<MachineProfile> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "headless" | "macos-headless" => Ok(MachineProfile::MacosHeadless),
-        "gui" | "macos-gui" => Ok(MachineProfile::MacosGui),
-        _ => bail!(
-            "invalid machine profile '{value}' (expected macos-headless, headless, macos-gui, or gui)"
-        ),
-    }
+    MachineProfile::parse(value).ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid machine profile '{value}' (expected macos-headless, headless, macos-gui, gui, or vphone)"
+        )
+    })
 }
 
 /// Parse a build network mode (`nat` or `none`).
@@ -1337,8 +1335,9 @@ fn parse_import_op(
                         "macos" => ImageKind::Macos,
                         "linux" => ImageKind::Linux,
                         "data-disk" | "datadisk" => ImageKind::DataDisk,
+                        "ios" | "vphone" => ImageKind::Ios,
                         other => bail!(
-                            "Dockerfile line {line_no}: invalid IMPORT kind='{other}' (expected macos, linux, or data-disk)"
+                            "Dockerfile line {line_no}: invalid IMPORT kind='{other}' (expected macos, linux, ios, or data-disk)"
                         ),
                     });
                 }

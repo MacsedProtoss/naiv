@@ -807,6 +807,7 @@ impl VmRuntimeProvider for ManagerVmProvider {
             dax_mode: nai_protocol::DaxMode::Auto,
             dax_file: None,
             labels: BTreeMap::new(),
+            api_sock: None,
         };
 
         let _ = self

@@ -1112,6 +1112,7 @@ impl ManagerState {
                         .transpose()
                         .context("parse fork `labels`")?
                         .unwrap_or_default(),
+                    api_sock: None,
                 };
                 let fork_traffic_token = self.traffic_token_for(&new_vm_id, &cfg.network_policy);
                 let rec = VmRecord {
@@ -2939,6 +2940,13 @@ pub(crate) fn evaluate_warm_snapshot_eligibility(
                 }
             }
         }
+        BootMode::Vphone { boot_args, .. } => {
+            if let Some(ref ba) = boot_args {
+                if img.boot_args.as_deref() != Some(ba.as_str()) {
+                    return Err("custom boot_args override requested".to_string());
+                }
+            }
+        }
     }
     // Check direct mounts immediately; named/anonymous volume specs (`volume_name.is_some()`)
     // may resolve to `dir` virtio-fs mounts inside `fork_vm`, so only direct mounts are pre-checked here.
@@ -3150,6 +3158,7 @@ mod tests {
             dax_mode: nai_protocol::DaxMode::Auto,
             dax_file: None,
             labels: BTreeMap::new(),
+            api_sock: None,
         }
     }
 

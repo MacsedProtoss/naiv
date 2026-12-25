@@ -95,7 +95,9 @@ impl MemoryReclaimCoordinator {
     ) -> Arc<Self> {
         let default_min_bytes = match profile {
             MachineProfile::MacosHeadless => (1536 * MIB).max(guest_ram_bytes * 40 / 100),
-            MachineProfile::MacosGui => (2048 * MIB).max(guest_ram_bytes * 50 / 100),
+            MachineProfile::MacosGui | MachineProfile::Vphone => {
+                (2048 * MIB).max(guest_ram_bytes * 50 / 100)
+            }
         }
         .min(guest_ram_bytes);
         let min_memory_bytes = cfg
@@ -104,7 +106,7 @@ impl MemoryReclaimCoordinator {
             .unwrap_or(default_min_bytes);
         let default_headroom_mib = match profile {
             MachineProfile::MacosHeadless => 512,
-            MachineProfile::MacosGui => 768,
+            MachineProfile::MacosGui | MachineProfile::Vphone => 768,
         };
         let target_headroom_bytes = cfg
             .target_headroom_mib

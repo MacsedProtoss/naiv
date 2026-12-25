@@ -120,6 +120,9 @@ impl VmMachine {
                 }
                 Ok(())
             }
+            BootMode::Vphone { .. } => {
+                anyhow::bail!("BootMode::Vphone must be launched with nai-vmm-vphone, not nai-vmm")
+            }
             BootMode::DirectKernel {
                 kernel_path,
                 initrd_path,

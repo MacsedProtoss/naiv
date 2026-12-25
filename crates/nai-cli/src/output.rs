@@ -492,6 +492,7 @@ pub fn format_profile(profile: MachineProfile) -> &'static str {
     match profile {
         MachineProfile::MacosHeadless => "headless",
         MachineProfile::MacosGui => "gui",
+        MachineProfile::Vphone => "vphone",
     }
 }
 
