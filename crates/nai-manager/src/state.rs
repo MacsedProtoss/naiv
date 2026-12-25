@@ -73,6 +73,7 @@ pub(crate) struct VolumeRecord {
 pub(crate) struct ManagerState {
     pub(crate) data_dir: PathBuf,
     vmm_bin: PathBuf,
+    pub(crate) vmm_vphone_bin: PathBuf,
     tools_source: Mutex<crate::tools::ToolsSource>,
     pub(crate) proxy_bind: SocketAddr,
     pub(crate) storaged_sock: Option<PathBuf>,
@@ -115,39 +116,17 @@ impl ManagerState {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn new(
         data_dir: PathBuf,
-        vmm_bin: PathBuf,
         proxy_bind: SocketAddr,
         storaged_sock: Option<PathBuf>,
         api_token: Option<String>,
-    ) -> Result<Arc<Self>> {
-        Self::new_with_network(
-            data_dir,
-            vmm_bin,
-            proxy_bind,
-            storaged_sock,
-            api_token,
-            NodeNetworkConfig::default(),
-            None,
-        )
-    }
-
-    pub(crate) fn new_with_network(
-        data_dir: PathBuf,
-        vmm_bin: PathBuf,
-        proxy_bind: SocketAddr,
-        storaged_sock: Option<PathBuf>,
-        api_token: Option<String>,
-        node_network: NodeNetworkConfig,
-        access_token_seed: Option<&str>,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir.join("images"))?;
         std::fs::create_dir_all(data_dir.join("run"))?;
         std::fs::create_dir_all(data_dir.join("volumes"))?;
         let snapshots = SnapshotStore::new(data_dir.join("snapshots"))?;
-        let access_tokens = AccessTokenManager::load_or_create(&data_dir, access_token_seed)?;
+        let access_tokens = AccessTokenManager::load_or_create(&data_dir, None)?;
         let images = load_json_map(&data_dir.join("images.json"))?;
         let vms = load_json_map(&data_dir.join("vms.json"))?;
         let volumes = load_json_map(&data_dir.join("volumes.json"))?;
@@ -156,7 +135,8 @@ impl ManagerState {
         let metrics = Arc::new(MetricsStore::new());
         Ok(Arc::new(Self {
             data_dir,
-            vmm_bin,
+            vmm_bin: crate::default_vmm_bin(),
+            vmm_vphone_bin: crate::default_vmm_vphone_bin(),
             tools_source: Mutex::new(crate::tools::ToolsSource::default()),
             proxy_bind,
             storaged_sock,
@@ -164,7 +144,7 @@ impl ManagerState {
             vm_starting_count: Arc::new(AtomicUsize::new(0)),
             snapshots,
             dial_registry: VmDialRegistry::new(),
-            node_network,
+            node_network: NodeNetworkConfig::default(),
             access_tokens,
             network_update_lock: tokio::sync::Mutex::new(()),
             images: Mutex::new(images),
@@ -179,6 +159,37 @@ impl ManagerState {
             metrics,
             shutdown: Arc::new(tokio::sync::Notify::new()),
         }))
+    }
+
+    pub(crate) fn with_network(
+        mut self: Arc<Self>,
+        node_network: NodeNetworkConfig,
+        access_token_seed: Option<&str>,
+    ) -> Result<Arc<Self>> {
+        let access_tokens = AccessTokenManager::load_or_create(&self.data_dir, access_token_seed)?;
+        let s = Arc::get_mut(&mut self).expect("ManagerState uniquely owned during construction");
+        s.node_network = node_network;
+        s.access_tokens = access_tokens;
+        Ok(self)
+    }
+
+    pub(crate) fn with_vmm_bin(mut self: Arc<Self>, vmm_bin: PathBuf) -> Arc<Self> {
+        let s = Arc::get_mut(&mut self).expect("ManagerState uniquely owned during construction");
+        s.vmm_bin = vmm_bin;
+        self
+    }
+
+    pub(crate) fn with_vmm_vphone_bin(mut self: Arc<Self>, vmm_vphone_bin: PathBuf) -> Arc<Self> {
+        let s = Arc::get_mut(&mut self).expect("ManagerState uniquely owned during construction");
+        s.vmm_vphone_bin = vmm_vphone_bin;
+        self
+    }
+
+    fn vmm_bin_for(&self, profile: nai_protocol::MachineProfile) -> &std::path::Path {
+        match profile {
+            nai_protocol::MachineProfile::Vphone => &self.vmm_vphone_bin,
+            _ => &self.vmm_bin,
+        }
     }
 
     pub(crate) fn traffic_token_for(
@@ -692,6 +703,7 @@ impl ManagerState {
                 self.metrics.remove(vm_id);
                 self.persist_vms()?;
                 if let Some(run_dir) = safe_child_path(&self.data_dir.join("run"), vm_id) {
+                    cleanup_short_socket_dirs(&run_dir);
                     if run_dir.exists() {
                         let _ = std::fs::remove_dir_all(&run_dir);
                     }
@@ -1028,6 +1040,12 @@ impl ManagerState {
                     .map_err(|e| anyhow::anyhow!(e))?;
                 let mut fork_always_denied = Vec::new();
                 self.merge_node_always_denied(&mut fork_always_denied);
+
+                anyhow::ensure!(
+                    profile_supports_snapshot(manifest.profile),
+                    "{} snapshot fork is not supported yet",
+                    manifest.profile.as_str()
+                );
 
                 let run_dir = self.data_dir.join("run").join(&new_vm_id);
                 std::fs::create_dir_all(&run_dir)?;
@@ -1599,18 +1617,29 @@ impl ManagerState {
                     persisted.config.overlaybd_lower_layers = eff_layers;
                 }
             }
-            if let nai_protocol::BootMode::Ambrosia {
-                ref mut ecid,
-                ref mut boot_args,
-                ..
-            } = persisted.config.boot_mode
-            {
-                if ecid.is_none() {
-                    *ecid = img.ecid;
+            apply_image_vphone_boot_defaults(&mut persisted.config, &img);
+            match persisted.config.boot_mode {
+                nai_protocol::BootMode::Ambrosia {
+                    ref mut ecid,
+                    ref mut boot_args,
+                    ..
                 }
-                if boot_args.is_none() {
-                    *boot_args = img.boot_args.clone();
+                | nai_protocol::BootMode::Vphone {
+                    ref mut ecid,
+                    ref mut boot_args,
+                    ..
+                } => {
+                    if ecid.is_none() {
+                        *ecid = img.ecid;
+                    }
+                    if boot_args.is_none() {
+                        *boot_args = img.boot_args.clone();
+                    }
                 }
+                nai_protocol::BootMode::DirectKernel { .. } => {}
+            }
+            if persisted.config.aux_disk.is_none() {
+                persisted.config.aux_disk = img.aux_path.clone();
             }
             if persisted.config.kernel_override.is_none() && img.kernel_path.is_some() {
                 persisted.config.kernel_override = img.kernel_path.clone();
@@ -1618,7 +1647,8 @@ impl ManagerState {
                     persisted.config.kernel_digest = img.lineage.kernel_digest.clone();
                 }
             }
-            if persisted.config.dax_mode == nai_protocol::DaxMode::Auto
+            if profile_supports_dax(persisted.config.profile)
+                && persisted.config.dax_mode == nai_protocol::DaxMode::Auto
                 && persisted.config.dax_file.is_none()
             {
                 if let Some(dax_path) = nai_protocol::resolve_cached_dax_file(
@@ -1631,7 +1661,9 @@ impl ManagerState {
             }
         }
 
-        if persisted.config.tools_dir.is_none() {
+        if profile_supports_guest_agent(persisted.config.profile)
+            && persisted.config.tools_dir.is_none()
+        {
             if let Some(resolved) = self.resolve_tools() {
                 persisted.config.tools_dir = Some(resolved.dir);
                 persisted.config.tools_digest = Some(resolved.digest);
@@ -1652,7 +1684,8 @@ impl ManagerState {
             None
         };
 
-        let mut cmd = Command::new(&self.vmm_bin);
+        let vmm_exe = self.vmm_bin_for(persisted.config.profile);
+        let mut cmd = Command::new(vmm_exe);
         cmd.arg("--config")
             .arg(&cfg_path)
             .arg("--snapshots-dir")
@@ -1686,7 +1719,7 @@ impl ManagerState {
 
         let child = cmd
             .spawn()
-            .with_context(|| format!("spawn nai-vmm ({})", self.vmm_bin.display()))?;
+            .with_context(|| format!("spawn VMM ({})", vmm_exe.display()))?;
         let pid = child.id();
 
         self.children.lock().insert(vm_id.to_string(), child);
@@ -2692,7 +2725,7 @@ impl ManagerState {
     }
 
     async fn stop_vm(&self, vm_id: &str, timeout_secs: u64, force: bool) -> Result<VmRecord> {
-        let (state, dial_sock, control_sock, child_pid) = {
+        let (state, profile, dial_sock, control_sock, child_pid) = {
             let vms = self.vms.lock();
             let entry = vms
                 .get(vm_id)
@@ -2705,6 +2738,7 @@ impl ManagerState {
                 .or(entry.record.pid);
             (
                 entry.record.state,
+                entry.record.profile,
                 entry.record.dial_sock.clone(),
                 entry.record.control_sock.clone(),
                 pid,
@@ -2715,7 +2749,12 @@ impl ManagerState {
             let mut stopped = !self.is_child_alive(vm_id);
 
             // Tier 1: Ask in-guest `nai-agent` to perform a clean OS shutdown (`PSCI_SYSTEM_OFF`).
-            if !stopped && state == VmState::Running && timeout_secs > 0 && dial_sock.exists() {
+            if !stopped
+                && profile_supports_guest_agent(profile)
+                && state == VmState::Running
+                && timeout_secs > 0
+                && dial_sock.exists()
+            {
                 let agent_res = tokio::time::timeout(
                     Duration::from_millis(1500),
                     push_agent_request(
@@ -2768,6 +2807,9 @@ impl ManagerState {
                 let _ = child.kill();
             }
             let _ = child.wait();
+        }
+        if let Some(run_dir) = safe_child_path(&self.data_dir.join("run"), vm_id) {
+            cleanup_short_socket_dirs(&run_dir);
         }
         self.dial_registry.unregister(vm_id);
         let mut vms = self.vms.lock();
@@ -3091,12 +3133,12 @@ mod tests {
     fn test_state(tmp: &tempfile::TempDir) -> Arc<ManagerState> {
         ManagerState::new(
             tmp.path().to_path_buf(),
-            PathBuf::from("/usr/bin/true"),
             "127.0.0.1:0".parse().unwrap(),
             None,
             None,
         )
         .unwrap()
+        .with_vmm_bin(PathBuf::from("/usr/bin/true"))
     }
 
     async fn call(st: &ManagerState, method: &str, params: Value) -> RpcResponse {
@@ -4172,7 +4214,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let st = ManagerState::new(
             tmp.path().to_path_buf(),
-            PathBuf::from("/bin/true"),
             "127.0.0.1:0".parse().unwrap(),
             None,
             None,
@@ -4232,5 +4273,175 @@ mod tests {
         assert_eq!(detail.remote_compressed_bytes, 3_000);
         assert_eq!(detail.local_cached_bytes, 0);
         assert_eq!(detail.cache_ratio, 0.0);
+    }
+
+    #[tokio::test]
+    async fn vphone_start_vm_forwards_storage_block_size_for_ios_image() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let args_out = tmp.path().join("vphone-argv.txt");
+        let mock_vphone = tmp.path().join("mock-nai-vmm-vphone.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexec /bin/sleep 30\n",
+            args_out.display()
+        );
+        std::fs::write(&mock_vphone, script).unwrap();
+        std::fs::set_permissions(&mock_vphone, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let st = ManagerState::new(
+            tmp.path().to_path_buf(),
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+        )
+        .unwrap()
+        .with_vmm_vphone_bin(mock_vphone);
+
+        let root_file = tmp.path().join("ios-root.obd");
+        let aux_file = tmp.path().join("ios-aux.img");
+        std::fs::write(&root_file, b"root").unwrap();
+        std::fs::write(&aux_file, b"aux").unwrap();
+
+        let img = ImageRecord {
+            name: "ios-blocksize:v1".to_string(),
+            backend: DiskBackendKind::OverlayBd,
+            root_path: root_file.clone(),
+            layers: vec![root_file.clone()],
+            layer_refs: vec![],
+            aux_path: Some(aux_file.clone()),
+            aux_digest: None,
+            storage_block_size: Some(4096),
+            storage_prefetch: None,
+            startup_manifest_path: None,
+            startup_manifest_digest: None,
+            ecid: None,
+            kernel_path: None,
+            lineage: Default::default(),
+            boot_args: None,
+            oci_reference: None,
+            oci_digest: None,
+            profile: MachineProfile::Vphone,
+            kind: nai_protocol::ImageKind::Ios,
+            rootfs_fs: Default::default(),
+            boot_contract: nai_protocol::BootContractKind::VphoneImg4,
+            runtime_config: Default::default(),
+            recommend: None,
+            warm_snapshot_id: None,
+            build_provenance: None,
+            virtual_size: 4096,
+            created_at_unix_ms: 1,
+        };
+        assert!(call(&st, "register_image", json!({ "record": img }))
+            .await
+            .error
+            .is_none());
+
+        let mut cfg = dummy_vm_config(tmp.path(), "vp-bs-test", "ios-blocksize:v1");
+        cfg.profile = MachineProfile::Vphone;
+        cfg.boot_mode = BootMode::Vphone {
+            template_dir: None,
+            ecid: None,
+            boot_args: None,
+            screen_ppi: None,
+            screen_scale: None,
+            mac_address: None,
+        };
+        assert!(call(&st, "create_vm", json!({ "config": cfg }))
+            .await
+            .error
+            .is_none());
+
+        let started = call(&st, "start_vm", json!({ "vm_id": "vp-bs-test" })).await;
+        assert!(started.error.is_none(), "{:?}", started.error);
+
+        // Wait briefly for the mock script to write its argv file.
+        for _ in 0..40 {
+            if args_out.exists() && std::fs::metadata(&args_out).map(|m| m.len()).unwrap_or(0) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let argv_text = std::fs::read_to_string(&args_out).unwrap();
+        let argv: Vec<&str> = argv_text.lines().collect();
+        let bs_pos = argv
+            .iter()
+            .position(|a| *a == "--storage-block-size")
+            .expect("expected --storage-block-size in nai-vmm-vphone argv");
+        assert_eq!(argv.get(bs_pos + 1).copied(), Some("4096"));
+        assert!(argv.contains(&"--root-disk"));
+        assert!(argv.contains(&"--aux-disk"));
+
+        let _ = call(
+            &st,
+            "stop_vm",
+            json!({ "vm_id": "vp-bs-test", "timeout_secs": 1, "force": true }),
+        )
+        .await;
+    }
+}
+
+pub(crate) fn infer_image_profile(rec: &ImageRecord) -> nai_protocol::MachineProfile {
+    if rec.kind == nai_protocol::ImageKind::Ios
+        || rec.boot_contract == nai_protocol::BootContractKind::VphoneImg4
+    {
+        nai_protocol::MachineProfile::Vphone
+    } else {
+        rec.profile
+    }
+}
+
+pub(crate) fn apply_image_vphone_boot_defaults(cfg: &mut VmConfig, img: &ImageRecord) {
+    if infer_image_profile(img) == nai_protocol::MachineProfile::Vphone {
+        cfg.profile = nai_protocol::MachineProfile::Vphone;
+        cfg.dax_mode = nai_protocol::DaxMode::Disabled;
+        if !matches!(cfg.boot_mode, BootMode::Vphone { .. }) {
+            cfg.boot_mode = BootMode::Vphone {
+                template_dir: None,
+                ecid: img.ecid,
+                boot_args: img.boot_args.clone(),
+                screen_ppi: None,
+                screen_scale: None,
+                mac_address: None,
+            };
+        }
+    }
+}
+
+pub(crate) fn profile_default_display(profile: nai_protocol::MachineProfile) -> Option<(u32, u32)> {
+    match profile {
+        nai_protocol::MachineProfile::Vphone => None,
+        _ => Some((1280, 800)),
+    }
+}
+
+fn profile_supports_guest_agent(profile: nai_protocol::MachineProfile) -> bool {
+    !matches!(profile, nai_protocol::MachineProfile::Vphone)
+}
+
+fn profile_supports_dax(profile: nai_protocol::MachineProfile) -> bool {
+    !matches!(profile, nai_protocol::MachineProfile::Vphone)
+}
+
+fn profile_supports_snapshot(profile: nai_protocol::MachineProfile) -> bool {
+    !matches!(profile, nai_protocol::MachineProfile::Vphone)
+}
+
+fn cleanup_short_socket_dirs(run_dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(run_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("sock") {
+            continue;
+        }
+        if let Ok(target) = std::fs::read_link(&path) {
+            if let Some(parent) = target.parent() {
+                if parent.display().to_string().starts_with("/tmp/nai-") {
+                    let _ = std::fs::remove_dir_all(parent);
+                }
+            }
+        }
     }
 }

@@ -1761,12 +1761,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = ManagerState::new(
             tmp.path().to_path_buf(),
-            PathBuf::from("/usr/bin/true"),
             "127.0.0.1:0".parse().unwrap(),
             None,
             None,
         )
-        .unwrap();
+        .unwrap()
+        .with_vmm_bin(PathBuf::from("/usr/bin/true"));
         let provider = ManagerVmProvider::new(Arc::clone(&state), NetworkMode::DynamicProxy, false);
 
         // Seed a fast minimal base layer directly into cache-volumes/brew/0000-base.zstd.obd

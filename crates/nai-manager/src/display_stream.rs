@@ -2,7 +2,7 @@
 //!
 //! Architecture:
 //! 1. **Layer 1 (`FrameHandle` / `FrameSource`)**: Platform-agnostic frame delivery covering
-//!    macOS `IOSurfaceID` (`nai-vmm` / `nai-ios-runtime`), future Linux `DmaBuf`, cross-platform
+//!    macOS `IOSurfaceID` (`nai-vmm` / `nai-vmm-vphone`), future Linux `DmaBuf`, cross-platform
 //!    `Shm` (HarmonyOS / QEMU / software renderers), and `Encoded` pass-through.
 //! 2. **Layer 2 (`FrameEncoder`)**: Host hardware encoder (`nai-gpu::VtScreenEncoder` on macOS,
 //!    pluggable VA-API/NVENC on future Linux hosts); `FrameHandle::Encoded` bypasses encoding.
@@ -418,7 +418,7 @@ async fn run_display_stream_session(
     let (input_tx, input_rx) = mpsc::channel::<DisplayInputEvent>(64);
 
     // Spawn Layer-1 FrameSource connected to the VM's `control.sock` (`display_subscribe` push
-    // with automatic fallback to `display_info` polling for runtimes like PR #10 `nai-ios-runtime`).
+    // with automatic fallback to `display_info` polling when `display_subscribe` is unavailable).
     let src_task = tokio::spawn(run_control_sock_frame_source(
         ctrl_sock.clone(),
         frame_tx,
@@ -636,7 +636,7 @@ async fn run_display_stream_session(
 
 /// Layer-1 `control.sock` FrameSource: uses push-driven `display_subscribe` on `nai-vmm` and
 /// automatically falls back to `display_info` polling on runtimes that do not yet implement
-/// `display_subscribe` (such as PR #10 `nai-ios-runtime`).
+/// `display_subscribe`.
 async fn run_control_sock_frame_source(
     ctrl_sock: PathBuf,
     frame_tx: watch::Sender<Option<FrameHandle>>,
@@ -749,7 +749,7 @@ fn parse_display_frame_handle(val: &Value) -> Option<FrameHandle> {
             }
         }
 
-        // Shape B: PR #10 `nai-ios-runtime` `display_info` (`iosurface_id`).
+        // Shape B: direct `iosurface_id` in `display_info` (`nai-vmm-vphone`).
         if let Some(sid) = val.get("iosurface_id").and_then(|v| v.as_u64()) {
             if sid != 0 && width > 0 && height > 0 {
                 return Some(FrameHandle::Iosurface {
@@ -993,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_display_frame_handle_accepts_both_nai_vmm_and_ios_runtime_shapes() {
+    fn parse_display_frame_handle_accepts_both_nai_vmm_and_vphone_shapes() {
         #[cfg(target_os = "macos")]
         {
             let vmm_val = json!({
@@ -1118,7 +1118,6 @@ mod tests {
         // 2. Register VM in ManagerState and start real HTTP/WS TCP listener.
         let state = ManagerState::new(
             tmp.path().to_path_buf(),
-            PathBuf::from("/usr/bin/true"),
             "127.0.0.1:0".parse().unwrap(),
             None,
             None,

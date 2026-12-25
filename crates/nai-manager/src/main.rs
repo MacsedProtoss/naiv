@@ -85,6 +85,10 @@ struct Args {
     #[arg(long)]
     vmm_bin: Option<PathBuf>,
 
+    /// Path to the signed `nai-vmm-vphone` binary for `vphone` / `ios` guests (defaults to sibling of `nai-manager`).
+    #[arg(long, env = "NAI_VMM_VPHONE_BIN")]
+    vmm_vphone_bin: Option<PathBuf>,
+
     /// Path to host `nai-tools` directory (`bin/nai-agent`, optional `lib/*.dylib`) mounted read-only
     /// at `/opt/nai` inside guest VMs via `virtio-fs` (`tag=nai-tools`).
     #[arg(long, env = "NAI_TOOLS_DIR")]
@@ -171,6 +175,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     let vmm_bin = args.vmm_bin.unwrap_or_else(default_vmm_bin);
+    let vmm_vphone_bin = args.vmm_vphone_bin.unwrap_or_else(default_vmm_vphone_bin);
     let storaged_sock = args
         .storaged_sock
         .clone()
@@ -255,15 +260,15 @@ async fn main() -> Result<()> {
         proxy_domains: args.proxy_domains.clone(),
         ..Default::default()
     };
-    let mut state = ManagerState::new_with_network(
+    let mut state = ManagerState::new(
         data_dir.clone(),
-        vmm_bin,
         args.proxy_bind,
         configured_storaged,
         api_token,
-        node_network,
-        args.access_token_seed.as_deref(),
-    )?;
+    )?
+    .with_network(node_network, args.access_token_seed.as_deref())?
+    .with_vmm_bin(vmm_bin)
+    .with_vmm_vphone_bin(vmm_vphone_bin);
     state.set_tools_source(tools::ToolsSource {
         tools_dir: args.tools_dir,
         agent_bin: args.agent_bin,
@@ -480,8 +485,12 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from(home).join(".nai")
 }
 
-fn default_vmm_bin() -> PathBuf {
+pub(crate) fn default_vmm_bin() -> PathBuf {
     default_sibling_bin("nai-vmm")
+}
+
+pub(crate) fn default_vmm_vphone_bin() -> PathBuf {
+    default_sibling_bin("nai-vmm-vphone")
 }
 
 fn default_sibling_bin(name: &str) -> PathBuf {
