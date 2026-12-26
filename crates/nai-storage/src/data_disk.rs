@@ -59,13 +59,21 @@ pub fn open_data_disk_with_remote(
             }
         },
         DiskBackendKind::OverlayBd => {
-            let mut lowers: Vec<PathBuf> = if !snap_lower_layers.is_empty() {
-                snap_lower_layers.to_vec()
-            } else if !spec.overlaybd_lower_layers.is_empty() {
+            // Stack base lower layer(s) first (bottom-to-top), then append any incremental
+            // snapshot delta layers (`snap_lower_layers`) on top so unmodified base blocks
+            // remain visible instead of reading back as zeroes.
+            let mut lowers: Vec<PathBuf> = if !spec.overlaybd_lower_layers.is_empty() {
                 spec.overlaybd_lower_layers.clone()
-            } else {
+            } else if !spec.source_path.as_os_str().is_empty() {
                 vec![spec.source_path.clone()]
+            } else {
+                Vec::new()
             };
+            for snap in snap_lower_layers {
+                if !lowers.contains(snap) {
+                    lowers.push(snap.clone());
+                }
+            }
             if lowers.is_empty() {
                 lowers.push(spec.source_path.clone());
             }
@@ -154,6 +162,53 @@ pub fn open_data_disk_with_remote(
 mod tests {
     use super::*;
     use crate::create_empty_obd_disk;
+
+    #[test]
+    fn open_data_disk_obd_stacks_snapshot_delta_above_base_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_upper = dir.path().join("base-upper");
+        let base_obd = dir.path().join("base.zstd.obd");
+        {
+            let b = OverlayBdBackend::create_and_open(&base_upper, &[], 4 * 1024 * 1024, 512, "zstd", None).unwrap();
+            b.write_at(0, b"BASE_BLOCK_0____").unwrap();
+            b.write_at(8192, b"BASE_BLOCK_2____").unwrap();
+            b.flush().unwrap();
+            b.export_snapshot_layer(&base_obd).unwrap();
+        }
+        let spec = DiskMountSpec {
+            id: "ws".into(),
+            volume_name: None,
+            source_path: base_obd.clone(),
+            guest_path: Some(PathBuf::from("/private/var/workspace")),
+            backend: Some(DiskBackendKind::OverlayBd),
+            mode: DiskMountMode::Cow,
+            snapshot: true,
+            fs_type: None,
+            overlaybd_lower_layers: Vec::new(),
+            copy_up: false,
+            uid: None,
+            gid: None,
+            no_owners: true,
+        };
+        let run1 = dir.path().join("run1");
+        std::fs::create_dir_all(&run1).unwrap();
+        let delta_obd = dir.path().join("data-disk-ws.obd");
+        {
+            let d1 = open_data_disk(&spec, &run1, &[]).unwrap();
+            d1.write_at(8192, b"DELTA_BLOCK_2!!!").unwrap();
+            d1.flush().unwrap();
+            d1.export_snapshot_layer(&delta_obd).unwrap();
+        }
+        let run2 = dir.path().join("run2");
+        std::fs::create_dir_all(&run2).unwrap();
+        let d2 = open_data_disk(&spec, &run2, &[delta_obd]).unwrap();
+        let mut b0 = [0u8; 16];
+        let mut b2 = [0u8; 16];
+        d2.read_at(0, &mut b0).unwrap();
+        d2.read_at(8192, &mut b2).unwrap();
+        assert_eq!(&b0, b"BASE_BLOCK_0____", "unmodified base block must survive snapshot delta stacking");
+        assert_eq!(&b2, b"DELTA_BLOCK_2!!!", "snapshot delta block must overlay base block");
+    }
 
     #[test]
     fn open_data_disk_raw_cow_and_obd_cow() {
