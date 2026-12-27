@@ -1093,7 +1093,10 @@ impl ManagerState {
                     .get(vm_id)
                     .map(|v| v.record.state)
                     .with_context(|| format!("unknown vm '{vm_id}'"))?;
-                if matches!(state, VmState::Running | VmState::Paused) {
+                if matches!(
+                    state,
+                    VmState::Starting | VmState::Running | VmState::Paused
+                ) {
                     if !force {
                         bail!("VM '{vm_id}' is running; stop it first or pass --force");
                     }
@@ -5055,6 +5058,12 @@ exit 1
 
     #[tokio::test]
     async fn restart_without_child_cannot_confirm_stop_or_delete_disk() {
+        for state in [VmState::Running, VmState::Paused, VmState::Starting] {
+            check_untracked_vm(state).await;
+        }
+    }
+
+    async fn check_untracked_vm(state: VmState) {
         let tmp = tempfile::tempdir().unwrap();
         let st = test_state(&tmp);
         let cfg = dummy_launch_config(tmp.path(), "lost", "demo");
@@ -5064,22 +5073,24 @@ exit 1
         let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
         let dir = tmp.path().join("run/lost");
         std::fs::create_dir_all(&dir).unwrap();
+        let nvram = dir.join("nvram.bin");
+        std::fs::write(&nvram, b"private state").unwrap();
         {
             let mut vms = st.vms.lock();
             let rec = &mut vms.get_mut("lost").unwrap().record;
-            rec.state = VmState::Running;
+            rec.state = state;
             rec.pid = Some(child.id());
         }
         st.persist_vms().unwrap();
         drop(st);
         let st = test_state(&tmp);
-        for op in ["stop_vm", "delete_vm"] {
+        for (op, force) in [("stop_vm", true), ("delete_vm", false), ("delete_vm", true)] {
             assert!(st
-                .dispatch_rpc(op, json!({"vm_id":"lost","force":true}))
+                .dispatch_rpc(op, json!({"vm_id":"lost","force":force}))
                 .await
                 .is_err());
-            assert_eq!(st.vms.lock()["lost"].record.state, VmState::Running);
-            assert!(dir.exists());
+            assert_eq!(st.vms.lock()["lost"].record.state, state);
+            assert_eq!(std::fs::read(&nvram).unwrap(), b"private state");
         }
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
