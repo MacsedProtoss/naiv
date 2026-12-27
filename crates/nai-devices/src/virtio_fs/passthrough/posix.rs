@@ -1,6 +1,6 @@
 //! Fd-anchored POSIX syscall helpers & path safety utilities.
 
-use super::{DirEntrySnap, InodeKey};
+use super::{DirEntrySnap, InodeKey, MIN_FUSE_BLOCK_SIZE};
 use crate::virtio_fs::errno::{last_os_error_fuse, LINUX_EINVAL};
 use crate::virtio_fs::fuse_abi::FuseAttr;
 use std::ffi::{CStr, CString};
@@ -87,7 +87,7 @@ pub(super) fn stat_to_fuse_attr(ino: u64, st: &libc::stat) -> FuseAttr {
         uid: st.st_uid,
         gid: st.st_gid,
         rdev: st.st_rdev as u32,
-        blksize: st.st_blksize as u32,
+        blksize: (st.st_blksize as u32).max(MIN_FUSE_BLOCK_SIZE),
         flags: 0,
     }
 }

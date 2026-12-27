@@ -381,6 +381,19 @@ mod tests {
         assert_eq!(hdr.error, 0);
         let ro_entry = read_struct::<FuseEntryOut>(&body).unwrap();
         assert_eq!(ro_entry.entry_valid, 60);
+        assert!(
+            ro_entry.attr.blksize >= 16 * 1024,
+            "blksize must be >= 16 KiB for Apple Silicon AppleVirtIOFS"
+        );
+
+        let (hdr, body) = send_fuse(&ro, &mem, FUSE_STATFS, FUSE_ROOT_ID, &[], 256);
+        assert_eq!(hdr.error, 0);
+        let statfs_out = read_struct::<FuseStatfsOut>(&body).unwrap();
+        assert!(
+            statfs_out.st.bsize >= 16 * 1024,
+            "statfs bsize must be >= 16 KiB for Apple Silicon AppleVirtIOFS"
+        );
+        assert_eq!(statfs_out.st.frsize, statfs_out.st.bsize);
 
         // com.apple.quarantine hidden by NoQuarantine
         let mut gx = struct_as_bytes(&FuseGetxattrIn {
@@ -393,5 +406,39 @@ mod tests {
         assert_eq!(hdr.error, -LINUX_ENODATA);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn apple_virtiofs_statfs_geometry_clamps_and_scales_blocks() {
+        use passthrough::normalize_statfs_geometry;
+
+        // 4 KiB host APFS -> clamped to 16 KiB and block counts scaled by 1/4 preserving capacity.
+        let (bsize, blocks, bfree, bavail) =
+            normalize_statfs_geometry(4096, 400_000, 120_000, 100_000);
+        assert_eq!(bsize, 16 * 1024);
+        assert_eq!(blocks, 100_000);
+        assert_eq!(bfree, 30_000);
+        assert_eq!(bavail, 25_000);
+        assert_eq!(blocks * u64::from(bsize), 400_000 * 4096);
+
+        // 512 B host -> clamped to 16 KiB (1/32 scale).
+        let (bsize_512, blocks_512, _, _) = normalize_statfs_geometry(512, 3200, 1600, 1600);
+        assert_eq!(bsize_512, 16 * 1024);
+        assert_eq!(blocks_512, 100);
+
+        // Smaller host block units (e.g. 256 B or 0) scale using the original host_bsize without inflating capacity.
+        let (bsize_256, blocks_256, _, _) = normalize_statfs_geometry(256, 6400, 3200, 1600);
+        assert_eq!(bsize_256, 16 * 1024);
+        assert_eq!(blocks_256, 100);
+
+        let (bsize_0, blocks_0, bfree_0, bavail_0) = normalize_statfs_geometry(0, 1000, 500, 250);
+        assert_eq!((bsize_0, blocks_0, bfree_0, bavail_0), (16 * 1024, 0, 0, 0));
+
+        // Host already >= 16 KiB -> preserved verbatim.
+        let (bsize_16k, blocks_16k, _, _) = normalize_statfs_geometry(16384, 500, 200, 100);
+        assert_eq!((bsize_16k, blocks_16k), (16384, 500));
+
+        let (bsize_64k, blocks_64k, _, _) = normalize_statfs_geometry(65536, 500, 200, 100);
+        assert_eq!((bsize_64k, blocks_64k), (65536, 500));
     }
 }
