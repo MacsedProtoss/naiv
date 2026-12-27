@@ -125,7 +125,9 @@ fn build_and_builder_prune_e2e() {
 
     // 1. Register a local base image via POST /v1/images/register so `nai build` resolves `FROM base:test`.
     let base_obd = tmp.path().join("base.obd");
-    std::fs::write(&base_obd, vec![0u8; 4096]).unwrap();
+    let mut layer = vec![0u8; 4096];
+    layer[..8].copy_from_slice(b"LSMT\0\x01\x02\0");
+    std::fs::write(&base_obd, layer).unwrap();
     let base_rec = nai_protocol::ImageRecord {
         name: "base:test".to_string(),
         backend: nai_protocol::DiskBackendKind::OverlayBd,
@@ -275,7 +277,9 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
 
     // Register base image and build an image declaring `VOLUME ["/Volumes/app-data"]`
     let base_obd = tmp.path().join("base.obd");
-    std::fs::write(&base_obd, vec![0u8; 4096]).unwrap();
+    let mut layer = vec![0u8; 4096];
+    layer[..8].copy_from_slice(b"LSMT\0\x01\x02\0");
+    std::fs::write(&base_obd, layer).unwrap();
     let base_rec = nai_protocol::ImageRecord {
         name: "base:vol".to_string(),
         backend: nai_protocol::DiskBackendKind::OverlayBd,
@@ -2278,7 +2282,11 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         mount_slots: vec![],
         host_abi: Some(nai_protocol::current_host_abi()),
         kernel_digest: None,
-        tools_digest: None,
+        tools_digest: serde_json::from_slice::<nai_protocol::VmConfig>(
+            &std::fs::read(data_dir.join("run/dev3a/config.json")).unwrap(),
+        )
+        .unwrap()
+        .tools_digest,
         dax: None,
     };
     std::fs::write(
