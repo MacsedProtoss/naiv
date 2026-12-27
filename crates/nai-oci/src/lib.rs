@@ -25,6 +25,7 @@ pub const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1
 pub const DOCKER_MANIFEST_MEDIA_TYPE: &str = "application/vnd.docker.distribution.manifest.v2+json";
 pub const NAI_CONFIG_MEDIA_TYPE: &str = "application/vnd.nai.image.config.v1+json";
 pub use nai_protocol::{NAI_LAYER_MEDIA_TYPE, NAI_LZ4_LAYER_MEDIA_TYPE, NAI_RAW_LAYER_MEDIA_TYPE};
+pub mod blob_store;
 mod download;
 mod encoding;
 pub use encoding::{image_compression, LayerEncoding};
