@@ -2270,7 +2270,6 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "hex",
- "http",
  "http-auth",
  "nai-protocol",
  "nai-storage",
@@ -2280,10 +2279,8 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "tower",
  "uuid",
 ]
 
@@ -2572,8 +2569,7 @@ dependencies = [
 [[package]]
 name = "oci-client"
 version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3084bc9129524aab3b4b4264959e83829eb526729797203c0115ffcbffdb581b"
+source = "git+https://github.com/nai-virt/rust-oci-client.git?rev=fa9bc734d0628cdef442086e69602e72b89cb121#fa9bc734d0628cdef442086e69602e72b89cb121"
 dependencies = [
  "base64 0.23.1",
  "bytes",

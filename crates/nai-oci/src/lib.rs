@@ -274,7 +274,7 @@ pub async fn verify_registry_auth(scheme: &str, host: &str, auth: &RegistryAuth)
             .filter_map(|key| params.get(key).map(|value| (key, value)))
             .collect();
         let token: oci_client::token_cache::RegistryToken = http
-            .get(&params["realm"])
+            .get(registry::client_config(scheme).token_realm(host, &params["realm"])?)
             .query(&query)
             .basic_auth(&auth.username, Some(&auth.password))
             .send()

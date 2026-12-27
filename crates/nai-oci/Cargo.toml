@@ -9,20 +9,16 @@ anyhow.workspace = true
 base64.workspace = true
 futures-util.workspace = true
 hex.workspace = true
-http.workspace = true
 http-auth = { version = "0.1", default-features = false }
 nai-protocol.workspace = true
 oci-client.workspace = true
-# Match oci-client for its HTTP transport body conversions.
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-tower.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

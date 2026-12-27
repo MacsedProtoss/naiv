@@ -311,14 +311,18 @@ impl OciClient {
                 }
                 (stream, true)
             }
-            Ok(BlobResponse::Partial(stream)) => (stream, false),
+            Ok(BlobResponse::Partial(stream)) => {
+                if stream.total_size.is_some_and(|size| size != expected_size) {
+                    partial.reset().await?;
+                    return Err(FetchError::Transient(OciError::InvalidContentRange.into()));
+                }
+                (stream, false)
+            }
             Err(err) => {
                 match &err {
                     OciError::ServerError { code: 416, .. }
-                    | OciError::RegistryError { code: 416, .. } => partial.reset().await?,
-                    OciError::TransportError(e) if e.is::<registry::InvalidRange>() => {
-                        partial.reset().await?
-                    }
+                    | OciError::RegistryError { code: 416, .. }
+                    | OciError::InvalidContentRange => partial.reset().await?,
                     OciError::ServerError {
                         code: 408 | 429 | 500..=599,
                         ..
