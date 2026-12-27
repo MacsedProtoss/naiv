@@ -236,8 +236,8 @@ impl Drop for AudioShmWriter {
     }
 }
 
-#[derive(Clone, Debug)]
-struct PcmStreamState {
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PcmStreamState {
     channels: u8,
     format: u8,
     rate_code: u8,
@@ -275,8 +275,21 @@ impl VirtioSndBackend {
         }
     }
 
+    pub fn save_state(&self) -> PcmStreamState {
+        self.stream.lock().clone()
+    }
+
+    // The host ring belongs to this process. Only resume the guest's negotiated stream.
+    pub fn restore_state(&self, snapshot: &PcmStreamState) {
+        *self.stream.lock() = snapshot.clone();
+        if let Some(w) = self.shm.lock().as_ref() {
+            w.set_active_streams(u32::from(snapshot.running));
+        }
+    }
+
     pub fn attach_audio_shm(&self, path: &Path) -> Result<()> {
         let writer = AudioShmWriter::create(path)?;
+        writer.set_active_streams(u32::from(self.stream.lock().running));
         *self.shm.lock() = Some(writer);
         Ok(())
     }
@@ -623,6 +636,34 @@ mod tests {
             g[addr as usize..addr as usize + buf.len()].copy_from_slice(buf);
             Ok(())
         }
+    }
+
+    #[test]
+    fn restore_running_pcm_on_a_new_host_ring() {
+        let snd = VirtioSndBackend::new();
+        let mem = VecMem(StdMutex::new(vec![0; 512]));
+        let chain = [
+            Descriptor { addr: 0, len: 24, flags: 0 },
+            Descriptor { addr: 256, len: 64, flags: super::super::VRING_DESC_F_WRITE },
+        ];
+        mem.write_u32(0, VIRTIO_SND_R_PCM_SET_PARAMS).unwrap();
+        mem.write_bytes(20, &[2, VIRTIO_SND_PCM_FMT_S16, VIRTIO_SND_PCM_RATE_44100]).unwrap();
+        snd.process_chain(0, &chain, &mem).unwrap();
+        mem.write_u32(0, VIRTIO_SND_R_PCM_START).unwrap();
+        snd.process_chain(0, &chain, &mem).unwrap();
+        let saved = snd.save_state();
+        assert!(saved.running);
+        assert_eq!(saved.sample_rate, 44100);
+        let fork = VirtioSndBackend::new();
+        let path = std::env::temp_dir().join(format!("nai-snd-fork-{}.shm", std::process::id()));
+        fork.attach_audio_shm(&path).unwrap();
+        fork.restore_state(&saved);
+        assert_eq!(fork.save_state(), saved);
+        assert_eq!(fork.shm.lock().as_ref().unwrap().header().active_streams.load(Ordering::Acquire), 1);
+        fork.on_reset();
+        assert_eq!(fork.save_state(), PcmStreamState::default());
+        assert_eq!(snd.save_state(), saved);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

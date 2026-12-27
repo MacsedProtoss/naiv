@@ -170,9 +170,11 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 
 // VmRecordWire matches `nai_protocol::VmRecord`.
 type VmRecordWire struct {
-	VmID           string            `json:"vm_id"`
-	Name           string            `json:"name"`
-	Profile        string            `json:"profile"`
+	VmID    string `json:"vm_id"`
+	Name    string `json:"name"`
+	Devices []struct {
+		Type string `json:"type"`
+	} `json:"devices"`
 	State          string            `json:"state"`
 	Pid            *uint32           `json:"pid"`
 	Cpus           uint32            `json:"cpus"`
@@ -214,7 +216,7 @@ func (c *Client) ListVms(ctx context.Context) ([]VmRecordWire, error) {
 
 func (c *Client) CreateVm(ctx context.Context, cfg map[string]any) (VmRecordWire, error) {
 	var rec VmRecordWire
-	err := c.doJSON(ctx, http.MethodPost, "/v1/vms", map[string]any{"config": cfg}, &rec)
+	err := c.doJSON(ctx, http.MethodPost, "/v1/vms", cfg, &rec)
 	return rec, err
 }
 

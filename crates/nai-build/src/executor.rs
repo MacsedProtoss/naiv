@@ -7,8 +7,7 @@ use crate::plan::{CopyOp, RunOp};
 use anyhow::Result;
 use async_trait::async_trait;
 use nai_protocol::{
-    BootContractKind, BuildEvent, ImageKind, ImageRuntimeConfig, LayerRef, MachineProfile,
-    RootfsFsKind,
+    BuildEvent, Devices, ImageKind, ImageRuntimeConfig, LayerRef, MachineType, RootfsFsKind,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -51,8 +50,8 @@ pub struct ResolvedBaseImage {
     pub base_digest: String,
     pub image_kind: ImageKind,
     pub rootfs_fs: RootfsFsKind,
-    pub boot_contract: BootContractKind,
-    pub profile: MachineProfile,
+    pub machine_type: MachineType,
+    pub devices: Devices,
     pub os_version: Option<String>,
     pub lineage: nai_protocol::ImageLineage,
     pub kernel_path: Option<PathBuf>,
@@ -83,10 +82,11 @@ pub enum SessionBindBacking {
     /// Host directory (from build context) attached as a `virtio-fs` mount.
     HostDir { path: PathBuf, readonly: bool },
     /// Resolved OCI image or upstream build stage attached as a zero-copy read-only OverlayBD
-    /// `virtio-blk` disk (with `p1` `Apple_APFS_ISC` masked so Guest boot never collides!).
+    /// `virtio-blk` disk (`rootfs_fs` selects the guest bind-mount strategy: APFS vs ext4).
     ImageLayers {
         layers: Vec<LayerRef>,
         virtual_size: u64,
+        rootfs_fs: RootfsFsKind,
     },
 }
 
@@ -125,7 +125,9 @@ pub struct SessionStartReq {
     pub boot_args: Option<String>,
     pub ecid: Option<u64>,
     pub virtual_size: u64,
-    pub profile: MachineProfile,
+    pub machine_type: MachineType,
+    pub rootfs_fs: RootfsFsKind,
+    pub devices: Devices,
     pub cpus: u32,
     pub memory_mib: u64,
     /// Optional local Warm Builder Snapshot ID (`builder-<short>`) for fast COW fork startup.
@@ -216,6 +218,10 @@ pub struct CommittedLayer {
 #[async_trait]
 pub trait BuildExecutor: Send + Sync {
     fn rootfs_fs(&self) -> RootfsFsKind;
+    /// Whether this executor can drive build sessions on `fs` (extensible across `Apfs`, `Ext4`, and future rootfs kinds).
+    fn supports_rootfs_fs(&self, fs: RootfsFsKind) -> bool {
+        fs == self.rootfs_fs()
+    }
     fn image_kind(&self) -> ImageKind;
     /// Current host ABI fingerprint used to verify whether cached Warm Builder Snapshots can fork.
     fn host_abi(&self) -> String;

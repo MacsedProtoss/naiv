@@ -157,7 +157,7 @@ enum Cmd {
     Tunnel(TunnelArgs),
 
     // --- Build, Images & Registry ---
-    /// Build an OverlayBD macOS VM image from a Dockerfile.
+    /// Build a macOS VM image from a Dockerfile.
     Build(BuildArgs),
     /// Manage the build cache (prune unused layers and builder snapshots).
     Builder {
@@ -999,7 +999,7 @@ mod tests {
             panic!("expected Run");
         };
         assert!(r.cold);
-        assert!(r.profile.is_none());
+        assert!(r.devices.profile.is_none());
 
         let c =
             Cli::try_parse_from(["nai", "build", "--no-snapshot", "-t", "app:v1", "."]).unwrap();

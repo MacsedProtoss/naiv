@@ -870,130 +870,104 @@ async fn vms_create(State(state): State<Arc<ManagerState>>, body: Bytes) -> ApiR
         .get("prefer_warm_snapshot")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let warm_opts = crate::state::WarmForkOptions {
-        explicit_cpus: val
-            .get("explicit_cpus")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        explicit_memory: val
-            .get("explicit_memory")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        explicit_profile: val
-            .get("explicit_profile")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-    };
-    let explicit_display = val
-        .get("explicit_display")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let display_size = crate::state::display_size(&val)?;
+    let hidpi = val["hidpi"] == true;
     let pull_policy =
         crate::state::PullPolicyMode::parse_opt(val.get("pull_policy").and_then(|v| v.as_str()))?;
     let lazy_pull = val.get("lazy").and_then(|v| v.as_bool()).unwrap_or(true);
-    let raw_cfg = val.get("config").cloned().unwrap_or(val);
+    let mut overrides = crate::state::device_overrides(&val)?;
+    let mut config_val = val.get("config").cloned().unwrap_or(val);
 
-    let mut cfg = serde_json::from_value::<nai_protocol::VmConfig>(raw_cfg.clone()).ok();
-
-    if let Some(ref mut cfg) = cfg {
-        if cfg.snapshot_parent_id.is_none() && cfg.restore_from.is_none() {
-            if let Some(img_id) = cfg.image_id.clone() {
-                if let Some(img) = state
-                    .ensure_vm_image_ready(&img_id, pull_policy, lazy_pull)
-                    .await?
-                {
-                    cfg.image_id = Some(img.name.clone());
-                    if !warm_opts.explicit_profile {
-                        cfg.profile = crate::state::infer_image_profile(&img);
-                        crate::state::apply_image_vphone_boot_defaults(cfg, &img);
-                    }
-                    if let Some(ref rec) = img.recommend {
-                        if !warm_opts.explicit_cpus {
-                            if let Some(c) = rec.cpus {
-                                cfg.cpus = c;
-                            }
-                        }
-                        if !warm_opts.explicit_memory {
-                            if let Some(m) = rec.memory_mb {
-                                cfg.memory_mib = m;
-                            }
-                        }
-                    }
-                    if !explicit_display {
-                        if let Some(disp) = img.recommend.as_ref().and_then(|r| r.display.as_ref())
-                        {
-                            let (dims, scale) = match disp.split_once('@') {
-                                Some((d, sc)) => (
-                                    d,
-                                    sc.trim_end_matches(['x', 'X']).parse::<u32>().unwrap_or(1),
-                                ),
-                                None => (disp.as_str(), 1),
-                            };
-                            if let Some((w_str, h_str)) =
-                                dims.split_once('x').or_else(|| dims.split_once('X'))
-                            {
-                                if let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>())
-                                {
-                                    cfg.display_width = Some(w);
-                                    cfg.display_height = Some(h);
-                                    if scale >= 2 {
-                                        cfg.display_hidpi = true;
-                                    }
-                                }
-                            }
-                        } else if cfg.display_width.is_none() && cfg.display_height.is_none() {
-                            if let Some((w, h)) = crate::state::profile_default_display(cfg.profile)
-                            {
-                                cfg.display_width = Some(w);
-                                cfg.display_height = Some(h);
-                            }
-                        }
-                    }
+    // Select the machine on the owning node before decoding the concrete launch contract.
+    let default_boot = config_val
+        .get("machine")
+        .is_none_or(|v| v.as_object().is_some_and(|o| o.is_empty()));
+    let image = match config_val["image_id"].as_str() {
+        Some(id) => {
+            state
+                .ensure_vm_image_ready(id, pull_policy, lazy_pull)
+                .await?
+        }
+        _ => None,
+    };
+    let cpus = serde_json::from_value::<Option<u32>>(config_val["cpus"].clone())
+        .context("invalid cpus")?;
+    let memory = serde_json::from_value::<Option<u64>>(config_val["memory_mib"].clone())
+        .context("invalid memory_mib")?;
+    if let Some(img) = &image {
+        if !config_val["camera"].is_null() {
+            overrides.push((nai_protocol::Device::Camera, true));
+        }
+        let (mut devices, cpus, memory_mib) = crate::state::resolve_image_hardware(
+            img.machine_type,
+            &img.devices,
+            img.recommend.as_ref(),
+            cpus,
+            memory,
+            &overrides,
+        )?;
+        devices
+            .configure_display(display_size, hidpi)
+            .map_err(anyhow::Error::msg)?;
+        config_val["cpus"] = json!(cpus);
+        config_val["memory_mib"] = json!(memory_mib);
+        config_val["devices"] = json!(devices);
+        if config_val["machine"].get("kind").is_none() {
+            let options = match config_val.get("machine") {
+                None => Default::default(),
+                Some(v) => {
+                    serde_json::from_value(v.clone()).context("invalid image boot overrides")?
+                }
+            };
+            config_val["machine"] =
+                serde_json::to_value(crate::state::image_machine(img, options)?)
+                    .context("encode machine")?;
+        }
+    }
+    let mut cfg: nai_protocol::LaunchConfig =
+        serde_json::from_value(config_val).context("invalid VM launch configuration")?;
+    cfg.image = None;
+    if cfg.restore || cfg.disk_parent.is_some() {
+        return Err(anyhow::anyhow!("use fork to restore a snapshot").into());
+    }
+    if let Some(img) = &image {
+        crate::state::validate_image_machine(&cfg.vm.machine, &img)?;
+        cfg.image_id = Some(img.name.clone());
+        match &mut cfg.vm.machine {
+            nai_protocol::MachineConfig::Vphone600apV1 {
+                boot_args, ecid, ..
+            }
+            | nai_protocol::MachineConfig::VmappleV1 {
+                boot_args, ecid, ..
+            } => {
+                *ecid = ecid.or(img.ecid);
+                if boot_args.is_none() {
+                    *boot_args = img.boot_args.clone();
                 }
             }
         }
-
-        if start_after && prefer_warm && !cold {
-            if let Some(forked) = state
-                .try_start_from_image_warm_snapshot(cfg, warm_opts)
-                .await
-            {
+        if start_after && prefer_warm && !cold && default_boot {
+            if let Some(forked) = state.try_start_from_image_warm_snapshot(&cfg, img).await {
                 return Ok(json_status(StatusCode::CREATED, &forked));
             }
         }
+        state.bind_image(&mut cfg, img)?;
+    }
 
-        if serial_boot_log {
-            let img_boot_args = cfg
-                .image_id
-                .as_deref()
-                .and_then(|id| state.find_image_record(id))
-                .and_then(|img| img.boot_args);
-            if let nai_protocol::BootMode::Ambrosia {
-                ref mut boot_args, ..
-            } = cfg.boot_mode
-            {
-                let base = boot_args
-                    .as_deref()
-                    .or(img_boot_args.as_deref())
-                    .unwrap_or("")
-                    .trim();
-                if !base.split_whitespace().any(|t| t.starts_with("serial=")) {
-                    *boot_args = Some(if base.is_empty() {
-                        "serial=3".to_string()
-                    } else {
-                        format!("{base} serial=3")
-                    });
-                }
-            }
+    // Serial logging applies only on a cold boot and must not invalidate the warm cache.
+    if serial_boot_log {
+        let boot_args = match &mut cfg.vm.machine {
+            nai_protocol::MachineConfig::VmappleV1 { boot_args, .. }
+            | nai_protocol::MachineConfig::Vphone600apV1 { boot_args, .. } => boot_args,
+        };
+        let base = boot_args.as_deref().unwrap_or("").trim();
+        if !base.split_whitespace().any(|t| t.starts_with("serial=")) {
+            *boot_args = Some(format!("{base} serial=3").trim_start().to_owned());
         }
     }
 
-    let config_val = match cfg {
-        Some(c) => serde_json::to_value(&c).map_err(anyhow::Error::from)?,
-        None => raw_cfg,
-    };
     let created = state
-        .dispatch_rpc("create_vm", json!({ "config": config_val }))
+        .dispatch_rpc("create_vm", json!({ "config": cfg }))
         .await?;
     if start_after {
         let vm_id = created
@@ -1638,6 +1612,11 @@ async fn bridge_ws_exec(
         }
     }
 
+    // The host dial socket can accept connections before the guest agent is listening.
+    // Retry only a side-effect-free probe. Never replay an unacknowledged command.
+    crate::mounts::push_agent_with_retry(dial_sock, json!({"op": "ping"}), Duration::from_secs(30))
+        .await
+        .context("wait for guest agent before exec")?;
     let agent_stream = dial_agent_with_retry(dial_sock)
         .await
         .with_context(|| format!("connect nai-agent via {}", dial_sock.display()))?;
@@ -3062,7 +3041,7 @@ mod tests {
             let rec = nai_protocol::VmRecord {
                 vm_id: vm_id.clone(),
                 name: "prom-test".to_string(),
-                profile: nai_protocol::MachineProfile::MacosHeadless,
+                devices: nai_protocol::Devices::default(),
                 state: nai_protocol::VmState::Running,
                 pid: None,
                 cpus: 2,
@@ -3079,55 +3058,59 @@ mod tests {
                 labels: std::collections::BTreeMap::new(),
                 created_at_unix_ms: 1_700_000_000_000,
             };
-            let cfg = nai_protocol::VmConfig {
+            let cfg = nai_protocol::LaunchConfig {
+                disk_parent: None,
+                restore: false,
+                image: None,
                 vm_id: vm_id.clone(),
                 name: "prom-test".to_string(),
-                profile: nai_protocol::MachineProfile::MacosHeadless,
-                boot_mode: nai_protocol::BootMode::Ambrosia {
-                    firmware_path: PathBuf::from("/dev/null"),
-                    boot_args: None,
-                    ecid: None,
-                },
-                cpus: 2,
-                memory_mib: 1024,
-                disk_backend: nai_protocol::DiskBackendKind::RawApfs,
-                root_disk: PathBuf::from("/dev/null"),
-                aux_disk: None,
-                overlaybd_lower_layers: Vec::new(),
-                overlaybd_upper_dir: None,
                 image_id: None,
-                snapshot_parent_id: None,
-                restore_from: None,
-                network_mode: nai_protocol::NetworkMode::DynamicProxy,
-                networks: Vec::new(),
-                network_policy: Default::default(),
-                network_airgapped: false,
-                always_denied_cidrs: Vec::new(),
-                serial_log: None,
-                control_sock: tmp.path().join("ctrl.sock"),
-                dial_sock: tmp.path().join("dial.sock"),
-                vsock_sock: None,
-                inherited_lease_fds: Vec::new(),
-                display_width: None,
-                display_height: None,
-                display_hidpi: false,
-                mounts: Vec::new(),
-                reserved_fs_slots: 0,
-                ports: Vec::new(),
-                camera: None,
-                camera_label: None,
-                vcpu_scheduling: Default::default(),
-                memory_reclaim: Default::default(),
-                kernel_override: None,
-                kernel_digest: None,
-                local_policy_override: None,
-                sfr_apticket_override: None,
-                tools_dir: None,
-                tools_digest: None,
-                dax_mode: nai_protocol::DaxMode::Auto,
-                dax_file: None,
+
                 labels: std::collections::BTreeMap::new(),
-                api_sock: None,
+                vm: nai_protocol::VmConfig {
+                    devices: nai_protocol::Devices::default(),
+                    machine: nai_protocol::MachineConfig::VmappleV1 {
+                        firmware_path: PathBuf::from("/dev/null"),
+                        boot_args: None,
+                        ecid: None,
+                        assets: Default::default(),
+                    },
+                    cpus: 2,
+                    memory_mib: 1024,
+                    network_interfaces: nai_protocol::default_network_interfaces(),
+                    storage: nai_protocol::Storage::new(
+                        nai_protocol::RootDrive {
+                            disk_backend: nai_protocol::DiskBackendKind::RawApfs,
+                            root_disk: PathBuf::from("/dev/null"),
+                            overlaybd_lower_layers: Vec::new(),
+                            overlaybd_upper_dir: None,
+                        },
+                        Vec::new(),
+                    ),
+                    reserved_fs_slots: 0,
+                    kernel_digest: None,
+                },
+                runtime: nai_protocol::RuntimeConfig {
+                    networks: Vec::new(),
+                    network_mode: nai_protocol::NetworkMode::DynamicProxy,
+                    network_policy: Default::default(),
+                    network_airgapped: false,
+                    always_denied_cidrs: Vec::new(),
+                    serial_log: None,
+                    control_sock: tmp.path().join("ctrl.sock"),
+                    dial_sock: tmp.path().join("dial.sock"),
+                    vsock_sock: None,
+                    inherited_lease_fds: Vec::new(),
+                    ports: Vec::new(),
+                    camera: None,
+                    camera_label: None,
+                    vcpu_scheduling: Default::default(),
+                    memory_reclaim: Default::default(),
+                    tools_dir: None,
+                    tools_digest: None,
+                    dax_mode: nai_protocol::DaxMode::Auto,
+                    dax_file: None,
+                },
             };
             state.vms.lock().insert(
                 vm_id.clone(),
@@ -3200,8 +3183,8 @@ mod tests {
         for want in [
             "nai_node_vcpus_total ",
             "nai_node_vms{state=\"running\"} 1",
-            "nai_vm_vcpus{vm_id=\"vm-prom-1\",profile=\"macosheadless\"} 2",
-            "nai_vm_memory_rss_bytes{vm_id=\"vm-prom-1\",profile=\"macosheadless\"} 268435456",
+            "nai_vm_vcpus{vm_id=\"vm-prom-1\",profile=\"headless\"} 2",
+            "nai_vm_memory_rss_bytes{vm_id=\"vm-prom-1\",profile=\"headless\"} 268435456",
             "nai_storaged_up 0",
             "nai_manager_http_request_duration_seconds_count{method=\"GET\",route=\"/v1/vms/metrics\",status=\"200\"} 1",
         ] {
@@ -3311,7 +3294,7 @@ mod tests {
             let rec = nai_protocol::VmRecord {
                 vm_id: vm_id.clone(),
                 name: vm_id.clone(),
-                profile: nai_protocol::MachineProfile::MacosHeadless,
+                devices: nai_protocol::Devices::default(),
                 state: nai_protocol::VmState::Running,
                 pid: None,
                 cpus: 2,
@@ -3328,55 +3311,59 @@ mod tests {
                 labels: Default::default(),
                 created_at_unix_ms: 1_700_000_000_000,
             };
-            let cfg = nai_protocol::VmConfig {
+            let cfg = nai_protocol::LaunchConfig {
+                disk_parent: None,
+                restore: false,
+                image: None,
                 vm_id: vm_id.clone(),
                 name: vm_id.clone(),
-                profile: nai_protocol::MachineProfile::MacosHeadless,
-                boot_mode: nai_protocol::BootMode::Ambrosia {
-                    firmware_path: PathBuf::from("/dev/null"),
-                    boot_args: None,
-                    ecid: None,
-                },
-                cpus: 2,
-                memory_mib: 1024,
-                disk_backend: nai_protocol::DiskBackendKind::RawApfs,
-                root_disk: PathBuf::from("/dev/null"),
-                aux_disk: None,
-                overlaybd_lower_layers: vec![],
-                overlaybd_upper_dir: None,
                 image_id: None,
-                snapshot_parent_id: None,
-                restore_from: None,
-                network_mode: nai_protocol::NetworkMode::DynamicProxy,
-                networks: vec![],
-                network_policy: Default::default(),
-                network_airgapped: false,
-                always_denied_cidrs: vec![],
-                serial_log: None,
-                control_sock: ctrl_sock,
-                dial_sock: dial_sock.clone(),
-                vsock_sock: None,
-                inherited_lease_fds: vec![],
-                display_width: None,
-                display_height: None,
-                display_hidpi: false,
-                mounts: vec![],
-                reserved_fs_slots: 0,
-                ports: rec.ports.clone(),
-                camera: None,
-                camera_label: None,
-                vcpu_scheduling: Default::default(),
-                memory_reclaim: Default::default(),
-                kernel_override: None,
-                kernel_digest: None,
-                local_policy_override: None,
-                sfr_apticket_override: None,
-                tools_dir: None,
-                tools_digest: None,
-                dax_mode: nai_protocol::DaxMode::Auto,
-                dax_file: None,
+
                 labels: Default::default(),
-                api_sock: None,
+                vm: nai_protocol::VmConfig {
+                    devices: nai_protocol::Devices::default(),
+                    machine: nai_protocol::MachineConfig::VmappleV1 {
+                        firmware_path: PathBuf::from("/dev/null"),
+                        boot_args: None,
+                        ecid: None,
+                        assets: Default::default(),
+                    },
+                    cpus: 2,
+                    memory_mib: 1024,
+                    network_interfaces: nai_protocol::default_network_interfaces(),
+                    storage: nai_protocol::Storage::new(
+                        nai_protocol::RootDrive {
+                            disk_backend: nai_protocol::DiskBackendKind::RawApfs,
+                            root_disk: PathBuf::from("/dev/null"),
+                            overlaybd_lower_layers: vec![],
+                            overlaybd_upper_dir: None,
+                        },
+                        vec![],
+                    ),
+                    reserved_fs_slots: 0,
+                    kernel_digest: None,
+                },
+                runtime: nai_protocol::RuntimeConfig {
+                    networks: vec![],
+                    network_mode: nai_protocol::NetworkMode::DynamicProxy,
+                    network_policy: Default::default(),
+                    network_airgapped: false,
+                    always_denied_cidrs: vec![],
+                    serial_log: None,
+                    control_sock: ctrl_sock,
+                    dial_sock: dial_sock.clone(),
+                    vsock_sock: None,
+                    inherited_lease_fds: vec![],
+                    ports: rec.ports.clone(),
+                    camera: None,
+                    camera_label: None,
+                    vcpu_scheduling: Default::default(),
+                    memory_reclaim: Default::default(),
+                    tools_dir: None,
+                    tools_digest: None,
+                    dax_mode: nai_protocol::DaxMode::Auto,
+                    dax_file: None,
+                },
             };
             state.vms.lock().insert(
                 vm_id.clone(),
@@ -3489,7 +3476,10 @@ mod tests {
             "os": "darwin",
             "config": {},
             "nai": {
-                "profile": "macos-gui",
+                "imageKind": "system",
+                "rootfsFs": "apfs",
+                "boot": {"machine": "vmapple-v1"},
+                "devices": [{"type":"display"},{"type":"gpu"}],
                 "virtualSizeBytes": 68719476736u64
             }
         }))
@@ -3579,17 +3569,18 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
 
         let oci_ref = format!("oci+http://{reg_addr}/nai/gui-demo:v1");
-        let make_create_req = |vm_id: &str, pull_policy: &str, explicit_profile: bool| {
+        let make_create_req = |vm_id: &str, pull_policy: &str, headless: bool| {
             serde_json::to_vec(&json!({
                 "start": false,
                 "pull_policy": pull_policy,
                 "lazy": true,
-                "explicit_profile": explicit_profile,
+                "display": headless.then_some(false),
+                "gpu": !headless,
                 "config": {
                     "vm_id": vm_id,
                     "name": vm_id,
-                    "profile": "macos-headless",
-                    "boot_mode": { "kind": "ambrosia" },
+                    "devices": [],
+                    "machine": { "kind": "vmapple-v1" },
                     "cpus": 4,
                     "memory_mib": 4096,
                     "disk_backend": "overlay-bd",
@@ -3618,7 +3609,7 @@ mod tests {
         assert_eq!(manifest_hits.load(Ordering::SeqCst), 0);
 
         // 4. Two concurrent `POST /v1/vms` (`pull_policy=missing`) single-flight into ONE pull
-        //    and BOTH inherit `profile == "macos-gui"` when `explicit_profile == false`!
+        //    and both inherit the image display by default.
         let (r1, r2) = tokio::join!(
             post_vms(make_create_req("vm-lazy-1", "missing", false)),
             post_vms(make_create_req("vm-lazy-2", "missing", false)),
@@ -3632,8 +3623,8 @@ mod tests {
         );
         let rec1: Value = serde_json::from_str(r1.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let rec2: Value = serde_json::from_str(r2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(rec1["profile"], "macos-gui");
-        assert_eq!(rec2["profile"], "macos-gui");
+        assert_eq!(rec1["devices"], json!([{"type":"display"},{"type":"gpu"}]));
+        assert_eq!(rec2["devices"], json!([{"type":"display"},{"type":"gpu"}]));
         assert_eq!(rec1["image_id"], "gui-demo-v1");
 
         // 5. Scheme-normalized `find_image_record` hits whether queried with `oci+http://`, `http://`, or bare.
@@ -3644,11 +3635,11 @@ mod tests {
             .find_image_record(&format!("{reg_addr}/nai/gui-demo:v1"))
             .is_some());
 
-        // 6. Explicit `--profile headless` (`explicit_profile == true`) overrides image profile.
+        // 6. Explicit headless mode overrides the image display.
         let r3 = post_vms(make_create_req("vm-explicit-headless", "missing", true)).await;
         assert!(r3.starts_with("HTTP/1.1 201"), "r3={r3}");
         let rec3: Value = serde_json::from_str(r3.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(rec3["profile"], "macos-headless");
+        assert_eq!(rec3["devices"], json!([]));
 
         // 7. `pull_policy=always` re-checks registry manifest (2nd hit).
         let r4 = post_vms(make_create_req("vm-always", "always", false)).await;
@@ -3700,10 +3691,11 @@ mod tests {
                     boot_args: Some("serial=3".to_string()),
                     oci_reference: None,
                     oci_digest: None,
-                    profile: nai_protocol::MachineProfile::Vphone,
-                    kind: nai_protocol::ImageKind::Ios,
+                    devices: nai_protocol::Devices::vphone(),
+                    content_version: None,
+                    kind: nai_protocol::ImageKind::System,
                     rootfs_fs: Default::default(),
-                    boot_contract: nai_protocol::BootContractKind::VphoneImg4,
+                    machine_type: nai_protocol::MachineType::Vphone600apV1,
                     runtime_config: Default::default(),
                     recommend: None,
                     warm_snapshot_id: None,
@@ -3732,10 +3724,11 @@ mod tests {
                     boot_args: None,
                     oci_reference: None,
                     oci_digest: None,
-                    profile: nai_protocol::MachineProfile::MacosHeadless,
-                    kind: nai_protocol::ImageKind::Macos,
+                    devices: nai_protocol::Devices::default(),
+                    content_version: None,
+                    kind: nai_protocol::ImageKind::System,
                     rootfs_fs: Default::default(),
-                    boot_contract: Default::default(),
+                    machine_type: Default::default(),
                     runtime_config: Default::default(),
                     recommend: None,
                     warm_snapshot_id: None,
@@ -3771,75 +3764,32 @@ Connection: close
             out
         };
 
-        let make_cfg = |vm_id: &str, image_id: &str, dw: Option<u32>, dh: Option<u32>| {
-            json!({
-                "vm_id": vm_id,
-                "name": vm_id,
-                "profile": "macos-headless",
-                "boot_mode": { "kind": "ambrosia" },
-                "cpus": 2,
-                "memory_mib": 2048,
-                "disk_backend": "overlay-bd",
-                "image_id": image_id,
-                "display_width": dw,
-                "display_height": dh,
-            })
-        };
-
-        // 1. Vphone image with explicit_display=false, explicit_profile=false -> (None, None) + Vphone boot_mode
-        let r1 = post_vms(json!({
-            "config": make_cfg("vm-vp-default", "ios-vphone-v1", None, None),
-            "start": false,
-            "explicit_profile": false,
-            "explicit_display": false,
-        }))
-        .await;
-        assert!(r1.starts_with("HTTP/1.1 201"), "r1={r1}");
-        {
+        for (vm_id, image_id, size) in [
+            ("vm-vp-default", "ios-vphone-v1", None),
+            ("vm-vp-explicit", "ios-vphone-v1", Some((1280u32, 800u32))),
+            ("vm-mac", "macos-headless-v1", None),
+        ] {
+            let response = post_vms(json!({"config":{
+                "vm_id":vm_id,"name":vm_id,"image_id":image_id,"cpus":2,"memory_mib":2048,
+                "disk_backend":"overlay-bd","root_disk":"root.raw","control_sock":"control.sock","dial_sock":"dial.sock"
+            },"display_size":size})).await;
+            assert!(response.starts_with("HTTP/1.1 201"), "{response}");
             let vms = state.vms.lock();
-            let vp = &vms["vm-vp-default"].config;
-            assert_eq!(vp.profile, nai_protocol::MachineProfile::Vphone);
-            assert!(matches!(
-                vp.boot_mode,
-                nai_protocol::BootMode::Vphone { .. }
-            ));
-            assert_eq!(vp.dax_mode, nai_protocol::DaxMode::Disabled);
-            assert_eq!(vp.display_width, None);
-            assert_eq!(vp.display_height, None);
+            let vm = &vms[vm_id].config.vm;
+            assert_eq!(
+                matches!(
+                    vm.machine,
+                    nai_protocol::MachineConfig::Vphone600apV1 { .. }
+                ),
+                image_id == "ios-vphone-v1"
+            );
+            assert_eq!(
+                vm.devices
+                    .get(nai_protocol::Device::Display)
+                    .and_then(|d| d.width.zip(d.height)),
+                size
+            );
         }
-
-        // 2. MacosHeadless image with explicit_display=false -> (Some(1280), Some(800))
-        let r2 = post_vms(json!({
-            "config": make_cfg("vm-mac-default", "macos-headless-v1", None, None),
-            "start": false,
-            "explicit_profile": false,
-            "explicit_display": false,
-        }))
-        .await;
-        assert!(r2.starts_with("HTTP/1.1 201"), "r2={r2}");
-        {
-            let vms = state.vms.lock();
-            let mac = &vms["vm-mac-default"].config;
-            assert_eq!(mac.display_width, Some(1280));
-            assert_eq!(mac.display_height, Some(800));
-        }
-
-        // 3. Vphone image with explicit_display=true and (1280, 800) -> preserved
-        let r3 = post_vms(json!({
-            "config": make_cfg("vm-vp-explicit-disp", "ios-vphone-v1", Some(1280), Some(800)),
-            "start": false,
-            "explicit_profile": false,
-            "explicit_display": true,
-        }))
-        .await;
-        assert!(r3.starts_with("HTTP/1.1 201"), "r3={r3}");
-        {
-            let vms = state.vms.lock();
-            let vp = &vms["vm-vp-explicit-disp"].config;
-            assert_eq!(vp.display_width, Some(1280));
-            assert_eq!(vp.display_height, Some(800));
-        }
-
         state.shutdown.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
     }

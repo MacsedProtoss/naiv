@@ -7,7 +7,7 @@
 use crate::revdial::RevDialController;
 use crate::state::ManagerState;
 use anyhow::{anyhow, bail, Context, Result};
-use nai_protocol::{MachineProfile, VmState};
+use nai_protocol::VmState;
 use nai_storage::StorageDaemonClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -813,7 +813,7 @@ async fn build_node_snapshot(
         for p in vms.values() {
             let rec = ManagerState::normalized_vm_record(p);
             let active = matches!(rec.state, VmState::Running | VmState::Paused);
-            let gui = matches!(rec.profile, MachineProfile::MacosGui);
+            let gui = rec.devices.display();
             if active {
                 running_vms += 1;
                 used_vcpus = used_vcpus.saturating_add(rec.cpus as usize);
@@ -824,6 +824,7 @@ async fn build_node_snapshot(
             }
             let state_str = match rec.state {
                 VmState::Created => "created",
+                VmState::Starting => "starting",
                 VmState::Running => "running",
                 VmState::Paused => "paused",
                 VmState::Stopped => "stopped",

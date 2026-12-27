@@ -1123,11 +1123,11 @@ mod tests {
             None,
         )
         .unwrap();
-        let vm_cfg: nai_protocol::VmConfig = serde_json::from_value(json!({
+        let vm_cfg: nai_protocol::LaunchConfig = serde_json::from_value(json!({
             "vm_id": "vm-ws-1",
             "name": "vm-ws-1",
             "profile": "macos-gui",
-            "boot_mode": { "kind": "ambrosia", "firmware_path": "/dev/null" },
+            "machine": { "kind": "vmapple-v1", "firmware_path": "/dev/null" },
             "cpus": 4,
             "memory_mib": 4096,
             "disk_backend": "raw-apfs",
@@ -1145,7 +1145,7 @@ mod tests {
             if let Some(p) = vms.get_mut("vm-ws-1") {
                 p.record.state = nai_protocol::VmState::Running;
                 p.record.control_sock = ctrl_sock.clone();
-                p.config.control_sock = ctrl_sock.clone();
+                p.config.runtime.control_sock = ctrl_sock.clone();
             }
         }
 

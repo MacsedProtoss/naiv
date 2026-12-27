@@ -85,7 +85,7 @@ fn mock_vm_record(vm_id: &str) -> Value {
     json!({
         "vm_id": vm_id,
         "name": vm_id,
-        "profile": "macos-headless",
+        "devices": [],
         "state": "running",
         "pid": 12345,
         "cpus": 4,
@@ -372,7 +372,7 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
     assert_eq!(nodes[0]["node_id"], "mac-studio-01");
 
     // 2. `nai run` with `--image-mount-ro` and `--mount type=image,...,uid/gid/noowners`:
-    // succeeds, strips client-local paths from VmConfig, and forwards owner options to gateway.
+    // succeeds, strips client-local paths from LaunchConfig, and forwards owner options to gateway.
     let out = run_nai_remote(
         &endpoint,
         &token,
@@ -406,7 +406,7 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
     assert!(create_body["config"].get("dial_sock").is_none());
     assert!(create_body["config"]["serial_log"].is_null());
     assert!(create_body["config"]["overlaybd_upper_dir"].is_null());
-    assert!(create_body["config"]["boot_mode"]
+    assert!(create_body["config"]["machine"]
         .get("firmware_path")
         .is_none());
     assert_eq!(create_body["pull_policy"], "missing");

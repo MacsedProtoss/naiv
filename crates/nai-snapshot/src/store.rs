@@ -60,7 +60,7 @@ impl VmStateBlob {
             "invalid vmstate.bin magic"
         );
         let len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
-        ensure!(bytes.len() >= 16 + len, "truncated vmstate.bin");
+        ensure!(bytes.len() - 16 == len, "invalid vmstate.bin length");
         let blob: Self = serde_json::from_slice(&bytes[16..16 + len])?;
         Ok(blob)
     }
@@ -92,6 +92,27 @@ impl SnapshotStore {
         self.root.join(id)
     }
 
+    fn validate_id(id: &str) -> Result<()> {
+        ensure!(
+            Path::new(id).file_name() == Some(std::ffi::OsStr::new(id)),
+            "invalid snapshot id {id:?}"
+        );
+        Ok(())
+    }
+
+    /// Only the writer that successfully created the directory may clean it up.
+    pub fn write_new<T>(&self, id: &str, write: impl FnOnce() -> Result<T>) -> Result<T> {
+        Self::validate_id(id)?;
+        let dir = self.snapshot_dir(id);
+        fs::create_dir(&dir).with_context(|| format!("reserve snapshot {id}"))?;
+        let result =
+            SnapshotLeaseSet::acquire_shared(std::slice::from_ref(&dir)).and_then(|_lease| write());
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        result
+    }
+
     /// Write `manifest.json` and atomically publish `state.json` (`Sealed` or `Committed`).
     /// For `Committed`, issues `F_FULLFSYNC` on all artifact files and the directory.
     pub fn publish_snapshot(
@@ -99,6 +120,7 @@ impl SnapshotStore {
         manifest: &SnapshotManifest,
         mode: SnapshotCommitMode,
     ) -> Result<PathBuf> {
+        Self::validate_id(&manifest.snapshot_id)?;
         let dir = self.snapshot_dir(&manifest.snapshot_id);
         fs::create_dir_all(&dir)?;
 
@@ -144,13 +166,16 @@ impl SnapshotStore {
 
     /// Read manifest of a published snapshot (`state.json` must exist).
     pub fn load_manifest(&self, id: &str) -> Result<SnapshotManifest> {
+        Self::validate_id(id)?;
         let dir = self.snapshot_dir(id);
         ensure!(
-            dir.join("state.json").exists(),
+            dir.join("state.json").try_exists()?,
             "snapshot {id} is incomplete (missing state.json)"
         );
         let bytes = fs::read(dir.join("manifest.json"))?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let manifest: SnapshotManifest = serde_json::from_slice(&bytes)?;
+        ensure!(manifest.snapshot_id == id, "snapshot id mismatch");
+        Ok(manifest)
     }
 
     /// List all published snapshots.
@@ -184,6 +209,12 @@ impl SnapshotStore {
                 bail!("cycle detected in snapshot ancestor chain at {id}");
             }
             let m = self.load_manifest(&id)?;
+            ensure!(
+                m.schema_version == nai_protocol::SNAPSHOT_SCHEMA_VERSION,
+                "snapshot '{id}' has incompatible schema {}, expected {} with frozen PCI topology",
+                m.schema_version,
+                nai_protocol::SNAPSHOT_SCHEMA_VERSION
+            );
             cur = m.parent_id.clone();
             chain.push(m);
         }
@@ -218,20 +249,26 @@ impl SnapshotStore {
         chain: &[SnapshotManifest],
     ) -> Result<CanonicalMemory> {
         ensure!(!chain.is_empty(), "empty snapshot chain");
-        let ram_size = chain[0].memory_bytes;
-        let mut specs = Vec::with_capacity(chain.len());
-        for m in chain {
+        // A cold restart keeps the disk parent but starts a new RAM base.
+        let base = chain
+            .iter()
+            .rposition(|m| m.ram_file == "ram.base")
+            .context("missing RAM base")?;
+        let ram_size = chain[base].memory_bytes;
+        let mut specs = Vec::new();
+        for m in &chain[base..] {
             let dir = self.snapshot_dir(&m.snapshot_id);
-            let base = dir.join("ram.base");
-            let delta = dir.join("ram.delta");
             let ranges = dir.join("ram.ranges");
-            let data_path = if base.exists() {
-                base
-            } else if delta.exists() {
-                delta
-            } else {
-                continue;
-            };
+            ensure!(
+                matches!(m.ram_file.as_str(), "ram.base" | "ram.delta"),
+                "invalid RAM layer"
+            );
+            let data_path = dir.join(&m.ram_file);
+            ensure!(
+                data_path.is_file(),
+                "missing RAM layer {}",
+                data_path.display()
+            );
             ensure!(
                 ranges.exists(),
                 "snapshot {} missing ram.ranges for {}",
@@ -272,8 +309,6 @@ impl SnapshotStore {
     /// computes SHA-256 digests for all artifact files, marks `commit_state = Committed`
     /// and `durable = true`, and atomically re-publishes with `F_FULLFSYNC`.
     pub fn promote_snapshot(&self, id: &str) -> Result<SnapshotManifest> {
-        use sha2::{Digest, Sha256};
-
         let mut manifest = self.load_manifest(id)?;
         let dir = self.snapshot_dir(id);
         if manifest.commit_state == SnapshotCommitMode::Committed && manifest.durable {
@@ -297,23 +332,7 @@ impl SnapshotStore {
             ) {
                 continue;
             }
-            let mut file = File::open(entry.path())
-                .with_context(|| format!("open artifact {} for SHA-256", entry.path().display()))?;
-            let mut hasher = Sha256::new();
-            let mut buf = [0u8; 64 * 1024];
-            loop {
-                let n = std::io::Read::read(&mut file, &mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            let digest_bytes = hasher.finalize();
-            let mut hex = String::with_capacity(digest_bytes.len() * 2);
-            for b in digest_bytes {
-                use std::fmt::Write as _;
-                let _ = write!(&mut hex, "{b:02x}");
-            }
+            let hex = artifact_digest(&entry.path())?;
             if let Some(prev) = manifest.sha256_digests.get(&fname) {
                 ensure!(
                     prev == &hex,
@@ -338,6 +357,7 @@ impl SnapshotStore {
     ///
     /// Returns the number of reclaimed bytes.
     pub fn delete_snapshot(&self, id: &str) -> Result<u64> {
+        Self::validate_id(id)?;
         let dir = self.snapshot_dir(id);
         if !dir.is_dir() {
             bail!("unknown snapshot '{id}'");
@@ -428,6 +448,9 @@ impl SnapshotStore {
                     report.live_leased.push(id);
                 }
                 Some(_lock) => {
+                    if !complete && dir.join("state.json").is_file() {
+                        continue;
+                    }
                     let bytes = dir_size(&dir);
                     if !dry_run {
                         fs::remove_dir_all(&dir)?;
@@ -440,6 +463,13 @@ impl SnapshotStore {
 
         Ok(report)
     }
+}
+
+fn artifact_digest(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    std::io::copy(&mut File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -471,12 +501,53 @@ fn full_fsync_file(file: &File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nai_protocol::{DiskBackendKind, DiskSnapshotArtifact, MachineProfile};
+    use nai_protocol::{Devices, DiskBackendKind, DiskSnapshotArtifact};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn failed_writers_cannot_damage_an_existing_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(tmp.path()).unwrap();
+        for id in ["", ".", "..", "../escape", "/tmp", "nested/path"] {
+            assert!(store.write_new(id, || Ok(())).is_err());
+        }
+        let path = store.snapshot_dir("a").join("ram.base");
+        assert!(store
+            .write_new("a", || -> Result<()> {
+                fs::write(&path, b"invalid")?;
+                anyhow::bail!("capture failed")
+            })
+            .is_err());
+        assert!(!store.snapshot_dir("a").exists());
+        store
+            .write_new("a", || {
+                fs::write(&path, b"original")?;
+                assert!(store.is_leased("a")?);
+                Ok(())
+            })
+            .unwrap();
+        assert!(store
+            .write_new("a", || {
+                fs::write(&path, b"replacement")?;
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(fs::read(path).unwrap(), b"original");
+    }
 
     fn sample_manifest(id: &str, parent_id: Option<&str>) -> SnapshotManifest {
         SnapshotManifest {
-            schema_version: 1,
+            image: None,
+            balloon: true,
+            machine: nai_protocol::MachineConfig::VmappleV1 {
+                firmware_path: Default::default(),
+                boot_args: None,
+                ecid: None,
+                assets: Default::default(),
+            },
+            warm_version: None,
+            schema_version: nai_protocol::SNAPSHOT_SCHEMA_VERSION,
+            network_interfaces: nai_protocol::default_network_interfaces(),
             snapshot_id: id.to_string(),
             name: id.to_string(),
             parent_id: parent_id.map(str::to_string),
@@ -486,7 +557,7 @@ mod tests {
             durable: false,
             boot_session_uuid: "boot-1".to_string(),
             created_at_unix_ms: 1_700_000_000_000,
-            profile: MachineProfile::MacosHeadless,
+            devices: Devices::default(),
             cpus: 4,
             memory_bytes: 4 * 1024 * 1024 * 1024,
             page_size: 16384,
@@ -509,7 +580,29 @@ mod tests {
             kernel_digest: None,
             tools_digest: None,
             dax: None,
+            machine_type: Default::default(),
         }
+    }
+
+    #[test]
+    fn restore_rejects_legacy_ancestor_even_with_current_tip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(tmp.path()).unwrap();
+        let mut old = sample_manifest("old", None);
+        old.schema_version -= 1;
+        store
+            .publish_snapshot(&old, SnapshotCommitMode::Sealed)
+            .unwrap();
+        store
+            .publish_snapshot(
+                &sample_manifest("child", Some("old")),
+                SnapshotCommitMode::Sealed,
+            )
+            .unwrap();
+        let err = store.resolve_ancestor_chain("child").unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("snapshot 'old' has incompatible schema"));
     }
 
     #[test]

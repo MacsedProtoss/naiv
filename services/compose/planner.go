@@ -51,35 +51,37 @@ type BuildPlan struct {
 
 // ServicePlan is the normalized, deterministic execution plan for one Compose service.
 type ServicePlan struct {
-	Name        string            `json:"name"`
-	VmID        string            `json:"vm_id"`
-	Image       string            `json:"image"`
-	Snapshot    string            `json:"snapshot,omitempty"`
-	PullLazy    bool              `json:"pull_lazy"`
-	Build       *BuildPlan        `json:"build,omitempty"`
-	DependsOn   []string          `json:"depends_on,omitempty"`
-	Cpus        uint32            `json:"cpus"`
-	MemoryMiB   uint64            `json:"memory_mib"`
-	Profile     string            `json:"profile"` // "macos-headless" | "macos-gui"
-	DisplayW    *uint32           `json:"display_width,omitempty"`
-	DisplayH    *uint32           `json:"display_height,omitempty"`
-	HiDPI       bool              `json:"display_hidpi,omitempty"`
-	DiskBackend string            `json:"disk_backend"` // "overlay-bd" | "raw-apfs"
-	Firmware    string            `json:"firmware,omitempty"`
-	Kernel      string            `json:"kernel,omitempty"`
-	BootArgs    string            `json:"boot_args,omitempty"`
-	Camera      string            `json:"camera,omitempty"`
-	CameraLabel string            `json:"camera_label,omitempty"`
-	MountSlots  uint8             `json:"mount_slots,omitempty"`
-	Mounts      []map[string]any  `json:"mounts,omitempty"`
-	Ports       []PortMappingWire `json:"ports,omitempty"`
-	Environment map[string]string `json:"environment,omitempty"`
-	WorkingDir  string            `json:"working_dir,omitempty"`
-	User        string            `json:"user,omitempty"`
-	Entrypoint  []string          `json:"entrypoint,omitempty"`
-	Command     []string          `json:"command,omitempty"`
-	Labels      map[string]string `json:"labels"`
-	ConfigHash  string            `json:"config_hash"`
+	ExplicitCPUs   bool              `json:"explicit_cpus,omitempty"`
+	ExplicitMemory bool              `json:"explicit_memory,omitempty"`
+	Name           string            `json:"name"`
+	VmID           string            `json:"vm_id"`
+	Image          string            `json:"image"`
+	Snapshot       string            `json:"snapshot,omitempty"`
+	PullLazy       bool              `json:"pull_lazy"`
+	Build          *BuildPlan        `json:"build,omitempty"`
+	DependsOn      []string          `json:"depends_on,omitempty"`
+	Cpus           uint32            `json:"cpus"`
+	MemoryMiB      uint64            `json:"memory_mib"`
+	Profile        string            `json:"profile"` // "macos-headless" | "macos-gui"
+	DisplayW       *uint32           `json:"display_width,omitempty"`
+	DisplayH       *uint32           `json:"display_height,omitempty"`
+	HiDPI          bool              `json:"display_hidpi,omitempty"`
+	DiskBackend    string            `json:"disk_backend"` // "overlay-bd" | "raw-apfs"
+	Firmware       string            `json:"firmware,omitempty"`
+	Kernel         string            `json:"kernel,omitempty"`
+	BootArgs       string            `json:"boot_args,omitempty"`
+	Camera         string            `json:"camera,omitempty"`
+	CameraLabel    string            `json:"camera_label,omitempty"`
+	MountSlots     uint8             `json:"mount_slots,omitempty"`
+	Mounts         []map[string]any  `json:"mounts,omitempty"`
+	Ports          []PortMappingWire `json:"ports,omitempty"`
+	Environment    map[string]string `json:"environment,omitempty"`
+	WorkingDir     string            `json:"working_dir,omitempty"`
+	User           string            `json:"user,omitempty"`
+	Entrypoint     []string          `json:"entrypoint,omitempty"`
+	Command        []string          `json:"command,omitempty"`
+	Labels         map[string]string `json:"labels"`
+	ConfigHash     string            `json:"config_hash"`
 }
 
 // PortMappingWire matches `nai_protocol::PortMapping`.
@@ -288,9 +290,10 @@ func planOneService(
 		}
 	}
 
-	profile := "macos-headless"
+	profile := ""
 	switch strings.ToLower(strings.TrimSpace(ext.Profile)) {
-	case "", "headless", "macos-headless":
+	case "":
+	case "headless", "macos-headless":
 		profile = "macos-headless"
 	case "gui", "macos-gui":
 		profile = "macos-gui"
@@ -468,34 +471,36 @@ func planOneService(
 	labels[LabelComposeService] = svcName
 
 	sp := ServicePlan{
-		Name:        svcName,
-		VmID:        vmID,
-		Image:       imageName,
-		Snapshot:    ext.Snapshot,
-		PullLazy:    pullLazy,
-		Build:       buildPlan,
-		DependsOn:   deps,
-		Cpus:        cpus,
-		MemoryMiB:   memMiB,
-		Profile:     profile,
-		DisplayW:    dispW,
-		DisplayH:    dispH,
-		HiDPI:       ext.HiDPI,
-		DiskBackend: diskBackend,
-		Firmware:    ext.Firmware,
-		Kernel:      ext.Kernel,
-		BootArgs:    ext.BootArgs,
-		Camera:      ext.Camera,
-		CameraLabel: ext.CameraLabel,
-		MountSlots:  ext.MountSlots,
-		Mounts:      mounts,
-		Ports:       ports,
-		Environment: envMap,
-		WorkingDir:  svc.WorkingDir,
-		User:        svc.User,
-		Entrypoint:  []string(svc.Entrypoint),
-		Command:     []string(svc.Command),
-		Labels:      labels,
+		ExplicitCPUs:   svc.CPUS > 0 || (svc.Deploy != nil && svc.Deploy.Resources.Limits != nil && svc.Deploy.Resources.Limits.NanoCPUs > 0),
+		ExplicitMemory: svc.MemLimit > 0 || (svc.Deploy != nil && svc.Deploy.Resources.Limits != nil && svc.Deploy.Resources.Limits.MemoryBytes > 0),
+		Name:           svcName,
+		VmID:           vmID,
+		Image:          imageName,
+		Snapshot:       ext.Snapshot,
+		PullLazy:       pullLazy,
+		Build:          buildPlan,
+		DependsOn:      deps,
+		Cpus:           cpus,
+		MemoryMiB:      memMiB,
+		Profile:        profile,
+		DisplayW:       dispW,
+		DisplayH:       dispH,
+		HiDPI:          ext.HiDPI,
+		DiskBackend:    diskBackend,
+		Firmware:       ext.Firmware,
+		Kernel:         ext.Kernel,
+		BootArgs:       ext.BootArgs,
+		Camera:         ext.Camera,
+		CameraLabel:    ext.CameraLabel,
+		MountSlots:     ext.MountSlots,
+		Mounts:         mounts,
+		Ports:          ports,
+		Environment:    envMap,
+		WorkingDir:     svc.WorkingDir,
+		User:           svc.User,
+		Entrypoint:     []string(svc.Entrypoint),
+		Command:        []string(svc.Command),
+		Labels:         labels,
 	}
 	sp.ConfigHash = computeServiceConfigHash(sp)
 	sp.Labels[LabelComposeConfigHash] = sp.ConfigHash
@@ -645,40 +650,36 @@ func computeBuildOrder(services map[string]ServicePlan, startOrder []string) []s
 	return out
 }
 
-// BuildVmConfigPayload constructs the exact `nai_protocol::VmConfig` JSON expected by `POST /v1/vms`.
-func (sp ServicePlan) BuildVmConfigPayload(dataDir string) map[string]any {
+// Apply the same user overrides to image launches and explicit snapshot forks.
+func (sp ServicePlan) applyHardware(req map[string]any) {
+	if sp.Profile != "" {
+		req["display"] = sp.Profile == "macos-gui"
+	}
+	if sp.DisplayW != nil && sp.DisplayH != nil {
+		req["display_size"] = []uint32{*sp.DisplayW, *sp.DisplayH}
+	}
+	if sp.HiDPI {
+		req["hidpi"] = true
+	}
+}
+
+func (sp ServicePlan) createRequest(dataDir string) map[string]any {
 	runDir := filepath.Join(dataDir, "run", sp.VmID)
-	var bootMode map[string]any
+	machine := map[string]any{}
 	if sp.Kernel != "" {
-		bootArgs := sp.BootArgs
-		if bootArgs == "" {
-			bootArgs = "console=ttyAMA0"
-		}
-		bootMode = map[string]any{
-			"kind":        "direct-kernel",
-			"kernel_path": sp.Kernel,
-			"boot_args":   bootArgs,
-		}
-	} else {
-		bm := map[string]any{
-			"kind": "ambrosia",
-		}
-		// Only send explicit firmware_path; when omitted, nai-manager resolves its own host
-		// `default_firmware_path()` (safe across remote --endpoint Mac worker nodes).
-		if sp.Firmware != "" {
-			bm["firmware_path"] = sp.Firmware
-		}
-		if sp.BootArgs != "" {
-			bm["boot_args"] = sp.BootArgs
-		}
-		bootMode = bm
+		machine["kernel_path"] = sp.Kernel
+	}
+	if sp.Firmware != "" {
+		machine["firmware_path"] = sp.Firmware
+	}
+	if sp.BootArgs != "" {
+		machine["boot_args"] = sp.BootArgs
 	}
 
 	cfg := map[string]any{
 		"vm_id":               sp.VmID,
 		"name":                sp.VmID,
-		"profile":             sp.Profile,
-		"boot_mode":           bootMode,
+		"machine":             machine,
 		"cpus":                sp.Cpus,
 		"memory_mib":          sp.MemoryMiB,
 		"disk_backend":        sp.DiskBackend,
@@ -689,17 +690,10 @@ func (sp ServicePlan) BuildVmConfigPayload(dataDir string) map[string]any {
 		"serial_log":          filepath.Join(runDir, "serial.log"),
 		"control_sock":        filepath.Join(runDir, fmt.Sprintf("vm-%s.ctrl.sock", sp.VmID)),
 		"dial_sock":           filepath.Join(runDir, fmt.Sprintf("vm-%s.dial.sock", sp.VmID)),
-		"display_hidpi":       sp.HiDPI,
 		"mounts":              sp.Mounts,
 		"reserved_fs_slots":   sp.MountSlots,
 		"ports":               sp.Ports,
 		"labels":              sp.Labels,
-	}
-	if sp.DisplayW != nil {
-		cfg["display_width"] = *sp.DisplayW
-	}
-	if sp.DisplayH != nil {
-		cfg["display_height"] = *sp.DisplayH
 	}
 	if sp.Camera != "" {
 		cfg["camera"] = sp.Camera
@@ -707,7 +701,9 @@ func (sp ServicePlan) BuildVmConfigPayload(dataDir string) map[string]any {
 	if sp.CameraLabel != "" {
 		cfg["camera_label"] = sp.CameraLabel
 	}
-	return cfg
+	req := map[string]any{"config": cfg, "explicit_cpus": sp.ExplicitCPUs, "explicit_memory": sp.ExplicitMemory}
+	sp.applyHardware(req)
+	return req
 }
 
 func normalizeComposeName(raw string) string {

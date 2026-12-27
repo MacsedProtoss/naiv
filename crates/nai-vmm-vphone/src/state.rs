@@ -3,7 +3,7 @@
 use crate::ffi::{ExportedFrameInfo, HvSession};
 use nai_nbd::NbdServer;
 use nai_net::VmUserspaceNat;
-use nai_protocol::MachineProfile;
+use nai_protocol::MachineType;
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -12,7 +12,7 @@ use std::time::Instant;
 
 pub struct RuntimeState {
     pub vm_id: String,
-    pub profile: MachineProfile,
+    pub machine_type: MachineType,
     pub session: Mutex<Option<HvSession>>,
     pub nbd_disk: Mutex<Option<NbdServer>>,
     pub memory_mib: u64,

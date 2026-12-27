@@ -190,20 +190,18 @@ func (e *Engine) Up(ctx context.Context, plan *Plan, opts UpOptions) error {
 		if sp.Snapshot != "" {
 			_, _ = fmt.Fprintf(e.Stderr, "[+] Forking service %s (%s) from snapshot %s\n", svcName, sp.VmID, sp.Snapshot)
 			forkPayload := map[string]any{
-				"vm_id":         sp.VmID,
-				"name":          sp.VmID,
-				"cpus":          sp.Cpus,
-				"memory_mib":    sp.MemoryMiB,
-				"display_hidpi": sp.HiDPI,
-				"mounts":        sp.Mounts,
-				"ports":         sp.Ports,
-				"labels":        sp.Labels,
+				"vm_id":  sp.VmID,
+				"name":   sp.VmID,
+				"mounts": sp.Mounts,
+				"ports":  sp.Ports,
+				"labels": sp.Labels,
 			}
-			if sp.DisplayW != nil {
-				forkPayload["display_width"] = *sp.DisplayW
+			sp.applyHardware(forkPayload)
+			if sp.ExplicitCPUs {
+				forkPayload["cpus"] = sp.Cpus
 			}
-			if sp.DisplayH != nil {
-				forkPayload["display_height"] = *sp.DisplayH
+			if sp.ExplicitMemory {
+				forkPayload["memory_mib"] = sp.MemoryMiB
 			}
 			if sp.Camera != "" {
 				forkPayload["camera"] = sp.Camera
@@ -237,8 +235,7 @@ func (e *Engine) Up(ctx context.Context, plan *Plan, opts UpOptions) error {
 		}
 
 		_, _ = fmt.Fprintf(e.Stderr, "[+] Creating service %s (%s)\n", svcName, sp.VmID)
-		cfg := sp.BuildVmConfigPayload(e.Client.DataDir())
-		if _, err := e.Client.CreateVm(ctx, cfg); err != nil {
+		if _, err := e.Client.CreateVm(ctx, sp.createRequest(e.Client.DataDir())); err != nil {
 			return fmt.Errorf("create service %q: %w", svcName, err)
 		}
 		_, _ = fmt.Fprintf(e.Stderr, "[+] Starting service %s (%s)\n", svcName, sp.VmID)

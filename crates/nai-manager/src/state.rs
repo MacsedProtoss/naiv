@@ -9,9 +9,9 @@ use crate::{load_json_map, now_unix_ms, now_unix_ns, req_str, save_json_map, sen
 use anyhow::{bail, Context, Result};
 use nai_net::{default_dial_sock_path, AccessTokenManager, CompiledNetworkPolicy, VmDialRegistry};
 use nai_protocol::{
-    normalize_and_validate_networks, BootMode, DiskBackendKind, ImageRecord, MountSlotKind,
-    MountSpec, NetworkAttachmentSpec, NetworkMode, NodeNetworkConfig, PortMapping, ResumeContext,
-    RpcRequest, RpcResponse, SnapshotManifest, VmConfig, VmNetworkInfo, VmNetworkPolicy,
+    normalize_and_validate_networks, DiskBackendKind, ImageRecord, LaunchConfig, MachineConfig,
+    MountSlotKind, MountSpec, NetworkAttachmentSpec, NetworkMode, NodeNetworkConfig, PortMapping,
+    ResumeContext, RpcRequest, RpcResponse, SnapshotManifest, VmNetworkInfo, VmNetworkPolicy,
     VmNetworkPolicyUpdate, VmNetworkStats, VmRecord, VmState, NONE_NETWORK_NAME,
 };
 use nai_snapshot::SnapshotStore;
@@ -26,6 +26,301 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Registration is the boundary where caller-owned local files become immutable.
+fn freeze_local_image(mut img: ImageRecord, blobs: &nai_build::BlobStore) -> Result<ImageRecord> {
+    use nai_protocol::LayerRef;
+    // A caller-supplied digest is an assertion, never a trusted cache key.
+    std::fs::create_dir_all(blobs.root())?;
+    let staging = tempfile::tempdir_in(blobs.root())?;
+    let staged = staging.path().join("input");
+    let ingest = |src: &PathBuf, expected: Option<&str>| -> Result<_> {
+        nai_storage::apfs_clonefile(&src.canonicalize()?, &staged)?;
+        let (actual, _) = nai_build::cache::sha256_file(&staged)?;
+        if let Some(expected) = expected {
+            anyhow::ensure!(
+                nai_build::cache::normalize_digest(expected)? == actual,
+                "digest mismatch for {} (expected {expected}, got {actual})",
+                src.display()
+            );
+        }
+        blobs.ingest_file(&staged, Some(&actual))
+    };
+    let mut layers = img.effective_layer_refs();
+    for layer in &mut layers {
+        if let LayerRef::Local {
+            path,
+            digest,
+            size_bytes,
+        } = layer
+        {
+            let (d, size, blob) = ingest(path, digest.as_deref())?;
+            if img.root_path == *path {
+                img.root_path = blob.clone();
+            }
+            *path = blob;
+            *digest = Some(d);
+            *size_bytes = Some(size);
+        }
+    }
+    img.layers = layers
+        .iter()
+        .filter_map(|l| l.local_path().map(PathBuf::from))
+        .collect();
+    img.layer_refs = layers;
+    for (path, digest) in [
+        (&mut img.kernel_path, &mut img.lineage.kernel_digest),
+        (&mut img.aux_path, &mut img.aux_digest),
+    ] {
+        if let Some(path) = path {
+            let (d, _, blob) = ingest(path, digest.as_deref())?;
+            *path = blob;
+            *digest = Some(d);
+        }
+    }
+    Ok(img)
+}
+
+/// Identify immutable image contents, independent of tags and materialization paths.
+fn image_version(rec: &ImageRecord) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let refs = rec.effective_layer_refs();
+    let layers = refs
+        .iter()
+        .map(|l| l.digest().filter(|s| !s.is_empty()))
+        .collect::<Option<Vec<_>>>();
+    if rec.oci_digest.is_none()
+        && (layers.is_none()
+            || (rec.kernel_path.is_some() && rec.lineage.kernel_digest.is_none())
+            || (rec.aux_path.is_some() && rec.aux_digest.is_none()))
+    {
+        return None;
+    }
+    let inputs = serde_json::to_vec(&(
+        &rec.oci_digest,
+        layers,
+        rec.kind,
+        rec.machine_type,
+        rec.rootfs_fs,
+        rec.virtual_size,
+        &rec.lineage.kernel_digest,
+        &rec.aux_digest,
+        rec.ecid,
+        &rec.boot_args,
+        &rec.devices,
+        &rec.recommend,
+        &rec.runtime_config,
+    ))
+    .ok()?;
+    Some(hex::encode(Sha256::digest(inputs)))
+}
+
+/// Host dependencies are independent of the image and shared across its aliases.
+pub(crate) fn warm_version(rec: &ImageRecord) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    static FIRMWARE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if rec.machine_type == nai_protocol::MachineType::Vphone600apV1 {
+        return None;
+    }
+    let version = rec.content_version.as_ref()?;
+    let firmware = if rec.machine_type == nai_protocol::MachineType::VmappleV1 {
+        FIRMWARE
+            .get_or_init(|| {
+                std::fs::read(nai_protocol::default_firmware_path())
+                    .ok()
+                    .map(|v| hex::encode(Sha256::digest(v)))
+            })
+            .as_deref()?
+    } else {
+        ""
+    };
+    Some(format!(
+        "v{}:{version}:{firmware}",
+        nai_protocol::SNAPSHOT_SCHEMA_VERSION
+    ))
+}
+
+pub(crate) fn resolve_image_hardware(
+    machine: nai_protocol::MachineType,
+    devices: &nai_protocol::Devices,
+    recommend: Option<&nai_protocol::ImageRecommendConfig>,
+    cpus: Option<u32>,
+    memory: Option<u64>,
+    overrides: &[(nai_protocol::Device, bool)],
+) -> Result<(nai_protocol::Devices, u32, u64)> {
+    let devices = devices
+        .resolve_for_machine(machine, overrides)
+        .map_err(anyhow::Error::msg)?;
+    devices
+        .validate_for_machine(machine)
+        .map_err(anyhow::Error::msg)?;
+    let limits = nai_build::BuildResourceLimits::host_default();
+    let cpus = cpus.unwrap_or_else(|| {
+        recommend
+            .and_then(|r| r.cpus)
+            .unwrap_or(4)
+            .min(limits.max_cpus)
+            .min(if machine == nai_protocol::MachineType::Vphone600apV1 {
+                8
+            } else {
+                u32::MAX
+            })
+    });
+    let memory = memory
+        .or_else(|| recommend.and_then(|r| r.memory_mb))
+        .unwrap_or(4096);
+    check_node_limits(cpus, memory, &limits)?;
+    Ok((devices, cpus, memory))
+}
+
+fn check_node_limits(
+    cpus: u32,
+    memory: u64,
+    limits: &nai_build::BuildResourceLimits,
+) -> Result<()> {
+    if cpus > limits.max_cpus || memory > limits.max_memory_mib {
+        bail!(
+            "requested hardware exceeds node limit ({} CPUs, {} MiB)",
+            limits.max_cpus,
+            limits.max_memory_mib
+        );
+    }
+    if cpus == 0 || memory == 0 {
+        bail!("CPU count and memory must be positive");
+    }
+    Ok(())
+}
+
+pub(crate) fn device_overrides(params: &Value) -> Result<Vec<(nai_protocol::Device, bool)>> {
+    use nai_protocol::Device;
+    let mut overrides = Vec::new();
+    for (key, device) in [
+        ("display", Device::Display),
+        ("gpu", Device::Gpu),
+        ("audio", Device::Audio),
+    ] {
+        if let Some(v) = params.get(key).filter(|v| !v.is_null()) {
+            overrides.push((
+                device,
+                v.as_bool()
+                    .with_context(|| format!("{key} must be a boolean"))?,
+            ));
+        }
+    }
+    Ok(overrides)
+}
+
+pub(crate) fn display_size(params: &Value) -> Result<Option<(u32, u32)>> {
+    serde_json::from_value(params.get("display_size").cloned().unwrap_or(Value::Null))
+        .context("parse display_size")
+}
+
+fn validate_snapshot_request(manifest: &SnapshotManifest, params: &Value) -> Result<()> {
+    anyhow::ensure!(
+        manifest.machine_type != nai_protocol::MachineType::Vphone600apV1,
+        "vphone snapshots are unsupported"
+    );
+    if [
+        "machine",
+        "firmware",
+        "firmware_path",
+        "kernel",
+        "kernel_path",
+        "kernel_override",
+        "boot_args",
+    ]
+    .iter()
+    .any(|k| !params[*k].is_null())
+    {
+        bail!("snapshot boot configuration is frozen");
+    }
+    use nai_protocol::Device;
+    for (key, expected) in [
+        ("cpus", manifest.cpus as u64),
+        ("memory_mib", manifest.memory_bytes / (1024 * 1024)),
+    ] {
+        if let Some(v) = params.get(key).filter(|v| !v.is_null()) {
+            if v.as_u64() != Some(expected) {
+                bail!("snapshot {key} is frozen at {expected}");
+            }
+        }
+    }
+    for (device, enabled) in device_overrides(params)? {
+        if enabled != manifest.devices.has(device) {
+            bail!("snapshot {device:?} configuration is frozen");
+        }
+    }
+    if params.get("camera").is_some_and(|v| !v.is_null()) && !manifest.devices.has(Device::Camera) {
+        bail!("snapshot has no camera controller");
+    }
+    if display_size(params)?
+        .is_some_and(|size| !manifest.devices.display() || size != manifest.devices.display_size())
+        || (params["hidpi"] == true && !manifest.devices.hidpi())
+    {
+        bail!("snapshot display geometry is frozen");
+    }
+    manifest
+        .devices
+        .validate_for_machine(manifest.machine_type)
+        .map_err(anyhow::Error::msg)
+}
+
+/// Image-backed runs and prewarming use the same boot contract. An explicit
+/// machine must match the image, even if its fields happen to be empty.
+pub(crate) fn image_machine(
+    img: &ImageRecord,
+    opts: nai_protocol::ImageBootOptions,
+) -> Result<MachineConfig> {
+    use nai_protocol::MachineType;
+    if img.kind == nai_protocol::ImageKind::DataDisk {
+        bail!("cannot boot a data disk");
+    }
+    let boot_args = opts.boot_args.or_else(|| img.boot_args.clone());
+    Ok(match img.machine_type {
+        MachineType::Vphone600apV1 => {
+            anyhow::ensure!(
+                opts.firmware_path.is_none()
+                    && opts.kernel_path.is_none()
+                    && opts.kernel_override.is_none(),
+                "vphone600ap-v1 rejects firmware and kernel overrides"
+            );
+            MachineConfig::Vphone600apV1 {
+                template_dir: None,
+                aux_disk: None,
+                ecid: img.ecid,
+                boot_args,
+                screen_ppi: None,
+                screen_scale: None,
+            }
+        }
+        MachineType::VmappleV1 => {
+            if opts.kernel_path.is_some() {
+                bail!("vmapple-v1 requires Ambrosia, use --kernel-override instead of --kernel");
+            }
+            MachineConfig::VmappleV1 {
+                firmware_path: opts
+                    .firmware_path
+                    .unwrap_or_else(nai_protocol::default_firmware_path),
+                boot_args,
+                ecid: img.ecid,
+                assets: nai_protocol::VmappleAssets {
+                    kernel_override: opts.kernel_override.or_else(|| img.kernel_path.clone()),
+                    ..Default::default()
+                },
+            }
+        }
+    })
+}
+
+pub(crate) fn validate_image_machine(machine: &MachineConfig, img: &ImageRecord) -> Result<()> {
+    if img.kind == nai_protocol::ImageKind::DataDisk {
+        bail!("cannot boot a data disk");
+    }
+    if machine.machine_type() != img.machine_type {
+        bail!("requested machine does not match the image");
+    }
+    Ok(())
+}
 
 struct StartingVmGuard(Arc<AtomicUsize>);
 
@@ -45,7 +340,7 @@ impl Drop for StartingVmGuard {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PersistedVm {
     pub(crate) record: VmRecord,
-    pub(crate) config: VmConfig,
+    pub(crate) config: LaunchConfig,
 }
 
 /// Default virtual capacity (10 GiB sparse) when `nai volume create` or auto-created named/anonymous
@@ -68,6 +363,58 @@ pub(crate) struct VolumeRecord {
     /// `http://`, `https://`) for zero-download lazy remote volumes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_layers: Vec<String>,
+}
+
+const PRIVATE_DISKS: [&str; 6] = [
+    "root-upper",
+    "root.raw",
+    "aux.raw",
+    "data-disks",
+    "nvram.bin",
+    "SEPStorage",
+];
+
+fn require_fresh_disks(dir: &std::path::Path) -> Result<()> {
+    for name in PRIVATE_DISKS {
+        match std::fs::symlink_metadata(dir.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => bail!(
+                "refusing to reuse existing private disk {}",
+                dir.join(name).display()
+            ),
+        }
+    }
+    Ok(())
+}
+
+// Only anonymous volumes allocated by this attempt are eligible for rollback.
+struct PendingVolumes<'a> {
+    state: &'a ManagerState,
+    names: Vec<String>,
+}
+
+impl Drop for PendingVolumes<'_> {
+    fn drop(&mut self) {
+        if self.names.is_empty() {
+            return;
+        }
+        let (names, paths) = self.state.referenced_volume_names_and_paths();
+        for name in self.names.drain(..) {
+            let mut volumes = self.state.volumes.lock();
+            if volumes
+                .get(&name)
+                .is_some_and(|v| v.anonymous && !names.contains(&name) && !paths.contains(&v.path))
+            {
+                let v = volumes.remove(&name).unwrap();
+                drop(volumes);
+                remove_volume_backing_path(&v.path);
+            }
+        }
+        if let Err(e) = self.state.persist_volumes() {
+            tracing::warn!(%e,"persist volume rollback");
+        }
+    }
 }
 
 pub(crate) struct VmOperation<'a>(&'a Mutex<HashSet<String>>, &'a str);
@@ -135,7 +482,11 @@ impl ManagerState {
         std::fs::create_dir_all(data_dir.join("volumes"))?;
         let snapshots = SnapshotStore::new(data_dir.join("snapshots"))?;
         let access_tokens = AccessTokenManager::load_or_create(&data_dir, None)?;
-        let images = load_json_map(&data_dir.join("images.json"))?;
+        let mut images: HashMap<String, ImageRecord> =
+            load_json_map(&data_dir.join("images.json"))?;
+        for img in images.values_mut() {
+            img.content_version = image_version(img);
+        }
         let vms = load_json_map(&data_dir.join("vms.json"))?;
         let volumes = load_json_map(&data_dir.join("volumes.json"))?;
         let events = Arc::new(EventBus::new());
@@ -194,11 +545,11 @@ impl ManagerState {
         self
     }
 
-    fn vmm_bin_for(&self, profile: nai_protocol::MachineProfile) -> &std::path::Path {
-        match profile {
-            nai_protocol::MachineProfile::Vphone => &self.vmm_vphone_bin,
-            _ => &self.vmm_bin,
+    fn launch_traffic_token(&self, config: &LaunchConfig) -> Option<String> {
+        if config.vm.network_interfaces.is_empty() {
+            return None;
         }
+        self.traffic_token_for(&config.vm_id, &config.runtime.network_policy)
     }
 
     pub(crate) fn traffic_token_for(
@@ -227,7 +578,7 @@ impl ManagerState {
                 self.vms
                     .lock()
                     .get(vm_id)
-                    .map(|p| p.config.network_policy.allow_public_traffic)
+                    .map(|p| p.config.runtime.network_policy.allow_public_traffic)
             })
             .unwrap_or(true);
         if allow_public {
@@ -258,6 +609,9 @@ impl ManagerState {
             .get(vm_id)
             .cloned()
             .with_context(|| format!("unknown vm '{vm_id}'"))?;
+        if persisted.config.vm.network_interfaces.is_empty() {
+            bail!("VM has no network interface");
+        }
         let stats = if persisted.record.state == VmState::Running
             && persisted.record.control_sock.exists()
         {
@@ -269,16 +623,17 @@ impl ManagerState {
             None
         };
         let applied_generation = stats.as_ref().map(|s| s.applied_generation).unwrap_or(0);
-        let traffic_access_token = self.traffic_token_for(vm_id, &persisted.config.network_policy);
-        let mut networks = persisted.config.networks;
-        let mut airgapped = persisted.config.network_airgapped;
+        let traffic_access_token =
+            self.traffic_token_for(vm_id, &persisted.config.runtime.network_policy);
+        let mut networks = persisted.config.runtime.networks;
+        let mut airgapped = persisted.config.runtime.network_airgapped;
         let _ = normalize_and_validate_networks(&mut networks, &mut airgapped);
         Ok(VmNetworkInfo {
             vm_id: vm_id.to_string(),
             airgapped,
             applied_generation,
             networks,
-            policy: persisted.config.network_policy,
+            policy: persisted.config.runtime.network_policy,
             traffic_access_token,
             stats,
         })
@@ -296,12 +651,15 @@ impl ManagerState {
             let p = vms
                 .get(vm_id)
                 .with_context(|| format!("unknown vm '{vm_id}'"))?;
-            let mut tmp_nets = p.config.networks.clone();
-            let mut ag = p.config.network_airgapped;
+            if p.config.vm.network_interfaces.is_empty() {
+                bail!("VM has no network interface");
+            }
+            let mut tmp_nets = p.config.runtime.networks.clone();
+            let mut ag = p.config.runtime.network_airgapped;
             let _ = normalize_and_validate_networks(&mut tmp_nets, &mut ag);
             (
                 p.record.state,
-                p.config.network_policy.clone(),
+                p.config.runtime.network_policy.clone(),
                 ag,
                 p.record.control_sock.clone(),
             )
@@ -344,14 +702,15 @@ impl ManagerState {
                 .with_context(|| format!("unknown vm '{vm_id}'"))?;
             // Strip any legacy `"none"` entry so `network_airgapped` remains the single source of truth.
             p.config
+                .runtime
                 .networks
                 .retain(|n| !n.network.eq_ignore_ascii_case(NONE_NETWORK_NAME));
-            p.config.network_policy = next_policy.clone();
-            p.config.network_airgapped = next_airgapped;
+            p.config.runtime.network_policy = next_policy.clone();
+            p.config.runtime.network_airgapped = next_airgapped;
             p.record.network_policy = next_policy.clone();
             p.record.network_airgapped = next_airgapped;
             p.record.traffic_access_token = token.clone();
-            (p.config.networks.clone(), token)
+            (p.config.runtime.networks.clone(), token)
         };
         self.dial_registry
             .set_allow_public_traffic(vm_id, next_policy.allow_public_traffic);
@@ -450,22 +809,25 @@ impl ManagerState {
     /// (e.g. Linux) client paths from leaking into `nai-vmm` on a macOS cluster node.
     pub(crate) fn normalize_vm_runtime_paths(
         &self,
-        config: &mut VmConfig,
+        config: &mut LaunchConfig,
         run_dir: &std::path::Path,
     ) {
-        config.dial_sock = default_dial_sock_path(run_dir, &config.vm_id);
-        config.control_sock = run_dir.join(format!("vm-{}.ctrl.sock", config.vm_id));
-        config.serial_log = Some(run_dir.join("serial.log"));
-        config.overlaybd_upper_dir = Some(run_dir.join("root-upper"));
-        if config.root_disk.as_os_str().is_empty()
-            || (config.image_id.is_some() && !config.root_disk.is_file())
-        {
-            config.root_disk = run_dir.join("root.raw");
+        config.runtime.dial_sock = default_dial_sock_path(run_dir, &config.vm_id);
+        config.runtime.control_sock = run_dir.join(format!("vm-{}.ctrl.sock", config.vm_id));
+        config.runtime.serial_log = Some(run_dir.join("serial.log"));
+        if matches!(config.vm.machine, MachineConfig::Vphone600apV1 { .. }) {
+            config.runtime.vsock_sock = Some(run_dir.join("vsock.sock"));
         }
-        if let BootMode::Ambrosia {
+        config.vm.storage.root.overlaybd_upper_dir = Some(run_dir.join("root-upper"));
+        if config.vm.storage.root.root_disk.as_os_str().is_empty()
+            || (config.image_id.is_some() && !config.vm.storage.root.root_disk.is_file())
+        {
+            config.vm.storage.root.root_disk = run_dir.join("root.raw");
+        }
+        if let MachineConfig::VmappleV1 {
             ref mut firmware_path,
             ..
-        } = config.boot_mode
+        } = config.vm.machine
         {
             if firmware_path.as_os_str().is_empty() {
                 *firmware_path = nai_protocol::default_firmware_path();
@@ -478,8 +840,8 @@ impl ManagerState {
         if rec.image_id.is_none() {
             rec.image_id = p.config.image_id.clone();
         }
-        if rec.ports.is_empty() && !p.config.ports.is_empty() {
-            rec.ports = p.config.ports.clone();
+        if rec.ports.is_empty() && !p.config.runtime.ports.is_empty() {
+            rec.ports = p.config.runtime.ports.clone();
         }
         if rec.labels.is_empty() && !p.config.labels.is_empty() {
             rec.labels = p.config.labels.clone();
@@ -620,15 +982,18 @@ impl ManagerState {
                 std::fs::create_dir_all(&dst_dir)?;
                 let layer_path = dst_dir.join("base.obd");
                 let virtual_size = import_raw_to_layer(&raw_path, &layer_path, compression)?;
+                let (digest, size, layer_path) =
+                    nai_build::BlobStore::new(&self.data_dir).ingest_file(&layer_path, None)?;
                 let rec = ImageRecord {
+                    content_version: None,
                     name: image_id.to_string(),
                     backend: DiskBackendKind::OverlayBd,
                     root_path: layer_path.clone(),
                     layers: vec![layer_path.clone()],
                     layer_refs: vec![nai_protocol::LayerRef::Local {
                         path: layer_path,
-                        digest: None,
-                        size_bytes: None,
+                        digest: Some(digest),
+                        size_bytes: Some(size),
                     }],
                     aux_path: None,
                     aux_digest: None,
@@ -642,10 +1007,10 @@ impl ManagerState {
                     boot_args: None,
                     oci_reference: None,
                     oci_digest: None,
-                    profile: Default::default(),
+                    devices: Default::default(),
                     kind: Default::default(),
                     rootfs_fs: Default::default(),
-                    boot_contract: Default::default(),
+                    machine_type: Default::default(),
                     runtime_config: Default::default(),
                     recommend: None,
                     warm_snapshot_id: None,
@@ -653,20 +1018,23 @@ impl ManagerState {
                     virtual_size,
                     created_at_unix_ms: now_unix_ms(),
                 };
-                self.images.lock().insert(image_id.to_string(), rec.clone());
-                self.persist_images()?;
+                self.upsert_image(rec.clone())?;
                 let val = serde_json::to_value(&rec)?;
                 self.events
                     .emit("image.updated", "image", image_id, val.clone());
                 Ok(val)
             }
             "register_image" => {
-                let rec: ImageRecord = serde_json::from_value(
+                let mut rec: ImageRecord = serde_json::from_value(
                     params.get("record").cloned().context("missing record")?,
                 )?;
+                rec.validate_boot().map_err(anyhow::Error::msg)?;
+                rec.warm_snapshot_id = None;
+                let blobs = nai_build::BlobStore::new(&self.data_dir);
+                rec =
+                    tokio::task::spawn_blocking(move || freeze_local_image(rec, &blobs)).await??;
                 let name = rec.name.clone();
-                self.images.lock().insert(name.clone(), rec.clone());
-                self.persist_images()?;
+                self.upsert_image(rec.clone())?;
                 let val = serde_json::to_value(&rec)?;
                 self.events
                     .emit("image.updated", "image", &name, val.clone());
@@ -749,7 +1117,7 @@ impl ManagerState {
                 if remove_volumes {
                     if let Some(vm) = removed_vm {
                         let mut attached_vol_names = Vec::new();
-                        for m in &vm.config.mounts {
+                        for m in &vm.config.vm.storage.mounts() {
                             match m {
                                 MountSpec::Bind(b) => {
                                     if let Some(ref vn) = b.volume_name {
@@ -806,9 +1174,22 @@ impl ManagerState {
                 Ok(out)
             }
             "create_vm" => {
-                let mut config: VmConfig = serde_json::from_value(
+                let mut config: LaunchConfig = serde_json::from_value(
                     params.get("config").cloned().context("missing config")?,
                 )?;
+                anyhow::ensure!(
+                    !config.restore && config.disk_parent.is_none(),
+                    "use fork_vm to restore a snapshot"
+                );
+                if config.image.is_none() {
+                    if let Some(img) = config
+                        .image_id
+                        .as_deref()
+                        .and_then(|id| self.find_image_record(id))
+                    {
+                        self.bind_image(&mut config, &img)?;
+                    }
+                }
                 if safe_child_path(&self.data_dir.join("run"), &config.vm_id).is_none() {
                     bail!("invalid vm_id '{}'", config.vm_id);
                 }
@@ -817,47 +1198,62 @@ impl ManagerState {
                 if self.vms.lock().contains_key(&config.vm_id) {
                     bail!("VM '{}' already exists", config.vm_id);
                 }
-                CompiledNetworkPolicy::validate_policy(&config.network_policy)
+                if matches!(config.vm.machine, MachineConfig::Vphone600apV1 { .. }) {
+                    config.vm.devices = config
+                        .vm
+                        .devices
+                        .resolve_for_machine(config.vm.machine.machine_type(), &[])
+                        .map_err(anyhow::Error::msg)?;
+                }
+                config
+                    .vm
+                    .devices
+                    .validate_for_machine(config.vm.machine.machine_type())
+                    .map_err(anyhow::Error::msg)?;
+                config.validate_bindings().map_err(anyhow::Error::msg)?;
+                CompiledNetworkPolicy::validate_policy(&config.runtime.network_policy)
                     .context("invalid vm network_policy")?;
                 normalize_and_validate_networks(
-                    &mut config.networks,
-                    &mut config.network_airgapped,
+                    &mut config.runtime.networks,
+                    &mut config.runtime.network_airgapped,
                 )
                 .map_err(|e| anyhow::anyhow!(e))?;
-                self.merge_node_always_denied(&mut config.always_denied_cidrs);
-                self.resolve_and_attach_volumes(&mut config.mounts, config.image_id.as_deref())?;
-                nai_protocol::validate_mount_specs(
-                    config.profile,
-                    config.aux_disk.is_some(),
-                    &config.mounts,
-                    config.reserved_fs_slots,
-                )
-                .map_err(|e| anyhow::anyhow!(e))?;
+                self.merge_node_always_denied(&mut config.runtime.always_denied_cidrs);
+                let mut mounts = config.vm.storage.mounts();
                 let run_dir = self.data_dir.join("run").join(&config.vm_id);
+                require_fresh_disks(&run_dir)?;
+                let mut pending =
+                    self.resolve_and_attach_volumes(&mut mounts, config.image.as_ref())?;
+                nai_protocol::validate_mount_specs(
+                    config.mount_budget(),
+                    &mounts,
+                    config.vm.reserved_fs_slots,
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+                config.vm.storage.set_mounts(mounts);
                 std::fs::create_dir_all(&run_dir)?;
                 self.normalize_vm_runtime_paths(&mut config, &run_dir);
-                let dial_sock = config.dial_sock.clone();
-                let control_sock = config.control_sock.clone();
+                let dial_sock = config.runtime.dial_sock.clone();
+                let control_sock = config.runtime.control_sock.clone();
 
-                let traffic_access_token =
-                    self.traffic_token_for(&config.vm_id, &config.network_policy);
+                let traffic_access_token = self.launch_traffic_token(&config);
                 let rec = VmRecord {
                     vm_id: config.vm_id.clone(),
                     name: config.name.clone(),
-                    profile: config.profile,
+                    devices: config.vm.devices.clone(),
                     state: VmState::Created,
                     pid: None,
-                    cpus: config.cpus,
-                    memory_mib: config.memory_mib,
+                    cpus: config.vm.cpus,
+                    memory_mib: config.vm.memory_mib,
                     dial_sock,
                     control_sock,
-                    network_mode: config.network_mode.clone(),
-                    network_policy: config.network_policy.clone(),
-                    network_airgapped: config.network_airgapped,
+                    network_mode: config.runtime.network_mode.clone(),
+                    network_policy: config.runtime.network_policy.clone(),
+                    network_airgapped: config.runtime.network_airgapped,
                     traffic_access_token,
                     image_id: config.image_id.clone(),
-                    parent_snapshot: config.snapshot_parent_id.clone(),
-                    ports: config.ports.clone(),
+                    parent_snapshot: None,
+                    ports: config.runtime.ports.clone(),
                     labels: config.labels.clone(),
                     created_at_unix_ms: now_unix_ms(),
                 };
@@ -869,6 +1265,7 @@ impl ManagerState {
                         config,
                     },
                 );
+                pending.names.clear();
                 self.persist_vms()?;
                 let val = serde_json::to_value(&rec)?;
                 self.events.emit("vm.created", "vm", &vm_id, val.clone());
@@ -877,7 +1274,7 @@ impl ManagerState {
             "start_vm" => {
                 let vm_id = req_str(&params, "vm_id")?;
                 let _operation = self.reserve_vm(vm_id)?;
-                let rec = self.start_vm(vm_id, None)?;
+                let rec = self.start_vm(vm_id, None).await?;
                 Ok(serde_json::to_value(rec)?)
             }
             "stop_vm" => {
@@ -926,8 +1323,8 @@ impl ManagerState {
                 };
                 Ok(json!({
                     "vm_id": vm_id,
-                    "configured_mounts": persisted.config.mounts,
-                    "reserved_fs_slots": persisted.config.reserved_fs_slots,
+                    "configured_mounts": persisted.config.vm.storage.mounts(),
+                    "reserved_fs_slots": persisted.config.vm.reserved_fs_slots,
                     "live_vmm": live_vmm,
                 }))
             }
@@ -939,7 +1336,7 @@ impl ManagerState {
                     .get(vm_id)
                     .cloned()
                     .with_context(|| format!("unknown vm_id {vm_id}"))?;
-                let directives = build_agent_directives(&persisted.config.mounts);
+                let directives = build_agent_directives(&persisted.config.vm.storage.mounts());
                 let agent_resp = push_agent_request(
                     &persisted.record.dial_sock,
                     json!({
@@ -982,7 +1379,11 @@ impl ManagerState {
                 if self.vms.lock().contains_key(&new_vm_id) {
                     bail!("VM '{new_vm_id}' already exists");
                 }
-                let manifest = self.snapshots.load_manifest(snapshot_id)?;
+                let (chain, _leases) = self.snapshots.acquire_chain_leases(snapshot_id)?;
+                let manifest = chain.last().context("empty snapshot chain")?;
+                if manifest.schema_version != nai_protocol::SNAPSHOT_SCHEMA_VERSION {
+                    bail!("snapshot '{snapshot_id}' has incompatible schema {}, expected {} with frozen PCI topology", manifest.schema_version, nai_protocol::SNAPSHOT_SCHEMA_VERSION);
+                }
                 let ignore_host_abi = params
                     .get("ignore_host_abi")
                     .and_then(|v| v.as_bool())
@@ -1002,39 +1403,38 @@ impl ManagerState {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string);
-                let cpus = params
-                    .get("cpus")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32)
-                    .unwrap_or(manifest.cpus);
-                let memory_mib = params
-                    .get("memory_mib")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(manifest.memory_bytes / (1024 * 1024));
+                validate_snapshot_request(manifest, &params)?;
+                let cpus = manifest.cpus;
+                let memory_mib = manifest.memory_bytes / (1024 * 1024);
+                anyhow::ensure!(
+                    manifest.memory_bytes.is_multiple_of(1024 * 1024),
+                    "invalid snapshot memory size"
+                );
+                check_node_limits(
+                    cpus,
+                    memory_mib,
+                    &nai_build::BuildResourceLimits::host_default(),
+                )?;
                 let mut requested_mounts: Vec<MountSpec> = params
                     .get("mounts")
                     .map(|v| serde_json::from_value(v.clone()))
                     .transpose()
                     .context("parse fork `mounts`")?
                     .unwrap_or_default();
-                self.resolve_and_attach_volumes(&mut requested_mounts, image_id.as_deref())?;
+                let run_dir = self.data_dir.join("run").join(&new_vm_id);
+                require_fresh_disks(&run_dir)?;
+                let mut pending = self
+                    .resolve_and_attach_volumes(&mut requested_mounts, manifest.image.as_ref())?;
                 let requested_ports: Vec<PortMapping> = params
                     .get("ports")
                     .map(|v| serde_json::from_value(v.clone()))
                     .transpose()
                     .context("parse fork `ports`")?
                     .unwrap_or_default();
-                let mut resume_env: BTreeMap<String, String> = image_id
-                    .as_deref()
-                    .and_then(|img_id| {
-                        let imgs = self.images.lock();
-                        imgs.get(img_id)
-                            .or_else(|| {
-                                imgs.values()
-                                    .find(|r| r.oci_reference.as_deref() == Some(img_id))
-                            })
-                            .map(|r| r.runtime_config.env.clone())
-                    })
+                let mut resume_env = manifest
+                    .image
+                    .as_ref()
+                    .map(|img| img.runtime_config.env.clone())
                     .unwrap_or_default();
                 if let Some(extra_env_val) = params.get("env") {
                     let extra_env: BTreeMap<String, String> =
@@ -1045,12 +1445,27 @@ impl ManagerState {
 
                 let (effective_mounts, unmount_paths) =
                     reconcile_fork_mounts(&manifest.mount_slots, &requested_mounts)?;
-                let reserved_fs_slots = manifest
-                    .mount_slots
-                    .iter()
-                    .filter(|s| s.kind == MountSlotKind::VirtioFs && s.reserved)
-                    .count() as u8;
-
+                let reserved_fs_slots = available_slots(manifest, &effective_mounts);
+                let requested_slots: u8 = serde_json::from_value(
+                    params.get("reserved_fs_slots").cloned().unwrap_or(json!(0)),
+                )?;
+                anyhow::ensure!(
+                    requested_slots <= reserved_fs_slots,
+                    "not enough reserved virtio-fs slots"
+                );
+                let mut memory_reclaim: nai_protocol::MemoryReclaimConfig = params
+                    .get("memory_reclaim")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()?
+                    .unwrap_or_default();
+                if !manifest.balloon && memory_reclaim.mode == nai_protocol::MemoryReclaimMode::Auto
+                {
+                    memory_reclaim.mode = nai_protocol::MemoryReclaimMode::Hvc;
+                }
+                anyhow::ensure!(
+                    manifest.balloon == memory_reclaim.mode.attaches_balloon_on_cold_boot(),
+                    "snapshot balloon topology is frozen"
+                );
                 let mut requested_networks: Vec<NetworkAttachmentSpec> = params
                     .get("networks")
                     .map(|v| serde_json::from_value(v.clone()))
@@ -1082,102 +1497,92 @@ impl ManagerState {
                 let mut fork_always_denied = Vec::new();
                 self.merge_node_always_denied(&mut fork_always_denied);
 
-                anyhow::ensure!(
-                    profile_supports_snapshot(manifest.profile),
-                    "{} snapshot fork is not supported yet",
-                    manifest.profile.as_str()
-                );
-
-                let run_dir = self.data_dir.join("run").join(&new_vm_id);
+                let existed = run_dir.exists();
                 std::fs::create_dir_all(&run_dir)?;
                 let dial_sock = default_dial_sock_path(&run_dir, &new_vm_id);
                 let control_sock = run_dir.join(format!("vm-{new_vm_id}.ctrl.sock"));
 
-                let cfg = VmConfig {
+                let mut fork_machine = manifest.machine.clone();
+                anyhow::ensure!(
+                    fork_machine.machine_type() == manifest.machine_type,
+                    "snapshot machine mismatch"
+                );
+                if let MachineConfig::VmappleV1 { assets, .. } = &mut fork_machine {
+                    assets.aux_disk = manifest
+                        .aux_file
+                        .as_ref()
+                        .map(|f| self.snapshots.snapshot_dir(snapshot_id).join(f));
+                }
+                let cfg = LaunchConfig {
+                    disk_parent: Some(snapshot_id.to_owned()),
+                    restore: false,
+                    image: manifest.image.clone(),
                     vm_id: new_vm_id.clone(),
                     name: new_vm_id.clone(),
-                    profile: manifest.profile,
-                    boot_mode: BootMode::Ambrosia {
-                        firmware_path: nai_protocol::default_firmware_path(),
-                        boot_args: None,
-                        ecid: None,
-                    },
-                    cpus,
-                    memory_mib,
-                    disk_backend: manifest.disk_artifact.backend,
-                    root_disk: run_dir.join("root.raw"),
-                    aux_disk: None,
-                    overlaybd_lower_layers: vec![],
-                    overlaybd_upper_dir: Some(run_dir.join("root-upper")),
                     image_id: image_id.clone(),
-                    snapshot_parent_id: Some(snapshot_id.to_string()),
-                    restore_from: Some(self.snapshots.snapshot_dir(snapshot_id)),
-                    network_mode: NetworkMode::DynamicProxy,
-                    networks: requested_networks,
-                    network_policy: requested_network_policy.clone(),
-                    network_airgapped: requested_airgapped,
-                    always_denied_cidrs: fork_always_denied,
-                    serial_log: Some(run_dir.join("serial.log")),
-                    control_sock: control_sock.clone(),
-                    dial_sock: dial_sock.clone(),
-                    vsock_sock: None,
-                    inherited_lease_fds: vec![],
-                    display_width: params
-                        .get("display_width")
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as u32),
-                    display_height: params
-                        .get("display_height")
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as u32),
-                    display_hidpi: params
-                        .get("display_hidpi")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                    mounts: effective_mounts.clone(),
-                    reserved_fs_slots,
-                    ports: requested_ports.clone(),
-                    camera: params
-                        .get("camera")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                    camera_label: params
-                        .get("camera_label")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                    vcpu_scheduling: params
-                        .get("vcpu_scheduling")
-                        .map(|v| serde_json::from_value(v.clone()))
-                        .transpose()
-                        .context("parse fork vcpu_scheduling")?
-                        .unwrap_or_default(),
-                    memory_reclaim: params
-                        .get("memory_reclaim")
-                        .map(|v| serde_json::from_value(v.clone()))
-                        .transpose()
-                        .context("parse fork `memory_reclaim`")?
-                        .unwrap_or_default(),
-                    kernel_override: None,
-                    kernel_digest: manifest.kernel_digest.clone(),
-                    local_policy_override: None,
-                    sfr_apticket_override: None,
-                    tools_dir: None,
-                    tools_digest: manifest.tools_digest.clone(),
-                    dax_mode: nai_protocol::DaxMode::Auto,
-                    dax_file: manifest.dax.as_ref().map(|d| d.path.clone()),
                     labels: params
                         .get("labels")
                         .map(|v| serde_json::from_value(v.clone()))
                         .transpose()
                         .context("parse fork `labels`")?
                         .unwrap_or_default(),
-                    api_sock: None,
+                    vm: nai_protocol::VmConfig {
+                        devices: manifest.devices.clone(),
+                        machine: fork_machine,
+                        cpus,
+                        memory_mib,
+                        network_interfaces: manifest.network_interfaces.clone(),
+                        storage: nai_protocol::Storage::new(
+                            nai_protocol::RootDrive {
+                                disk_backend: manifest.disk_artifact.backend,
+                                root_disk: run_dir.join("root.raw"),
+                                overlaybd_lower_layers: vec![],
+                                overlaybd_upper_dir: Some(run_dir.join("root-upper")),
+                            },
+                            effective_mounts.clone(),
+                        ),
+                        reserved_fs_slots,
+                        kernel_digest: manifest.kernel_digest.clone(),
+                    },
+                    runtime: nai_protocol::RuntimeConfig {
+                        networks: requested_networks,
+                        network_mode: NetworkMode::DynamicProxy,
+                        network_policy: requested_network_policy.clone(),
+                        network_airgapped: requested_airgapped,
+                        always_denied_cidrs: fork_always_denied,
+                        serial_log: Some(run_dir.join("serial.log")),
+                        control_sock: control_sock.clone(),
+                        dial_sock: dial_sock.clone(),
+                        vsock_sock: None,
+                        inherited_lease_fds: vec![],
+                        ports: requested_ports.clone(),
+                        camera: params
+                            .get("camera")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        camera_label: params
+                            .get("camera_label")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        vcpu_scheduling: params
+                            .get("vcpu_scheduling")
+                            .map(|v| serde_json::from_value(v.clone()))
+                            .transpose()
+                            .context("parse fork vcpu_scheduling")?
+                            .unwrap_or_default(),
+                        memory_reclaim,
+                        tools_dir: None,
+                        tools_digest: manifest.tools_digest.clone(),
+                        dax_mode: nai_protocol::DaxMode::Auto,
+                        dax_file: manifest.dax.as_ref().map(|d| d.path.clone()),
+                    },
                 };
-                let fork_traffic_token = self.traffic_token_for(&new_vm_id, &cfg.network_policy);
+                cfg.validate_bindings().map_err(anyhow::Error::msg)?;
+                let fork_traffic_token = self.launch_traffic_token(&cfg);
                 let rec = VmRecord {
                     vm_id: new_vm_id.clone(),
                     name: new_vm_id.clone(),
-                    profile: manifest.profile,
+                    devices: manifest.devices.clone(),
                     state: VmState::Created,
                     pid: None,
                     cpus,
@@ -1185,8 +1590,8 @@ impl ManagerState {
                     dial_sock,
                     control_sock,
                     network_mode: NetworkMode::DynamicProxy,
-                    network_policy: cfg.network_policy.clone(),
-                    network_airgapped: cfg.network_airgapped,
+                    network_policy: cfg.runtime.network_policy.clone(),
+                    network_airgapped: cfg.runtime.network_airgapped,
                     traffic_access_token: fork_traffic_token,
                     image_id,
                     parent_snapshot: Some(snapshot_id.to_string()),
@@ -1211,12 +1616,18 @@ impl ManagerState {
                     mounts: build_agent_directives(&effective_mounts),
                     unmount_paths,
                 };
-                match self.start_vm(&new_vm_id, Some(resume_ctx)) {
-                    Ok(started) => Ok(serde_json::to_value(started)?),
+                match self.start_vm(&new_vm_id, Some(resume_ctx)).await {
+                    Ok(started) => {
+                        pending.names.clear();
+                        Ok(serde_json::to_value(started)?)
+                    }
                     Err(err) => {
                         self.vms.lock().remove(&new_vm_id);
                         let _ = self.persist_vms();
-                        let _ = std::fs::remove_dir_all(&run_dir);
+                        if !existed {
+                            std::fs::remove_dir_all(&run_dir)
+                                .context("remove failed fork directory")?;
+                        }
                         Err(err)
                     }
                 }
@@ -1240,10 +1651,6 @@ impl ManagerState {
             "delete_snapshot" => {
                 self.reap_exited_children();
                 let snapshot_id = req_str(&params, "snapshot_id")?;
-                let force = params
-                    .get("force")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
                 let mut referencing: Vec<String> = Vec::new();
                 for v in self.vms.lock().values() {
                     if v.record.parent_snapshot.as_deref() == Some(snapshot_id) {
@@ -1256,10 +1663,10 @@ impl ManagerState {
                         referencing.push(v.record.vm_id.clone());
                     }
                 }
-                if !referencing.is_empty() && !force {
+                if !referencing.is_empty() {
                     referencing.sort();
                     bail!(
-                        "snapshot '{snapshot_id}' is referenced by VM(s): {} (remove them first or pass --force)",
+                        "snapshot '{snapshot_id}' is referenced by VM(s): {} (remove them first)",
                         referencing.join(", ")
                     );
                 }
@@ -1506,7 +1913,7 @@ impl ManagerState {
                     .with_context(|| format!("unknown volume '{name}'"))?;
                 let mut attached: Vec<String> = Vec::new();
                 for v in self.vms.lock().values() {
-                    let uses = v.config.mounts.iter().any(|m| match m {
+                    let uses = v.config.vm.storage.mounts().iter().any(|m| match m {
                         MountSpec::Disk(d) => {
                             d.volume_name.as_deref() == Some(rec.name.as_str())
                                 || d.source_path == rec.path
@@ -1619,7 +2026,107 @@ impl ManagerState {
         }
     }
 
-    fn start_vm(&self, vm_id: &str, resume_ctx: Option<ResumeContext>) -> Result<VmRecord> {
+    pub(crate) fn bind_image(&self, cfg: &mut LaunchConfig, img: &ImageRecord) -> Result<()> {
+        validate_image_machine(&cfg.vm.machine, img)?;
+        let blobs = nai_build::BlobStore::new(&self.data_dir);
+        let pin = |path: &PathBuf, digest: Option<&str>| -> Result<PathBuf> {
+            if let Some(blob) = digest
+                .and_then(|d| blobs.blob_path(d).ok())
+                .filter(|p| p.is_file())
+            {
+                return Ok(blob);
+            }
+            if path.is_symlink() {
+                return Ok(path.canonicalize()?);
+            }
+            Ok(path.clone())
+        };
+        let root = &mut cfg.vm.storage.root;
+        if root.overlaybd_lower_layers.is_empty() && root.disk_backend == DiskBackendKind::OverlayBd
+        {
+            for layer in img.effective_layer_refs() {
+                let spec = PathBuf::from(layer.direct_storage_spec());
+                if layer.is_external() {
+                    if root.overlaybd_lower_layers.last() != Some(&spec) {
+                        root.overlaybd_lower_layers.push(spec);
+                    }
+                } else {
+                    root.overlaybd_lower_layers
+                        .push(pin(&spec, layer.digest())?);
+                }
+            }
+        }
+        let kernel = match &mut cfg.vm.machine {
+            MachineConfig::VmappleV1 { assets, .. } => {
+                if assets.aux_disk.is_none() {
+                    assets.aux_disk = img
+                        .aux_path
+                        .as_ref()
+                        .map(|p| pin(p, img.aux_digest.as_deref()))
+                        .transpose()?;
+                }
+                if assets.kernel_override.is_none() {
+                    assets.kernel_override = img.kernel_path.clone();
+                }
+                assets.kernel_override.as_mut()
+            }
+            MachineConfig::Vphone600apV1 {
+                aux_disk,
+                template_dir,
+                ecid,
+                ..
+            } => {
+                let template = img
+                    .aux_path
+                    .as_ref()
+                    .context("vPhone image missing template")?;
+                let pinned = pin(template, img.aux_digest.as_deref())?;
+                anyhow::ensure!(
+                    template_dir.is_none()
+                        && aux_disk
+                            .as_ref()
+                            .is_none_or(|p| p == template || p == &pinned),
+                    "cannot override an image's vPhone template"
+                );
+                anyhow::ensure!(
+                    ecid.is_none() || *ecid == img.ecid,
+                    "cannot override an image's vPhone ECID"
+                );
+                *aux_disk = Some(pinned);
+                *ecid = img.ecid;
+                cfg.runtime.dax_mode = nai_protocol::DaxMode::Disabled;
+                None
+            }
+        };
+        if let Some(k) = kernel.filter(|k| Some(&**k) == img.kernel_path.as_ref()) {
+            cfg.vm.kernel_digest = img.lineage.kernel_digest.clone();
+            *k = pin(k, cfg.vm.kernel_digest.as_deref())?;
+        }
+        if cfg.runtime.dax_mode == nai_protocol::DaxMode::Auto && cfg.runtime.dax_file.is_none() {
+            cfg.runtime.dax_file = nai_protocol::resolve_cached_dax_file(
+                &self.data_dir,
+                img.lineage.dyld_uuid.as_deref(),
+                img.lineage.os_build.as_deref(),
+            );
+        }
+        cfg.image = Some(nai_protocol::ResolvedImage {
+            digest: img
+                .oci_digest
+                .clone()
+                .or_else(|| img.content_version.clone()),
+            root_path: pin(&img.root_path, None)?,
+            storage_block_size: img.storage_block_size,
+            startup_manifest_path: img
+                .startup_manifest_path
+                .as_ref()
+                .map(|p| pin(p, img.startup_manifest_digest.as_deref()))
+                .transpose()?,
+            runtime_config: img.runtime_config.clone(),
+        });
+        Ok(())
+    }
+
+    async fn start_vm(&self, vm_id: &str, resume_ctx: Option<ResumeContext>) -> Result<VmRecord> {
         let mut persisted = self
             .vms
             .lock()
@@ -1627,97 +2134,60 @@ impl ManagerState {
             .cloned()
             .with_context(|| format!("unknown vm_id {vm_id}"))?;
 
-        // On snapshot restore / COW fork (`snapshot_parent_id` or `restore_from` set), the
-        // snapshot manifest's frozen `base_lower_layers`, `disk.obd`, and `aux.img` are
-        // authoritative — NEVER override them with `ImageRecord` layers (which may include a
-        // post-poweroff offline layer sealed after a live warm snapshot was captured).
-        let is_snapshot_restore = persisted.config.snapshot_parent_id.is_some()
-            || persisted.config.restore_from.is_some();
-        let resolved_img = if is_snapshot_restore {
-            None
-        } else {
-            persisted
-                .config
-                .image_id
-                .as_deref()
-                .and_then(|img_id| self.find_image_record(img_id))
-        };
-        if let Some(ref img) = resolved_img {
-            if persisted.config.overlaybd_lower_layers.is_empty() {
-                let mut eff_layers: Vec<PathBuf> = Vec::new();
-                for lref in img.effective_layer_refs() {
-                    let spec = PathBuf::from(lref.direct_storage_spec());
-                    // Multiple `LayerRef::External` entries without per-layer digest/size share one
-                    // manifest `oci://` / `oci+http://` URI (which opens all layers once).
-                    if lref.is_external() && eff_layers.last() == Some(&spec) {
-                        continue;
-                    }
-                    eff_layers.push(spec);
-                }
-                if !eff_layers.is_empty() {
-                    persisted.config.overlaybd_lower_layers = eff_layers;
-                }
-            }
-            apply_image_vphone_boot_defaults(&mut persisted.config, &img);
-            match persisted.config.boot_mode {
-                nai_protocol::BootMode::Ambrosia {
-                    ref mut ecid,
-                    ref mut boot_args,
-                    ..
-                }
-                | nai_protocol::BootMode::Vphone {
-                    ref mut ecid,
-                    ref mut boot_args,
-                    ..
-                } => {
-                    if ecid.is_none() {
-                        *ecid = img.ecid;
-                    }
-                    if boot_args.is_none() {
-                        *boot_args = img.boot_args.clone();
-                    }
-                }
-                nai_protocol::BootMode::DirectKernel { .. } => {}
-            }
-            if persisted.config.aux_disk.is_none() {
-                persisted.config.aux_disk = img.aux_path.clone();
-            }
-            if persisted.config.kernel_override.is_none() && img.kernel_path.is_some() {
-                persisted.config.kernel_override = img.kernel_path.clone();
-                if persisted.config.kernel_digest.is_none() {
-                    persisted.config.kernel_digest = img.lineage.kernel_digest.clone();
-                }
-            }
-            if profile_supports_dax(persisted.config.profile)
-                && persisted.config.dax_mode == nai_protocol::DaxMode::Auto
-                && persisted.config.dax_file.is_none()
-            {
-                if let Some(dax_path) = nai_protocol::resolve_cached_dax_file(
-                    &self.data_dir,
-                    img.lineage.dyld_uuid.as_deref(),
-                    img.lineage.os_build.as_deref(),
-                ) {
-                    persisted.config.dax_file = Some(dax_path);
-                }
-            }
-        }
+        anyhow::ensure!(
+            matches!(
+                persisted.record.state,
+                VmState::Created | VmState::Stopped | VmState::Failed
+            ),
+            "VM already started"
+        );
+        // This action exists only in the VMM invocation. Restart never replays RAM.
+        persisted.config.restore = resume_ctx.is_some();
+        let resolved_img = persisted
+            .config
+            .image
+            .as_ref()
+            .filter(|_| persisted.config.disk_parent.is_none());
 
-        if profile_supports_guest_agent(persisted.config.profile)
-            && persisted.config.tools_dir.is_none()
-        {
+        persisted
+            .config
+            .vm
+            .devices
+            .validate_for_machine(persisted.config.vm.machine.machine_type())
+            .map_err(anyhow::Error::msg)?;
+        persisted
+            .config
+            .validate_bindings()
+            .map_err(anyhow::Error::msg)?;
+        let vphone = matches!(
+            persisted.config.vm.machine,
+            MachineConfig::Vphone600apV1 { .. }
+        );
+        if !vphone && persisted.config.runtime.tools_dir.is_none() {
             if let Some(resolved) = self.resolve_tools() {
-                persisted.config.tools_dir = Some(resolved.dir);
-                persisted.config.tools_digest = Some(resolved.digest);
+                persisted.config.runtime.tools_dir = Some(resolved.dir);
+                persisted.config.runtime.tools_digest = Some(resolved.digest);
             }
         }
 
+        if persisted.config.disk_parent.is_none() {
+            nai_protocol::validate_mount_specs(
+                persisted.config.mount_budget(),
+                &persisted.config.vm.storage.mounts(),
+                persisted.config.vm.reserved_fs_slots,
+            )
+            .map_err(anyhow::Error::msg)?;
+        }
         let run_dir = self.data_dir.join("run").join(vm_id);
         std::fs::create_dir_all(&run_dir)?;
+        if persisted.record.state == VmState::Created {
+            require_fresh_disks(&run_dir)?;
+        }
         let cfg_path = run_dir.join("config.json");
         std::fs::write(&cfg_path, serde_json::to_vec_pretty(&persisted.config)?)?;
 
         // Acquire ancestor-chain `flock(LOCK_SH)` leases and mark inheritable across exec!
-        let _inherited_leases = if let Some(ref snap_id) = persisted.config.snapshot_parent_id {
+        let _inherited_leases = if let Some(snap_id) = &persisted.config.disk_parent {
             let (_chain, leases) = self.snapshots.acquire_chain_leases(snap_id)?;
             let _fds = leases.clear_cloexec_for_exec()?;
             Some(leases)
@@ -1725,7 +2195,11 @@ impl ManagerState {
             None
         };
 
-        let vmm_exe = self.vmm_bin_for(persisted.config.profile);
+        let vmm_exe = if vphone {
+            &self.vmm_vphone_bin
+        } else {
+            &self.vmm_bin
+        };
         let mut cmd = Command::new(vmm_exe);
         cmd.arg("--config")
             .arg(&cfg_path)
@@ -1738,7 +2212,11 @@ impl ManagerState {
 
         if let Some(ref img) = resolved_img {
             cmd.arg("--root-disk").arg(&img.root_path);
-            if let Some(ref aux) = img.aux_path {
+            if let MachineConfig::Vphone600apV1 {
+                aux_disk: Some(aux),
+                ..
+            } = &persisted.config.vm.machine
+            {
                 cmd.arg("--aux-disk").arg(aux);
             }
             if let Some(bs) = img.storage_block_size {
@@ -1758,31 +2236,121 @@ impl ManagerState {
             cmd.env("NAI_STORAGED_SOCK", sock);
         }
 
-        let child = cmd
+        use std::os::unix::net::UnixStream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (startup, guest) = UnixStream::pair()?;
+        startup.set_nonblocking(true)?;
+        let mut startup = tokio::net::UnixStream::from_std(startup)?;
+        cmd.env("NAI_STARTUP_HANDSHAKE", "1")
+            .stdin(Stdio::from(std::os::fd::OwnedFd::from(guest)));
+        let mut child = cmd
             .spawn()
-            .with_context(|| format!("spawn VMM ({})", vmm_exe.display()))?;
+            .with_context(|| format!("spawn nai-vmm ({})", vmm_exe.display()))?;
+        drop(cmd);
         let pid = child.id();
-
+        let mut released = false;
+        let handshake = async {
+            let mut msg = [0; 5];
+            tokio::time::timeout(Duration::from_secs(120), startup.read_exact(&mut msg))
+                .await
+                .context("VMM startup timed out")?
+                .context("VMM exited before READY")?;
+            anyhow::ensure!(&msg == b"READY", "invalid VMM startup message");
+            // Persist ownership before GO. vPhone initializes SEP and starts the
+            // AP after GO, so it must confirm that its engine actually started.
+            let mut out = persisted.record.clone();
+            out.state = if vphone {
+                VmState::Starting
+            } else {
+                VmState::Running
+            };
+            out.pid = Some(pid);
+            self.vms
+                .lock()
+                .get_mut(vm_id)
+                .context("VM removed during startup")?
+                .record = out.clone();
+            self.persist_vms()?;
+            startup.write_all(b"GO").await?;
+            released = true;
+            if vphone {
+                let mut ack = [0; 7];
+                tokio::time::timeout(Duration::from_secs(120), startup.read_exact(&mut ack))
+                    .await
+                    .context("vPhone startup timed out")?
+                    .context("vPhone exited before STARTED")?;
+                anyhow::ensure!(&ack == b"STARTED", "invalid vPhone startup receipt");
+                anyhow::ensure!(child.try_wait()?.is_none(), "vPhone exited during startup");
+                out.state = VmState::Running;
+                self.vms
+                    .lock()
+                    .get_mut(vm_id)
+                    .context("VM removed during startup")?
+                    .record = out.clone();
+                self.persist_vms()?;
+            }
+            Ok::<_, anyhow::Error>(out)
+        }
+        .await;
+        let out = match handshake {
+            Ok(record) => record,
+            Err(e) => {
+                let _ = child.kill();
+                let exited = child.wait();
+                if vphone && exited.is_ok() {
+                    cleanup_short_socket_dirs(&run_dir);
+                }
+                let fresh = persisted.record.state == VmState::Created;
+                if let Some(entry) = self.vms.lock().get_mut(vm_id) {
+                    entry.record = persisted.record;
+                    if released {
+                        entry.record.state = VmState::Failed;
+                        entry.record.pid = None;
+                    }
+                }
+                let _ = self.persist_vms();
+                // Before GO a fresh VM has no guest writes to preserve. Keep
+                // builder scratch files and all disks of restarted VMs.
+                if !released && fresh && exited.is_ok() {
+                    for name in PRIVATE_DISKS {
+                        let path = run_dir.join(name);
+                        let result = if path.is_dir() {
+                            std::fs::remove_dir_all(&path)
+                        } else {
+                            std::fs::remove_file(&path)
+                        };
+                        if let Err(err) = result {
+                            if err.kind() != std::io::ErrorKind::NotFound {
+                                return Err(err).context("remove failed startup disk");
+                            }
+                        }
+                    }
+                }
+                return Err(e);
+            }
+        };
         self.children.lock().insert(vm_id.to_string(), child);
-        self.dial_registry.register_with_access(
-            vm_id.to_string(),
-            persisted.record.dial_sock.clone(),
-            persisted.config.network_policy.allow_public_traffic,
-        );
-
-        let mut vms = self.vms.lock();
-        let entry = vms.get_mut(vm_id).unwrap();
-        entry.record.state = VmState::Running;
-        entry.record.pid = Some(pid);
-        let out = entry.record.clone();
-        drop(vms);
-        self.persist_vms()?;
+        let has_nic = !persisted.config.vm.network_interfaces.is_empty();
+        if has_nic {
+            self.dial_registry.register_with_access(
+                vm_id.to_string(),
+                persisted.record.dial_sock.clone(),
+                persisted.config.runtime.network_policy.allow_public_traffic,
+            );
+        }
 
         // Asynchronously push mounts / ResumeContext to in-guest `nai-agent` once reachable,
         // track `vm_starting_count` for cluster boot-storm throttling, and notify `nai-storaged`
         // when the guest agent comes up (or after the boot-settle timeout fallback for images
         // without `nai-agent`) so QoS background prefetch resumes cleanly.
-        if let Some(ctx) = resume_ctx {
+        if vphone || !has_nic {
+            if let Some(sock) = effective_storaged_sock {
+                let id = vm_id.to_owned();
+                tokio::spawn(async move {
+                    crate::cluster::notify_storaged_vm_ready(&sock, &id).await;
+                });
+            }
+        } else if let Some(ctx) = resume_ctx {
             let dial_sock = out.dial_sock.clone();
             let vm_id_owned = vm_id.to_string();
             let storaged = effective_storaged_sock.clone();
@@ -1808,10 +2376,10 @@ impl ManagerState {
                     crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
                 }
             });
-        } else if !persisted.config.mounts.is_empty() {
+        } else if !persisted.config.vm.storage.mounts().is_empty() {
             let dial_sock = out.dial_sock.clone();
             let vm_id_owned = vm_id.to_string();
-            let directives = build_agent_directives(&persisted.config.mounts);
+            let directives = build_agent_directives(&persisted.config.vm.storage.mounts());
             let storaged = effective_storaged_sock.clone();
             let starting_guard = StartingVmGuard::enter(&self.vm_starting_count);
             tokio::spawn(async move {
@@ -1935,22 +2503,19 @@ impl ManagerState {
 
     /// Register or replace an `ImageRecord` atomically (used by `nai build`).
     ///
-    /// Automatically invalidates `rec.warm_snapshot_id` if the snapshot's recorded `kernel_digest`
-    /// disagrees with `rec.lineage.kernel_digest` (preventing a kernel-swapped image from forking
-    /// a stale memory snapshot captured under an older kernel).
+    /// Bind only a locally verified snapshot of this exact image version.
     pub(crate) fn upsert_image(&self, mut rec: ImageRecord) -> Result<()> {
-        if let Some(ref snap_id) = rec.warm_snapshot_id {
-            if let Ok(m) = self.snapshots.load_manifest(snap_id) {
-                if m.kernel_digest != rec.lineage.kernel_digest {
-                    tracing::info!(
-                        image = %rec.name,
-                        snapshot_id = %snap_id,
-                        snapshot_kernel = ?m.kernel_digest,
-                        image_kernel = ?rec.lineage.kernel_digest,
-                        "invalidating stale warm_snapshot_id after kernel_digest change"
-                    );
-                    rec.warm_snapshot_id = None;
-                }
+        rec.content_version = image_version(&rec);
+        if let Some(id) = &rec.warm_snapshot_id {
+            let version = warm_version(&rec);
+            if version.is_none()
+                || !self.snapshots.load_manifest(id).is_ok_and(|m| {
+                    m.published
+                        && m.warm_version == version
+                        && m.kernel_digest == rec.lineage.kernel_digest
+                })
+            {
+                rec.warm_snapshot_id = None;
             }
         }
         let name = rec.name.clone();
@@ -1967,13 +2532,8 @@ impl ManagerState {
         &self,
         vm_id: &str,
     ) -> Option<nai_protocol::ImageRuntimeConfig> {
-        let image_id = self.vms.lock().get(vm_id)?.config.image_id.clone()?;
-        let images = self.images.lock();
-        let rec = images.get(&image_id).or_else(|| {
-            images
-                .values()
-                .find(|r| r.oci_reference.as_deref() == Some(image_id.as_str()))
-        })?;
+        let vms = self.vms.lock();
+        let rec = vms.get(vm_id)?.config.image.as_ref()?;
         if rec.runtime_config.is_empty() {
             None
         } else {
@@ -2103,6 +2663,7 @@ impl ManagerState {
             }
         }
 
+        pulled.content_version = image_version(&pulled);
         self.upsert_image(pulled.clone())?;
         let detail = self.image_detail(&pulled);
         if let Ok(detail_val) = serde_json::to_value(&detail) {
@@ -2168,53 +2729,23 @@ impl ManagerState {
         true
     }
 
-    /// Attempt to start a VM via its image's local APFS Warm Snapshot (`Template = Warm Snapshot
-    /// COW Fork`). Returns `Some(VmRecord JSON)` on instant COW fork hit, or `None` (with a clear
-    /// structured log message) whenever cold boot should be used instead.
     pub(crate) async fn try_start_from_image_warm_snapshot(
         self: &Arc<Self>,
-        config: &VmConfig,
-        opts: WarmForkOptions,
+        config: &LaunchConfig,
+        img: &ImageRecord,
     ) -> Option<Value> {
-        let image_id = config.image_id.as_deref()?;
-        if config.snapshot_parent_id.is_some() || config.restore_from.is_some() {
-            return None;
-        }
-        let img = self.find_image_record(image_id)?;
         let snap_id = img.warm_snapshot_id.as_deref()?;
-        let manifest = match self.snapshots.load_manifest(snap_id) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::info!(
-                    image = %img.name,
-                    snapshot_id = %snap_id,
-                    error = %e,
-                    "warm snapshot manifest unavailable; falling back to cold boot"
-                );
-                self.spawn_background_rewarm(img.name.clone(), "manifest unavailable");
-                return None;
-            }
-        };
-        let snap_dir = self.snapshots.snapshot_dir(snap_id);
-        if !snap_dir.join(&manifest.vmstate_file).is_file()
-            || !snap_dir.join(&manifest.ram_file).is_file()
-        {
-            tracing::info!(
-                image = %img.name,
-                snapshot_id = %snap_id,
-                "warm snapshot files missing on disk; falling back to cold boot"
-            );
-            self.spawn_background_rewarm(img.name.clone(), "snapshot files missing");
+        let manifest = self.snapshots.load_manifest(snap_id).ok()?;
+        if manifest.warm_version.as_ref() != Some(&warm_version(img)?) {
             return None;
         }
-
         let local_abi = nai_protocol::current_host_abi();
         let mut cfg_for_check = config.clone();
-        if cfg_for_check.tools_digest.is_none() {
-            cfg_for_check.tools_digest = self.resolve_tools().map(|t| t.digest);
+        if cfg_for_check.runtime.tools_digest.is_none() {
+            cfg_for_check.runtime.tools_digest = self.resolve_tools().map(|t| t.digest);
         }
         if let Err(reason) =
-            evaluate_warm_snapshot_eligibility(&manifest, &img, &local_abi, &cfg_for_check, opts)
+            evaluate_warm_snapshot_eligibility(&manifest, img, &local_abi, &cfg_for_check)
         {
             tracing::info!(
                 image = %img.name,
@@ -2232,20 +2763,18 @@ impl ManagerState {
             "snapshot_id": snap_id,
             "vm_id": config.vm_id,
             "image_id": img.name,
-            "cpus": manifest.cpus,
-            "memory_mib": manifest.memory_bytes / (1024 * 1024),
-            "mounts": config.mounts,
-            "ports": config.ports,
-            "display_width": config.display_width,
-            "display_height": config.display_height,
-            "display_hidpi": config.display_hidpi,
-            "camera": config.camera,
-            "camera_label": config.camera_label,
-            "vcpu_scheduling": config.vcpu_scheduling,
-            "memory_reclaim": config.memory_reclaim,
-            "networks": config.networks,
-            "network_policy": config.network_policy,
-            "network_airgapped": config.network_airgapped,
+            "cpus": config.vm.cpus,
+            "memory_mib": config.vm.memory_mib,
+            "reserved_fs_slots": config.vm.reserved_fs_slots,
+            "mounts": config.vm.storage.mounts(),
+            "ports": config.runtime.ports,
+            "camera": config.runtime.camera,
+            "camera_label": config.runtime.camera_label,
+            "vcpu_scheduling": config.runtime.vcpu_scheduling,
+            "memory_reclaim": config.runtime.memory_reclaim,
+            "networks": config.runtime.networks,
+            "network_policy": config.runtime.network_policy,
+            "network_airgapped": config.runtime.network_airgapped,
             "labels": config.labels,
         });
 
@@ -2345,7 +2874,7 @@ impl ManagerState {
         let mut names = std::collections::HashSet::new();
         let mut paths = std::collections::HashSet::new();
         for v in self.vms.lock().values() {
-            for m in &v.config.mounts {
+            for m in &v.config.vm.storage.mounts() {
                 match m {
                     MountSpec::Disk(d) => {
                         if let Some(ref vn) = d.volume_name {
@@ -2371,11 +2900,15 @@ impl ManagerState {
     /// when block options are requested), convert `dir` volumes into `MountSpec::Bind` (`virtio-fs`),
     /// default `fs_type = Some("apfs")` on writable block volumes so blank disks auto-format cleanly,
     /// and auto-attach anonymous `dir` volumes for image `Dockerfile VOLUME` mountpoints.
-    pub(crate) fn resolve_and_attach_volumes(
+    fn resolve_and_attach_volumes(
         &self,
         mounts: &mut Vec<MountSpec>,
-        image_id: Option<&str>,
-    ) -> Result<()> {
+        image: Option<&nai_protocol::ResolvedImage>,
+    ) -> Result<PendingVolumes<'_>> {
+        let mut pending = PendingVolumes {
+            state: self,
+            names: vec![],
+        };
         for m in mounts.iter_mut() {
             let replacement: Option<MountSpec> = match m {
                 MountSpec::Disk(d) => {
@@ -2405,7 +2938,7 @@ impl ManagerState {
                                 if let Some(img) = local_img {
                                     let mut layers = Vec::new();
                                     for lref in img.effective_layer_refs() {
-                                        let p = PathBuf::from(lref.storage_spec());
+                                        let p = PathBuf::from(lref.direct_storage_spec());
                                         if lref.is_external() && layers.last() == Some(&p) {
                                             continue;
                                         }
@@ -2453,6 +2986,9 @@ impl ManagerState {
                         is_anon,
                         default_fmt,
                     )?;
+                    if is_anon {
+                        pending.names.push(rec.name.clone());
+                    }
 
                     if rec.format == "dir" {
                         if block_opts_requested {
@@ -2555,21 +3091,9 @@ impl ManagerState {
 
         // Auto-attach anonymous `dir` volumes for any Dockerfile `VOLUME` declarations on the image
         // not already covered by an explicit caller mount!
-        if let Some(img_id) = image_id {
-            let image_volumes: Vec<String> = {
-                let images = self.images.lock();
-                images
-                    .get(img_id)
-                    .or_else(|| {
-                        images
-                            .values()
-                            .find(|r| r.oci_reference.as_deref() == Some(img_id))
-                    })
-                    .map(|r| r.runtime_config.volumes.clone())
-                    .unwrap_or_default()
-            };
-            for vol_path in image_volumes {
-                let target = PathBuf::from(&vol_path);
+        if let Some(image) = image {
+            for vol_path in &image.runtime_config.volumes {
+                let target = PathBuf::from(vol_path);
                 let already_mounted = mounts.iter().any(|m| match m {
                     MountSpec::Bind(b) => b.guest_path == target,
                     MountSpec::Disk(d) => d.guest_path.as_ref() == Some(&target),
@@ -2578,7 +3102,8 @@ impl ManagerState {
                     continue;
                 }
                 let rec = self.ensure_managed_volume(None, true, "dir")?;
-                let tag = nai_protocol::sanitize_virtiofs_tag(&rec.name, &vol_path);
+                pending.names.push(rec.name.clone());
+                let tag = nai_protocol::sanitize_virtiofs_tag(&rec.name, vol_path);
                 mounts.push(MountSpec::Bind(nai_protocol::BindMountSpec {
                     tag,
                     volume_name: Some(rec.name),
@@ -2594,7 +3119,7 @@ impl ManagerState {
             }
         }
 
-        Ok(())
+        Ok(pending)
     }
 
     /// Prune unreferenced managed volumes.
@@ -2763,7 +3288,7 @@ impl ManagerState {
                 .with_context(|| format!("unknown vm_id {vm_id}"))?;
             (
                 entry.record.state,
-                entry.record.profile,
+                entry.config.vm.machine.machine_type(),
                 entry.record.dial_sock.clone(),
                 entry.record.control_sock.clone(),
             )
@@ -2778,7 +3303,7 @@ impl ManagerState {
             // only means shutdown was requested, not that disks are closed.
             let graceful = async {
                 let mut requested = false;
-                if profile_supports_guest_agent(machine)
+                if machine != nai_protocol::MachineType::Vphone600apV1
                     && state == VmState::Running
                     && dial_sock.exists()
                 {
@@ -2891,15 +3416,6 @@ fn strip_oci_scheme_for_match(raw: &str) -> &str {
         .unwrap_or(t)
 }
 
-/// Caller override flags passed alongside `POST /v1/vms` when deciding whether an image's
-/// local APFS Warm Snapshot can satisfy a `nai run <image>` request via COW fork.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct WarmForkOptions {
-    pub explicit_cpus: bool,
-    pub explicit_memory: bool,
-    pub explicit_profile: bool,
-}
-
 /// Returns `true` when a warm snapshot eligibility rejection indicates the stored snapshot itself
 /// is stale relative to the current host/runtime (as opposed to per-VM user overrides such as
 /// `--cpus`, `--memory`, `--no-dax`, or custom `--boot-args`), so a background refresh is warranted.
@@ -2907,6 +3423,7 @@ pub(crate) fn should_auto_rewarm(reason: &str) -> bool {
     reason.starts_with("tools_digest mismatch")
         || reason.starts_with("kernel_digest mismatch")
         || reason.starts_with("host_abi mismatch")
+        || reason.starts_with("snapshot schema mismatch")
 }
 
 /// Pure compatibility gate checking whether `manifest` can safely satisfy `config` via COW fork.
@@ -2915,16 +3432,31 @@ pub(crate) fn should_auto_rewarm(reason: &str) -> bool {
 /// 1. Snapshot is published.
 /// 2. `host_abi` matches `local_host_abi` when recorded on the manifest (guarding against
 ///    cross-Apple-Silicon-generation ISA differences and opaque `hv_gic_state` drift).
-/// 3. Explicit `--profile` / `--cpus` / `--memory` overrides match the frozen snapshot geometry.
+/// 3. Resolved devices, CPUs and memory match the frozen snapshot geometry.
 /// 4. Storage backend and boot mode do not conflict with the snapshot's booted kernel/disk.
 /// 5. Direct (non-named-volume) mounts fit within the snapshot's frozen PCIe `mount_slots`.
 pub(crate) fn evaluate_warm_snapshot_eligibility(
     manifest: &SnapshotManifest,
     img: &ImageRecord,
     local_host_abi: &str,
-    config: &VmConfig,
-    opts: WarmForkOptions,
+    config: &LaunchConfig,
 ) -> std::result::Result<(), String> {
+    if manifest.hardware() != config.vm.hardware()
+        || !manifest.memory_bytes.is_multiple_of(1024 * 1024)
+    {
+        return Err(format!(
+            "hardware mismatch (requested={:?}, snapshot={:?})",
+            config.vm.hardware(),
+            manifest.hardware()
+        ));
+    }
+    if manifest.schema_version != nai_protocol::SNAPSHOT_SCHEMA_VERSION {
+        return Err(format!(
+            "snapshot schema mismatch (snapshot={}, local={})",
+            manifest.schema_version,
+            nai_protocol::SNAPSHOT_SCHEMA_VERSION
+        ));
+    }
     if !manifest.published {
         return Err("snapshot is not published".to_string());
     }
@@ -2937,10 +3469,12 @@ pub(crate) fn evaluate_warm_snapshot_eligibility(
     }
     // Enforce kernel_digest consistency: swapping an image's detached `kernel` OCI layer or
     // passing an explicit `--kernel-override` invalidates any warm snapshot from a different kernel.
-    if config.kernel_override.is_some() && config.kernel_override != img.kernel_path {
+    if matches!(&config.vm.machine, MachineConfig::VmappleV1 { assets, .. } if assets.kernel_override.is_some() && assets.kernel_override != img.kernel_path)
+    {
         return Err("custom kernel_override requested".to_string());
     }
     let effective_kernel_digest = config
+        .vm
         .kernel_digest
         .as_deref()
         .or(img.lineage.kernel_digest.as_deref());
@@ -2950,51 +3484,42 @@ pub(crate) fn evaluate_warm_snapshot_eligibility(
             manifest.kernel_digest, effective_kernel_digest
         ));
     }
-    if manifest.tools_digest.as_deref() != config.tools_digest.as_deref() {
+    if manifest.tools_digest.as_deref() != config.runtime.tools_digest.as_deref() {
         return Err(format!(
             "tools_digest mismatch (snapshot={:?}, current={:?})",
-            manifest.tools_digest, config.tools_digest
+            manifest.tools_digest, config.runtime.tools_digest
         ));
     }
-    if manifest.dax.is_some() && config.dax_mode == nai_protocol::DaxMode::Disabled {
+    if manifest.dax.is_some() && config.runtime.dax_mode == nai_protocol::DaxMode::Disabled {
         return Err(
             "warm snapshot requires Split-Mapping DAX, but --no-dax was requested".to_string(),
         );
     }
-    if opts.explicit_profile && config.profile != manifest.profile {
-        return Err(format!(
-            "profile mismatch (requested={:?}, snapshot={:?})",
-            config.profile, manifest.profile
-        ));
+    if img.machine_type != manifest.machine_type
+        || config.vm.machine.machine_type() != manifest.machine_type
+    {
+        return Err("snapshot machine mismatch".into());
     }
-    if opts.explicit_cpus && config.cpus != manifest.cpus {
-        return Err(format!(
-            "cpus mismatch (requested={}, snapshot={})",
-            config.cpus, manifest.cpus
-        ));
-    }
-    let snap_mem_mib = manifest.memory_bytes / (1024 * 1024);
-    if opts.explicit_memory && config.memory_mib != snap_mem_mib {
-        return Err(format!(
-            "memory mismatch (requested={} MiB, snapshot={} MiB)",
-            config.memory_mib, snap_mem_mib
-        ));
-    }
-    if config.disk_backend != manifest.disk_artifact.backend {
+    if config.vm.storage.root.disk_backend != manifest.disk_artifact.backend {
         return Err(format!(
             "disk_backend mismatch (requested={:?}, snapshot={:?})",
-            config.disk_backend, manifest.disk_artifact.backend
+            config.vm.storage.root.disk_backend, manifest.disk_artifact.backend
         ));
     }
-    match &config.boot_mode {
-        BootMode::DirectKernel { .. } => {
-            return Err("DirectKernel boot mode requested".to_string());
-        }
-        BootMode::Ambrosia {
+    match &config.vm.machine {
+        MachineConfig::VmappleV1 {
             firmware_path,
             boot_args,
-            ..
+            assets,
+            ecid,
         } => {
+            if assets.aux_disk.is_some()
+                || assets.local_policy_override.is_some()
+                || assets.sfr_apticket_override.is_some()
+                || (ecid.is_some() && *ecid != img.ecid)
+            {
+                return Err("custom Vmapple boot assets requested".into());
+            }
             if !firmware_path.as_os_str().is_empty()
                 && *firmware_path != nai_protocol::default_firmware_path()
             {
@@ -3006,18 +3531,16 @@ pub(crate) fn evaluate_warm_snapshot_eligibility(
                 }
             }
         }
-        BootMode::Vphone { boot_args, .. } => {
-            if let Some(ref ba) = boot_args {
-                if img.boot_args.as_deref() != Some(ba.as_str()) {
-                    return Err("custom boot_args override requested".to_string());
-                }
-            }
+        MachineConfig::Vphone600apV1 { .. } => {
+            return Err("vphone snapshots are unsupported".into())
         }
     }
     // Check direct mounts immediately; named/anonymous volume specs (`volume_name.is_some()`)
     // may resolve to `dir` virtio-fs mounts inside `fork_vm`, so only direct mounts are pre-checked here.
     let direct_mounts: Vec<MountSpec> = config
-        .mounts
+        .vm
+        .storage
+        .mounts()
         .iter()
         .filter(|m| match m {
             MountSpec::Disk(d) => d.volume_name.is_none(),
@@ -3025,11 +3548,39 @@ pub(crate) fn evaluate_warm_snapshot_eligibility(
         })
         .cloned()
         .collect();
+    if manifest.balloon
+        != config
+            .runtime
+            .memory_reclaim
+            .mode
+            .attaches_balloon_on_cold_boot()
+    {
+        return Err("balloon topology mismatch".into());
+    }
     if !direct_mounts.is_empty() {
-        reconcile_fork_mounts(&manifest.mount_slots, &direct_mounts)
+        let (effective, _) = reconcile_fork_mounts(&manifest.mount_slots, &direct_mounts)
             .map_err(|e| format!("mounts incompatible with snapshot mount_slots: {e}"))?;
+        if available_slots(manifest, &effective) < config.vm.reserved_fs_slots {
+            return Err("not enough reserved slots".into());
+        }
+    } else if available_slots(manifest, &[]) < config.vm.reserved_fs_slots {
+        return Err("not enough reserved slots".into());
     }
     Ok(())
+}
+
+fn available_slots(manifest: &SnapshotManifest, mounts: &[MountSpec]) -> u8 {
+    manifest
+        .mount_slots
+        .iter()
+        .filter(|s| {
+            s.kind == MountSlotKind::VirtioFs
+                && s.reserved
+                && !mounts
+                    .iter()
+                    .any(|m| matches!(m,MountSpec::Bind(b) if b.tag==s.tag_or_id))
+        })
+        .count() as u8
 }
 
 fn safe_child_path(base: &std::path::Path, name: &str) -> Option<PathBuf> {
@@ -3150,11 +3701,17 @@ pub(crate) fn package_dir_to_apfs_volume(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nai_protocol::{
-        DiskSnapshotArtifact, MachineProfile, SnapshotCommitMode, SnapshotManifest,
-    };
+    use nai_protocol::{Devices, DiskSnapshotArtifact, SnapshotCommitMode, SnapshotManifest};
 
     fn test_state(tmp: &tempfile::TempDir) -> Arc<ManagerState> {
+        use std::os::unix::fs::PermissionsExt;
+        let vmm = tmp.path().join("vmm");
+        std::fs::write(
+            &vmm,
+            "#!/bin/sh\nprintf READY >&0\ndd bs=2 count=1 >/dev/null 2>/dev/null\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&vmm, std::fs::Permissions::from_mode(0o700)).unwrap();
         ManagerState::new(
             tmp.path().to_path_buf(),
             "127.0.0.1:0".parse().unwrap(),
@@ -3162,7 +3719,7 @@ mod tests {
             None,
         )
         .unwrap()
-        .with_vmm_bin(PathBuf::from("/usr/bin/true"))
+        .with_vmm_bin(vmm)
     }
 
     async fn call(st: &ManagerState, method: &str, params: Value) -> RpcResponse {
@@ -3174,58 +3731,161 @@ mod tests {
         .await
     }
 
-    fn dummy_vm_config(data_dir: &std::path::Path, id: &str, image: &str) -> VmConfig {
+    fn dummy_launch_config(data_dir: &std::path::Path, id: &str, image: &str) -> LaunchConfig {
         let run_dir = data_dir.join("run").join(id);
-        VmConfig {
+        LaunchConfig {
+            disk_parent: None,
+            restore: false,
+            image: None,
             vm_id: id.to_string(),
             name: id.to_string(),
-            profile: MachineProfile::MacosHeadless,
-            boot_mode: BootMode::Ambrosia {
-                firmware_path: PathBuf::from("/tmp/ambrosia.bin"),
-                boot_args: None,
-                ecid: None,
-            },
-            cpus: 4,
-            memory_mib: 4096,
-            disk_backend: DiskBackendKind::OverlayBd,
-            root_disk: run_dir.join("root.raw"),
-            aux_disk: None,
-            overlaybd_lower_layers: vec![],
-            overlaybd_upper_dir: Some(run_dir.join("root-upper")),
             image_id: Some(image.to_string()),
-            snapshot_parent_id: None,
-            restore_from: None,
-            network_mode: NetworkMode::DynamicProxy,
-            networks: vec![],
-            network_policy: Default::default(),
-            network_airgapped: false,
-            always_denied_cidrs: vec![],
-            serial_log: Some(run_dir.join("serial.log")),
-            control_sock: run_dir.join(format!("vm-{id}.ctrl.sock")),
-            dial_sock: default_dial_sock_path(&run_dir, id),
-            vsock_sock: None,
-            inherited_lease_fds: vec![],
-            display_width: Some(1280),
-            display_height: Some(800),
-            display_hidpi: false,
-            mounts: vec![],
-            reserved_fs_slots: 0,
-            ports: vec![PortMapping::parse_docker_spec("18080:8080").unwrap()],
-            camera: None,
-            camera_label: None,
-            vcpu_scheduling: Default::default(),
-            memory_reclaim: Default::default(),
-            kernel_override: None,
-            kernel_digest: None,
-            local_policy_override: None,
-            sfr_apticket_override: None,
-            tools_dir: None,
-            tools_digest: None,
-            dax_mode: nai_protocol::DaxMode::Auto,
-            dax_file: None,
+
             labels: BTreeMap::new(),
-            api_sock: None,
+            vm: nai_protocol::VmConfig {
+                devices: Devices::default(),
+                machine: MachineConfig::VmappleV1 {
+                    firmware_path: PathBuf::from("/tmp/ambrosia.bin"),
+                    boot_args: None,
+                    ecid: None,
+                    assets: Default::default(),
+                },
+                cpus: 4,
+                memory_mib: 4096,
+                network_interfaces: nai_protocol::default_network_interfaces(),
+                storage: nai_protocol::Storage::new(
+                    nai_protocol::RootDrive {
+                        disk_backend: DiskBackendKind::OverlayBd,
+                        root_disk: run_dir.join("root.raw"),
+                        overlaybd_lower_layers: vec![],
+                        overlaybd_upper_dir: Some(run_dir.join("root-upper")),
+                    },
+                    vec![],
+                ),
+                reserved_fs_slots: 0,
+                kernel_digest: None,
+            },
+            runtime: nai_protocol::RuntimeConfig {
+                networks: vec![],
+                network_mode: NetworkMode::DynamicProxy,
+                network_policy: Default::default(),
+                network_airgapped: false,
+                always_denied_cidrs: vec![],
+                serial_log: Some(run_dir.join("serial.log")),
+                control_sock: run_dir.join(format!("vm-{id}.ctrl.sock")),
+                dial_sock: default_dial_sock_path(&run_dir, id),
+                vsock_sock: None,
+                inherited_lease_fds: vec![],
+                ports: vec![PortMapping::parse_docker_spec("18080:8080").unwrap()],
+                camera: None,
+                camera_label: None,
+                vcpu_scheduling: Default::default(),
+                memory_reclaim: Default::default(),
+                tools_dir: None,
+                tools_digest: None,
+                dax_mode: nai_protocol::DaxMode::Auto,
+                dax_file: None,
+            },
         }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_changes_are_busy_until_start_completes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = test_state(&tmp);
+        let cfg = dummy_launch_config(tmp.path(), "booting", "demo");
+        st.dispatch_rpc("create_vm", json!({"config": cfg}))
+            .await
+            .unwrap();
+        let params = json!({"vm_id": "booting", "force": true});
+        let start = st.dispatch_rpc("start_vm", params.clone());
+        tokio::pin!(start);
+        // Poll start once, then leave it suspended at the READY handshake.
+        tokio::select! {
+            biased;
+            result = &mut start => panic!("unexpected synchronous startup: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        for method in ["stop_vm", "pause_vm", "resume_vm", "delete_vm"] {
+            let err = st.dispatch_rpc(method, params.clone()).await.unwrap_err();
+            assert_eq!(err.to_string(), "VM booting is busy", "{method}");
+        }
+        let err = st
+            .create_vm_snapshot("booting", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "VM booting is busy");
+        assert!(st.reserve_vm("other").is_ok());
+        assert_eq!(start.await.unwrap()["state"], "running");
+        let stopped = st.dispatch_rpc("stop_vm", params).await.unwrap();
+        assert_eq!(stopped["state"], "stopped");
+    }
+
+    #[tokio::test]
+    async fn failed_first_start_can_retry_without_losing_builder_scratch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let st = test_state(&tmp);
+        let cfg = dummy_launch_config(tmp.path(), "retry", "demo");
+        let dir = tmp.path().join("run/retry");
+        std::fs::create_dir_all(dir.join("build-scratch"))?;
+        st.dispatch_rpc("create_vm", json!({"config":cfg})).await?;
+        let vmm = tmp.path().join("vmm");
+        let working = std::fs::read(&vmm)?;
+        std::fs::write(
+            &vmm,
+            r#"#!/bin/sh
+mkdir "$(dirname "$0")/run/retry/root-upper"
+exit 1
+"#,
+        )?;
+        let params = json!({"vm_id":"retry"});
+        assert!(st.dispatch_rpc("start_vm", params.clone()).await.is_err());
+        assert!(!dir.join("root-upper").exists());
+        assert!(dir.join("build-scratch").exists());
+        std::fs::write(vmm, working)?;
+        st.dispatch_rpc("start_vm", params).await?;
+        st.dispatch_rpc("stop_vm", json!({"vm_id":"retry","force":true}))
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn new_vm_rejects_orphan_disks_and_rolls_back_anonymous_volumes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let st = test_state(&tmp);
+        let cfg = dummy_launch_config(tmp.path(), "fresh", "demo");
+        let dir = tmp.path().join("run/fresh");
+        std::fs::create_dir_all(&dir)?;
+        for name in PRIVATE_DISKS {
+            let path = dir.join(name);
+            std::fs::write(&path, b"orphan")?;
+            let err = st
+                .dispatch_rpc("create_vm", json!({"config":cfg}))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("existing private disk"));
+            assert_eq!(std::fs::read(&path)?, b"orphan");
+            std::fs::remove_file(path)?;
+        }
+        let image = nai_protocol::ResolvedImage {
+            digest: None,
+            root_path: Default::default(),
+            storage_block_size: None,
+            startup_manifest_path: None,
+            runtime_config: nai_protocol::ImageRuntimeConfig {
+                volumes: vec!["/work".into()],
+                ..Default::default()
+            },
+        };
+        let named = st.ensure_managed_volume(Some("keep"), false, "dir")?;
+        let pending = st.resolve_and_attach_volumes(&mut vec![], Some(&image))?;
+        let path = st.volumes.lock()[&pending.names[0]].path.clone();
+        assert!(path.exists());
+        drop(pending);
+        assert!(!path.exists());
+        assert!(named.path.exists());
+        assert_eq!(st.volumes.lock().len(), 1);
+        Ok(())
     }
 
     #[tokio::test]
@@ -3239,6 +3899,7 @@ mod tests {
         let root_file = img_dir.join("base.obd");
         std::fs::write(&root_file, b"demo").unwrap();
         let img = ImageRecord {
+            content_version: None,
             name: "demo:v1".to_string(),
             backend: DiskBackendKind::OverlayBd,
             root_path: root_file.clone(),
@@ -3256,10 +3917,10 @@ mod tests {
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
-            profile: Default::default(),
+            devices: Default::default(),
             kind: Default::default(),
             rootfs_fs: Default::default(),
-            boot_contract: Default::default(),
+            machine_type: Default::default(),
             runtime_config: Default::default(),
             recommend: None,
             warm_snapshot_id: None,
@@ -3270,10 +3931,38 @@ mod tests {
         let r = call(&st, "register_image", json!({ "record": img })).await;
         assert!(r.error.is_none(), "{:?}", r.error);
 
+        // A stale digest must fail even on a dedup hit.
+        let registered = st.find_image_record("demo:v1").unwrap();
+        let d = registered.layer_refs[0].digest().unwrap();
+        let wrong = img_dir.join("wrong");
+        std::fs::write(&wrong, b"wrong").unwrap();
+        for digest in [d.to_string(), format!("sha256:{}", "0".repeat(64))] {
+            let mut bad = registered.clone();
+            bad.name = "bad".into();
+            bad.layer_refs = vec![nai_protocol::LayerRef::Local {
+                path: wrong.clone(),
+                digest: Some(digest),
+                size_bytes: None,
+            }];
+            let err = st
+                .dispatch_rpc("register_image", json!({"record":bad}))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("digest mismatch"));
+            assert!(st.find_image_record("bad").is_none());
+        }
+        assert!(!nai_build::BlobStore::new(tmp.path()).exists(&"0".repeat(64)));
+
         // Create VM referencing demo:v1
-        let cfg = dummy_vm_config(tmp.path(), "vm-1", "demo:v1");
+        let cfg = dummy_launch_config(tmp.path(), "vm-1", "demo:v1");
         let r = call(&st, "create_vm", json!({ "config": cfg })).await;
         assert!(r.error.is_none(), "{:?}", r.error);
+
+        let frozen = st.vms.lock()["vm-1"].config.clone();
+        let layer = &frozen.vm.storage.root.overlaybd_lower_layers[0];
+        std::fs::write(img_dir.join("base.obd"), b"changed").unwrap();
+        assert_eq!(std::fs::read(layer).unwrap(), b"demo");
+        assert!(frozen.image.as_ref().unwrap().digest.is_some());
 
         // Duplicate create must fail
         let dup = call(&st, "create_vm", json!({ "config": cfg })).await;
@@ -3308,7 +3997,17 @@ mod tests {
         let st = test_state(&tmp);
 
         let manifest = SnapshotManifest {
-            schema_version: 1,
+            image: None,
+            balloon: true,
+            machine: nai_protocol::MachineConfig::VmappleV1 {
+                firmware_path: Default::default(),
+                boot_args: None,
+                ecid: None,
+                assets: Default::default(),
+            },
+            warm_version: None,
+            schema_version: nai_protocol::SNAPSHOT_SCHEMA_VERSION,
+            network_interfaces: nai_protocol::default_network_interfaces(),
             snapshot_id: "snap-1".to_string(),
             name: "snap-1".to_string(),
             parent_id: None,
@@ -3318,7 +4017,7 @@ mod tests {
             durable: false,
             boot_session_uuid: "boot-1".to_string(),
             created_at_unix_ms: 1,
-            profile: MachineProfile::MacosHeadless,
+            devices: Devices::default(),
             cpus: 4,
             memory_bytes: 4 * 1024 * 1024 * 1024,
             page_size: 16384,
@@ -3341,6 +4040,7 @@ mod tests {
             kernel_digest: None,
             tools_digest: None,
             dax: None,
+            machine_type: Default::default(),
         };
         st.snapshots
             .publish_snapshot(&manifest, SnapshotCommitMode::Sealed)
@@ -3397,6 +4097,7 @@ mod tests {
         let root_file = img_dir.join("base.obd");
         std::fs::write(&root_file, b"image-bytes").unwrap();
         let img = ImageRecord {
+            content_version: None,
             name: "base-v1".to_string(),
             backend: DiskBackendKind::OverlayBd,
             root_path: root_file.clone(),
@@ -3414,10 +4115,10 @@ mod tests {
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
-            profile: Default::default(),
+            devices: Default::default(),
             kind: Default::default(),
             rootfs_fs: Default::default(),
-            boot_contract: Default::default(),
+            machine_type: Default::default(),
             runtime_config: Default::default(),
             recommend: None,
             warm_snapshot_id: None,
@@ -3450,12 +4151,13 @@ mod tests {
         assert!(root_file.exists(), "shared image file must survive untag");
 
         // Create VM and spin up a mock VMM child + control socket to verify pause/resume/graceful stop
-        let cfg = dummy_vm_config(tmp.path(), "vm-live", "registry.example.com/nai/demo:v1");
+        let cfg = dummy_launch_config(tmp.path(), "vm-live", "registry.example.com/nai/demo:v1");
         assert!(call(&st, "create_vm", json!({ "config": cfg.clone() }))
             .await
             .error
             .is_none());
 
+        // Closing stdin lets the mock VMM exit successfully on shutdown.
         let child = Command::new("/bin/cat")
             .stdin(Stdio::piped())
             .spawn()
@@ -3470,7 +4172,7 @@ mod tests {
         }
 
         // Mock control socket serving pause / resume / status / shutdown
-        let ctrl_path = cfg.control_sock.clone();
+        let ctrl_path = cfg.runtime.control_sock.clone();
         let paused_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let paused_clone = Arc::clone(&paused_flag);
         let shutdown_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3562,10 +4264,38 @@ mod tests {
     }
 
     #[test]
+    fn image_recommendations_yield_to_explicit_resources() {
+        let r = nai_protocol::ImageRecommendConfig {
+            cpus: Some(2),
+            memory_mb: Some(1024),
+        };
+        let (d, c, m) = resolve_image_hardware(
+            nai_protocol::MachineType::VmappleV1,
+            &Devices::default(),
+            Some(&r),
+            Some(3),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!((d.is_empty(), c, m), (true, 3, 1024));
+    }
+
+    #[test]
     fn evaluate_warm_snapshot_eligibility_checks_abi_geometry_boot_and_mounts() {
         let local_abi = "macos-aarch64-cpu6f5129ac-25F71";
         let mut manifest = SnapshotManifest {
-            schema_version: 1,
+            image: None,
+            balloon: true,
+            machine: nai_protocol::MachineConfig::VmappleV1 {
+                firmware_path: Default::default(),
+                boot_args: None,
+                ecid: None,
+                assets: Default::default(),
+            },
+            warm_version: None,
+            schema_version: nai_protocol::SNAPSHOT_SCHEMA_VERSION,
+            network_interfaces: nai_protocol::default_network_interfaces(),
             snapshot_id: "warm-1".to_string(),
             name: "warm-1".to_string(),
             parent_id: None,
@@ -3575,7 +4305,7 @@ mod tests {
             durable: false,
             boot_session_uuid: "boot-1".to_string(),
             created_at_unix_ms: 1,
-            profile: MachineProfile::MacosHeadless,
+            devices: Devices::default(),
             cpus: 4,
             memory_bytes: 4096 * 1024 * 1024,
             page_size: 16384,
@@ -3616,8 +4346,10 @@ mod tests {
             kernel_digest: None,
             tools_digest: None,
             dax: None,
+            machine_type: Default::default(),
         };
         let img = ImageRecord {
+            content_version: None,
             name: "app:v1".to_string(),
             backend: DiskBackendKind::OverlayBd,
             root_path: PathBuf::from("/tmp/base.obd"),
@@ -3635,10 +4367,10 @@ mod tests {
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
-            profile: MachineProfile::MacosHeadless,
-            kind: nai_protocol::ImageKind::Macos,
+            devices: Devices::default(),
+            kind: nai_protocol::ImageKind::System,
             rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
-            boot_contract: nai_protocol::BootContractKind::VmappleDirect,
+            machine_type: nai_protocol::MachineType::VmappleV1,
             runtime_config: Default::default(),
             recommend: None,
             warm_snapshot_id: Some("warm-1".to_string()),
@@ -3646,117 +4378,101 @@ mod tests {
             virtual_size: 4096,
             created_at_unix_ms: 1,
         };
-        let mut cfg = dummy_vm_config(std::path::Path::new("/tmp"), "vm-warm-check", "app:v1");
-        cfg.boot_mode = BootMode::Ambrosia {
+        let mut cfg = dummy_launch_config(std::path::Path::new("/tmp"), "vm-warm-check", "app:v1");
+        cfg.vm.machine = MachineConfig::VmappleV1 {
             firmware_path: nai_protocol::default_firmware_path(),
             boot_args: None,
             ecid: None,
+            assets: Default::default(),
         };
-        cfg.cpus = 4;
-        cfg.memory_mib = 4096;
+        cfg.vm.cpus = 4;
+        cfg.vm.memory_mib = 4096;
+
+        cfg.vm.reserved_fs_slots = 2;
+        assert!(evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).is_err());
+        cfg.vm.reserved_fs_slots = 0;
+        cfg.runtime.memory_reclaim.mode = nai_protocol::MemoryReclaimMode::None;
+        assert!(evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).is_err());
+        cfg.runtime.memory_reclaim.mode = nai_protocol::MemoryReclaimMode::Auto;
+        assert!(image_machine(
+            &img,
+            nai_protocol::ImageBootOptions {
+                kernel_path: Some("direct.kc".into()),
+                ..Default::default()
+            }
+        )
+        .is_err());
 
         // 1. Clean default match -> Ok
-        assert!(evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            local_abi,
-            &cfg,
-            WarmForkOptions::default(),
-        )
-        .is_ok());
+        assert!(evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).is_ok());
+
+        validate_snapshot_request(&manifest, &json!({"cpus":manifest.cpus})).unwrap();
+        for request in [
+            json!({"cpus":8}),
+            json!({"memory_mib":16}),
+            json!({"gpu":true}),
+            json!({"display":true}),
+            json!({"camera":"host"}),
+            json!({"kernel":"/other"}),
+            json!({"boot_args":"-v"}),
+        ] {
+            assert!(
+                validate_snapshot_request(&manifest, &request).is_err(),
+                "{request}"
+            );
+        }
+        manifest.network_interfaces.clear();
+        let mismatch =
+            evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        assert!(mismatch.contains("hardware mismatch"));
+        assert!(!should_auto_rewarm(&mismatch));
+        manifest.network_interfaces = cfg.vm.network_interfaces.clone();
+
+        manifest.schema_version -= 1;
+        let stale =
+            evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        assert!(should_auto_rewarm(&stale));
+        manifest.schema_version = nai_protocol::SNAPSHOT_SCHEMA_VERSION;
 
         // 1b. Custom firmware_path override -> Err
-        cfg.boot_mode = BootMode::Ambrosia {
+        cfg.vm.machine = MachineConfig::VmappleV1 {
             firmware_path: PathBuf::from("/tmp/custom-ambrosia.bin"),
             boot_args: None,
             ecid: None,
+            assets: Default::default(),
         };
-        let err = evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            local_abi,
-            &cfg,
-            WarmForkOptions::default(),
-        )
-        .unwrap_err();
+        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
         assert!(err.contains("firmware_path"), "got: {err}");
-        cfg.boot_mode = BootMode::Ambrosia {
+        cfg.vm.machine = MachineConfig::VmappleV1 {
             firmware_path: nai_protocol::default_firmware_path(),
             boot_args: None,
             ecid: None,
+            assets: Default::default(),
         };
 
         // 2. Host ABI mismatch -> Err
         manifest.host_abi = Some("macos-aarch64-cpu1b588bb3-24A335".to_string());
-        let err = evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            local_abi,
-            &cfg,
-            WarmForkOptions::default(),
-        )
-        .unwrap_err();
+        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
         assert!(err.contains("host_abi mismatch"), "got: {err}");
         manifest.host_abi = Some(local_abi.to_string());
 
-        // 3. Explicit --cpus mismatch -> Err; implicit -> Ok (inherits snapshot)
-        cfg.cpus = 8;
-        assert!(evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            local_abi,
-            &cfg,
-            WarmForkOptions {
-                explicit_cpus: false,
-                ..Default::default()
-            },
-        )
-        .is_ok());
-        let err = evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            local_abi,
-            &cfg,
-            WarmForkOptions {
-                explicit_cpus: true,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(err.contains("cpus mismatch"), "got: {err}");
-        cfg.cpus = 4;
+        // Recommendations and defaults must be just as binding as explicit overrides.
+        cfg.vm.cpus = 8;
+        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        assert!(err.contains("hardware mismatch"), "got: {err}");
+        cfg.vm.cpus = 4;
 
         // 4. Explicit --memory mismatch -> Err
-        cfg.memory_mib = 8192;
-        let err = evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            local_abi,
-            &cfg,
-            WarmForkOptions {
-                explicit_memory: true,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(err.contains("memory mismatch"), "got: {err}");
-        cfg.memory_mib = 4096;
+        cfg.vm.memory_mib = 8192;
+        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        assert!(err.contains("hardware mismatch"), "got: {err}");
+        cfg.vm.memory_mib = 4096;
 
-        // 5. Explicit --profile mismatch -> Err
-        cfg.profile = MachineProfile::MacosGui;
-        let err = evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            local_abi,
-            &cfg,
-            WarmForkOptions {
-                explicit_profile: true,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(err.contains("profile mismatch"), "got: {err}");
-        cfg.profile = MachineProfile::MacosHeadless;
+        // 5. Device mismatch -> Err
+        cfg.vm.devices = Devices::desktop();
+        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        assert!(err.contains("hardware mismatch"), "got: {err}");
+        cfg.vm.devices = Devices::default();
 
         // 6. Bind mount fits in reserved slot -> Ok; 2 bind mounts exceed 1 reserved slot -> Err
         let mk_bind = |tag: &str, gp: &str| {
@@ -3773,54 +4489,31 @@ mod tests {
                 copy_up: false,
             })
         };
-        cfg.mounts = vec![mk_bind("m0", "/Volumes/m0")];
-        assert!(evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            local_abi,
-            &cfg,
-            WarmForkOptions::default(),
-        )
-        .is_ok());
-        cfg.mounts.push(mk_bind("m1", "/Volumes/m1"));
-        let err = evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            local_abi,
-            &cfg,
-            WarmForkOptions::default(),
-        )
-        .unwrap_err();
+        cfg.vm
+            .storage
+            .set_mounts(vec![mk_bind("m0", "/Volumes/m0")]);
+        assert!(evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).is_ok());
+        cfg.vm.storage.set_mounts(vec![
+            mk_bind("m0", "/Volumes/m0"),
+            mk_bind("m1", "/Volumes/m1"),
+        ]);
+        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
         assert!(err.contains("mount_slots"), "got: {err}");
-        cfg.mounts.clear();
+        cfg.vm.storage.set_mounts(vec![]);
 
         // 7. Kernel digest mismatch or custom `--kernel-override` invalidates warm snapshot!
         manifest.kernel_digest = Some("sha256:oldkernel".to_string());
-        let err = evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            local_abi,
-            &cfg,
-            WarmForkOptions::default(),
-        )
-        .unwrap_err();
+        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
         assert!(err.contains("kernel_digest mismatch"), "got: {err}");
         manifest.kernel_digest = None;
 
         // 7b. Tools digest mismatch (host upgraded nai-agent) invalidates warm snapshot!
         manifest.tools_digest = Some("sha256:oldtools".to_string());
-        cfg.tools_digest = Some("sha256:newtools".to_string());
-        let err = evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            local_abi,
-            &cfg,
-            WarmForkOptions::default(),
-        )
-        .unwrap_err();
+        cfg.runtime.tools_digest = Some("sha256:newtools".to_string());
+        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
         assert!(err.contains("tools_digest mismatch"), "got: {err}");
         manifest.tools_digest = None;
-        cfg.tools_digest = None;
+        cfg.runtime.tools_digest = None;
 
         // 8. Warm snapshot with active Split-Mapping DAX rejects `--no-dax` (`DaxMode::Disabled`).
         manifest.dax = Some(nai_protocol::DaxSnapshotInfo {
@@ -3830,36 +4523,18 @@ mod tests {
             dyld_uuid: None,
             os_build: Some("25F71".to_string()),
         });
-        assert!(evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            local_abi,
-            &cfg,
-            WarmForkOptions::default(),
-        )
-        .is_ok());
-        cfg.dax_mode = nai_protocol::DaxMode::Disabled;
-        let err = evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            local_abi,
-            &cfg,
-            WarmForkOptions::default(),
-        )
-        .unwrap_err();
+        assert!(evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).is_ok());
+        cfg.runtime.dax_mode = nai_protocol::DaxMode::Disabled;
+        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
         assert!(err.contains("--no-dax"), "got: {err}");
-        cfg.dax_mode = nai_protocol::DaxMode::Auto;
+        cfg.runtime.dax_mode = nai_protocol::DaxMode::Auto;
         manifest.dax = None;
 
-        cfg.kernel_override = Some(PathBuf::from("/tmp/custom-xnu.im4p"));
-        let err = evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            local_abi,
-            &cfg,
-            WarmForkOptions::default(),
-        )
-        .unwrap_err();
+        let MachineConfig::VmappleV1 { assets, .. } = &mut cfg.vm.machine else {
+            panic!()
+        };
+        assets.kernel_override = Some(PathBuf::from("/tmp/custom-xnu.im4p"));
+        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
         assert!(err.contains("kernel_override"), "got: {err}");
     }
 
@@ -3878,7 +4553,17 @@ mod tests {
             std::fs::write(dir.join("disk.obd"), b"mock-disk").unwrap();
             std::fs::write(dir.join("vmstate.bin"), b"NAIVMS01mock").unwrap();
             let manifest = SnapshotManifest {
-                schema_version: 1,
+                image: None,
+                balloon: true,
+                machine: nai_protocol::MachineConfig::VmappleV1 {
+                    firmware_path: Default::default(),
+                    boot_args: None,
+                    ecid: None,
+                    assets: Default::default(),
+                },
+                warm_version: None,
+                schema_version: nai_protocol::SNAPSHOT_SCHEMA_VERSION,
+                network_interfaces: nai_protocol::default_network_interfaces(),
                 snapshot_id: snap_id.to_string(),
                 name: snap_id.to_string(),
                 parent_id: None,
@@ -3888,7 +4573,7 @@ mod tests {
                 durable: false,
                 boot_session_uuid: "boot-1".to_string(),
                 created_at_unix_ms: 1,
-                profile: MachineProfile::MacosHeadless,
+                devices: Devices::default(),
                 cpus: 4,
                 memory_bytes: 4096 * 1024 * 1024,
                 page_size: 16384,
@@ -3911,6 +4596,7 @@ mod tests {
                 kernel_digest: None,
                 tools_digest: None,
                 dax: None,
+                machine_type: Default::default(),
             };
             st.snapshots
                 .publish_snapshot(&manifest, SnapshotCommitMode::Sealed)
@@ -3938,6 +4624,7 @@ mod tests {
 
         // 2. Register an image pointing at the compatible warm snapshot -> default warm fork succeeds & keeps image_id!
         st.upsert_image(ImageRecord {
+            content_version: None,
             name: "warm-img:v1".to_string(),
             backend: DiskBackendKind::OverlayBd,
             root_path: disk_path.clone(),
@@ -3954,11 +4641,11 @@ mod tests {
             lineage: Default::default(),
             boot_args: None,
             oci_reference: None,
-            oci_digest: None,
-            profile: MachineProfile::MacosHeadless,
-            kind: nai_protocol::ImageKind::Macos,
+            oci_digest: Some("test-version".into()),
+            devices: Devices::default(),
+            kind: nai_protocol::ImageKind::System,
             rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
-            boot_contract: nai_protocol::BootContractKind::VmappleDirect,
+            machine_type: nai_protocol::MachineType::VmappleV1,
             runtime_config: Default::default(),
             recommend: None,
             warm_snapshot_id: Some("snap-ok".to_string()),
@@ -3968,16 +4655,37 @@ mod tests {
         })
         .unwrap();
 
-        let mut cfg = dummy_vm_config(tmp.path(), "vm-from-warm", "warm-img:v1");
-        cfg.boot_mode = BootMode::Ambrosia {
+        let mut source = st.find_image_record("warm-img:v1").unwrap();
+        let mut snap = st.snapshots.load_manifest("snap-ok").unwrap();
+        snap.warm_version = warm_version(&source);
+        assert!(snap.warm_version.is_some());
+        let mut changed = source.clone();
+        changed.boot_args = Some("-v".into());
+        assert_ne!(image_version(&changed), source.content_version);
+        changed = source.clone();
+        changed.oci_digest = Some("different-version".into());
+        assert_ne!(image_version(&changed), source.content_version);
+        std::fs::write(
+            st.snapshots.snapshot_dir("snap-ok").join("regions.bin"),
+            b"mock",
+        )
+        .unwrap();
+        st.snapshots
+            .publish_snapshot(&snap, SnapshotCommitMode::Sealed)
+            .unwrap();
+        source.warm_snapshot_id = Some("snap-ok".into());
+        st.upsert_image(source).unwrap();
+        let mut cfg = dummy_launch_config(tmp.path(), "vm-from-warm", "warm-img:v1");
+        cfg.vm.machine = MachineConfig::VmappleV1 {
             firmware_path: nai_protocol::default_firmware_path(),
             boot_args: None,
             ecid: None,
+            assets: Default::default(),
         };
-        cfg.cpus = 4;
-        cfg.memory_mib = 4096;
+        cfg.vm.cpus = 4;
+        cfg.vm.memory_mib = 4096;
         let forked = st
-            .try_start_from_image_warm_snapshot(&cfg, WarmForkOptions::default())
+            .try_start_from_image_warm_snapshot(&cfg, &st.find_image_record("warm-img:v1").unwrap())
             .await
             .expect("compatible warm snapshot should COW fork");
         assert_eq!(forked["parent_snapshot"], "snap-ok");
@@ -3988,15 +4696,19 @@ mod tests {
         // from `ImageRecord` (must defer to the snapshot manifest's frozen `base_lower_layers`).
         let forked_cfg_bytes =
             std::fs::read(tmp.path().join("run/vm-from-warm/config.json")).unwrap();
-        let forked_cfg: VmConfig = serde_json::from_slice(&forked_cfg_bytes).unwrap();
+        let forked_cfg: LaunchConfig = serde_json::from_slice(&forked_cfg_bytes).unwrap();
         assert!(
-            forked_cfg.overlaybd_lower_layers.is_empty(),
+            forked_cfg.vm.storage.root.overlaybd_lower_layers.is_empty(),
             "forked VM config must not overwrite snapshot base_lower_layers with ImageRecord layers: {:?}",
-            forked_cfg.overlaybd_lower_layers
+            forked_cfg.vm.storage.root.overlaybd_lower_layers
         );
 
+        assert!(forked_cfg.restore);
+        let saved = st.vms.lock()["vm-from-warm"].config.clone();
+        assert!(!saved.restore);
+        assert_eq!(saved.disk_parent.as_deref(), Some("snap-ok"));
         // Regression check (Finding #1): `warm_image` fails fast when the VMM exits early
-        // (test_state uses `/usr/bin/true`, which exits immediately; must not wait 30s).
+        // The mock exits immediately after the startup handshake.
         let t0 = std::time::Instant::now();
         let warm_err = st
             .warm_image("warm-img:v1", json!({ "force": true, "timeout_secs": 30 }))
@@ -4016,6 +4728,7 @@ mod tests {
 
         // 3. Register an image pointing at mismatched host_abi -> returns None (transparent cold-boot fallback!)
         st.upsert_image(ImageRecord {
+            content_version: None,
             name: "stale-img:v1".to_string(),
             backend: DiskBackendKind::OverlayBd,
             root_path: disk_path.clone(),
@@ -4033,10 +4746,10 @@ mod tests {
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
-            profile: MachineProfile::MacosHeadless,
-            kind: nai_protocol::ImageKind::Macos,
+            devices: Devices::default(),
+            kind: nai_protocol::ImageKind::System,
             rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
-            boot_contract: nai_protocol::BootContractKind::VmappleDirect,
+            machine_type: nai_protocol::MachineType::VmappleV1,
             runtime_config: Default::default(),
             recommend: None,
             warm_snapshot_id: Some("snap-other-abi".to_string()),
@@ -4045,11 +4758,14 @@ mod tests {
             created_at_unix_ms: 1,
         })
         .unwrap();
-        let cfg2 = dummy_vm_config(tmp.path(), "vm-from-stale", "stale-img:v1");
+        let cfg2 = dummy_launch_config(tmp.path(), "vm-from-stale", "stale-img:v1");
         assert!(
-            st.try_start_from_image_warm_snapshot(&cfg2, WarmForkOptions::default())
-                .await
-                .is_none(),
+            st.try_start_from_image_warm_snapshot(
+                &cfg2,
+                &st.find_image_record("stale-img:v1").unwrap()
+            )
+            .await
+            .is_none(),
             "mismatched host_abi warm snapshot must fall back to cold boot"
         );
 
@@ -4116,8 +4832,8 @@ mod tests {
         let remote_cfg_json = json!({
             "vm_id": "vm-from-linux",
             "name": "vm-from-linux",
-            "profile": "macos-headless",
-            "boot_mode": { "kind": "ambrosia" },
+            "devices": [],
+            "machine": { "kind": "vmapple-v1" },
             "cpus": 4,
             "memory_mib": 4096,
             "disk_backend": "overlay-bd",
@@ -4134,38 +4850,43 @@ mod tests {
 
         let stored = st.vms.lock().get("vm-from-linux").cloned().unwrap();
         let expected_run = tmp.path().join("run").join("vm-from-linux");
-        assert_eq!(stored.config.root_disk, expected_run.join("root.raw"));
         assert_eq!(
-            stored.config.overlaybd_upper_dir,
+            stored.config.vm.storage.root.root_disk,
+            expected_run.join("root.raw")
+        );
+        assert_eq!(
+            stored.config.vm.storage.root.overlaybd_upper_dir,
             Some(expected_run.join("root-upper"))
         );
         assert_eq!(
-            stored.config.serial_log,
+            stored.config.runtime.serial_log,
             Some(expected_run.join("serial.log"))
         );
         assert_eq!(
-            stored.config.control_sock,
+            stored.config.runtime.control_sock,
             expected_run.join("vm-vm-from-linux.ctrl.sock")
         );
         assert_eq!(
-            stored.config.dial_sock,
+            stored.config.runtime.dial_sock,
             default_dial_sock_path(&expected_run, "vm-from-linux")
         );
-        match stored.config.boot_mode {
-            BootMode::Ambrosia { firmware_path, .. } => {
+        match stored.config.vm.machine {
+            MachineConfig::VmappleV1 { firmware_path, .. } => {
                 assert_eq!(firmware_path, nai_protocol::default_firmware_path());
             }
             other => panic!("expected Ambrosia, got {other:?}"),
         }
 
         // Also verify empty firmware_path passes `evaluate_warm_snapshot_eligibility`.
-        let mut cfg_empty_fw = dummy_vm_config(tmp.path(), "vm-empty-fw", "img:v1");
-        cfg_empty_fw.boot_mode = BootMode::Ambrosia {
+        let mut cfg_empty_fw = dummy_launch_config(tmp.path(), "vm-empty-fw", "img:v1");
+        cfg_empty_fw.vm.machine = MachineConfig::VmappleV1 {
             firmware_path: PathBuf::new(),
             boot_args: None,
             ecid: None,
+            assets: Default::default(),
         };
         let img = ImageRecord {
+            content_version: None,
             name: "img:v1".to_string(),
             backend: DiskBackendKind::OverlayBd,
             root_path: tmp.path().join("base.obd"),
@@ -4183,10 +4904,10 @@ mod tests {
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
-            profile: MachineProfile::MacosHeadless,
-            kind: nai_protocol::ImageKind::Macos,
+            devices: Devices::default(),
+            kind: nai_protocol::ImageKind::System,
             rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
-            boot_contract: nai_protocol::BootContractKind::VmappleDirect,
+            machine_type: nai_protocol::MachineType::VmappleV1,
             runtime_config: Default::default(),
             recommend: None,
             warm_snapshot_id: Some("warm-1".to_string()),
@@ -4195,7 +4916,17 @@ mod tests {
             created_at_unix_ms: 1,
         };
         let manifest = SnapshotManifest {
-            schema_version: 1,
+            image: None,
+            balloon: true,
+            machine: nai_protocol::MachineConfig::VmappleV1 {
+                firmware_path: Default::default(),
+                boot_args: None,
+                ecid: None,
+                assets: Default::default(),
+            },
+            warm_version: None,
+            schema_version: nai_protocol::SNAPSHOT_SCHEMA_VERSION,
+            network_interfaces: nai_protocol::default_network_interfaces(),
             snapshot_id: "warm-1".to_string(),
             name: "warm-1".to_string(),
             parent_id: None,
@@ -4205,7 +4936,7 @@ mod tests {
             durable: false,
             boot_session_uuid: "boot-1".to_string(),
             created_at_unix_ms: 1,
-            profile: MachineProfile::MacosHeadless,
+            devices: Devices::default(),
             cpus: 4,
             memory_bytes: 4096 * 1024 * 1024,
             page_size: 16384,
@@ -4228,15 +4959,9 @@ mod tests {
             kernel_digest: None,
             tools_digest: None,
             dax: None,
+            machine_type: Default::default(),
         };
-        evaluate_warm_snapshot_eligibility(
-            &manifest,
-            &img,
-            "test-abi",
-            &cfg_empty_fw,
-            WarmForkOptions::default(),
-        )
-        .unwrap();
+        evaluate_warm_snapshot_eligibility(&manifest, &img, "test-abi", &cfg_empty_fw).unwrap();
     }
 
     #[test]
@@ -4250,6 +4975,7 @@ mod tests {
         )
         .unwrap();
         let rec = ImageRecord {
+            content_version: None,
             name: "nai-macos-26.5-headless".to_string(),
             backend: DiskBackendKind::OverlayBd,
             root_path: PathBuf::from("oci://hub.example.com/org/nai-macos:26.5-headless"),
@@ -4282,10 +5008,10 @@ mod tests {
             boot_args: None,
             oci_reference: Some("hub.example.com/org/nai-macos:26.5-headless".to_string()),
             oci_digest: Some("sha256:manifest".to_string()),
-            profile: MachineProfile::MacosHeadless,
+            devices: Devices::default(),
             kind: Default::default(),
             rootfs_fs: Default::default(),
-            boot_contract: Default::default(),
+            machine_type: Default::default(),
             runtime_config: Default::default(),
             recommend: None,
             warm_snapshot_id: None,
@@ -4309,7 +5035,7 @@ mod tests {
     async fn reaper_respects_reservation_and_stop_preserves_failure() {
         let tmp = tempfile::tempdir().unwrap();
         let st = test_state(&tmp);
-        let cfg = dummy_vm_config(tmp.path(), "reaped", "demo");
+        let cfg = dummy_launch_config(tmp.path(), "reaped", "demo");
         st.dispatch_rpc("create_vm", json!({"config":cfg}))
             .await
             .unwrap();
@@ -4333,7 +5059,7 @@ mod tests {
     async fn restart_without_child_cannot_confirm_stop_or_delete_disk() {
         let tmp = tempfile::tempdir().unwrap();
         let st = test_state(&tmp);
-        let cfg = dummy_vm_config(tmp.path(), "lost", "demo");
+        let cfg = dummy_launch_config(tmp.path(), "lost", "demo");
         st.dispatch_rpc("create_vm", json!({"config":cfg}))
             .await
             .unwrap();
@@ -4362,15 +5088,39 @@ mod tests {
         child.wait().unwrap();
     }
 
+    #[test]
+    fn vphone_materializes_fixed_devices_before_overrides() {
+        let machine = nai_protocol::MachineType::Vphone600apV1;
+        let defaults = Devices::default();
+        let recommend = nai_protocol::ImageRecommendConfig {
+            cpus: Some(16),
+            ..Default::default()
+        };
+        let (devices, cpus, _) =
+            resolve_image_hardware(machine, &defaults, Some(&recommend), None, None, &[]).unwrap();
+        assert_eq!(devices, Devices::vphone());
+        assert!((1..=8).contains(&cpus));
+        for dev in [
+            nai_protocol::Device::Gpu,
+            nai_protocol::Device::Display,
+            nai_protocol::Device::Audio,
+        ] {
+            assert!(
+                resolve_image_hardware(machine, &defaults, None, None, None, &[(dev, false)])
+                    .is_err()
+            );
+        }
+    }
+
     async fn mock_shutdown(
         st: &ManagerState,
-        cfg: VmConfig,
+        cfg: LaunchConfig,
         ack_delay: Duration,
         exit_after: u64,
     ) -> tokio::task::JoinHandle<()> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let id = cfg.vm_id.as_str();
-        let sock = cfg.control_sock.clone();
+        let sock = cfg.runtime.control_sock.clone();
         st.dispatch_rpc("create_vm", json!({"config":cfg}))
             .await
             .unwrap();
@@ -4410,7 +5160,7 @@ mod tests {
     async fn stop_deadline_includes_rpc_and_exit_wait() {
         let tmp = tempfile::tempdir().unwrap();
         let st = test_state(&tmp);
-        let cfg = dummy_vm_config(tmp.path(), "slow", "demo");
+        let cfg = dummy_launch_config(tmp.path(), "slow", "demo");
         let server = mock_shutdown(&st, cfg, Duration::from_millis(600), 30).await;
         let start = tokio::time::Instant::now();
         let err = st.stop_vm("slow", 1, false).await.unwrap_err();
@@ -4429,20 +5179,58 @@ mod tests {
     async fn vphone_stop_waits_for_writeback_after_shutdown_ack() {
         let tmp = tempfile::tempdir().unwrap();
         let st = test_state(&tmp);
-        let mut cfg = dummy_vm_config(tmp.path(), "vp-stop", "demo");
-        cfg.profile = MachineProfile::Vphone;
-        cfg.boot_mode = BootMode::Vphone {
-            template_dir: None,
-            ecid: None,
-            boot_args: None,
-            screen_ppi: None,
-            screen_scale: None,
-            mac_address: None,
-        };
+        let mut cfg = dummy_launch_config(tmp.path(), "vp-stop", "demo");
+        cfg.vm.machine =
+            serde_json::from_value(json!({"kind":"vphone600ap-v1","template_dir":tmp.path()}))
+                .unwrap();
         let server = mock_shutdown(&st, cfg, Duration::ZERO, 4).await;
         let record = st.stop_vm("vp-stop", 6, false).await.unwrap();
         server.await.unwrap();
         assert_eq!(record.state, VmState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn vphone_exit_after_go_preserves_private_state_and_fails_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = tmp.path().join("vmm");
+        let sep = tmp.path().join("run/vp-fail/SEPStorage");
+        std::fs::write(&mock, format!(
+            "#!/bin/sh\nprintf READY >&0\ndd bs=2 count=1 >/dev/null 2>/dev/null\nprintf dirty > '{}'\nexit 1\n",
+            sep.display()
+        )).unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let st = ManagerState::new(
+            tmp.path().into(),
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+        )
+        .unwrap()
+        .with_vmm_vphone_bin(mock);
+        let mut cfg = dummy_launch_config(tmp.path(), "vp-fail", "demo");
+        cfg.runtime.vsock_sock = Some(tmp.path().join("other-vm.sock"));
+        cfg.vm.machine =
+            serde_json::from_value(json!({"kind":"vphone600ap-v1","template_dir":tmp.path()}))
+                .unwrap();
+        st.dispatch_rpc("create_vm", json!({"config":cfg}))
+            .await
+            .unwrap();
+        let err = st
+            .dispatch_rpc("start_vm", json!({"vm_id":"vp-fail"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("before STARTED"), "{err:#}");
+        let vm = st.vms.lock()["vp-fail"].clone();
+        assert_eq!(
+            vm.config.runtime.vsock_sock,
+            Some(tmp.path().join("run/vp-fail/vsock.sock"))
+        );
+        let record = vm.record;
+        assert_eq!(record.state, VmState::Failed);
+        assert_eq!(record.pid, None);
+        assert_eq!(std::fs::read(sep).unwrap(), b"dirty");
+        assert!(!st.children.lock().contains_key("vp-fail"));
     }
 
     #[tokio::test]
@@ -4453,7 +5241,7 @@ mod tests {
         let args_out = tmp.path().join("vphone-argv.txt");
         let mock_vphone = tmp.path().join("mock-nai-vmm-vphone.sh");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexec /bin/sleep 30\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf READY >&0\ndd bs=2 count=1 >/dev/null 2>/dev/null\nprintf STARTED >&0\nexec /bin/sleep 30\n",
             args_out.display()
         );
         std::fs::write(&mock_vphone, script).unwrap();
@@ -4491,10 +5279,11 @@ mod tests {
             boot_args: None,
             oci_reference: None,
             oci_digest: None,
-            profile: MachineProfile::Vphone,
-            kind: nai_protocol::ImageKind::Ios,
+            devices: Default::default(),
+            content_version: None,
+            kind: nai_protocol::ImageKind::System,
             rootfs_fs: Default::default(),
-            boot_contract: nai_protocol::BootContractKind::VphoneImg4,
+            machine_type: nai_protocol::MachineType::Vphone600apV1,
             runtime_config: Default::default(),
             recommend: None,
             warm_snapshot_id: None,
@@ -4507,16 +5296,9 @@ mod tests {
             .error
             .is_none());
 
-        let mut cfg = dummy_vm_config(tmp.path(), "vp-bs-test", "ios-blocksize:v1");
-        cfg.profile = MachineProfile::Vphone;
-        cfg.boot_mode = BootMode::Vphone {
-            template_dir: None,
-            ecid: None,
-            boot_args: None,
-            screen_ppi: None,
-            screen_scale: None,
-            mac_address: None,
-        };
+        let mut cfg = dummy_launch_config(tmp.path(), "vp-bs-test", "ios-blocksize:v1");
+        cfg.vm.machine = image_machine(&img, Default::default()).unwrap();
+        st.bind_image(&mut cfg, &img).unwrap();
         assert!(call(&st, "create_vm", json!({ "config": cfg }))
             .await
             .error
@@ -4542,59 +5324,20 @@ mod tests {
         assert!(argv.contains(&"--root-disk"));
         assert!(argv.contains(&"--aux-disk"));
 
-        let _ = call(
-            &st,
-            "stop_vm",
-            json!({ "vm_id": "vp-bs-test", "timeout_secs": 1, "force": true }),
-        )
-        .await;
+        // A failing adapter exit cannot be reported as a clean disk shutdown.
+        st.children
+            .lock()
+            .get_mut("vp-bs-test")
+            .unwrap()
+            .kill()
+            .unwrap();
+        let error = st
+            .dispatch_rpc("stop_vm", json!({ "vm_id":"vp-bs-test" }))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("writeback"));
+        assert_eq!(st.vms.lock()["vp-bs-test"].record.state, VmState::Failed);
     }
-}
-
-pub(crate) fn infer_image_profile(rec: &ImageRecord) -> nai_protocol::MachineProfile {
-    if rec.kind == nai_protocol::ImageKind::Ios
-        || rec.boot_contract == nai_protocol::BootContractKind::VphoneImg4
-    {
-        nai_protocol::MachineProfile::Vphone
-    } else {
-        rec.profile
-    }
-}
-
-pub(crate) fn apply_image_vphone_boot_defaults(cfg: &mut VmConfig, img: &ImageRecord) {
-    if infer_image_profile(img) == nai_protocol::MachineProfile::Vphone {
-        cfg.profile = nai_protocol::MachineProfile::Vphone;
-        cfg.dax_mode = nai_protocol::DaxMode::Disabled;
-        if !matches!(cfg.boot_mode, BootMode::Vphone { .. }) {
-            cfg.boot_mode = BootMode::Vphone {
-                template_dir: None,
-                ecid: img.ecid,
-                boot_args: img.boot_args.clone(),
-                screen_ppi: None,
-                screen_scale: None,
-                mac_address: None,
-            };
-        }
-    }
-}
-
-pub(crate) fn profile_default_display(profile: nai_protocol::MachineProfile) -> Option<(u32, u32)> {
-    match profile {
-        nai_protocol::MachineProfile::Vphone => None,
-        _ => Some((1280, 800)),
-    }
-}
-
-fn profile_supports_guest_agent(profile: nai_protocol::MachineProfile) -> bool {
-    !matches!(profile, nai_protocol::MachineProfile::Vphone)
-}
-
-fn profile_supports_dax(profile: nai_protocol::MachineProfile) -> bool {
-    !matches!(profile, nai_protocol::MachineProfile::Vphone)
-}
-
-fn profile_supports_snapshot(profile: nai_protocol::MachineProfile) -> bool {
-    !matches!(profile, nai_protocol::MachineProfile::Vphone)
 }
 
 fn cleanup_short_socket_dirs(run_dir: &std::path::Path) {
@@ -4608,7 +5351,19 @@ fn cleanup_short_socket_dirs(run_dir: &std::path::Path) {
         }
         if let Ok(target) = std::fs::read_link(&path) {
             if let Some(parent) = target.parent() {
-                if parent.display().to_string().starts_with("/tmp/nai-") {
+                // Only directories owned by the vPhone adapter use this layout.
+                let owned = parent.parent() == Some(std::path::Path::new("/tmp"))
+                    && parent
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .and_then(|s| s.strip_prefix("nai-vp-"))
+                        .and_then(|s| s.split_once('-'))
+                        .is_some_and(|(pid, suffix)| {
+                            pid.parse::<u32>().is_ok()
+                                && suffix.len() == 8
+                                && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                        });
+                if owned {
                     let _ = std::fs::remove_dir_all(parent);
                 }
             }

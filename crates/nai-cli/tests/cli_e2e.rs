@@ -60,6 +60,8 @@ if [ -n "$RUN_DIR" ]; then
   mkdir -p "$RUN_DIR"
   printf 'boot line 1\nboot line 2\nGuest ready on serial0\n' > "$RUN_DIR/serial.log"
 fi
+printf READY >&0
+dd bs=2 count=1 >/dev/null 2>/dev/null
 trap 'exit 0' TERM INT
 sleep 60 &
 wait $!
@@ -129,6 +131,7 @@ fn build_and_builder_prune_e2e() {
     layer[..8].copy_from_slice(b"LSMT\0\x01\x02\0");
     std::fs::write(&base_obd, layer).unwrap();
     let base_rec = nai_protocol::ImageRecord {
+        content_version: None,
         name: "base:test".to_string(),
         backend: nai_protocol::DiskBackendKind::OverlayBd,
         root_path: base_obd.clone(),
@@ -146,10 +149,10 @@ fn build_and_builder_prune_e2e() {
         boot_args: None,
         oci_reference: None,
         oci_digest: None,
-        profile: Default::default(),
+        devices: Default::default(),
         kind: Default::default(),
         rootfs_fs: Default::default(),
-        boot_contract: Default::default(),
+        machine_type: Default::default(),
         runtime_config: Default::default(),
         recommend: None,
         warm_snapshot_id: None,
@@ -281,6 +284,7 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     layer[..8].copy_from_slice(b"LSMT\0\x01\x02\0");
     std::fs::write(&base_obd, layer).unwrap();
     let base_rec = nai_protocol::ImageRecord {
+        content_version: None,
         name: "base:vol".to_string(),
         backend: nai_protocol::DiskBackendKind::OverlayBd,
         root_path: base_obd.clone(),
@@ -298,10 +302,10 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
         boot_args: None,
         oci_reference: None,
         oci_digest: None,
-        profile: Default::default(),
+        devices: Default::default(),
         kind: Default::default(),
         rootfs_fs: Default::default(),
-        boot_contract: Default::default(),
+        machine_type: Default::default(),
         runtime_config: Default::default(),
         recommend: None,
         warm_snapshot_id: None,
@@ -930,6 +934,7 @@ fn register_mock_image(sock: &Path, name: &str, root_path: &Path) {
             "record": {
                 "name": name,
                 "backend": "overlay-bd",
+                "machine_type": "vmapple-v1",
                 "root_path": root_path,
                 "layers": [root_path],
                 "aux_path": null,
@@ -1002,6 +1007,8 @@ while i < len(sys.argv):
     else:
         i += 1
 
+os.write(0,b"READY")
+assert os.read(0,2)==b"GO"
 os.makedirs(run_dir, exist_ok=True)
 with open(os.path.join(run_dir, "serial.log"), "w") as f:
     f.write("Guest ready with nai-agent\n")
@@ -1336,7 +1343,12 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
         .write_all(b"ping\n")
         .unwrap();
     let exec_out = exec_child.wait_with_output().unwrap();
-    assert_eq!(exec_out.status.code(), Some(42));
+    assert_eq!(
+        exec_out.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
     let stdout_str = String::from_utf8_lossy(&exec_out.stdout);
     let stderr_str = String::from_utf8_lossy(&exec_out.stderr);
     assert!(
@@ -1531,6 +1543,8 @@ while i < len(args):
     else:
         i += 1
 
+os.write(0,b"READY")
+assert os.read(0,2)==b"GO"
 os.makedirs(run_dir, exist_ok=True)
 vm_id = os.path.basename(run_dir.rstrip("/"))
 serial_path = os.path.join(run_dir, "serial.log")
@@ -1882,6 +1896,7 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
     let base_obd = img_dir.join("base.obd");
     std::fs::write(&base_obd, b"mock-obd-3a").unwrap();
     let reg_rec = nai_protocol::ImageRecord {
+        content_version: None,
         name: "registry.example.com/nai/demo:v1".to_string(),
         backend: nai_protocol::DiskBackendKind::OverlayBd,
         root_path: base_obd.clone(),
@@ -1899,10 +1914,10 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         boot_args: None,
         oci_reference: Some("registry.example.com/nai/demo:v1".to_string()),
         oci_digest: None,
-        profile: Default::default(),
+        devices: Default::default(),
         kind: Default::default(),
         rootfs_fs: Default::default(),
-        boot_contract: Default::default(),
+        machine_type: Default::default(),
         runtime_config: Default::default(),
         recommend: None,
         warm_snapshot_id: None,
@@ -2251,7 +2266,17 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
     std::fs::write(snap_dir.join("disk.obd"), b"mock-disk-layer").unwrap();
     std::fs::write(snap_dir.join("vmstate.bin"), b"NAIVMS01mock").unwrap();
     let manifest = nai_protocol::SnapshotManifest {
+        image: None,
+        balloon: true,
+        machine: nai_protocol::MachineConfig::VmappleV1 {
+            firmware_path: Default::default(),
+            boot_args: None,
+            ecid: None,
+            assets: Default::default(),
+        },
+        warm_version: None,
         schema_version: nai_protocol::SNAPSHOT_SCHEMA_VERSION,
+        network_interfaces: nai_protocol::default_network_interfaces(),
         snapshot_id: "snap-3a".to_string(),
         name: "snap-3a".to_string(),
         parent_id: None,
@@ -2261,9 +2286,9 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         durable: false,
         boot_session_uuid: "00000000-0000-0000-0000-000000000001".to_string(),
         created_at_unix_ms: 1_700_000_000_000,
-        profile: nai_protocol::MachineProfile::MacosGui,
+        devices: nai_protocol::Devices::desktop(),
         cpus: 4,
-        memory_bytes: 4096,
+        memory_bytes: 4096 * 1024 * 1024,
         page_size: nai_protocol::APPLE_SILICON_PAGE_SIZE,
         ram_file: "ram.base".to_string(),
         ranges_file: None,
@@ -2282,12 +2307,15 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         mount_slots: vec![],
         host_abi: Some(nai_protocol::current_host_abi()),
         kernel_digest: None,
-        tools_digest: serde_json::from_slice::<nai_protocol::VmConfig>(
+        // Freeze the same tool bundle the manager resolved for the source VM.
+        tools_digest: serde_json::from_slice::<nai_protocol::LaunchConfig>(
             &std::fs::read(data_dir.join("run/dev3a/config.json")).unwrap(),
         )
         .unwrap()
+        .runtime
         .tools_digest,
         dax: None,
+        machine_type: Default::default(),
     };
     std::fs::write(
         snap_dir.join("manifest.json"),
@@ -2337,12 +2365,12 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         nai_protocol::current_host_abi()
     );
 
-    // 8b. Default `Template = Warm Snapshot COW Fork`: register image bound to `snap-3a`!
-    //     - `nai run -d warm-tpl:v1` MUST auto-fork from `snap-3a` AND preserve `image_id == "warm-tpl:v1"`.
-    //     - `nai run -d --cold warm-tpl:v1` MUST bypass `snap-3a` and cold-boot (`parent_snapshot == null`).
+    // 8b. A registration cannot attach an unrelated snapshot to an image.
+    // Both automatic and forced cold runs must start without a parent.
     let warm_img_disk = data_dir.join("warm-tpl.obd");
     std::fs::write(&warm_img_disk, b"mock-warm-tpl-obd").unwrap();
     let warm_rec = nai_protocol::ImageRecord {
+        content_version: None,
         name: "warm-tpl:v1".to_string(),
         backend: nai_protocol::DiskBackendKind::OverlayBd,
         root_path: warm_img_disk.clone(),
@@ -2360,10 +2388,10 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         boot_args: None,
         oci_reference: None,
         oci_digest: None,
-        profile: nai_protocol::MachineProfile::MacosGui,
-        kind: nai_protocol::ImageKind::Macos,
+        devices: nai_protocol::Devices::desktop(),
+        kind: nai_protocol::ImageKind::System,
         rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
-        boot_contract: nai_protocol::BootContractKind::VmappleDirect,
+        machine_type: nai_protocol::MachineType::VmappleV1,
         runtime_config: Default::default(),
         recommend: None,
         warm_snapshot_id: Some("snap-3a".to_string()),
@@ -2408,9 +2436,12 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         String::from_utf8_lossy(&run_warm.stderr)
     );
     let run_warm_json: Value = serde_json::from_slice(&run_warm.stdout).unwrap();
-    assert_eq!(run_warm_json["parent_snapshot"], "snap-3a");
+    assert!(run_warm_json["parent_snapshot"].is_null());
     assert_eq!(run_warm_json["image_id"], "warm-tpl:v1");
-    assert_eq!(run_warm_json["profile"], "macos-gui");
+    assert_eq!(
+        run_warm_json["devices"],
+        serde_json::json!(nai_protocol::Devices::desktop())
+    );
 
     let run_cold = run_nai(
         &data_dir,

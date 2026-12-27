@@ -1,7 +1,7 @@
 //! Stage-DAG Intermediate Representation (`BuildPlan`) produced by the Dockerfile frontend and
 //! consumed by `BuildOrchestrator` + `BuildExecutor`.
 
-use nai_protocol::{ImageKind, ImageRuntimeConfig};
+use nai_protocol::{ImageKind, ImageRuntimeConfig, MachineType, RootfsFsKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -175,9 +175,15 @@ pub struct ImportOp {
     /// Optional detached `kernelcache.im4p` path exported from `from` stage or context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<String>,
-    /// Optional output image kind override (`macos` or `data-disk`).
+    /// Optional output image kind override (`macos`, `linux`, or `data-disk`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<ImageKind>,
+    /// Versioned machine contract selected by IMPORT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<MachineType>,
+    /// Optional rootfs filesystem kind override (`apfs` or `ext4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs: Option<RootfsFsKind>,
 }
 
 impl ImportOp {
@@ -205,12 +211,24 @@ impl ImportOp {
         }
         if let Some(kind) = self.kind {
             let ks = match kind {
-                ImageKind::Macos => "macos",
-                ImageKind::Linux => "linux",
+                ImageKind::System => "system",
                 ImageKind::DataDisk => "data-disk",
-                ImageKind::Ios => "ios",
             };
             parts.push(format!("kind={ks}"));
+        }
+        if let Some(boot) = self.boot {
+            let bs = match boot {
+                MachineType::Vphone600apV1 => "vphone600ap-v1",
+                MachineType::VmappleV1 => "vmapple-v1",
+            };
+            parts.push(format!("machine={bs}"));
+        }
+        if let Some(fs) = self.fs {
+            let fss = match fs {
+                RootfsFsKind::Apfs => "apfs",
+                RootfsFsKind::Ext4 => "ext4",
+            };
+            parts.push(format!("fs={fss}"));
         }
         parts.join(" ")
     }

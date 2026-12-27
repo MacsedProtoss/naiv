@@ -6,10 +6,10 @@ use crate::{now_unix_ms, send_uds_rpc};
 use anyhow::{bail, Context, Result};
 use nai_oci::{pull_oci_image_with_progress, LayerProgress, ProgressSink, PullArgs};
 use nai_protocol::{
-    BootMode, DiskBackendKind, DoctorCheck, DoctorReport, ImageDetail, ImageLayerSummary,
-    ImagePullRequest, ImageRecord, LayerBitmapSummary, MachineProfile, NetworkMode, PortEndpoint,
-    SnapshotSummary, SnapshotTree, SnapshotTreeVmNode, SystemInfo, TaskAccepted, TaskKind,
-    TaskLayerProgress, VmConfig, VmRecord, VmState, APPLE_SILICON_PAGE_SIZE,
+    DiskBackendKind, DoctorCheck, DoctorReport, ImageDetail, ImageLayerSummary, ImagePullRequest,
+    ImageRecord, LaunchConfig, LayerBitmapSummary, NetworkMode, PortEndpoint, SnapshotSummary,
+    SnapshotTree, SnapshotTreeVmNode, SystemInfo, TaskAccepted, TaskKind, TaskLayerProgress,
+    VmRecord, VmState, APPLE_SILICON_PAGE_SIZE,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -375,10 +375,10 @@ impl ManagerState {
             lineage: rec.lineage.clone(),
             ecid: rec.ecid,
             boot_args: rec.boot_args.clone(),
-            profile: rec.profile,
+            devices: rec.devices.clone(),
             image_kind: rec.kind,
             rootfs_fs: rec.rootfs_fs,
-            boot_contract: rec.boot_contract,
+            machine_type: rec.machine_type,
             layer_refs: effective_refs,
             runtime_config: rec.runtime_config.clone(),
             recommend: rec.recommend.clone(),
@@ -533,8 +533,7 @@ impl ManagerState {
             match res {
                 Ok(rec) => {
                     let name = rec.name.clone();
-                    st.images.lock().insert(name.clone(), rec.clone());
-                    if let Err(e) = st.persist_images() {
+                    if let Err(e) = st.upsert_image(rec.clone()) {
                         st.tasks.fail_task(&tid, format!("persist image: {e:#}"));
                         return;
                     }
@@ -620,8 +619,7 @@ impl ManagerState {
             };
             match res {
                 Ok(new_rec) => {
-                    st.images.lock().insert(image_id.clone(), new_rec.clone());
-                    if let Err(e) = st.persist_images() {
+                    if let Err(e) = st.upsert_image(new_rec.clone()) {
                         st.tasks.fail_task(&tid, format!("persist image: {e:#}"));
                         return;
                     }
@@ -669,15 +667,18 @@ impl ManagerState {
                 let layer_path = dst_dir.join("base.obd");
                 let virtual_size =
                     nai_storage::import_raw_to_layer(&raw_copy, &layer_path, &comp_copy)?;
+                let (digest, size, layer_path) = nai_build::BlobStore::new(&st_blocking.data_dir)
+                    .ingest_file(&layer_path, None)?;
                 let rec = ImageRecord {
+                    content_version: None,
                     name: id_copy.clone(),
                     backend: DiskBackendKind::OverlayBd,
                     root_path: layer_path.clone(),
                     layers: vec![layer_path.clone()],
                     layer_refs: vec![nai_protocol::LayerRef::Local {
                         path: layer_path,
-                        digest: None,
-                        size_bytes: None,
+                        digest: Some(digest),
+                        size_bytes: Some(size),
                     }],
                     aux_path: None,
                     aux_digest: None,
@@ -691,10 +692,10 @@ impl ManagerState {
                     boot_args: None,
                     oci_reference: None,
                     oci_digest: None,
-                    profile: Default::default(),
+                    devices: Default::default(),
                     kind: Default::default(),
                     rootfs_fs: Default::default(),
-                    boot_contract: Default::default(),
+                    machine_type: Default::default(),
                     runtime_config: Default::default(),
                     recommend: None,
                     warm_snapshot_id: None,
@@ -702,11 +703,7 @@ impl ManagerState {
                     virtual_size,
                     created_at_unix_ms: now_unix_ms(),
                 };
-                st_blocking
-                    .images
-                    .lock()
-                    .insert(id_copy.clone(), rec.clone());
-                st_blocking.persist_images()?;
+                st_blocking.upsert_image(rec.clone())?;
                 Ok::<ImageRecord, anyhow::Error>(rec)
             })
             .await;
@@ -762,7 +759,7 @@ impl ManagerState {
                 layer_depth: m.layer_depth,
                 commit_state: m.commit_state,
                 durable: m.durable,
-                profile: m.profile,
+                devices: m.devices.clone(),
                 cpus: m.cpus,
                 memory_bytes: m.memory_bytes,
                 ram_size_bytes,
@@ -899,6 +896,14 @@ impl ManagerState {
 
     pub(crate) async fn create_vm_snapshot(&self, vm_id: &str, params: Value) -> Result<Value> {
         let _operation = self.reserve_vm(vm_id)?;
+        if self.vms.lock().get(vm_id).is_some_and(|entry| {
+            matches!(
+                entry.config.vm.machine,
+                nai_protocol::MachineConfig::Vphone600apV1 { .. }
+            )
+        }) {
+            bail!("vphone snapshots are unsupported");
+        }
         let mut p = if params.is_object() {
             params
         } else {
@@ -945,53 +950,51 @@ impl ManagerState {
             .get("force")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let profile = match params.get("profile").and_then(|v| v.as_str()) {
-            Some("gui" | "macos-gui") => MachineProfile::MacosGui,
-            Some("headless" | "macos-headless") => MachineProfile::MacosHeadless,
-            Some("vphone" | "ios" | "ipados" | "iphone" | "iphone-duo") => MachineProfile::Vphone,
-            Some(other) => bail!("unsupported profile '{other}'"),
-            None => rec.profile,
-        };
-        let cpus = params
-            .get("cpus")
-            .and_then(|v| v.as_u64())
-            .map(|v| (v as u32).max(1))
-            .unwrap_or(4);
-        let memory_mib = params
-            .get("memory_mib")
-            .and_then(|v| v.as_u64())
-            .map(|v| v.max(512))
-            .unwrap_or(4096);
+        if rec.kind != nai_protocol::ImageKind::System
+            || rec.machine_type == nai_protocol::MachineType::Vphone600apV1
+        {
+            bail!("only Darwin system images support warm snapshots");
+        }
+        let overrides = crate::state::device_overrides(&params)?;
+        let (profile, cpus, memory_mib) = crate::state::resolve_image_hardware(
+            rec.machine_type,
+            &rec.devices,
+            rec.recommend.as_ref(),
+            serde_json::from_value(params["cpus"].clone())?,
+            serde_json::from_value(params["memory_mib"].clone())?,
+            &overrides,
+        )?;
+        let version = crate::state::warm_version(&rec)
+            .context("cannot warm image without verified content digests")?;
         let timeout_secs = params
             .get("timeout_secs")
             .and_then(|v| v.as_u64())
             .unwrap_or(180)
             .clamp(5, 900);
         let slot_budget =
-            nai_protocol::max_mount_slots_for_profile(profile, rec.aux_path.is_some());
+            nai_protocol::max_mount_slots_for_devices(&profile, rec.aux_path.is_some());
         let reserved_fs_slots = params
             .get("mount_slots")
             .and_then(|v| v.as_u64())
             .map(|v| (v as usize).min(slot_budget) as u8)
             .unwrap_or_else(|| slot_budget.min(4) as u8);
-
         if !force {
             if let Some(ref existing_snap) = rec.warm_snapshot_id {
                 if let Ok(m) = self.snapshots.load_manifest(existing_snap) {
-                    let snap_dir = self.snapshots.snapshot_dir(existing_snap);
-                    let files_ok = snap_dir.join(&m.vmstate_file).is_file()
-                        && snap_dir.join(&m.ram_file).is_file();
                     let abi_ok = m.host_abi.as_deref().is_none_or(|a| a == local_abi);
                     let kernel_ok = m.kernel_digest == rec.lineage.kernel_digest;
                     let tools_ok = m.tools_digest == self.resolve_tools().map(|t| t.digest);
                     if m.published
-                        && files_ok
+                        && m.warm_version.as_ref() == Some(&version)
+                        && m.schema_version == nai_protocol::SNAPSHOT_SCHEMA_VERSION
+                        && m.balloon
+                        && m.devices == profile
+                        && m.cpus == cpus
+                        && m.memory_bytes == memory_mib * 1024 * 1024
                         && abi_ok
                         && kernel_ok
                         && tools_ok
-                        && m.profile == profile
-                        && m.cpus == cpus
-                        && (m.memory_bytes / (1024 * 1024)) == memory_mib
+                        && m.machine_type == rec.machine_type
                     {
                         return Ok(json!({
                             "image_id": canonical_name,
@@ -1027,6 +1030,7 @@ impl ManagerState {
             .collect::<Vec<_>>()
             .join(",");
         let mut warm_labels = std::collections::BTreeMap::new();
+        warm_labels.insert("nai.warm.version".into(), version.clone());
         warm_labels.insert("nai.record_startup_manifest".to_string(), "1".to_string());
         if !layer_digests_csv.is_empty() {
             warm_labels.insert(
@@ -1035,57 +1039,59 @@ impl ManagerState {
             );
         }
 
-        let cfg = VmConfig {
+        let machine = crate::state::image_machine(&rec, Default::default())?;
+
+        let mut cfg = LaunchConfig {
+            disk_parent: None,
+            restore: false,
+            image: None,
             vm_id: warm_vm_id.clone(),
             name: warm_vm_id.clone(),
-            profile,
-            boot_mode: BootMode::Ambrosia {
-                firmware_path: nai_protocol::default_firmware_path(),
-                boot_args: rec.boot_args.clone(),
-                ecid: rec.ecid,
-            },
-            cpus,
-            memory_mib,
-            disk_backend: rec.backend,
-            root_disk: run_dir.join("root.raw"),
-            aux_disk: None,
-            overlaybd_lower_layers: vec![],
-            overlaybd_upper_dir: Some(run_dir.join("root-upper")),
             image_id: Some(canonical_name.clone()),
-            snapshot_parent_id: None,
-            restore_from: None,
-            network_mode: NetworkMode::DynamicProxy,
-            networks: vec![],
-            network_policy: Default::default(),
-            network_airgapped: false,
-            always_denied_cidrs: vec![],
-            serial_log: Some(run_dir.join("serial.log")),
-            control_sock: run_dir.join(format!("vm-{warm_vm_id}.ctrl.sock")),
-            dial_sock: nai_net::default_dial_sock_path(&run_dir, &warm_vm_id),
-            vsock_sock: None,
-            inherited_lease_fds: vec![],
-            display_width: None,
-            display_height: None,
-            display_hidpi: false,
-            mounts: vec![],
-            reserved_fs_slots,
-            ports: vec![],
-            camera: None,
-            camera_label: None,
-            vcpu_scheduling: Default::default(),
-            memory_reclaim: Default::default(),
-            kernel_override: rec.kernel_path.clone(),
-            kernel_digest: rec.lineage.kernel_digest.clone(),
-            local_policy_override: None,
-            sfr_apticket_override: None,
-            tools_dir: None,
-            tools_digest: None,
-            dax_mode: nai_protocol::DaxMode::Auto,
-            dax_file: None,
+
             labels: warm_labels,
-            api_sock: None,
+            vm: nai_protocol::VmConfig {
+                devices: profile.clone(),
+                machine,
+                cpus,
+                memory_mib,
+                network_interfaces: nai_protocol::default_network_interfaces(),
+                storage: nai_protocol::Storage::new(
+                    nai_protocol::RootDrive {
+                        disk_backend: rec.backend,
+                        root_disk: run_dir.join("root.raw"),
+                        overlaybd_lower_layers: vec![],
+                        overlaybd_upper_dir: Some(run_dir.join("root-upper")),
+                    },
+                    vec![],
+                ),
+                reserved_fs_slots,
+                kernel_digest: rec.lineage.kernel_digest.clone(),
+            },
+            runtime: nai_protocol::RuntimeConfig {
+                networks: vec![],
+                network_mode: NetworkMode::DynamicProxy,
+                network_policy: Default::default(),
+                network_airgapped: false,
+                always_denied_cidrs: vec![],
+                serial_log: Some(run_dir.join("serial.log")),
+                control_sock: run_dir.join(format!("vm-{warm_vm_id}.ctrl.sock")),
+                dial_sock: nai_net::default_dial_sock_path(&run_dir, &warm_vm_id),
+                vsock_sock: None,
+                inherited_lease_fds: vec![],
+                ports: vec![],
+                camera: None,
+                camera_label: None,
+                vcpu_scheduling: Default::default(),
+                memory_reclaim: Default::default(),
+                tools_dir: None,
+                tools_digest: None,
+                dax_mode: nai_protocol::DaxMode::Auto,
+                dax_file: None,
+            },
         };
 
+        self.bind_image(&mut cfg, &rec)?;
         let _ = self
             .dispatch_rpc("create_vm", json!({ "config": cfg }))
             .await?;
@@ -1159,7 +1165,7 @@ impl ManagerState {
                 // For GUI images, wait until `WindowServer` is running (using `/bin/ps`, which
                 // queries `sysctl` directly without needing `sysmond`, unlike `/usr/bin/pgrep`,
                 // and without coupling to optional apps like `Dock`).
-                if profile == MachineProfile::MacosGui {
+                if profile.display() {
                     let gui_ready_deadline =
                         (tokio::time::Instant::now() + Duration::from_secs(60)).min(deadline);
                     loop {
@@ -1319,42 +1325,18 @@ impl ManagerState {
             let mut updated_names: Vec<String> = Vec::new();
             {
                 let mut imgs = self.images.lock();
-                let target_layers = rec.layers.clone();
-                let target_kdig = rec.lineage.kernel_digest.clone();
-                let target_profile = rec.profile;
+                let latest = imgs.get(&canonical_name).context("warm source removed")?;
+                if latest.content_version != rec.content_version
+                {
+                    bail!("image changed during warm");
+                }
                 for (name, entry) in imgs.iter_mut() {
-                    let is_same = name == &canonical_name
-                        || (entry.layers == target_layers
-                            && entry.lineage.kernel_digest == target_kdig
-                            && entry.profile == target_profile);
-                    if !is_same {
+                    if entry.content_version != rec.content_version {
                         continue;
                     }
                     entry.warm_snapshot_id = Some(snap_id.clone());
                     if let Some((ref blob_path, ref dig, _, _)) = sm_recorded {
-                        let img_dir = entry
-                            .root_path
-                            .parent()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_else(|| {
-                                self.data_dir.join("images").join(
-                                    name.replace(['/', ':', ' '], "_"),
-                                )
-                            });
-                        let link_path = img_dir.join("startup-manifest.json");
-                        let _ = std::fs::create_dir_all(&img_dir);
-                        if link_path.symlink_metadata().is_ok() {
-                            let _ = std::fs::remove_file(&link_path);
-                        }
-                        #[cfg(unix)]
-                        let linked = std::os::unix::fs::symlink(blob_path, &link_path).is_ok();
-                        #[cfg(not(unix))]
-                        let linked = std::fs::copy(blob_path, &link_path).is_ok();
-                        entry.startup_manifest_path = if linked {
-                            Some(link_path)
-                        } else {
-                            Some(blob_path.clone())
-                        };
+                        entry.startup_manifest_path = Some(blob_path.clone());
                         entry.startup_manifest_digest = Some(dig.clone());
                         if entry.storage_prefetch.is_none() {
                             entry.storage_prefetch = Some("startup-manifest".to_string());
@@ -1475,6 +1457,9 @@ impl ManagerState {
                 entry.record.state
             );
         }
+        if entry.config.vm.network_interfaces.is_empty() {
+            bail!("VM '{vm_id}' has no NIC for the guest agent");
+        }
         Ok(entry.record.dial_sock.clone())
     }
 
@@ -1485,6 +1470,7 @@ impl ManagerState {
             .with_context(|| format!("unknown vm '{vm_id}'"))?;
         Ok(entry
             .config
+            .runtime
             .serial_log
             .clone()
             .unwrap_or_else(|| self.data_dir.join("run").join(vm_id).join("serial.log")))

@@ -1,154 +1,137 @@
-//! Boot payload, Ambrosia config block, and boot-args CPIO loading helpers.
+//! Boot payload, Ambrosia config block, and Vmapple boot helpers.
 
+use crate::vmapple::{
+    CONFIG_BLOCK_BASE, FIRMWARE_BASE, FIRMWARE_SIZE, NAI_CFG_GPU_MAGIC, NAI_CFG_GPU_MAGIC_OFFSET,
+};
 use crate::VmMachine;
 use anyhow::{ensure, Context, Result};
 use nai_devices::GuestMemory;
-use nai_protocol::{
-    BootMode, MachineProfile, CONFIG_BLOCK_BASE, FIRMWARE_BASE, FIRMWARE_SIZE, GUEST_FIXED_MAC,
-    NAI_CFG_GPU_MAGIC, NAI_CFG_GPU_MAGIC_OFFSET, RAM_BASE_GPA,
-};
+use nai_protocol::{MachineConfig, GUEST_FIXED_MAC};
 
-impl VmMachine {
-    /// Load boot payload according to `BootMode` (`Ambrosia` firmware or `DirectKernel`).
-    pub fn load_boot_payload(&self) -> Result<()> {
-        match &self.config.boot_mode {
-            BootMode::Ambrosia {
-                firmware_path,
-                boot_args,
-                ecid,
-            } => {
-                let fw_bytes = std::fs::read(firmware_path).with_context(|| {
-                    format!("read Ambrosia firmware {}", firmware_path.display())
-                })?;
-                ensure!(
-                    fw_bytes.len() as u64 <= FIRMWARE_SIZE,
-                    "firmware size {} exceeds 1 MiB",
-                    fw_bytes.len()
-                );
-                self.memory.firmware.write_bytes(FIRMWARE_BASE, &fw_bytes)?;
-                let effective_ecid = ecid.unwrap_or(0xc601_757a_09b9_f451);
-                self.write_ambrosia_config_block(effective_ecid)?;
-                if !self.has_parent_snapshot {
-                    let args_str = boot_args.as_deref().unwrap_or("");
-                    let inject_balloon_patch = self.balloon_backend.is_some();
-                    let override_kernel = if let Some(ref kpath) = self.config.kernel_override {
-                        let kbytes = std::fs::read(kpath).with_context(|| {
-                            format!("read override kernelcache {}", kpath.display())
-                        })?;
-                        ensure!(
-                            !kbytes.is_empty() && kbytes.len() <= 256 * 1024 * 1024,
-                            "override kernelcache '{}' size {} bytes out of valid range (1..=256 MiB)",
-                            kpath.display(),
-                            kbytes.len()
-                        );
-                        tracing::info!(
-                            kernel = %kpath.display(),
-                            bytes = kbytes.len(),
-                            "injecting override-kernelcache.im4p into Ambrosia bundle.cpio"
-                        );
-                        Some(kbytes)
-                    } else {
-                        None
-                    };
-                    let override_local_policy = if let Some(ref lp_path) =
-                        self.config.local_policy_override
-                    {
-                        let bytes = std::fs::read(lp_path).with_context(|| {
-                            format!("read override local-policy {}", lp_path.display())
-                        })?;
-                        ensure!(
-                            !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024,
-                            "override local-policy '{}' size {} bytes out of valid range (1..=16 MiB)",
-                            lp_path.display(),
-                            bytes.len()
-                        );
-                        tracing::info!(
-                            path = %lp_path.display(),
-                            bytes = bytes.len(),
-                            "injecting override-local-policy.img4 into Ambrosia bundle.cpio"
-                        );
-                        Some(bytes)
-                    } else {
-                        None
-                    };
-                    let override_sfr_apticket = if let Some(ref sfr_path) =
-                        self.config.sfr_apticket_override
-                    {
-                        let bytes = std::fs::read(sfr_path).with_context(|| {
-                            format!("read override sfr-apticket {}", sfr_path.display())
-                        })?;
-                        ensure!(
-                            !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024,
-                            "override sfr-apticket '{}' size {} bytes out of valid range (1..=16 MiB)",
-                            sfr_path.display(),
-                            bytes.len()
-                        );
-                        tracing::info!(
-                            path = %sfr_path.display(),
-                            bytes = bytes.len(),
-                            "injecting override-sfr-apticket.der into Ambrosia bundle.cpio"
-                        );
-                        Some(bytes)
-                    } else {
-                        None
-                    };
-                    if !args_str.is_empty()
-                        || inject_balloon_patch
-                        || override_kernel.is_some()
-                        || override_local_policy.is_some()
-                        || override_sfr_apticket.is_some()
-                    {
-                        let bundle_gpa = RAM_BASE_GPA + 0x2000_0000;
-                        let max_bundle_len: u64 = 512 << 20; // Ambrosia `bundle::MAX_LEN`
-                        let avail_ram = self
-                            .memory
-                            .ram
-                            .size()
-                            .saturating_sub(bundle_gpa - RAM_BASE_GPA);
-                        let cap = max_bundle_len.min(avail_ram) as usize;
-                        let plist = build_ambrosia_config_plist(args_str, inject_balloon_patch);
-                        write_ambrosia_bundle_cpio_to_ram(
-                            &self.memory.ram,
-                            bundle_gpa,
-                            cap,
-                            plist.as_bytes(),
-                            override_kernel.as_deref(),
-                            override_local_policy.as_deref(),
-                            override_sfr_apticket.as_deref(),
-                        )?;
-                    }
-                }
-                Ok(())
-            }
-            BootMode::Vphone { .. } => {
-                anyhow::bail!("BootMode::Vphone must be launched with nai-vmm-vphone, not nai-vmm")
-            }
-            BootMode::DirectKernel {
-                kernel_path,
-                initrd_path,
-                ..
-            } => {
-                if !self.has_parent_snapshot {
-                    let kbytes = std::fs::read(kernel_path)
-                        .with_context(|| format!("read direct kernel {}", kernel_path.display()))?;
-                    self.memory.ram.write_bytes(RAM_BASE_GPA, &kbytes)?;
-                    if let Some(initrd) = initrd_path {
-                        let ibytes = std::fs::read(initrd)?;
-                        self.memory
-                            .ram
-                            .write_bytes(RAM_BASE_GPA + 0x0400_0000, &ibytes)?;
-                    }
-                }
-                Ok(())
-            }
+/// Initial CPU 0 register handover produced by [`crate::Machine::boot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootHandover {
+    /// Physical entry point (`PC`) for vCPU 0 cold boot.
+    pub entry_pc: u64,
+    /// Initial `X0` register for vCPU 0 cold boot.
+    pub x0: u64,
+}
+
+impl VmMachine<crate::Vmapple> {
+    pub(crate) fn boot_ambrosia(&self) -> Result<BootHandover> {
+        let MachineConfig::VmappleV1 {
+            firmware_path,
+            boot_args,
+            ecid,
+            assets,
+        } = &self.config.vm.machine
+        else {
+            anyhow::bail!("unexpected machine for boot_ambrosia")
+        };
+
+        let fw_bytes = std::fs::read(firmware_path)
+            .with_context(|| format!("read Ambrosia firmware {}", firmware_path.display()))?;
+        ensure!(
+            fw_bytes.len() as u64 <= FIRMWARE_SIZE,
+            "firmware size {} exceeds 1 MiB",
+            fw_bytes.len()
+        );
+        self.memory.write_bytes(FIRMWARE_BASE, &fw_bytes)?;
+        let effective_ecid = ecid.unwrap_or(0xc601_757a_09b9_f451);
+        self.write_ambrosia_config_block(effective_ecid)?;
+        let args_str = boot_args.as_deref().unwrap_or("");
+        let inject_balloon_patch = self.balloon_backend.is_some();
+        let override_kernel = if let Some(ref kpath) = assets.kernel_override {
+            let kbytes = std::fs::read(kpath)
+                .with_context(|| format!("read override kernelcache {}", kpath.display()))?;
+            ensure!(
+                !kbytes.is_empty() && kbytes.len() <= 256 * 1024 * 1024,
+                "override kernelcache '{}' size {} bytes out of valid range (1..=256 MiB)",
+                kpath.display(),
+                kbytes.len()
+            );
+            tracing::info!(
+                kernel = %kpath.display(),
+                bytes = kbytes.len(),
+                "injecting override-kernelcache.im4p into Ambrosia bundle.cpio"
+            );
+            Some(kbytes)
+        } else {
+            None
+        };
+        let override_local_policy = if let Some(ref lp_path) = assets.local_policy_override {
+            let bytes = std::fs::read(lp_path)
+                .with_context(|| format!("read override local-policy {}", lp_path.display()))?;
+            ensure!(
+                !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024,
+                "override local-policy '{}' size {} bytes out of valid range (1..=16 MiB)",
+                lp_path.display(),
+                bytes.len()
+            );
+            tracing::info!(
+                path = %lp_path.display(),
+                bytes = bytes.len(),
+                "injecting override-local-policy.img4 into Ambrosia bundle.cpio"
+            );
+            Some(bytes)
+        } else {
+            None
+        };
+        let override_sfr_apticket = if let Some(ref sfr_path) = assets.sfr_apticket_override {
+            let bytes = std::fs::read(sfr_path)
+                .with_context(|| format!("read override sfr-apticket {}", sfr_path.display()))?;
+            ensure!(
+                !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024,
+                "override sfr-apticket '{}' size {} bytes out of valid range (1..=16 MiB)",
+                sfr_path.display(),
+                bytes.len()
+            );
+            tracing::info!(
+                path = %sfr_path.display(),
+                bytes = bytes.len(),
+                "injecting override-sfr-apticket.der into Ambrosia bundle.cpio"
+            );
+            Some(bytes)
+        } else {
+            None
+        };
+        if !args_str.is_empty()
+            || inject_balloon_patch
+            || override_kernel.is_some()
+            || override_local_policy.is_some()
+            || override_sfr_apticket.is_some()
+        {
+            let bundle_gpa = self.memory.ram.guest_base() + 0x2000_0000;
+            let max_bundle_len: u64 = 512 << 20; // Ambrosia `bundle::MAX_LEN`
+            let avail_ram = self
+                .memory
+                .ram
+                .size()
+                .saturating_sub(bundle_gpa - self.memory.ram.guest_base());
+            let cap = max_bundle_len.min(avail_ram) as usize;
+            let plist = build_ambrosia_config_plist(args_str, inject_balloon_patch);
+            write_ambrosia_bundle_cpio_to_ram(
+                &self.memory.ram,
+                bundle_gpa,
+                cap,
+                plist.as_bytes(),
+                override_kernel.as_deref(),
+                override_local_policy.as_deref(),
+                override_sfr_apticket.as_deref(),
+            )?;
         }
+        Ok(BootHandover {
+            entry_pc: FIRMWARE_BASE,
+            x0: 0,
+        })
     }
-
+}
+impl VmMachine<crate::Vmapple> {
     /// Populate the exact QEMU `VMAppleCfg` struct at `0x0040_0000` (expected by Ambrosia 0.1.3).
     fn write_ambrosia_config_block(&self, ecid: u64) -> Result<()> {
         let mut blk = vec![0u8; 4096];
-        let ram_bytes = self.config.memory_mib * 1024 * 1024;
-        let nr_cpus = self.config.cpus.max(1);
+        let ram_bytes = self.config.vm.memory_mib * 1024 * 1024;
+        let nr_cpus = self.config.vm.cpus.max(1);
 
         blk[0x000..0x004].copy_from_slice(&2u32.to_le_bytes()); // version = 2
         blk[0x004..0x008].copy_from_slice(&nr_cpus.to_le_bytes());
@@ -190,14 +173,12 @@ impl VmMachine {
         put_str(&mut blk, 0x584, "Apple M1 (Virtual)");
 
         // Opt-in ParavirtualizedGraphics DeviceTree flag for patched Ambrosia (`macos-gui`)
-        if self.config.profile == MachineProfile::MacosGui {
+        if self.config.vm.devices.has(nai_protocol::Device::Gpu) {
             blk[NAI_CFG_GPU_MAGIC_OFFSET..NAI_CFG_GPU_MAGIC_OFFSET + 4]
                 .copy_from_slice(&NAI_CFG_GPU_MAGIC.to_le_bytes());
         }
 
-        self.memory
-            .config_block
-            .write_bytes(CONFIG_BLOCK_BASE, &blk)?;
+        self.memory.write_bytes(CONFIG_BLOCK_BASE, &blk)?;
         Ok(())
     }
 }
@@ -739,6 +720,8 @@ fn append_cpio_newc_entry(out: &mut Vec<u8>, name: &str, mode: u32, data: &[u8])
 
 #[cfg(test)]
 mod tests {
+    use crate::{Machine, Vmapple};
+    const RAM_BASE_GPA: u64 = Vmapple::LAYOUT.ram_base;
     use super::*;
 
     fn parse_cpio_entries(mut buf: &[u8]) -> Vec<(String, Vec<u8>)> {
@@ -792,7 +775,6 @@ mod tests {
         assert_eq!(entries[3].0, "override-sfr-apticket.der");
         assert_eq!(entries[3].1.as_slice(), fake_sfr);
     }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn write_ambrosia_bundle_decodes_lzfse_im4p_directly_into_guest_ram() {

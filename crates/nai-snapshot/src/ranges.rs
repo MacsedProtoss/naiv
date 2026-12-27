@@ -10,7 +10,7 @@ pub const PAGE_SIZE: u64 = 16384; // Apple Silicon 16 KiB host page size
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RamRange {
-    /// Offset from guest RAM base (`0x1_0000_0000`), multiple of 16 KiB.
+    /// Offset from the machine’s guest RAM base, multiple of 16 KiB.
     pub guest_offset: u64,
     /// Offset into `ram.delta`, multiple of 16 KiB.
     pub file_offset: u64,

@@ -1,5 +1,6 @@
 //! Multi-vCPU HVF execution loop, PSCI/WFI/sysreg trap handling, and ISV=1/ISV=0 MMIO emulation.
 
+use crate::boot::BootHandover;
 use crate::memory::SecondaryStart;
 use crate::VmMachine;
 use anyhow::{bail, Context, Result};
@@ -17,37 +18,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-impl VmMachine {
+impl<M: crate::Machine> VmMachine<M> {
     /// Execute ALL vCPUs (`0..config.cpus`) concurrently until shutdown or error,
     /// honoring `PSCI CPU_ON` (with 5-key PAC inheritance) and live pause/snapshot/resume.
     pub fn run_live(
         self: &Arc<Self>,
-        entry_pc: u64,
+        handover: BootHandover,
         restored_blob: Option<VmStateBlob>,
     ) -> Result<()> {
-        self.run_live_in(entry_pc, restored_blob, None)
+        self.run_live_in(handover, restored_blob, None, || Ok(()))
     }
 
     /// The host run directory is supplied by the VMM, not by the guest.
     pub fn run_live_in(
         self: &Arc<Self>,
-        entry_pc: u64,
+        handover: BootHandover,
         restored_blob: Option<VmStateBlob>,
         run_dir: Option<&std::path::Path>,
+        ready: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let nr_cpus = self.config.cpus.max(1) as usize;
-        let scheduling = self.config.vcpu_scheduling;
-        let restored_vcpus: Vec<Option<VcpuState>> = if let Some(ref blob) = restored_blob {
-            let mut v = vec![None; nr_cpus];
-            for st in &blob.vcpus {
-                if (st.index as usize) < nr_cpus {
-                    v[st.index as usize] = Some(st.clone());
-                }
-            }
-            v
-        } else {
-            vec![None; nr_cpus]
-        };
+        let nr_cpus = self.config.vm.cpus.max(1) as usize;
+        let scheduling = self.config.runtime.vcpu_scheduling;
+        if let Some(blob) = &restored_blob {
+            anyhow::ensure!(!blob.gic_state.is_empty(), "missing GIC state");
+            crate::snapshot::validate_cpus(&blob.vcpus, nr_cpus)?;
+        }
 
         // Ordered creation gate so vCPU 0..nr_cpus call `hv_vcpu_create` in strict ascending index order
         let create_turn = Arc::new((Mutex::new(0usize), Condvar::new()));
@@ -55,10 +50,15 @@ impl VmMachine {
         let gic_barrier = Arc::new(GicRestoreBarrier::new());
         let vtimer_shift = Arc::new(AtomicU64::new(0));
 
+        // Each initialized CPU sends a release handle. An early error drops
+        // its sender and aborts startup without executing guest instructions.
+        let (initialized, registrations) = std::sync::mpsc::channel();
         let mut threads = Vec::with_capacity(nr_cpus);
         for cpu_idx in 0..nr_cpus {
             let machine = Arc::clone(self);
-            let saved_vcpu = restored_vcpus[cpu_idx].clone();
+            let saved_vcpu = restored_blob
+                .as_ref()
+                .map(|blob| blob.vcpus[cpu_idx].clone());
             let create_t = Arc::clone(&create_turn);
             let created_b = Arc::clone(&created_barrier);
             let gic_b = Arc::clone(&gic_barrier);
@@ -69,6 +69,7 @@ impl VmMachine {
                 None
             };
 
+            let initialized = initialized.clone();
             let trace_dir = run_dir.map(std::path::Path::to_owned);
             let handle = std::thread::Builder::new()
                 .name(format!("nai-vcpu-{cpu_idx}"))
@@ -206,13 +207,18 @@ impl VmMachine {
                         }
                         st.powered_on
                     } else if cpu_idx == 0 {
-                        vcpu.set_pc(entry_pc)?;
+                        vcpu.set_pc(handover.entry_pc)?;
+                        vcpu.set_x(0, handover.x0)?;
                         vcpu.set_reg(HV_REG_CPSR, 0x3c5)?; // EL1h, DAIF masked
                         true
                     } else {
                         false
                     };
 
+                    let (release, gate) = std::sync::mpsc::channel::<()>();
+                    initialized.send(release).map_err(|_|anyhow::anyhow!("startup cancelled"))?;
+                    drop(initialized);
+                    gate.recv().context("startup cancelled")?;
                     while !machine.shutdown_flag.load(Ordering::Relaxed) {
                         machine.control.check_pause_point(&vcpu, &machine.vcpu_states, powered_on);
                         if machine.shutdown_flag.load(Ordering::Relaxed) {
@@ -253,15 +259,26 @@ impl VmMachine {
                         }
                     }
 
-                    // Final register capture on exit
-                    if let Ok(st) = vcpu.save_state(powered_on) {
-                        machine.vcpu_states.lock()[cpu_idx] = Some(st);
-                    }
+                    machine.vcpu_states.lock()[cpu_idx] = vcpu.save_state(powered_on).ok();
                     Ok(())
                 })?;
             threads.push(handle);
         }
 
+        drop(initialized);
+        let gates: Vec<_> = registrations.into_iter().collect();
+        let startup = if gates.len() == nr_cpus {
+            ready()
+        } else {
+            Err(anyhow::anyhow!("vCPU initialization failed"))
+        };
+        if startup.is_ok() {
+            for gate in gates {
+                let _ = gate.send(());
+            }
+        } else {
+            drop(gates);
+        }
         let mut first_err = None;
         for t in threads {
             match t.join() {
@@ -279,7 +296,7 @@ impl VmMachine {
         if let Some(e) = first_err {
             return Err(e);
         }
-        Ok(())
+        startup
     }
 
     /// Execute one `hv_vcpu_run` iteration and handle the exit reason.
@@ -378,7 +395,7 @@ impl VmMachine {
                             }
                             PsciAction::AffinityInfo { target_mpidr } => {
                                 let target_idx = (target_mpidr & 0xff) as usize;
-                                let nr_cpus = self.config.cpus.max(1) as usize;
+                                let nr_cpus = self.config.vm.cpus.max(1) as usize;
                                 let ret = if target_idx < nr_cpus {
                                     0u64
                                 } else {
@@ -396,7 +413,7 @@ impl VmMachine {
                                 caller_pac_keys,
                             } => {
                                 let target_idx = (target_mpidr & 0xff) as usize;
-                                let nr_cpus = self.config.cpus.max(1) as usize;
+                                let nr_cpus = self.config.vm.cpus.max(1) as usize;
                                 if target_idx == 0 || target_idx >= nr_cpus {
                                     vcpu.set_x(0, (-2i64) as u64)?; // PSCI_INVALID_PARAMETERS
                                 } else {

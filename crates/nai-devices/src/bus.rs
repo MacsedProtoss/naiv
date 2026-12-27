@@ -226,16 +226,51 @@ impl GpuSnapshotState {
     }
 }
 
+/// Immutable bus assignment. Guest BAR writes are saved separately in the device state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PciSlot {
+    pub id: String,
+    pub dev_index: u8,
+    pub vendor_device: u32,
+    pub reset_bar0: u64,
+    pub bar0_size: u64,
+    pub spi: u32,
+    pub msix_vectors: usize,
+    pub state_version: u32,
+}
+
+impl PciSlot {
+    pub fn capture(id: &str, dev: &dyn crate::PciDevice, spi: u32) -> Self {
+        Self {
+            id: id.to_owned(),
+            dev_index: dev.dev_index(),
+            vendor_device: dev.config_read(0, 4) as u32,
+            reset_bar0: dev.current_bar0_base(),
+            bar0_size: dev.bar0_size(),
+            spi,
+            msix_vectors: dev.msix_vectors(),
+            state_version: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum MachineState {
+    VmappleV1 {
+        rtc: i64,
+        aes: crate::aes::AesState,
+        pvg: Option<GpuSnapshotState>,
+    },
+}
+
 /// Aggregate deterministic device state serialized into `vmstate.bin`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeviceStates {
+    pub pci_slots: Vec<PciSlot>,
+    pub audio: Option<crate::virtio::PcmStreamState>,
     pub pl011: Option<crate::platform::Pl011State>,
-    pub avp_rtc_offset_secs: i64,
+    pub machine: MachineState,
     pub virtio_queues: Vec<crate::virtio::VirtioPciSnapshot>,
-    #[serde(default)]
-    pub aes: Option<crate::aes::AesState>,
-    #[serde(default)]
-    pub gpu: Option<GpuSnapshotState>,
     #[serde(default)]
     pub virtio_fs: Vec<crate::virtio_fs::VirtioFsSnapshot>,
     #[serde(default)]

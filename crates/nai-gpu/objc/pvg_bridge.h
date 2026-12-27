@@ -54,6 +54,7 @@ typedef struct NaiPvgConfig {
     uint32_t display_height;
     uint32_t display_refresh_hz;
     bool     display_hidpi;
+    bool     display_enabled;
     uint32_t display_scale; /* 0 = infer from display_hidpi, 1..=3 = explicit scale */
     NaiIrqCallback    gfx_irq_cb;
     NaiIrqCallback    iosfc_irq_cb;

@@ -86,6 +86,9 @@ impl RawApfsBackend {
 
     pub fn clone_from(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Self> {
         apfs_clonefile(src.as_ref(), dst.as_ref())?;
+        // clonefile preserves the immutable blob's mode. Only the new VM copy is writable.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst.as_ref(), std::fs::Permissions::from_mode(0o600))?;
         Self::open(dst, false)
     }
 
@@ -230,6 +233,9 @@ mod tests {
         base.flush().unwrap();
         assert_eq!(base.dirty_block_count(), 1);
 
+        let mut permissions = std::fs::metadata(&base_path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&base_path, permissions).unwrap();
         let clone_path = dir.path().join("fork1.raw");
         let fork = RawApfsBackend::clone_from(&base_path, &clone_path).unwrap();
         let mut buf = [0u8; 16];
@@ -238,6 +244,10 @@ mod tests {
 
         fork.write_at(4096, b"fork1-mutated!!!").unwrap();
         fork.flush().unwrap();
+        assert!(std::fs::metadata(&base_path)
+            .unwrap()
+            .permissions()
+            .readonly());
 
         base.read_at(4096, &mut buf).unwrap();
         assert_eq!(&buf, b"hello-macos-base");

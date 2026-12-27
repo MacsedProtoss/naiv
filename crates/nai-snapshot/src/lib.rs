@@ -53,7 +53,7 @@ mod tests {
     fn mach_vm_remap_cow_layer_stack_and_dirty_delta_export() {
         let dir = tempfile::tempdir().unwrap();
         let ram_size = 4 * 1024 * 1024; // 4 MiB = 256 x 16 KiB pages
-        let guest_base = nai_protocol::RAM_BASE_GPA;
+        let guest_base = 0x1_0000_0000u64;
 
         // 1. Build base RAM image and write distinctive pattern into page 0 and page 10
         let base_mem = CanonicalMemory::allocate(guest_base, ram_size).unwrap();
@@ -146,7 +146,17 @@ mod tests {
         let store = SnapshotStore::new(dir.path()).unwrap();
 
         let mk = |id: &str, parent: Option<&str>| SnapshotManifest {
+            image: None,
+            balloon: true,
+            machine: nai_protocol::MachineConfig::VmappleV1 {
+                firmware_path: Default::default(),
+                boot_args: None,
+                ecid: None,
+                assets: Default::default(),
+            },
+            warm_version: None,
             schema_version: nai_protocol::SNAPSHOT_SCHEMA_VERSION,
+            network_interfaces: nai_protocol::default_network_interfaces(),
             snapshot_id: id.to_string(),
             name: id.to_string(),
             parent_id: parent.map(str::to_string),
@@ -156,7 +166,7 @@ mod tests {
             durable: true,
             boot_session_uuid: "00000000-0000-0000-0000-000000000001".to_string(),
             created_at_unix_ms: 1,
-            profile: nai_protocol::MachineProfile::MacosHeadless,
+            devices: nai_protocol::Devices::default(),
             cpus: 4,
             memory_bytes: 4 * 1024 * 1024,
             page_size: PAGE_SIZE,
@@ -184,6 +194,7 @@ mod tests {
             kernel_digest: None,
             tools_digest: None,
             dax: None,
+            machine_type: Default::default(),
         };
 
         store

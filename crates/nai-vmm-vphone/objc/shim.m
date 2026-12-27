@@ -29,6 +29,8 @@ typedef struct nai_vphone_hv_params {
     uint64_t ecid;
     uint32_t cpu_count;
     uint64_t memory_bytes;
+    uint64_t min_memory_bytes;
+    bool disable_balloon;
     uint32_t screen_width;
     uint32_t screen_height;
     uint32_t screen_ppi;
@@ -107,7 +109,8 @@ nai_vphone_hv_wrap_t *nai_vphone_hv_create(
     cfg.ecid = p->ecid;
     cfg.cpu_count = p->cpu_count;
     cfg.memory_bytes = p->memory_bytes;
-    cfg.min_memory_bytes = p->memory_bytes / 2;
+    cfg.min_memory_bytes = p->min_memory_bytes;
+    cfg.disable_balloon = p->disable_balloon;
     cfg.screen_width = p->screen_width;
     cfg.screen_height = p->screen_height;
     cfg.screen_ppi = p->screen_ppi;
@@ -166,6 +169,9 @@ int nai_vphone_hv_pause(nai_vphone_hv_wrap_t *w) {
 }
 int nai_vphone_hv_resume(nai_vphone_hv_wrap_t *w) {
     return w ? vphone_hv_session_resume(w->inner) : -1;
+}
+bool nai_vphone_hv_is_running(nai_vphone_hv_wrap_t *w) {
+    return w && w->inner && vphone_hv_session_is_running(w->inner);
 }
 bool nai_vphone_hv_is_paused(nai_vphone_hv_wrap_t *w) {
     return w ? vphone_hv_session_is_paused(w->inner) : false;

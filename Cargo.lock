@@ -2119,6 +2119,7 @@ dependencies = [
  "nai-storage",
  "parking_lot",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 

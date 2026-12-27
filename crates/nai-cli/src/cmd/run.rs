@@ -11,8 +11,8 @@ use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
 use nai_protocol::api::{ImageDetail, ImagePullRequest, SnapshotSummary, TaskAccepted};
 use nai_protocol::{
-    default_dial_sock_path, is_remote_uri, validate_mount_specs, AgentExecStreamParams, BootMode,
-    MountSpec, NetworkMode, VmConfig, VmRecord,
+    default_dial_sock_path, is_remote_uri, validate_mount_specs, AgentExecStreamParams,
+    ImageBootOptions, MountSpec, NetworkMode, VmRecord,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -124,6 +124,53 @@ impl VcpuSchedulingArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct DeviceArgs {
+    /// Display shortcut (headless or gui). Omit to inherit the image or snapshot setting.
+    #[arg(long)]
+    pub profile: Option<String>,
+    /// Enable guest display output.
+    #[arg(long, conflicts_with_all = ["profile", "headless"])]
+    pub gui: bool,
+    /// Disable guest display output independently of GPU acceleration.
+    #[arg(long, conflicts_with = "profile")]
+    pub headless: bool,
+    /// Request guest GPU acceleration.
+    #[arg(long, conflicts_with = "no_gpu")]
+    pub gpu: bool,
+    #[arg(long)]
+    pub no_gpu: bool,
+    #[arg(long, conflicts_with = "no_audio")]
+    pub audio: bool,
+    #[arg(long)]
+    pub no_audio: bool,
+}
+
+impl DeviceArgs {
+    fn display_override(&self) -> Option<&str> {
+        if self.gui {
+            Some("gui")
+        } else if self.headless {
+            Some("headless")
+        } else {
+            self.profile.as_deref()
+        }
+    }
+
+    pub(crate) fn apply(&self, body: &mut serde_json::Value) -> Result<()> {
+        if let Some(profile) = self.display_override() {
+            body["display"] = json!(parse_profile(profile)?.display());
+        }
+        if self.gpu || self.no_gpu {
+            body["gpu"] = json!(self.gpu);
+        }
+        if self.audio || self.no_audio {
+            body["audio"] = json!(self.audio);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Args, Debug)]
 pub struct RunArgs {
     /// Image name, local snapshot ID, or remote OCI reference.
     pub target: String,
@@ -175,18 +222,17 @@ pub struct RunArgs {
     /// Stream guest serial boot logs and lazy block-pull progress to stderr while starting.
     #[arg(long)]
     pub verbose: bool,
-    /// Number of vCPUs (default `4` for cold boot; inherits snapshot CPUs on fork).
+    /// Number of vCPUs. Omit to use image/node defaults or inherit the snapshot.
     #[arg(long, alias = "cpu")]
     pub cpus: Option<u32>,
     #[command(flatten)]
     pub scheduling: VcpuSchedulingArgs,
-    /// Memory size (e.g. `4G`, `4096M`, or plain MiB; default `4G` on cold boot).
+    /// Memory size (e.g. `4G`, `4096M`, or plain MiB). Omit to use image/node defaults or inherit the snapshot.
     #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"])]
     pub memory: Option<String>,
-    /// Machine profile: `headless` (`macos-headless`) or `gui` (`macos-gui`; inherits image/snapshot profile if omitted).
-    #[arg(long)]
-    pub profile: Option<String>,
-    /// Virtual display logical size `WxH` when using `gui` profile (inherits image recommend display, else `1280x800`).
+    #[command(flatten)]
+    pub devices: DeviceArgs,
+    /// Virtual display logical size `WxH` when using `gui` profile (inherits image display, else `1280x800`).
     #[arg(long)]
     pub display: Option<String>,
     /// Enable 2x Retina HiDPI display scaling (`gui` profile).
@@ -251,6 +297,9 @@ pub struct RunArgs {
     pub no_dax: bool,
     #[command(flatten)]
     pub network: NetworkCliArgs,
+    /// Omit the virtual NIC. Disables agent access, including exec.
+    #[arg(long, conflicts_with_all = ["networks", "ports"])]
+    pub no_nic: bool,
     #[command(flatten)]
     pub placement: PlacementCliArgs,
 
@@ -267,17 +316,16 @@ pub struct CreateArgs {
     #[arg(long)]
     pub name: Option<String>,
     /// Number of vCPUs.
-    #[arg(long, alias = "cpu", default_value_t = 4)]
-    pub cpus: u32,
+    #[arg(long, alias = "cpu")]
+    pub cpus: Option<u32>,
     #[command(flatten)]
     pub scheduling: VcpuSchedulingArgs,
     /// Memory size (e.g. `4G`, `4096M`, or plain MiB).
-    #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"], default_value = "4G")]
-    pub memory: String,
-    /// Machine profile: `headless` (`macos-headless`) or `gui` (`macos-gui`).
-    #[arg(long, default_value = "headless")]
-    pub profile: String,
-    /// Virtual display logical size `WxH` (defaults to `1280x800` on macOS; template default on `vphone`).
+    #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"])]
+    pub memory: Option<String>,
+    #[command(flatten)]
+    pub devices: DeviceArgs,
+    /// Logical display size in pixels, e.g. 1280x800.
     #[arg(long)]
     pub display: Option<String>,
     /// Enable 2x Retina HiDPI display scaling (`gui` profile).
@@ -342,6 +390,9 @@ pub struct CreateArgs {
     pub no_dax: bool,
     #[command(flatten)]
     pub network: NetworkCliArgs,
+    /// Omit the virtual NIC. Disables agent access, including exec.
+    #[arg(long, conflicts_with_all = ["networks", "ports"])]
+    pub no_nic: bool,
     #[command(flatten)]
     pub placement: PlacementCliArgs,
 }
@@ -567,17 +618,37 @@ fn parse_snapshot_ids_json(raw_snaps: &serde_json::Value) -> Result<Vec<String>>
     Ok(snaps.into_iter().map(|s| s.snapshot_id).collect())
 }
 
+#[derive(Debug, serde::Serialize)]
+struct ImageRequest {
+    vm_id: String,
+    name: String,
+    image_id: Option<String>,
+    labels: std::collections::BTreeMap<String, String>,
+    #[serde(flatten)]
+    vm: RequestedVm,
+    #[serde(flatten)]
+    runtime: nai_protocol::RuntimeConfig,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct RequestedVm {
+    machine: ImageBootOptions,
+    cpus: Option<u32>,
+    memory_mib: Option<u64>,
+    network_interfaces: Vec<nai_protocol::NetworkInterface>,
+    #[serde(flatten)]
+    storage: nai_protocol::Storage,
+    reserved_fs_slots: u8,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_vm_config(
+fn build_launch_config(
     data_dir: &std::path::Path,
     is_remote: bool,
     vm_id: String,
     image: String,
-    profile_str: &str,
-    display_str: Option<&str>,
-    hidpi: bool,
-    cpus: u32,
-    memory_str: &str,
+    cpus: Option<u32>,
+    memory_str: Option<&str>,
     disk_backend_str: &str,
     firmware: Option<PathBuf>,
     kernel: Option<PathBuf>,
@@ -595,7 +666,7 @@ fn build_vm_config(
     memory_min_str: Option<&str>,
     no_dax: bool,
     network_args: &NetworkCliArgs,
-) -> Result<VmConfig> {
+) -> Result<ImageRequest> {
     let (networks, network_policy, network_airgapped) = network_args.build()?;
     if is_remote {
         if let Some(ref fw) = firmware {
@@ -617,53 +688,20 @@ fn build_vm_config(
             );
         }
     }
-    let profile = parse_profile(profile_str)?;
-    let (display_width, display_height) = match display_str {
-        Some(spec) => {
-            let (w, h) = parse_display(spec)?;
-            (Some(w), Some(h))
-        }
-        None if profile == nai_protocol::MachineProfile::Vphone => (None, None),
-        None => {
-            let (w, h) = parse_display("1280x800")?;
-            (Some(w), Some(h))
-        }
-    };
-    let memory_mib = parse_memory_mib(memory_str)?;
+    let memory_mib = memory_str.map(parse_memory_mib).transpose()?;
     let disk_backend = parse_disk_backend(disk_backend_str)?;
-    let boot_mode = if profile == nai_protocol::MachineProfile::Vphone {
-        BootMode::Vphone {
-            template_dir: firmware,
-            ecid: None,
-            boot_args,
-            screen_ppi: None,
-            screen_scale: None,
-            mac_address: None,
-        }
-    } else if let Some(k) = kernel {
-        BootMode::DirectKernel {
-            kernel_path: k,
-            dtb_path: None,
-            initrd_path: None,
-            boot_args: boot_args.or_else(|| Some("console=ttyAMA0".into())),
-        }
-    } else {
-        BootMode::Ambrosia {
-            // Leave empty unless explicitly overridden via `--firmware` so the owning Mac node
-            // resolves its own `default_firmware_path()` (prevents Linux/remote path leakage and
-            // preserves Warm Snapshot eligibility).
-            firmware_path: firmware.unwrap_or_default(),
-            boot_args,
-            ecid: None,
-        }
+    let machine = ImageBootOptions {
+        firmware_path: firmware,
+        kernel_path: kernel,
+        kernel_override,
+        boot_args,
     };
     let parsed_mounts = parse_cli_mounts_all(volumes, mounts, image_mounts, image_mounts_ro)?;
     validate_remote_mounts(is_remote, &parsed_mounts)?;
     let parsed_ports = parse_cli_ports(ports)?;
-    validate_mount_specs(profile, false, &parsed_mounts, mount_slots)
-        .map_err(|e| anyhow::anyhow!(e))?;
+    validate_mount_specs(31, &parsed_mounts, mount_slots).map_err(|e| anyhow::anyhow!(e))?;
     let (root_disk, overlaybd_upper_dir, serial_log, control_sock, dial_sock) = if is_remote {
-        // Never leak client-local paths into remote cluster VmConfigs; the scheduled Mac node's
+        // Never leak client-local paths into remote cluster LaunchConfigs; the scheduled Mac node's
         // `nai-manager` assigns canonical paths under its own `data_dir/run/<vm_id>/`.
         (PathBuf::new(), None, None, PathBuf::new(), PathBuf::new())
     } else {
@@ -676,70 +714,65 @@ fn build_vm_config(
             default_dial_sock_path(&run_dir, &vm_id),
         )
     };
-    Ok(VmConfig {
+    Ok(ImageRequest {
         vm_id: vm_id.clone(),
         name: vm_id.clone(),
-        profile,
-        boot_mode,
-        cpus,
-        memory_mib,
-        disk_backend,
-        root_disk,
-        aux_disk: None,
-        overlaybd_lower_layers: vec![],
-        overlaybd_upper_dir,
         image_id: Some(image),
-        snapshot_parent_id: None,
-        restore_from: None,
-        network_mode: NetworkMode::DynamicProxy,
-        networks,
-        network_policy,
-        network_airgapped,
-        always_denied_cidrs: vec![],
-        serial_log,
-        control_sock,
-        dial_sock,
-        vsock_sock: None,
-        inherited_lease_fds: vec![],
-        display_width,
-        display_height,
-        display_hidpi: hidpi,
-        mounts: parsed_mounts,
-        reserved_fs_slots: mount_slots,
-        ports: parsed_ports,
-        camera,
-        camera_label,
-        vcpu_scheduling: Default::default(),
-        memory_reclaim: build_memory_reclaim_config(memory_reclaim_str, memory_min_str)?,
-        kernel_override,
-        kernel_digest: None,
-        local_policy_override: None,
-        sfr_apticket_override: None,
-        tools_dir: None,
-        tools_digest: None,
-        dax_mode: if no_dax {
-            nai_protocol::DaxMode::Disabled
-        } else {
-            nai_protocol::DaxMode::Auto
-        },
-        dax_file: None,
+
         labels: std::collections::BTreeMap::new(),
-        api_sock: None,
+        vm: RequestedVm {
+            machine,
+            cpus,
+            memory_mib,
+            network_interfaces: nai_protocol::default_network_interfaces(),
+            storage: nai_protocol::Storage::new(
+                nai_protocol::RootDrive {
+                    disk_backend,
+                    root_disk,
+                    overlaybd_lower_layers: vec![],
+                    overlaybd_upper_dir,
+                },
+                parsed_mounts,
+            ),
+            reserved_fs_slots: mount_slots,
+        },
+        runtime: nai_protocol::RuntimeConfig {
+            networks,
+            network_mode: NetworkMode::DynamicProxy,
+            network_policy,
+            network_airgapped,
+            always_denied_cidrs: vec![],
+            serial_log,
+            control_sock,
+            dial_sock,
+            vsock_sock: None,
+            inherited_lease_fds: vec![],
+            ports: parsed_ports,
+            camera,
+            camera_label,
+            vcpu_scheduling: Default::default(),
+            memory_reclaim: build_memory_reclaim_config(memory_reclaim_str, memory_min_str)?,
+            tools_dir: None,
+            tools_digest: None,
+            dax_mode: if no_dax {
+                nai_protocol::DaxMode::Disabled
+            } else {
+                nai_protocol::DaxMode::Auto
+            },
+            dax_file: None,
+        },
     })
 }
 
 pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx) -> Result<()> {
     let vm_id = args.name.unwrap_or_else(|| generate_id("nai"));
-    let mut cfg = build_vm_config(
+    let mut cfg = build_launch_config(
         client.data_dir(),
         client.is_remote(),
         vm_id,
         args.image,
-        &args.profile,
-        args.display.as_deref(),
-        args.hidpi,
         args.cpus,
-        &args.memory,
+        args.memory.as_deref(),
         &args.disk_backend,
         args.firmware,
         args.kernel,
@@ -758,12 +791,19 @@ pub async fn handle_create(client: &NaiClient, args: CreateArgs, out: OutputCtx)
         args.no_dax,
         &args.network,
     )?;
-    cfg.vcpu_scheduling = args.scheduling.config();
+    if args.no_nic {
+        cfg.vm.network_interfaces.clear();
+    }
+    cfg.runtime.vcpu_scheduling = args.scheduling.config();
     let mut req_body = json!({
         "config": cfg,
+        "display_size": args.display.as_deref().map(parse_display).transpose()?,
+        "hidpi": args.hidpi,
+
         "pull_policy": "missing",
         "lazy": client.is_remote(),
     });
+    args.devices.apply(&mut req_body)?;
     let hdr_owned = args.placement.apply(client, &mut req_body);
     let hdr_refs: Vec<(&str, &str)> = hdr_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let rec: VmRecord = client
@@ -864,8 +904,21 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
             )?
         };
 
+    if args.no_nic && (!args.command.is_empty() || args.interactive || args.tty) {
+        bail!("guest commands require a NIC");
+    }
     let rec: VmRecord = match resolved {
         ResolvedTarget::Snapshot(snapshot_id) => {
+            if args.firmware.is_some()
+                || args.kernel.is_some()
+                || args.kernel_override.is_some()
+                || args.boot_args.is_some()
+            {
+                bail!("snapshot boot configuration is frozen");
+            }
+            if args.no_nic {
+                bail!("snapshot NIC configuration is frozen");
+            }
             let parsed_mounts = parse_cli_mounts_all(
                 &args.volumes,
                 &args.mounts,
@@ -883,6 +936,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                 "cpus": args.cpus,
                 "vcpu_scheduling": args.scheduling.config(),
                 "memory_mib": memory_mib,
+                "reserved_fs_slots": args.mount_slots,
                 "mounts": parsed_mounts,
                 "ports": parsed_ports,
                 "camera": args.camera,
@@ -892,6 +946,9 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                 "network_policy": network_policy,
                 "network_airgapped": network_airgapped,
             });
+            args.devices.apply(&mut body)?;
+            body["display_size"] = json!(args.display.as_deref().map(parse_display).transpose()?);
+            body["hidpi"] = json!(args.hidpi);
             let hdr_owned = args.placement.apply(client, &mut body);
             let hdr_refs: Vec<(&str, &str)> =
                 hdr_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -901,8 +958,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
             decode_fork_vm_record(fork_val)?
         }
         ResolvedTarget::LocalImage(image_name) => {
-            let img_detail = img_details.iter().find(|i| i.image_id == image_name);
-            create_and_start_from_image(client, &args, image_name, img_detail).await?
+            create_and_start_from_image(client, &args, image_name).await?
         }
         ResolvedTarget::PullOciImage(reference) => {
             if !out.is_json() {
@@ -928,11 +984,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
                 .unwrap_or(reference);
-            let img_detail = client
-                .get_typed::<ImageDetail>(&format!("/v1/images/{}", percent_encode(&image_name)))
-                .await
-                .ok();
-            create_and_start_from_image(client, &args, image_name, img_detail.as_ref()).await?
+            create_and_start_from_image(client, &args, image_name).await?
         }
     };
 
@@ -1085,29 +1137,15 @@ async fn create_and_start_from_image(
     client: &NaiClient,
     args: &RunArgs,
     image_name: String,
-    image_detail: Option<&ImageDetail>,
 ) -> Result<VmRecord> {
     let vm_id = args.name.clone().unwrap_or_else(|| generate_id("nai"));
-    // Server (`POST /v1/vms`) is the single source of truth for inheriting `profile` and
-    // `recommend.{cpus, memory_mb, display}` when `explicit_*` flags are false; client still passes
-    // `image_detail.profile` so client-side mount-slot validation matches the target profile.
-    let default_profile = image_detail.map(|d| d.profile.as_str());
-    let profile_known = args.profile.is_some() || default_profile.is_some();
-    let effective_profile = args
-        .profile
-        .as_deref()
-        .or(default_profile)
-        .unwrap_or("headless");
-    let mut cfg = build_vm_config(
+    let mut cfg = build_launch_config(
         client.data_dir(),
         client.is_remote(),
         vm_id.clone(),
         image_name,
-        effective_profile,
-        args.display.as_deref(),
-        args.hidpi,
-        args.cpus.unwrap_or(4),
-        args.memory.as_deref().unwrap_or("4G"),
+        args.cpus,
+        args.memory.as_deref(),
         &args.disk_backend,
         args.firmware.clone(),
         args.kernel.clone(),
@@ -1126,27 +1164,23 @@ async fn create_and_start_from_image(
         args.no_dax,
         &args.network,
     )?;
-    // Preserve omitted display dimensions when neither `--profile` nor local image metadata is
-    // known (e.g. first remote pull of a vphone OCI image), so the node can apply profile-specific
-    // defaults after resolving the image rather than inheriting macOS 1280x800 dimensions.
-    if args.display.is_none() && !profile_known {
-        cfg.display_width = None;
-        cfg.display_height = None;
+    if args.no_nic {
+        cfg.vm.network_interfaces.clear();
     }
-    cfg.vcpu_scheduling = args.scheduling.config();
+    cfg.runtime.vcpu_scheduling = args.scheduling.config();
     let mut req_body = json!({
         "config": cfg,
         "start": true,
         "cold": args.cold,
         "prefer_warm_snapshot": !args.cold,
         "serial_boot_log": args.verbose || args.view,
-        "explicit_cpus": args.cpus.is_some(),
-        "explicit_memory": args.memory.is_some(),
-        "explicit_profile": args.profile.is_some(),
-        "explicit_display": args.display.is_some(),
+
+        "display_size": args.display.as_deref().map(parse_display).transpose()?,
+        "hidpi": args.hidpi,
         "pull_policy": args.pull.as_str(),
         "lazy": args.lazy || client.is_remote(),
     });
+    args.devices.apply(&mut req_body)?;
     let hdr_owned = args.placement.apply(client, &mut req_body);
     let hdr_refs: Vec<(&str, &str)> = hdr_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     match client
@@ -1272,7 +1306,7 @@ fn print_started_summary(rec: &VmRecord) {
     println!(
         "Started VM {} (profile={}, source={}, cpus={}, mem={}, ports={})",
         rec.vm_id,
-        format_profile(rec.profile),
+        format_profile(&rec.devices),
         source,
         rec.cpus,
         format_mib(rec.memory_mib),
@@ -1380,16 +1414,13 @@ mod tests {
 
     #[test]
     fn remote_mode_omits_client_paths_and_rejects_local_bind_mounts() {
-        let cfg = build_vm_config(
+        let cfg = build_launch_config(
             std::path::Path::new("/home/linux-user/.nai"),
             true,
             "vm-remote-1".to_string(),
             "macos:26.5-headless".to_string(),
-            "headless",
-            Some("1280x800"),
-            false,
-            4,
-            "4G",
+            None,
+            None,
             "overlaybd",
             None,
             None,
@@ -1409,14 +1440,15 @@ mod tests {
             &NetworkCliArgs::default(),
         )
         .unwrap();
-        assert!(cfg.root_disk.as_os_str().is_empty());
-        assert!(cfg.control_sock.as_os_str().is_empty());
-        assert!(cfg.dial_sock.as_os_str().is_empty());
-        assert!(cfg.serial_log.is_none());
-        assert!(cfg.overlaybd_upper_dir.is_none());
+        assert!(cfg.vm.storage.root.root_disk.as_os_str().is_empty());
+        assert!(cfg.runtime.control_sock.as_os_str().is_empty());
+        assert!(cfg.runtime.dial_sock.as_os_str().is_empty());
+        assert!(cfg.runtime.serial_log.is_none());
+        assert!(cfg.vm.storage.root.overlaybd_upper_dir.is_none());
         let wire = serde_json::to_value(&cfg).unwrap();
         assert!(wire.get("root_disk").is_none());
-        assert!(wire["boot_mode"].get("firmware_path").is_none());
+        assert_eq!(wire["machine"], json!({}));
+        assert!(wire["cpus"].is_null() && wire["memory_mib"].is_null());
 
         // Local bind mount `-v /home/user/src:/workspace` must fail fast in remote mode
         let bind_mounts = parse_cli_mounts_all(
@@ -1454,16 +1486,13 @@ mod tests {
             (None, Some(PathBuf::from("/tmp/vmlinux")), None),
             (None, None, Some(PathBuf::from("/tmp/kc.im4p"))),
         ] {
-            let err = build_vm_config(
+            let err = build_launch_config(
                 std::path::Path::new("/home/linux-user/.nai"),
                 true,
                 "vm-remote-bad".to_string(),
                 "macos:26.5-headless".to_string(),
-                "headless",
-                Some("1280x800"),
-                false,
-                4,
-                "4G",
+                Some(4),
+                Some("4G"),
                 "overlaybd",
                 fw,
                 kern,
@@ -1509,7 +1538,7 @@ mod tests {
                 "snapshot_id": "snap-local-1",
                 "name": "snap-local-1",
                 "parent_id": null,
-                "profile": "macos-headless",
+                "devices": [],
                 "cpus": 4,
                 "memory_mib": 4096,
                 "created_at_unix_ms": 1,
@@ -1538,7 +1567,7 @@ mod tests {
             "cache_ratio": 1.0,
             "is_lazy": false,
             "layers": [],
-            "profile": "macos-gui",
+            "devices": [{"type":"display"}],
             "created_at_unix_ms": 1
         }))
         .unwrap();
@@ -1567,56 +1596,10 @@ mod tests {
     }
 
     #[test]
-    fn build_vm_config_preserves_explicit_vphone_display_spellings() {
-        let dir = PathBuf::from("/tmp/nai-cli-display-test");
-        let net = NetworkCliArgs::default();
-        let build = |profile: &str, disp: Option<&str>| {
-            build_vm_config(
-                &dir,
-                false,
-                "vm-disp".into(),
-                "img".into(),
-                profile,
-                disp,
-                false,
-                2,
-                "4g",
-                "overlaybd",
-                None,
-                None,
-                None,
-                None,
-                &[],
-                &[],
-                &[],
-                &[],
-                0,
-                &[],
-                None,
-                None,
-                "off",
-                None,
-                false,
-                &net,
-            )
-            .unwrap()
-        };
-
-        let omitted = build("vphone", None);
-        assert_eq!(omitted.display_width, None);
-        assert_eq!(omitted.display_height, None);
-
-        let lower = build("vphone", Some("1280x800"));
-        assert_eq!(lower.display_width, Some(1280));
-        assert_eq!(lower.display_height, Some(800));
-
-        let upper = build("vphone", Some("1280X800"));
-        assert_eq!(upper.display_width, Some(1280));
-        assert_eq!(upper.display_height, Some(800));
-
-        let mac_default = build("headless", None);
-        assert_eq!(mac_default.display_width, Some(1280));
-        assert_eq!(mac_default.display_height, Some(800));
+    fn explicit_display_spellings() {
+        for value in ["1280x800", "1280X800"] {
+            assert_eq!(parse_display(value).unwrap(), (1280, 800));
+        }
     }
 
     #[tokio::test]
@@ -1670,7 +1653,7 @@ mod tests {
                                         json!({
                                             "vm_id": vm_id,
                                             "name": vm_id,
-                                            "profile": "vphone",
+                                            "devices": [{"type":"display"}],
                                             "state": "running",
                                             "pid": 42,
                                             "cpus": 4,
@@ -1757,12 +1740,7 @@ mod tests {
         let bodies = captured.lock().unwrap();
         assert_eq!(bodies.len(), 2);
 
-        assert!(bodies[0]["config"]["display_width"].is_null());
-        assert!(bodies[0]["config"]["display_height"].is_null());
-        assert_eq!(bodies[0]["explicit_display"], json!(false));
-
-        assert_eq!(bodies[1]["config"]["display_width"], json!(1280));
-        assert_eq!(bodies[1]["config"]["display_height"], json!(800));
-        assert_eq!(bodies[1]["explicit_display"], json!(true));
+        assert!(bodies[0]["display_size"].is_null());
+        assert_eq!(bodies[1]["display_size"], json!([1280, 800]));
     }
 }
