@@ -1,11 +1,15 @@
-//! ARM64 Vmapple builder with a shared multi-vCPU HVF execution engine
+//! ARM64 NaiVirt and Vmapple builders with a shared multi-vCPU HVF execution engine
 //! (with `ISV=0` MMIO decoding, PSCI PAC inheritance, and live pause/snapshot/resume barrier).
 
+pub mod adt;
 #[cfg(feature = "apfs-ring")]
 pub mod apfs_ring;
 mod boot;
 pub mod display;
 mod machine;
+pub mod macho;
+mod naivirt;
+pub use naivirt::NaiVirt;
 mod memory;
 pub use machine::{Machine, MachineContext, MemoryLayout};
 pub use vmapple::Vmapple;
@@ -15,7 +19,7 @@ mod vcpu;
 mod vcpu_sched;
 mod vmapple;
 
-pub use boot::BootHandover;
+pub use boot::{encode_xnu_boot_args, BootHandover, XNU_BOOT_ARGS_SIZE};
 pub use display::{DisplayBackend, DisplayViewerGuardHandle};
 pub use memory::{LiveControl, MachineMemory};
 pub use reclaim::{HostPressureLevel, MemoryReclaimCoordinator};

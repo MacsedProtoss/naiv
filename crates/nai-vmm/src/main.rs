@@ -16,7 +16,7 @@ mod selftest;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use nai_machine::{Machine, VmMachine, Vmapple};
+use nai_machine::{Machine, NaiVirt, VmMachine, Vmapple};
 use nai_net::VmUserspaceNat;
 use nai_protocol::{DiskBackendKind, LaunchConfig, MachineConfig};
 use nai_snapshot::{CanonicalMemory, SnapshotStore, VmStateBlob};
@@ -285,6 +285,7 @@ async fn async_main(args: Args) -> Result<()> {
         nai_protocol::MachineType::Vphone600apV1 => {
             anyhow::bail!("use nai-vmm-vphone for vphone guests")
         }
+        nai_protocol::MachineType::NaiVirtArm64V1 => launch::<NaiVirt>(args, config).await,
         nai_protocol::MachineType::VmappleV1 => launch::<Vmapple>(args, config).await,
     }
 }

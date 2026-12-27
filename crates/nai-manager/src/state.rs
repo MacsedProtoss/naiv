@@ -296,6 +296,21 @@ pub(crate) fn image_machine(
     }
     let boot_args = opts.boot_args.or_else(|| img.boot_args.clone());
     Ok(match img.machine_type {
+        MachineType::NaiVirtArm64V1 => {
+            if opts.firmware_path.is_some() || opts.kernel_override.is_some() {
+                bail!("nai-virt-arm64-v1 does not accept Ambrosia firmware or kernel_override, use --kernel");
+            }
+            MachineConfig::NaiVirtArm64V1 {
+                kernel_path: opts
+                    .kernel_path
+                    .or_else(|| img.kernel_path.clone())
+                    .context("nai-virt-arm64-v1 image is missing its kernel")?,
+                dtb_path: None,
+                initrd_path: None,
+                boot_args,
+                root_uuid: None,
+            }
+        }
         MachineType::Vphone600apV1 => {
             anyhow::ensure!(
                 opts.firmware_path.is_none()
@@ -2130,6 +2145,7 @@ impl ManagerState {
                 cfg.runtime.dax_mode = nai_protocol::DaxMode::Disabled;
                 None
             }
+            MachineConfig::NaiVirtArm64V1 { kernel_path, .. } => Some(kernel_path),
         };
         if let Some(k) = kernel.filter(|k| Some(&**k) == img.kernel_path.as_ref()) {
             cfg.vm.kernel_digest = img.lineage.kernel_digest.clone();
@@ -3602,6 +3618,28 @@ fn matches_request(
         ));
     }
     match &config.vm.machine {
+        MachineConfig::NaiVirtArm64V1 {
+            kernel_path,
+            dtb_path,
+            initrd_path,
+            boot_args,
+            root_uuid,
+        } => {
+            if root_uuid.is_some() {
+                return Err("custom root_uuid requested".into());
+            }
+            if dtb_path.is_some() || initrd_path.is_some() {
+                return Err("custom dtb/initrd override requested".to_string());
+            }
+            if img.kernel_path.as_ref() != Some(kernel_path) {
+                return Err("custom DirectKernel kernel_path override requested".to_string());
+            }
+            if let Some(ref ba) = boot_args {
+                if img.boot_args.as_deref() != Some(ba.as_str()) {
+                    return Err("custom boot_args override requested".to_string());
+                }
+            }
+        }
         MachineConfig::VmappleV1 {
             firmware_path,
             boot_args,
@@ -4365,7 +4403,7 @@ exit 1
             memory_mb: Some(1024),
         };
         let (d, c, m) = resolve_image_hardware(
-            nai_protocol::MachineType::VmappleV1,
+            nai_protocol::MachineType::NaiVirtArm64V1,
             &Devices::default(),
             Some(&r),
             Some(3),
@@ -4513,6 +4551,24 @@ exit 1
         cfg.runtime.memory_reclaim.mode = nai_protocol::MemoryReclaimMode::None;
         assert!(matches_request(&manifest, &img, &cfg).is_err());
         cfg.runtime.memory_reclaim.mode = nai_protocol::MemoryReclaimMode::Auto;
+        let mut native = img.clone();
+        native.machine_type = nai_protocol::MachineType::NaiVirtArm64V1;
+        native.kernel_path = Some("stock.kc".into());
+        native.boot_args = Some("serial=3".into());
+        assert!(matches!(
+            image_machine(&native, Default::default()).unwrap(),
+            MachineConfig::NaiVirtArm64V1 { kernel_path, boot_args, .. }
+                if kernel_path == PathBuf::from("stock.kc") && boot_args.as_deref() == Some("serial=3")
+        ));
+        assert!(validate_image_machine(&cfg.vm.machine, &native).is_err());
+        assert!(image_machine(
+            &native,
+            nai_protocol::ImageBootOptions {
+                firmware_path: Some("ambrosia.bin".into()),
+                ..Default::default()
+            }
+        )
+        .is_err());
         assert!(image_machine(
             &img,
             nai_protocol::ImageBootOptions {

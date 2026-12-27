@@ -157,7 +157,7 @@ enum Cmd {
     Tunnel(TunnelArgs),
 
     // --- Build, Images & Registry ---
-    /// Build a macOS VM image from a Dockerfile.
+    /// Build a macOS or PureDarwin VM image from a Dockerfile.
     Build(BuildArgs),
     /// Manage the build cache (prune unused layers and builder snapshots).
     Builder {

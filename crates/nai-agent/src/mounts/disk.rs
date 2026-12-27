@@ -16,28 +16,50 @@ struct IoregDiskMatch {
     slice_bsd: Option<String>,
 }
 
-/// Locate the macOS BSD disk (`diskN`) and any synthesized APFS volume (`diskMsK`) for a VirtIO-BLK
-/// device with the given `serial` by inspecting `ioreg -r -c AppleVirtIOBlockStorageDevice -l`.
+/// Locate the Darwin BSD disk (`diskN`) and any synthesized APFS volume (`diskMsK`) for a
+/// VirtIO-BLK device with the given `serial` via runtime `ioreg` discovery — checking both
+/// Apple's `AppleVirtIOBlockStorageDevice` and PureDarwin's open-source `IOVirtIOBlock`.
 fn find_bsd_disk_for_serial(serial: &str) -> Result<IoregDiskMatch> {
-    let out = Command::new("/usr/sbin/ioreg")
-        .args(["-r", "-c", "AppleVirtIOBlockStorageDevice", "-l"])
-        .output()
-        .context("invoke /usr/sbin/ioreg")?;
-    if !out.status.success() {
-        bail!(
-            "ioreg exited {:?}: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    let mut combined = String::new();
+    let mut last_err: Option<String> = None;
+    for class_name in ["AppleVirtIOBlockStorageDevice", "IOVirtIOBlock"] {
+        match Command::new("/usr/sbin/ioreg")
+            .args(["-r", "-c", class_name, "-l"])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let s = String::from_utf8_lossy(&out.stdout);
+                if let Some(m) = parse_ioreg_disk_by_serial(&s, serial) {
+                    return Ok(m);
+                }
+                combined.push_str(&s);
+            }
+            Ok(out) => {
+                last_err = Some(format!(
+                    "ioreg -c {class_name} exited {:?}: {}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Err(e) => {
+                last_err = Some(format!("invoke /usr/sbin/ioreg -c {class_name}: {e}"));
+            }
+        }
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_ioreg_disk_by_serial(&stdout, serial)
-        .with_context(|| format!("no VirtIO-BLK device found in ioreg with serial '{serial}'"))
+    if let Some(m) = parse_ioreg_disk_by_serial(&combined, serial) {
+        return Ok(m);
+    }
+    if combined.is_empty() {
+        if let Some(err) = last_err {
+            bail!("{err}");
+        }
+    }
+    bail!("no VirtIO-BLK device found in ioreg with serial '{serial}'")
 }
 
-/// Parse `ioreg -r -c AppleVirtIOBlockStorageDevice -l` output to match a VirtIO-BLK serial
-/// (either via `"Serial Number"` / `"Device Serial Number"` property OR AppleVirtIO's
-/// `Apple Inc. <serial> Media <class IOMedia>` node name) to its whole BSD disk and any nested
+/// Parse `ioreg -r -c <AppleVirtIOBlockStorageDevice|IOVirtIOBlock> -l` output to match a
+/// VirtIO-BLK serial (either via `"Serial Number"` / `"Device Serial Number"` property OR
+/// `<serial> Media <class IOMedia>` node name) to its whole BSD disk, slice, and any nested
 /// `<class AppleAPFSVolume>` synthesized BSD volume name.
 fn parse_ioreg_disk_by_serial(ioreg_output: &str, serial: &str) -> Option<IoregDiskMatch> {
     let serial_quoted = format!("\"{serial}\"");
@@ -49,7 +71,9 @@ fn parse_ioreg_disk_by_serial(ioreg_output: &str, serial: &str) -> Option<IoregD
     let mut slice_bsd: Option<String> = None;
 
     for line in ioreg_output.lines() {
-        if line.contains("<class AppleVirtIOBlockStorageDevice") {
+        if line.contains("<class AppleVirtIOBlockStorageDevice")
+            || line.contains("<class IOVirtIOBlock")
+        {
             if in_matching_dev {
                 if let Some(whole) = whole_bsd {
                     return Some(IoregDiskMatch {
@@ -227,6 +251,52 @@ fn mount_opts_satisfy_owner(opts: &str, read_only: bool, owner: DiskOwnerOptions
     true
 }
 
+fn mount_fs_direct(fs_name: &str, dev: &str, target: &Path, read_only: bool) -> Result<()> {
+    let mut cmd = Command::new("/sbin/mount");
+    cmd.args(["-t", fs_name]);
+    if read_only {
+        cmd.args(["-o", "rdonly"]);
+    }
+    cmd.arg(dev).arg(target);
+    let out = cmd
+        .output()
+        .with_context(|| format!("invoke /sbin/mount -t {fs_name} {dev} {}", target.display()))?;
+    if !out.status.success() {
+        bail!(
+            "mount -t {fs_name} {dev} -> {} failed: {}{}",
+            target.display(),
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn format_ext4_direct(dev: &str, vol_name: &str) -> Result<()> {
+    for bin in [
+        "/sbin/mke2fs",
+        "/usr/sbin/mke2fs",
+        "/usr/local/sbin/mke2fs",
+        "/sbin/mkfs.ext4",
+        "/usr/sbin/mkfs.ext4",
+    ] {
+        if Path::new(bin).exists() {
+            let out = Command::new(bin)
+                .args(["-t", "ext4", "-F", "-L", vol_name, dev])
+                .output()
+                .with_context(|| format!("invoke {bin} on {dev}"))?;
+            if !out.status.success() {
+                bail!(
+                    "{bin} failed on {dev}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            return Ok(());
+        }
+    }
+    bail!("no mke2fs / mkfs.ext4 tool found in guest to format {dev} as ext4")
+}
+
 pub(super) fn mount_virtioblk(
     serial: &str,
     guest_path: Option<&Path>,
@@ -259,17 +329,11 @@ pub(super) fn mount_virtioblk(
         }
     }
 
-    // If blank & writable & fs_type specified, format with `diskutil eraseDisk`.
+    // If blank & writable & fs_type specified, format using runtime-available filesystem tool
+    // (`mke2fs` for ext4 or on PureDarwin without Apple `diskutil`; `diskutil eraseDisk` on macOS).
     if apfs_vol_dev.is_none() && slice.is_none() && !read_only {
         if let Some(ft) = fs_type {
             let ft_lower = ft.to_ascii_lowercase();
-            let diskutil_fs = match ft_lower.as_str() {
-                "apfs" => "APFS",
-                "hfs" | "hfs+" | "jhfs+" => "JHFS+",
-                "exfat" => "ExFAT",
-                "msdos" | "fat32" | "fat" => "FAT32",
-                _ => ft,
-            };
             let vol_name = serial
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
@@ -279,15 +343,28 @@ pub(super) fn mount_virtioblk(
             } else {
                 vol_name
             };
-            let out = Command::new("/usr/sbin/diskutil")
-                .args(["eraseDisk", diskutil_fs, &vol_name, "GPT", &whole_dev])
-                .output()
-                .with_context(|| format!("format blank disk {whole_dev} as {diskutil_fs}"))?;
-            if !out.status.success() {
-                bail!(
-                    "diskutil eraseDisk failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
+            if ft_lower == "ext4" {
+                format_ext4_direct(&whole_dev, &vol_name)?;
+            } else if Path::new("/usr/sbin/diskutil").exists() {
+                let diskutil_fs = match ft_lower.as_str() {
+                    "apfs" => "APFS",
+                    "hfs" | "hfs+" | "jhfs+" => "JHFS+",
+                    "exfat" => "ExFAT",
+                    "msdos" | "fat32" | "fat" => "FAT32",
+                    _ => ft,
+                };
+                let out = Command::new("/usr/sbin/diskutil")
+                    .args(["eraseDisk", diskutil_fs, &vol_name, "GPT", &whole_dev])
+                    .output()
+                    .with_context(|| format!("format blank disk {whole_dev} as {diskutil_fs}"))?;
+                if !out.status.success() {
+                    bail!(
+                        "diskutil eraseDisk failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+            } else {
+                bail!("cannot format blank disk {whole_dev} as '{ft}' without diskutil or mke2fs");
             }
             if let Ok(refreshed) = find_bsd_disk_for_serial(serial) {
                 apfs_vol_dev = refreshed.apfs_volume_bsd.map(|v| format!("/dev/{v}"));
@@ -337,6 +414,37 @@ pub(super) fn mount_virtioblk(
     }
 
     let mount_dev = slice.unwrap_or_else(|| whole_dev.clone());
+
+    // Direct POSIX `/sbin/mount -t <fs>` path for ext4 (and PureDarwin guests without Apple `diskutil`).
+    let direct_fs = fs_type
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s == "ext4" || !Path::new("/usr/sbin/diskutil").exists());
+    if let Some(fs_name) = direct_fs {
+        let mut copied_up = false;
+        if copy_up && !read_only && !is_path_mounted(target) && dir_has_user_entries(target) {
+            let staging = std::path::PathBuf::from(format!(
+                "/tmp/nai-copyup-blk-{}-{}",
+                std::process::id(),
+                serial.replace('/', "_")
+            ));
+            let _ = std::fs::remove_dir_all(&staging);
+            if std::fs::create_dir_all(&staging).is_ok() {
+                if mount_fs_direct(&fs_name, &mount_dev, &staging, false).is_ok() {
+                    copied_up = copy_up_if_volume_empty(target, &staging).unwrap_or(false);
+                    let _ = run_umount(&staging);
+                }
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+        }
+        let _ = Command::new("/sbin/umount").arg(&mount_dev).output();
+        mount_fs_direct(&fs_name, &mount_dev, target, read_only)?;
+        return Ok(if copied_up {
+            format!("mounted {mount_dev} via mount -t {fs_name} (copy-up ok)")
+        } else {
+            format!("mounted {mount_dev} via mount -t {fs_name}")
+        });
+    }
+
     // If macOS auto-mounted the volume under /Volumes/<Name>, unmount it first so we can mount at `target`.
     let _ = Command::new("/usr/sbin/diskutil")
         .args(["unmount", &mount_dev])
@@ -693,5 +801,28 @@ mod tests {
                 no_owners: false,
             }
         ));
+    }
+
+    #[test]
+    fn parse_ioreg_matches_puredarwin_iovirtioblock_ext4_slice() {
+        let sample = r#"
++-o IOVirtIOBlock  <class IOVirtIOBlock, id 0x100000201>
+  | {
+  |   "Serial Number" = "nai-ext4-data"
+  | }
+  +-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x100000202>
+    +-o VirtIO Block Media  <class IOMedia, id 0x100000203>
+      |   "BSD Name" = "disk1"
+      +-o Linux Filesystem@1  <class IOMedia, id 0x100000204>
+        |   "BSD Name" = "disk1s1"
+"#;
+        assert_eq!(
+            parse_ioreg_disk_by_serial(sample, "nai-ext4-data"),
+            Some(IoregDiskMatch {
+                whole_bsd: "disk1".into(),
+                apfs_volume_bsd: None,
+                slice_bsd: Some("disk1s1".into()),
+            })
+        );
     }
 }

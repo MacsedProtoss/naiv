@@ -1941,6 +1941,10 @@ pub async fn pull_oci_image_with_progress(
                 cfg_val["os"] == b.machine.os(),
                 "OCI OS does not match boot machine"
             );
+            if b.machine == MachineType::NaiVirtArm64V1 && (b.kernel.is_none() || b.ecid.is_some())
+            {
+                anyhow::bail!("nai-virt-arm64-v1 requires a kernel and does not accept ECID");
+            }
             (b.machine, b.ecid, b.args, b.kernel)
         }
         (ImageKind::DataDisk, None) if img_devices.is_empty() => {
@@ -2100,6 +2104,9 @@ pub async fn pull_oci_image_with_progress(
         // builds inherit them locally without extra fetches.
         if is_kernel && expected_kernel.as_ref() != Some(&layer.digest) {
             anyhow::bail!("kernel layer does not match boot.kernel");
+        }
+        if is_aux && img_machine_type == MachineType::NaiVirtArm64V1 {
+            anyhow::bail!("nai-virt-arm64-v1 does not accept an Apple auxiliary disk");
         }
         if effective_lazy && !is_aux && !is_kernel && !is_startup_manifest {
             emit_layer(
@@ -2874,13 +2881,76 @@ mod tests {
             Some(expected_kc_digest.as_str())
         );
 
-        let ios_layer = tmp.path().join("system.zstd.obd");
+        // Also verify PureDarwin DirectKernel + Ext4 image with ZERO aux/ECID roundtrips cleanly!
+        let pd_layer = tmp.path().join("puredarwin-ext4.zstd.obd");
         // Valid ZFile v1 header (CompressOptions at offset 72, algo=2 => zstd), as required
         // by `nai_oci::encoding::LayerEncoding::detect` on push/pull.
-        let mut ios_bytes = vec![0u8; 77];
-        ios_bytes[..8].copy_from_slice(b"ZFile\0\x01\0");
-        ios_bytes[76] = 2;
-        std::fs::write(&ios_layer, &ios_bytes).unwrap();
+        let mut pd_bytes = vec![0u8; 77];
+        pd_bytes[..8].copy_from_slice(b"ZFile\0\x01\0");
+        pd_bytes[76] = 2;
+        std::fs::write(&pd_layer, &pd_bytes).unwrap();
+        let pd_kc = tmp.path().join("kernel");
+        let pd_kc_bytes = b"\xcf\xfa\xed\xfepuredarwin-arm64-mh-fileset";
+        std::fs::write(&pd_kc, pd_kc_bytes).unwrap();
+        let system_image = || PushArgs {
+            reference: format!("http://{addr}/nai-vm/puredarwin:minimal"),
+            layers: Vec::new(),
+            layer_refs: vec![LayerRef::Local {
+                path: pd_layer.clone(),
+                digest: None,
+                size_bytes: Some(pd_bytes.len() as u64),
+            }],
+            aux_disk: None,
+            kernel_path: Some(pd_kc.clone()),
+            lineage: ImageLineage {
+                variant: Some("puredarwin-minimal".to_string()),
+                ..Default::default()
+            },
+            ecid: None,
+            boot_args: Some("serial=3 -nogzalloc_mode".to_string()),
+            extra_tags: Vec::new(),
+            devices: Default::default(),
+            image_kind: ImageKind::System,
+            rootfs_fs: RootfsFsKind::Ext4,
+            machine_type: MachineType::NaiVirtArm64V1,
+            runtime_config: None,
+            recommend: None,
+            extra_annotations: Default::default(),
+            block_size_hint: None,
+            prefetch_hint: None,
+            startup_manifest_path: None,
+            username: None,
+            password: None,
+        };
+        push_oci_image(tmp.path(), system_image()).await.unwrap();
+
+        let pd_pull_dir = tempfile::tempdir().unwrap();
+        let pd_pulled = pull_oci_image(
+            pd_pull_dir.path(),
+            PullArgs {
+                reference: format!("http://{addr}/nai-vm/puredarwin:minimal"),
+                local_name: Some("puredarwin:minimal".to_string()),
+                username: None,
+                password: None,
+                lazy: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pd_pulled.machine_type, MachineType::NaiVirtArm64V1);
+        assert_eq!(pd_pulled.rootfs_fs, RootfsFsKind::Ext4);
+        assert!(pd_pulled.aux_path.is_none());
+        assert!(pd_pulled.ecid.is_none());
+        assert_eq!(
+            pd_pulled.boot_args.as_deref(),
+            Some("serial=3 -nogzalloc_mode")
+        );
+        let pd_pulled_kc = pd_pulled
+            .kernel_path
+            .as_ref()
+            .expect("DirectKernel lazy pull must materialize kernel locally");
+        assert_eq!(std::fs::read(pd_pulled_kc).unwrap(), pd_kc_bytes);
+
         // iOS is a system image with a separate template, no detached kernel.
         let reference = format!("http://{addr}/nai-vm/ios:phone");
         let template = tmp.path().join("phone.tar");
@@ -2895,31 +2965,13 @@ mod tests {
                 kernel_path: None,
                 boot_args: None,
                 lineage: Default::default(),
-                layers: Vec::new(),
-                layer_refs: vec![LayerRef::Local {
-                    path: ios_layer.clone(),
-                    digest: None,
-                    size_bytes: Some(ios_bytes.len() as u64),
-                }],
-                ecid: None,
-                extra_tags: Vec::new(),
-                devices: Default::default(),
-                image_kind: ImageKind::System,
-                runtime_config: None,
-                recommend: None,
-                extra_annotations: Default::default(),
-                block_size_hint: None,
-                prefetch_hint: None,
-                startup_manifest_path: None,
-                username: None,
-                password: None,
+                ..system_image()
             },
         )
         .await
         .unwrap();
-        let ios_pull_dir = tempfile::tempdir().unwrap();
         let phone = pull_oci_image(
-            ios_pull_dir.path(),
+            pd_pull_dir.path(),
             PullArgs {
                 reference,
                 local_name: Some("ios:phone".into()),
