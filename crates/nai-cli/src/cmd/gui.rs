@@ -748,10 +748,13 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
                 InputCmd::Text { text, delay_ms } => {
                     ("input_text", json!({ "text": text, "delay_ms": delay_ms }))
                 }
-                InputCmd::Move { x, y } => ("input_mouse_move", json!({ "x": x, "y": y })),
+                InputCmd::Move { x, y } => (
+                    "input_mouse_move",
+                    json!({ "x": x, "y": y, "space": "pixels" }),
+                ),
                 InputCmd::Click { x, y, button } => (
                     "input_mouse_button",
-                    json!({ "x": x, "y": y, "button": button }),
+                    json!({ "x": x, "y": y, "space": "pixels", "button": button }),
                 ),
                 InputCmd::Scroll { dx, dy } => {
                     ("input_mouse_scroll", json!({ "dx": dx, "dy": dy }))
