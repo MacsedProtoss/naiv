@@ -722,6 +722,9 @@ fn completion_generates_scripts_for_bash_zsh_fish() {
         let out = run_nai(tmp.path(), &["completion", shell]);
         assert!(out.status.success(), "completion {shell} failed");
         let stdout = String::from_utf8_lossy(&out.stdout);
+        for token in ["space", "pixels", "normalized"] {
+            assert!(stdout.contains(token), "completion {shell} missing {token}");
+        }
         assert!(
             stdout.contains("nai"),
             "completion {shell} output missing 'nai'"

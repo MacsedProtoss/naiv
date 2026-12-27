@@ -4,7 +4,7 @@ use crate::client::{percent_encode, NaiClient};
 use crate::output::OutputCtx;
 use crate::parse::absolutize_path;
 use anyhow::{bail, Result};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -155,6 +155,45 @@ pub enum CameraCmd {
     Detach,
 }
 
+// Absolute pointer range shared by the native and vPhone control RPCs.
+const ABS_COORD_MAX: f64 = 32_767.0;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CoordinateSpace {
+    Pixels,
+    Normalized,
+}
+
+#[derive(Args, Debug)]
+pub struct PointerPosition {
+    x: f64,
+    y: f64,
+    /// Guest display pixels or normalized coordinates from 0 to 1 on each axis.
+    #[arg(long, value_enum, default_value_t = CoordinateSpace::Pixels)]
+    space: CoordinateSpace,
+}
+
+impl PointerPosition {
+    fn params(self) -> Result<serde_json::Value> {
+        let Self { x, y, space } = self;
+        if !x.is_finite() || !y.is_finite() {
+            bail!("coordinates must be finite");
+        }
+        match space {
+            CoordinateSpace::Pixels => Ok(json!({ "x": x, "y": y, "space": "pixels" })),
+            CoordinateSpace::Normalized => {
+                if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+                    bail!("normalized coordinates must be between 0 and 1");
+                }
+                Ok(json!({
+                    "x_norm": (x * ABS_COORD_MAX).round() as u32,
+                    "y_norm": (y * ABS_COORD_MAX).round() as u32,
+                }))
+            }
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum InputCmd {
     /// Press, release, or tap a key or combo (e.g. `return`, `cmd+space`, `cmd+shift+4`).
@@ -169,12 +208,12 @@ pub enum InputCmd {
         #[arg(long, default_value_t = 15)]
         delay_ms: u64,
     },
-    /// Move the absolute pointer to guest display pixel coordinates `(x, y)`.
-    Move { x: f64, y: f64 },
-    /// Click at guest display pixel coordinates `(x, y)`.
+    /// Move the absolute pointer to (x, y).
+    Move(PointerPosition),
+    /// Click at (x, y).
     Click {
-        x: f64,
-        y: f64,
+        #[command(flatten)]
+        position: PointerPosition,
         #[arg(long, default_value = "left")]
         button: String,
     },
@@ -438,16 +477,16 @@ pub fn run_view_remote(client: NaiClient, args: &ViewArgs) -> Result<()> {
                         let msg = match ev {
                             WindowInputEvent::MouseMove { x_norm, y_norm } => {
                                 Some(DisplayStreamClientMsg::Input(DisplayInputEvent::MouseMove {
-                                    x: (x_norm as f64) / 32767.0,
-                                    y: (y_norm as f64) / 32767.0,
+                                    x: (x_norm as f64) / ABS_COORD_MAX,
+                                    y: (y_norm as f64) / ABS_COORD_MAX,
                                 }))
                             }
                             WindowInputEvent::MouseButton { button, pressed, x_norm, y_norm } => {
                                 Some(DisplayStreamClientMsg::Input(DisplayInputEvent::MouseBtn {
                                     button,
                                     down: pressed,
-                                    x: (x_norm as f64) / 32767.0,
-                                    y: (y_norm as f64) / 32767.0,
+                                    x: (x_norm as f64) / ABS_COORD_MAX,
+                                    y: (y_norm as f64) / ABS_COORD_MAX,
                                 }))
                             }
                             WindowInputEvent::MouseScroll { dx, dy } => {
@@ -748,14 +787,12 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
                 InputCmd::Text { text, delay_ms } => {
                     ("input_text", json!({ "text": text, "delay_ms": delay_ms }))
                 }
-                InputCmd::Move { x, y } => (
-                    "input_mouse_move",
-                    json!({ "x": x, "y": y, "space": "pixels" }),
-                ),
-                InputCmd::Click { x, y, button } => (
-                    "input_mouse_button",
-                    json!({ "x": x, "y": y, "space": "pixels", "button": button }),
-                ),
+                InputCmd::Move(position) => ("input_mouse_move", position.params()?),
+                InputCmd::Click { position, button } => {
+                    let mut params = position.params()?;
+                    params["button"] = json!(button);
+                    ("input_mouse_button", params)
+                }
                 InputCmd::Scroll { dx, dy } => {
                     ("input_mouse_scroll", json!({ "dx": dx, "dy": dy }))
                 }
@@ -838,6 +875,41 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
                 CameraCmd::Detach => client.delete_json(&url).await?,
             };
             out.print_value(&val)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Input {
+        #[command(subcommand)]
+        action: InputCmd,
+    }
+
+    #[test]
+    fn pointer_coordinates_default_to_pixels_and_encode_normalized_as_absolute() {
+        for cmd in ["move", "click"] {
+            let params = |args: &[&str]| {
+                let input =
+                    Input::try_parse_from(["input", cmd].into_iter().chain(args.iter().copied()))?;
+                match input.action {
+                    InputCmd::Move(pos) | InputCmd::Click { position: pos, .. } => pos.params(),
+                    _ => unreachable!(),
+                }
+            };
+            let pixels = json!({"x": 1.0, "y": 0.0, "space": "pixels"});
+            assert_eq!(params(&["1", "0"]).unwrap(), pixels);
+            assert_eq!(params(&["1", "0", "--space", "pixels"]).unwrap(), pixels);
+            assert_eq!(
+                params(&["0.5", "1", "--space", "normalized"]).unwrap(),
+                json!({"x_norm": 16384, "y_norm": 32767})
+            );
+            assert!(params(&["0", "1.1", "--space", "normalized"]).is_err());
+            assert!(params(&["NaN", "0"]).is_err());
         }
     }
 }
