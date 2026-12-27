@@ -1,10 +1,10 @@
-//! `nai-manager` `VmConfig` (`--config`) configuration loader,
+//! `nai-manager` `LaunchConfig` (`--config`) configuration loader,
 //! automatic `aux.img` firmware bundle extractor, `config.plist` defaults reader,
 //! and macOS `SUN_LEN`-safe (`<= 104` bytes) Unix Domain Socket binder.
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::Parser;
-use nai_protocol::{BootMode, MachineProfile, PortMapping, VmConfig};
+use nai_protocol::{LaunchConfig, MachineConfig, MachineType, PortMapping};
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ pub const MACOS_SAFE_SUN_PATH_LEN: usize = 98;
     about = "Apple Silicon iOS / iPadOS per-VM Hypervisor.framework child VMM for nai"
 )]
 pub struct CliArgs {
-    /// Path to JSON-serialized `nai_protocol::VmConfig` written by `nai-manager`.
+    /// Path to JSON-serialized `nai_protocol::LaunchConfig` written by `nai-manager`.
     #[arg(long)]
     pub config: PathBuf,
 
@@ -47,7 +47,7 @@ pub struct CliArgs {
     )]
     pub storage_sock: Option<PathBuf>,
 
-    /// Optional logical block size (in bytes, e.g. 512 or 4096) forwarded by `nai-manager`.
+    /// Optional cache block size for nai-storaged, in bytes.
     #[arg(long)]
     pub storage_block_size: Option<u32>,
 
@@ -62,8 +62,6 @@ pub struct CliArgs {
 
 #[derive(Debug, Default, Clone)]
 pub struct TemplateDefaults {
-    pub cpus: Option<u32>,
-    pub memory_mb: Option<u64>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub ppi: Option<u32>,
@@ -74,7 +72,9 @@ pub struct TemplateDefaults {
 #[derive(Debug, Clone)]
 pub struct ResolvedRuntimeConfig {
     pub vm_id: String,
-    pub profile: MachineProfile,
+    pub machine_type: MachineType,
+    pub network: nai_protocol::VmNetworkRoutingSnapshot,
+    pub reclaim: nai_protocol::MemoryReclaimConfig,
     pub template_dir: PathBuf,
     pub run_dir: PathBuf,
     pub layers: Vec<String>,
@@ -83,7 +83,7 @@ pub struct ResolvedRuntimeConfig {
     pub control_sock_requested: PathBuf,
     pub dial_sock_requested: PathBuf,
     pub storaged_sock: Option<PathBuf>,
-    pub storage_block_size: u32,
+    pub storage_block_size: Option<u32>,
     pub startup_manifest: Option<PathBuf>,
     pub ports: Vec<PortMapping>,
     pub cpus: u32,
@@ -123,14 +123,6 @@ pub fn read_template_defaults(template_dir: &Path) -> TemplateDefaults {
 
     let plist_path = template_dir.join("config.plist");
     if let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_file(&plist_path) {
-        out.cpus = dict.get("cpuCount").and_then(plist_u64).map(|x| x as u32);
-        if let Some(mem_val) = dict.get("memorySize").and_then(plist_u64) {
-            out.memory_mb = Some(if mem_val > 1024 * 1024 {
-                mem_val / (1024 * 1024)
-            } else {
-                mem_val
-            });
-        }
         let screen = dict
             .get("screenConfig")
             .and_then(plist::Value::as_dictionary);
@@ -255,74 +247,48 @@ impl ResolvedRuntimeConfig {
         std::fs::create_dir_all(&args.run_dir)?;
         let raw_cfg = std::fs::read(&args.config)
             .with_context(|| format!("read --config {}", args.config.display()))?;
-        let vm_cfg: VmConfig = serde_json::from_slice(&raw_cfg)
-            .with_context(|| format!("parse VmConfig JSON {}", args.config.display()))?;
-
-        let restore_snapshot = vm_cfg
-            .restore_from
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .or_else(|| vm_cfg.snapshot_parent_id.clone());
-        ensure!(
-            restore_snapshot.is_none(),
-            "vphone snapshot restore is not supported yet"
-        );
-
-        let (boot_tpl, boot_ecid, boot_args_cfg, boot_ppi, boot_scale, boot_mac) =
-            match &vm_cfg.boot_mode {
-                BootMode::Vphone {
-                    template_dir,
-                    ecid,
-                    boot_args,
-                    screen_ppi,
-                    screen_scale,
-                    mac_address,
-                } => (
-                    template_dir.clone(),
-                    *ecid,
-                    boot_args.clone(),
-                    *screen_ppi,
-                    *screen_scale,
-                    mac_address.clone(),
-                ),
-                BootMode::Ambrosia {
-                    boot_args, ecid, ..
-                } => (None, *ecid, boot_args.clone(), None, None, None),
-                BootMode::DirectKernel { .. } => (None, None, None, None, None, None),
-            };
-
-        let aux_candidate = args
-            .aux_disk
-            .clone()
-            .or_else(|| vm_cfg.aux_disk.clone())
-            .or_else(|| {
-                boot_tpl
-                    .as_ref()
-                    .map(|d| d.join("aux.img"))
-                    .filter(|p| p.is_file())
-            });
-
-        let template_dir = if let Some(ref tpl) = boot_tpl {
-            if tpl.join("hv-fw").is_dir() {
-                tpl.clone()
-            } else if let Some(ref aux) = aux_candidate {
-                ensure_unpacked_aux_bundle(aux, &args.run_dir)?
-            } else {
-                tpl.clone()
-            }
-        } else if let Some(ref aux) = aux_candidate {
-            ensure_unpacked_aux_bundle(aux, &args.run_dir)?
-        } else if args.run_dir.join("hv-fw").is_dir() {
-            args.run_dir.clone()
-        } else {
-            bail!(
-                "missing vphone firmware template: provide BootMode::Vphone.template_dir or --aux-disk <aux.img>"
-            );
+        let mut vm_cfg: LaunchConfig = serde_json::from_slice(&raw_cfg)
+            .with_context(|| format!("parse LaunchConfig JSON {}", args.config.display()))?;
+        let MachineConfig::Vphone600apV1 {
+            aux_disk,
+            template_dir,
+            ecid,
+            boot_args,
+            screen_ppi,
+            screen_scale,
+        } = &mut vm_cfg.vm.machine
+        else {
+            bail!("expected vphone600ap-v1");
         };
-
+        if let Some(aux) = args.aux_disk {
+            ensure!(
+                aux_disk.as_ref().is_none_or(|path| path == &aux),
+                "--aux-disk conflicts with machine template"
+            );
+            *aux_disk = Some(aux);
+        }
+        let (boot_ecid, boot_args_cfg, boot_ppi, boot_scale) =
+            (*ecid, boot_args.clone(), *screen_ppi, *screen_scale);
+        let template = template_dir.clone();
+        vm_cfg.validate_bindings().map_err(anyhow::Error::msg)?;
+        let network = vm_cfg.initial_network_snapshot();
+        let template_dir = match template {
+            Some(path) => path,
+            None => ensure_unpacked_aux_bundle(
+                vm_cfg
+                    .vm
+                    .machine
+                    .aux_disk()
+                    .context("missing aux template")?,
+                &args.run_dir,
+            )?,
+        };
         let tpl_defaults = read_template_defaults(&template_dir);
 
         let mut layers: Vec<String> = vm_cfg
+            .vm
+            .storage
+            .root
             .overlaybd_lower_layers
             .iter()
             .map(|p| p.display().to_string())
@@ -331,11 +297,14 @@ impl ResolvedRuntimeConfig {
         if layers.is_empty() {
             let tpl_disk_obd = template_dir.join("Disk.obd");
             let base_obd = template_dir.join("base.obd");
-            if tpl_disk_obd.is_file() {
+            if vm_cfg.image.is_none() && tpl_disk_obd.is_file() {
                 layers = parse_disk_obd_pointer(&tpl_disk_obd)?;
-            } else if base_obd.is_file() {
+            } else if vm_cfg.image.is_none() && base_obd.is_file() {
                 layers = vec![base_obd.display().to_string()];
-            } else if let Some(ref rd) = args.root_disk.or_else(|| Some(vm_cfg.root_disk.clone())) {
+            } else if let Some(ref rd) = args
+                .root_disk
+                .or_else(|| Some(vm_cfg.vm.storage.root.root_disk.clone()))
+            {
                 let s = rd.display().to_string();
                 if s.contains("://") || rd.is_file() {
                     layers = vec![s];
@@ -344,55 +313,69 @@ impl ResolvedRuntimeConfig {
         }
 
         let obd_upper_dir = vm_cfg
+            .vm
+            .storage
+            .root
             .overlaybd_upper_dir
             .clone()
             .unwrap_or_else(|| args.run_dir.join("obd_upper"));
 
         let vsock_sock_requested = vm_cfg
+            .runtime
             .vsock_sock
             .clone()
             .unwrap_or_else(|| args.run_dir.join("vsock.sock"));
-        let control_sock_requested = vm_cfg.control_sock.clone();
-        let dial_sock_requested = vm_cfg.dial_sock.clone();
+        let control_sock_requested = vm_cfg.runtime.control_sock.clone();
+        let dial_sock_requested = vm_cfg.runtime.dial_sock.clone();
 
         let storaged_sock = args.storage_sock.filter(|p| !p.as_os_str().is_empty());
-        let storage_block_size = args.storage_block_size.unwrap_or(4096);
-        ensure!(
-            storage_block_size >= 512 && storage_block_size.is_power_of_two(),
-            "invalid --storage-block-size {storage_block_size}: must be a power of two >= 512"
-        );
+        if let Some(storage_block_size) = args.storage_block_size {
+            ensure!(
+                storage_block_size >= 512 && storage_block_size.is_power_of_two(),
+                "invalid --storage-block-size {storage_block_size}: must be a power of two >= 512"
+            );
+        }
         let startup_manifest = args.startup_manifest.filter(|p| !p.as_os_str().is_empty());
 
-        let cpus = (if vm_cfg.cpus > 0 {
-            Some(vm_cfg.cpus)
-        } else {
-            None
-        })
-        .or(tpl_defaults.cpus)
-        .unwrap_or(2)
-        .clamp(1, 8);
-
-        let memory_mb = (if vm_cfg.memory_mib > 0 {
-            Some(vm_cfg.memory_mib)
-        } else {
-            None
-        })
-        .or(tpl_defaults.memory_mb)
-        .unwrap_or(6144);
-
-        let width = vm_cfg.display_width.or(tpl_defaults.width).unwrap_or(1398);
-        let height = vm_cfg
-            .display_height
+        let cpus = vm_cfg.vm.cpus;
+        let memory_mb = vm_cfg.vm.memory_mib;
+        let display = vm_cfg.vm.devices.get(nai_protocol::Device::Display);
+        let width = display
+            .and_then(|d| d.width)
+            .or(tpl_defaults.width)
+            .unwrap_or(1398);
+        let height = display
+            .and_then(|d| d.height)
             .or(tpl_defaults.height)
             .unwrap_or(2034);
         let ppi = boot_ppi.or(tpl_defaults.ppi).unwrap_or(460);
-        let scale = boot_scale.or(tpl_defaults.scale).unwrap_or(3).max(1);
-        let mac_address = boot_mac.unwrap_or_else(|| "52:54:00:12:34:56".to_string());
+        let scale = display
+            .and_then(|d| d.scale)
+            .map(u32::from)
+            .or(boot_scale)
+            .or(tpl_defaults.scale)
+            .unwrap_or(3);
+        ensure!(
+            (1..=4).contains(&scale) && width > 0 && height > 0 && ppi > 0,
+            "invalid vPhone display geometry"
+        );
+        let mac_address = vm_cfg.vm.network_interfaces[0]
+            .mac()
+            .map(|b| format!("{b:02x}"))
+            .join(":");
+        if let (Some(image), Some(template)) = (boot_ecid, tpl_defaults.ecid) {
+            ensure!(
+                image == template,
+                "vPhone template ECID does not match image"
+            );
+        }
         let ecid = boot_ecid.or(tpl_defaults.ecid).unwrap_or(0);
 
         Ok(Self {
             vm_id: vm_cfg.vm_id,
-            profile: vm_cfg.profile,
+            machine_type: MachineType::Vphone600apV1,
+            network,
+            reclaim: vm_cfg.runtime.memory_reclaim,
             template_dir,
             run_dir: args.run_dir,
             layers,
@@ -401,9 +384,9 @@ impl ResolvedRuntimeConfig {
             control_sock_requested,
             dial_sock_requested,
             storaged_sock,
-            storage_block_size,
+            storage_block_size: args.storage_block_size,
             startup_manifest,
-            ports: vm_cfg.ports,
+            ports: vm_cfg.runtime.ports,
             cpus,
             memory_mb,
             width,
@@ -418,11 +401,33 @@ impl ResolvedRuntimeConfig {
     }
 }
 
+/// Initialize each writable file once. A failed clone must not publish a
+/// partially copied file, and a restart must not replace guest writes.
+pub fn initialize_private_state(template: &Path, run_dir: &Path) -> Result<()> {
+    for name in ["nvram.bin", "SEPStorage"] {
+        let source = template.join(name);
+        let dest = run_dir.join(name);
+        if dest.try_exists()? || !source.try_exists()? {
+            continue;
+        }
+        let staged = run_dir.join(format!(".{name}.{}", uuid::Uuid::new_v4()));
+        let result = (|| -> Result<()> {
+            nai_storage::apfs_clonefile(&source.canonicalize()?, &staged)?;
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::hard_link(&staged, &dest)?;
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(staged);
+        result.with_context(|| format!("initialize {}", dest.display()))?;
+    }
+    Ok(())
+}
+
 pub fn parse_disk_obd_pointer(path: &Path) -> Result<Vec<String>> {
     let raw_ptr = std::fs::read_to_string(path)
         .with_context(|| format!("read Disk.obd pointer {}", path.display()))?;
     let trimmed = raw_ptr.trim();
-    let sep: &[char] = if trimmed.contains([',', '\n']) {
+    let sep: &[char] = if trimmed.contains([',', '\n']) || trimmed.contains("://") {
         &[',', '\n']
     } else {
         &[':']

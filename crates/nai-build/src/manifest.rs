@@ -12,8 +12,8 @@ use nai_oci::{
     NAI_STARTUP_MANIFEST_MEDIA_TYPE,
 };
 use nai_protocol::{
-    BootContractKind, DiskBackendKind, ImageBuildProvenance, ImageKind, ImageLineage,
-    ImageRecommendConfig, ImageRecord, ImageRuntimeConfig, LayerRef, MachineProfile, RootfsFsKind,
+    Devices, DiskBackendKind, ImageBuildProvenance, ImageKind, ImageLineage, ImageRecommendConfig,
+    ImageRecord, ImageRuntimeConfig, LayerRef, MachineType, RootfsFsKind,
 };
 use oci_spec::image::{
     Arch, ConfigBuilder, Descriptor, DescriptorBuilder, Digest as OciDigest, History,
@@ -44,13 +44,11 @@ struct NaiConfigExtension {
     compression: String,
     image_kind: ImageKind,
     rootfs_fs: RootfsFsKind,
-    boot_contract: BootContractKind,
-    profile: MachineProfile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot: Option<nai_protocol::ImageBoot>,
+    #[serde(default, skip_serializing_if = "Devices::is_empty")]
+    devices: Devices,
     virtual_size: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    boot_args: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ecid: Option<u64>,
     runtime_config: ImageRuntimeConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recommend: Option<ImageRecommendConfig>,
@@ -70,8 +68,8 @@ pub struct AssembleImageInput {
     pub data_dir: PathBuf,
     pub image_kind: ImageKind,
     pub rootfs_fs: RootfsFsKind,
-    pub boot_contract: BootContractKind,
-    pub profile: MachineProfile,
+    pub machine_type: MachineType,
+    pub devices: Devices,
     pub os_version: Option<String>,
     pub lineage: ImageLineage,
     pub kernel_path: Option<PathBuf>,
@@ -484,7 +482,7 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
     let oci_img_cfg = ImageConfigurationBuilder::default()
         .created(created.clone())
         .architecture(Arch::ARM64)
-        .os(Os::Darwin)
+        .os(Os::from(input.machine_type.os()))
         .os_version(
             input
                 .os_version
@@ -510,11 +508,14 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
             .to_owned(),
             image_kind: input.image_kind,
             rootfs_fs: input.rootfs_fs,
-            boot_contract: input.boot_contract,
-            profile: input.profile,
+            boot: (input.image_kind != ImageKind::DataDisk).then(|| nai_protocol::ImageBoot {
+                machine: input.machine_type,
+                kernel: final_lineage.kernel_digest.clone(),
+                args: input.boot_args.clone(),
+                ecid: input.ecid,
+            }),
+            devices: input.devices.clone(),
             virtual_size: input.virtual_size,
-            boot_args: input.boot_args.clone(),
-            ecid: input.ecid,
             runtime_config: input.runtime_config.clone(),
             recommend: input.recommend.clone().filter(|r| !r.is_empty()),
         },
@@ -550,7 +551,7 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
     );
     annotations.insert(
         "org.naios.image.boot-contract".to_string(),
-        serde_json::to_string(&input.boot_contract)
+        serde_json::to_string(&input.machine_type)
             .unwrap_or_default()
             .trim_matches('"')
             .to_string(),
@@ -629,6 +630,7 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
         .unwrap_or_else(|| manifest_path.clone());
 
     let record = ImageRecord {
+        content_version: None,
         name: input.image_name,
         backend: DiskBackendKind::OverlayBd,
         root_path,
@@ -646,10 +648,10 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
         boot_args: input.boot_args,
         oci_reference: None,
         oci_digest: Some(manifest_digest.clone()),
-        profile: input.profile,
+        devices: input.devices.clone(),
         kind: input.image_kind,
         rootfs_fs: input.rootfs_fs,
-        boot_contract: input.boot_contract,
+        machine_type: input.machine_type,
         runtime_config: input.runtime_config,
         recommend: input.recommend.filter(|r| !r.is_empty()),
         warm_snapshot_id: input.warm_snapshot_id,

@@ -1671,7 +1671,12 @@ pub fn import_raw_diff_to_layer(
     let mut mappings = Vec::new();
     let mut raw_buf = vec![0u8; OBD_MAX_IO];
     let mut base_buf = vec![0u8; OBD_MAX_IO];
-    const DIFF_CHUNK: usize = 16 * 1024;
+    // APFS extents can end on a 4 KiB boundary. Keep comparison chunks aligned
+    // to the disk, so a short extent cannot shift all following zero runs.
+    fn chunk_end(start: u64, sub: usize, len: usize) -> usize {
+        const CHUNK: usize = 16 * 1024;
+        (sub + CHUNK - (start as usize + sub) % CHUNK).min(len)
+    }
     #[cfg(target_os = "macos")]
     const MAX_EXTENT_QUERY: u64 = 256 * 1024 * 1024;
 
@@ -1731,7 +1736,7 @@ pub fn import_raw_diff_to_layer(
                             let mut sub = 0usize;
                             let mut dirty_start: Option<usize> = None;
                             while sub < chunk_len {
-                                let sub_end = (sub + DIFF_CHUNK).min(chunk_len);
+                                let sub_end = chunk_end(cur, sub, chunk_len);
                                 if !is_all_zero(&raw_buf[sub..sub_end]) {
                                     if dirty_start.is_none() {
                                         dirty_start = Some(sub);
@@ -1781,7 +1786,7 @@ pub fn import_raw_diff_to_layer(
                             base.read_exact_at(&mut base_buf[..chunk_len], cur)?;
                             let mut sub = 0usize;
                             while sub < chunk_len {
-                                let sub_end = (sub + DIFF_CHUNK).min(chunk_len);
+                                let sub_end = chunk_end(cur, sub, chunk_len);
                                 if is_all_zero(&base_buf[sub..sub_end]) {
                                     skipped_bytes += (sub_end - sub) as u64;
                                 } else {
@@ -1823,7 +1828,7 @@ pub fn import_raw_diff_to_layer(
         let mut sub = 0usize;
         let mut dirty_start: Option<usize> = None;
         while sub < to_read {
-            let sub_end = (sub + DIFF_CHUNK).min(to_read);
+            let sub_end = chunk_end(offset, sub, to_read);
             let r_slice = &raw_buf[sub..sub_end];
             let b_slice = &base_buf[sub..sub_end];
             if r_slice == b_slice {
@@ -2208,7 +2213,7 @@ mod tests {
             f.sync_all().unwrap();
         }
 
-        let status = std::process::Command::new("cp")
+        let status = std::process::Command::new("/bin/cp")
             .args([
                 "-c",
                 base_path.to_str().unwrap(),

@@ -4,7 +4,6 @@ use anyhow::{Context, Result};
 use nai_devices::{GuestMemory, IrqSink, MemoryDiscardSink};
 use nai_hvf::ffi::{hv_vcpu_t, HV_MEMORY_EXEC, HV_MEMORY_READ, HV_MEMORY_WRITE};
 use nai_hvf::{GuestPhysReader, HvfVcpu, HvfVm, PacKeys, VcpuState};
-use nai_protocol::{CONFIG_BLOCK_BASE, CONFIG_BLOCK_SIZE, FIRMWARE_BASE, FIRMWARE_SIZE};
 use nai_snapshot::{
     CanonicalMemory, DiscardFastOutcome, GuestFreeBitmap, COW_CHUNK_BYTES, PAGE_SIZE,
 };
@@ -84,10 +83,7 @@ pub fn coalesce_guest_ranges(ranges: &mut Vec<(u64, u64)>) {
     ranges.truncate(write_idx + 1);
 }
 
-/// Optional host-mapped read-only DAX file (`O_RDONLY + MAP_PRIVATE + MADV_RANDOM + HV_MEMORY_RWX`)
-/// exposed at `DYLD_DAX_BASE_GPA = 0x0c_0000_0000`.
-pub const DYLD_DAX_BASE_GPA: u64 = 0x0c_0000_0000;
-
+/// File-backed DAX mapping at the address selected by the machine.
 pub struct DaxMapping {
     _file: std::fs::File,
     path: std::path::PathBuf,
@@ -162,11 +158,10 @@ impl Drop for DaxMapping {
     }
 }
 
-/// Composite guest memory supporting RAM (`0x1_0000_0000+`), Firmware (`0x0010_0000`), and Config Block (`0x0040_0000`).
+/// Guest DRAM and board-specific mappings outside the snapshot RAM range.
 pub struct MachineMemory {
     pub ram: CanonicalMemory,
-    pub firmware: CanonicalMemory,
-    pub config_block: CanonicalMemory,
+    regions: Vec<(CanonicalMemory, bool)>,
     pub dax: Option<DaxMapping>,
     guest_free_bitmap: Mutex<Option<GuestFreeBitmap>>,
     stage2_remap_lock: Mutex<()>,
@@ -180,24 +175,29 @@ pub struct MachineMemory {
 
 impl MachineMemory {
     pub fn new(ram: CanonicalMemory) -> Result<Self> {
-        Self::new_with_dax(ram, None, DYLD_DAX_BASE_GPA)
+        Self::new_with_options(ram, None, 0, &[])
     }
 
-    pub fn new_with_dax(
+    pub(crate) fn new_with_options(
         ram: CanonicalMemory,
         dax_file: Option<&std::path::Path>,
         dax_gpa: u64,
+        mappings: &[(u64, u64, bool)],
     ) -> Result<Self> {
-        let firmware = CanonicalMemory::allocate(FIRMWARE_BASE, FIRMWARE_SIZE)?;
-        let config_block = CanonicalMemory::allocate(CONFIG_BLOCK_BASE, CONFIG_BLOCK_SIZE)?;
+        let mut regions = Vec::new();
+        for &(base, size, executable) in mappings {
+            regions.push((CanonicalMemory::allocate(base, size)?, executable));
+        }
+        if dax_file.is_some() {
+            anyhow::ensure!(ram.guest_base() + ram.size() <= dax_gpa, "RAM overlaps DAX");
+        }
         let dax = match dax_file {
             Some(path) => Some(DaxMapping::open(path, dax_gpa)?),
             None => None,
         };
         Ok(Self {
             ram,
-            firmware,
-            config_block,
+            regions,
             dax,
             guest_free_bitmap: Mutex::new(None),
             stage2_remap_lock: Mutex::new(()),
@@ -337,20 +337,18 @@ impl MachineMemory {
                 self.ram.size() as usize,
                 rwx,
             )?;
-            // CRITICAL: Ambrosia stores its `.bss`, `static mut L1/L2`, `SLOT`, and stack
-            // inside `[0x0010_0000, 0x0020_0000)` so Firmware MUST be mapped RWX!
-            vm.map_memory(
-                self.firmware.hva_ptr() as *mut std::ffi::c_void,
-                self.firmware.guest_base(),
-                self.firmware.size() as usize,
-                rwx,
-            )?;
-            vm.map_memory(
-                self.config_block.hva_ptr() as *mut std::ffi::c_void,
-                self.config_block.guest_base(),
-                self.config_block.size() as usize,
-                HV_MEMORY_READ | HV_MEMORY_WRITE,
-            )?;
+            for (region, executable) in &self.regions {
+                vm.map_memory(
+                    region.hva_ptr() as *mut std::ffi::c_void,
+                    region.guest_base(),
+                    region.size() as usize,
+                    if *executable {
+                        rwx
+                    } else {
+                        HV_MEMORY_READ | HV_MEMORY_WRITE
+                    },
+                )?;
+            }
             if let Some(ref dax) = self.dax {
                 vm.map_memory(dax.ptr, dax.gpa, dax.size as usize, rwx)?;
                 tracing::info!(
@@ -366,16 +364,13 @@ impl MachineMemory {
     fn region_for(&self, gpa: u64) -> Option<&CanonicalMemory> {
         if gpa >= self.ram.guest_base() && gpa < self.ram.guest_base() + self.ram.size() {
             Some(&self.ram)
-        } else if gpa >= self.firmware.guest_base()
-            && gpa < self.firmware.guest_base() + self.firmware.size()
-        {
-            Some(&self.firmware)
-        } else if gpa >= self.config_block.guest_base()
-            && gpa < self.config_block.guest_base() + self.config_block.size()
-        {
-            Some(&self.config_block)
         } else {
-            None
+            self.regions
+                .iter()
+                .map(|(region, _)| region)
+                .find(|region| {
+                    gpa >= region.guest_base() && gpa < region.guest_base() + region.size()
+                })
         }
     }
 }
@@ -486,6 +481,9 @@ impl LiveControl {
         let mut g = self.pause_mu.lock();
         g.pause_requested = false;
         self.pause_cv.notify_all();
+        while g.paused_count != 0 {
+            self.pause_cv.wait(&mut g);
+        }
     }
 
     /// Return `true` when vCPUs are currently paused (either for live snapshot or user `pause`).
@@ -516,19 +514,20 @@ impl LiveControl {
         }
         // Snapshot this vCPU's live register state before blocking on the barrier
         drop(g);
-        if let Ok(st) = vcpu.save_state(powered_on) {
-            let mut s = states.lock();
-            if (vcpu.index() as usize) < s.len() {
-                s[vcpu.index() as usize] = Some(st);
-            }
-        }
+        // Always replace the previous generation, even on a failed register read.
+        let state = vcpu
+            .save_state(powered_on)
+            .inspect_err(|e| tracing::error!(cpu=vcpu.index(), %e, "vCPU capture failed"))
+            .ok();
+        states.lock()[vcpu.index() as usize] = state;
         let mut g = self.pause_mu.lock();
         g.paused_count += 1;
         self.pause_cv.notify_all();
         while g.pause_requested && !self.shutdown_flag.load(Ordering::Relaxed) {
             self.pause_cv.wait(&mut g);
         }
-        g.paused_count = g.paused_count.saturating_sub(1);
+        g.paused_count -= 1;
+        self.pause_cv.notify_all();
     }
 }
 

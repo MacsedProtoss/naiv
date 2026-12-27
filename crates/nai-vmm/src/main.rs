@@ -16,9 +16,9 @@ mod selftest;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use nai_machine::VmMachine;
+use nai_machine::{Machine, VmMachine, Vmapple};
 use nai_net::VmUserspaceNat;
-use nai_protocol::{BootMode, DiskBackendKind, VmConfig, FIRMWARE_BASE, RAM_BASE_GPA};
+use nai_protocol::{DiskBackendKind, LaunchConfig, MachineConfig};
 use nai_snapshot::{CanonicalMemory, SnapshotStore, VmStateBlob};
 use nai_storage::{is_remote_layer_uri, BlockBackend, OverlayBdBackend, RawApfsBackend};
 use std::fs::OpenOptions;
@@ -31,7 +31,7 @@ use tokio::net::UnixListener;
 #[derive(Parser, Debug)]
 #[command(name = "nai-vmm", about = "Hypervisor.framework child VMM for nai")]
 struct Args {
-    /// Path to JSON-serialized `VmConfig`.
+    /// Path to JSON-serialized `LaunchConfig`.
     #[arg(long)]
     config: Option<PathBuf>,
 
@@ -279,8 +279,19 @@ async fn async_main(args: Args) -> Result<()> {
         return selftest::run_real_hvf_cow_fork_selftest().await;
     }
 
-    let config_path = args.config.context("--config is required")?;
-    let mut config: VmConfig = serde_json::from_slice(&std::fs::read(&config_path)?)?;
+    let config_path = args.config.as_ref().context("--config is required")?;
+    let config: LaunchConfig = serde_json::from_slice(&std::fs::read(config_path)?)?;
+    match config.vm.machine.machine_type() {
+        nai_protocol::MachineType::Vphone600apV1 => {
+            anyhow::bail!("use nai-vmm-vphone for vphone guests")
+        }
+        nai_protocol::MachineType::VmappleV1 => launch::<Vmapple>(args, config).await,
+    }
+}
+
+async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<()> {
+    config.validate_bindings().map_err(anyhow::Error::msg)?;
+    let has_nic = !config.vm.network_interfaces.is_empty();
     let run_dir = args.run_dir.context("--run-dir is required")?;
     let snapshots_dir = args
         .snapshots_dir
@@ -290,28 +301,61 @@ async fn async_main(args: Args) -> Result<()> {
     let store = Arc::new(SnapshotStore::new(&snapshots_dir)?);
 
     // 1. Compose RAM (fresh or multi-layer COW via mach_vm_remap)
-    let ram_bytes = config.memory_mib * 1024 * 1024;
-    let (ram, restored_vmstate, parent_manifest, has_parent) =
-        if let Some(ref snap_id) = config.snapshot_parent_id {
-            let chain = store.resolve_ancestor_chain(snap_id)?;
-            let tip = chain.last().cloned();
-            let ram = store.compose_memory(RAM_BASE_GPA, &chain)?;
-            let vmstate_path = store.snapshot_dir(snap_id).join("vmstate.bin");
-            (ram, Some(vmstate_path), tip, true)
-        } else {
-            (
-                CanonicalMemory::allocate(RAM_BASE_GPA, ram_bytes)?,
-                None,
-                None,
-                false,
-            )
-        };
+    let ram_bytes = config.vm.memory_mib * 1024 * 1024;
+    let chain = config
+        .disk_parent
+        .as_deref()
+        .map(|id| store.resolve_ancestor_chain(id))
+        .transpose()?
+        .unwrap_or_default();
+    let parent_manifest = chain.last();
+    anyhow::ensure!(
+        !config.restore || parent_manifest.is_some(),
+        "restore requires a snapshot"
+    );
+    if let Some(m) = parent_manifest {
+        anyhow::ensure!(
+            m.disk_artifact.backend == config.vm.storage.root.disk_backend
+                && m.machine_type == M::KIND,
+            "snapshot disk or machine mismatch"
+        );
+    }
+    let (ram, restored_vmstate) = if let Some(snap_id) = config.restore_from() {
+        anyhow::ensure!(
+            chain.iter().all(|s| s.machine_type == M::KIND),
+            "snapshot machine mismatch"
+        );
+        anyhow::ensure!(
+            chain
+                .iter()
+                .all(|m| m.cpus == config.vm.cpus && m.memory_bytes == ram_bytes),
+            "snapshot CPU or memory size differs from launch configuration"
+        );
+        anyhow::ensure!(
+            chain
+                .iter()
+                .all(|m| m.network_interfaces == config.vm.network_interfaces),
+            "snapshot NIC mismatch"
+        );
+        let ram = store.compose_memory(M::LAYOUT.ram_base, &chain)?;
+        let vmstate_path = store.snapshot_dir(snap_id).join("vmstate.bin");
+        (ram, Some(vmstate_path))
+    } else {
+        (
+            CanonicalMemory::allocate(M::LAYOUT.ram_base, ram_bytes)?,
+            None,
+        )
+    };
 
     // 1b. Reconcile Split-Mapping DAX window with parent snapshot metadata (transparent restore).
-    if let Some(ref tip) = parent_manifest {
+    if let Some(tip) = parent_manifest.filter(|_| config.restore) {
+        anyhow::ensure!(
+            tip.devices == config.vm.devices,
+            "snapshot devices differ from launch devices"
+        );
         match tip.dax {
             Some(ref snap_dax) => {
-                if config.dax_mode == nai_protocol::DaxMode::Disabled {
+                if config.runtime.dax_mode == nai_protocol::DaxMode::Disabled {
                     anyhow::bail!(
                         "snapshot '{}' requires Split-Mapping DAX ({}) and cannot be restored with dax_mode=disabled",
                         tip.snapshot_id,
@@ -319,7 +363,7 @@ async fn async_main(args: Args) -> Result<()> {
                     );
                 }
                 let resolved = config
-                    .dax_file
+                    .runtime.dax_file
                     .clone()
                     .filter(|p| p.is_file())
                     .or_else(|| snap_dax.path.is_file().then(|| snap_dax.path.clone()))
@@ -357,39 +401,50 @@ async fn async_main(args: Args) -> Result<()> {
                     size = snap_dax.size,
                     "auto-attached Split-Mapping DAX from snapshot manifest"
                 );
-                config.dax_file = Some(resolved);
+                config.runtime.dax_file = Some(resolved);
             }
             None => {
                 // Snapshot booted without Split-Mapping DAX; do not map an unused 5+ GiB DAX VMA.
-                config.dax_mode = nai_protocol::DaxMode::Disabled;
-                config.dax_file = None;
+                config.runtime.dax_mode = nai_protocol::DaxMode::Disabled;
+                config.runtime.dax_file = None;
             }
         }
     }
 
     // 2. Open COW block backend (OverlayBD or RawAPFS)
-    let root_disk: Arc<dyn BlockBackend> = match config.disk_backend {
+    let root_disk: Arc<dyn BlockBackend> = match config.vm.storage.root.disk_backend {
         DiskBackendKind::OverlayBd => {
-            let mut resolved_lowers: Vec<PathBuf> = if !config.overlaybd_lower_layers.is_empty() {
-                config.overlaybd_lower_layers.clone()
-            } else if let Some(ref base) = args.root_disk {
-                vec![base.clone()]
-            } else if !config.root_disk.as_os_str().is_empty()
-                && (config.root_disk.to_str().is_some_and(is_remote_layer_uri)
-                    || config.root_disk.exists())
-            {
-                vec![config.root_disk.clone()]
-            } else {
-                vec![]
-            };
+            let mut resolved_lowers: Vec<PathBuf> =
+                if !config.vm.storage.root.overlaybd_lower_layers.is_empty() {
+                    config.vm.storage.root.overlaybd_lower_layers.clone()
+                } else if let Some(ref base) = args.root_disk {
+                    vec![base.clone()]
+                } else if !config.vm.storage.root.root_disk.as_os_str().is_empty()
+                    && (config
+                        .vm
+                        .storage
+                        .root
+                        .root_disk
+                        .to_str()
+                        .is_some_and(is_remote_layer_uri)
+                        || config.vm.storage.root.root_disk.exists())
+                {
+                    vec![config.vm.storage.root.root_disk.clone()]
+                } else {
+                    vec![]
+                };
             let mut base_lowers = resolved_lowers.clone();
-            if let Some(ref snap_id) = config.snapshot_parent_id {
-                let chain = store.resolve_ancestor_chain(snap_id)?;
+            if !chain.is_empty() {
                 if resolved_lowers.is_empty() {
                     if let Some(root_m) = chain.first() {
                         for p in &root_m.disk_artifact.base_lower_layers {
                             let is_remote = p.to_str().is_some_and(is_remote_layer_uri);
-                            if (is_remote || p.exists()) && !resolved_lowers.contains(p) {
+                            anyhow::ensure!(
+                                is_remote || p.exists(),
+                                "missing base layer {}",
+                                p.display()
+                            );
+                            if !resolved_lowers.contains(p) {
                                 resolved_lowers.push(p.clone());
                             }
                         }
@@ -398,14 +453,19 @@ async fn async_main(args: Args) -> Result<()> {
                 }
                 for m in &chain {
                     let delta = store.snapshot_dir(&m.snapshot_id).join("disk.obd");
-                    if delta.exists() && !resolved_lowers.contains(&delta) {
+                    anyhow::ensure!(
+                        delta.is_file(),
+                        "missing snapshot layer {}",
+                        delta.display()
+                    );
+                    if !resolved_lowers.contains(&delta) {
                         resolved_lowers.push(delta);
                     }
                 }
             }
             // Persist resolved base lower layers into config so snapshots taken from
             // this VM record their base image layers for future `nai-manager` forks.
-            config.overlaybd_lower_layers = base_lowers;
+            config.vm.storage.root.overlaybd_lower_layers = base_lowers;
 
             let remote_layers: Vec<String> = if resolved_lowers
                 .iter()
@@ -518,13 +578,13 @@ async fn async_main(args: Args) -> Result<()> {
             }
         }
         DiskBackendKind::RawApfs => {
-            let snap_disk = config.snapshot_parent_id.as_ref().and_then(|sid| {
-                let p = store.snapshot_dir(sid).join("disk.raw");
-                p.exists().then_some(p)
-            });
+            let snap_disk = config
+                .disk_parent
+                .as_ref()
+                .map(|sid| store.snapshot_dir(sid).join("disk.raw"));
             let src = snap_disk
                 .or(args.root_disk)
-                .or_else(|| Some(config.root_disk.clone()))
+                .or_else(|| Some(config.vm.storage.root.root_disk.clone()))
                 .context("--root-disk required for raw-apfs")?;
             let dst = run_dir.join("root.raw");
             if !dst.exists() {
@@ -576,16 +636,18 @@ async fn async_main(args: Args) -> Result<()> {
         root_disk
     };
 
-    let snap_aux = config.snapshot_parent_id.as_ref().and_then(|sid| {
+    let snap_aux = config.restore_from().and_then(|sid| {
         parent_manifest
             .as_ref()
             .and_then(|m| m.aux_file.as_ref())
             .map(|f| store.snapshot_dir(sid).join(f))
-            .filter(|p| p.exists())
     });
     let aux_src = snap_aux
         .or(args.aux_disk)
-        .or_else(|| config.aux_disk.clone());
+        .or_else(|| config.vm.machine.aux_disk().cloned());
+    if aux_src.is_some() && M::KIND != nai_protocol::MachineType::VmappleV1 {
+        anyhow::bail!("auxiliary storage requires Vmapple");
+    }
     let aux_dst = run_dir.join("aux.raw");
     let aux_disk: Option<Arc<dyn BlockBackend>> = if let Some(ref aux_path) = aux_src {
         if !aux_dst.exists() {
@@ -597,7 +659,10 @@ async fn async_main(args: Args) -> Result<()> {
         None
     };
     if aux_disk.is_some() {
-        config.aux_disk = Some(aux_dst);
+        match &mut config.vm.machine {
+            MachineConfig::VmappleV1 { assets, .. } => assets.aux_disk = Some(aux_dst),
+            _ => anyhow::bail!("aux disk requires Vmapple"),
+        }
     }
 
     // 3. Load restored vmstate before spawning NAT/dial.sock or building VmMachine so
@@ -611,10 +676,10 @@ async fn async_main(args: Args) -> Result<()> {
     };
 
     // 4. Start per-VM event-driven `smoltcp 0.14` userspace network engine + `vm-<id>.dial.sock`
-    let dial_sock = if config.dial_sock.as_os_str().is_empty() {
+    let dial_sock = if config.runtime.dial_sock.as_os_str().is_empty() {
         run_dir.join(format!("vm-{}.dial.sock", config.vm_id))
     } else {
-        config.dial_sock.clone()
+        config.runtime.dial_sock.clone()
     };
     let nat = VmUserspaceNat::with_snapshot(&dial_sock, config.initial_network_snapshot())?;
     if let Some(port) = restored_blob
@@ -624,8 +689,9 @@ async fn async_main(args: Args) -> Result<()> {
         use nai_devices::NetFrameChannel;
         nat.set_next_ephemeral_port(port);
     }
-    let _nat_task = nat.spawn()?;
-    let port_forwards = nai_net::spawn_port_forwards(dial_sock.clone(), &config.ports).await?;
+    let _nat_task = has_nic.then(|| nat.spawn()).transpose()?;
+    let port_forwards =
+        nai_net::spawn_port_forwards(dial_sock.clone(), &config.runtime.ports).await?;
     for pf in &port_forwards {
         tracing::info!(
             vm_id = %config.vm_id,
@@ -639,6 +705,7 @@ async fn async_main(args: Args) -> Result<()> {
 
     // 5. Open serial log
     let serial_path = config
+        .runtime
         .serial_log
         .clone()
         .unwrap_or_else(|| run_dir.join("serial.log"));
@@ -666,20 +733,19 @@ async fn async_main(args: Args) -> Result<()> {
         &config,
         &run_dir,
         &store,
-        parent_manifest.as_ref(),
+        &chain,
         data_storaged_sock.as_deref(),
         &data_cache_dir,
     )?;
 
     // Build VmMachine
-    let machine = Arc::new(VmMachine::build(
+    let machine = Arc::new(VmMachine::<M>::build(
         config.clone(),
         ram,
         root_disk,
         aux_disk,
         nat.clone(),
         Some(Box::new(serial_file)),
-        has_parent,
         restored_blob.as_ref().map(|b| &b.devices),
         attachments,
     )?);
@@ -702,43 +768,52 @@ async fn async_main(args: Args) -> Result<()> {
         }
     }
 
-    // Always populate firmware & config block (Ambrosia/macOS expects config block readable)
-    let _ = machine.load_boot_payload();
-
-    if let Some(ref blob) = restored_blob {
-        machine.restore_devices_from_blob(blob);
-    }
-
+    // Restored registers replace the reset PC before any guest instruction executes.
+    let handover = if let Some(blob) = &restored_blob {
+        machine.restore_regions(
+            &store.snapshot_dir(
+                config
+                    .restore_from()
+                    .map(String::as_str)
+                    .context("missing parent")?,
+            ),
+        )?;
+        machine.restore_devices_from_blob(blob)?;
+        nai_machine::BootHandover {
+            entry_pc: M::RESET_PC,
+            x0: 0,
+        }
+    } else {
+        M::boot(&machine).context("load boot payload")?
+    };
     // Attach initial virtual USB UVC camera if configured (including on COW fork).
-    if let (Some(ref xhci), Some(ref cam_spec_str)) = (&machine.xhci, &config.camera) {
+    if let (Some(ref xhci), Some(ref cam_spec_str)) = (&machine.xhci, &config.runtime.camera) {
         let spec = nai_devices::CameraSourceSpec::parse(cam_spec_str)
             .with_context(|| format!("parse config.camera '{cam_spec_str}'"))?;
-        xhci.attach_camera(spec, config.camera_label.as_deref())
+        xhci.attach_camera(spec, config.runtime.camera_label.as_deref())
             .with_context(|| format!("attach initial camera '{cam_spec_str}'"))?;
     }
 
-    let entry_pc = match config.boot_mode {
-        BootMode::Ambrosia { .. } => FIRMWARE_BASE,
-        BootMode::DirectKernel { .. } => RAM_BASE_GPA,
-        BootMode::Vphone { .. } => {
-            anyhow::bail!("MachineProfile::Vphone / BootMode::Vphone requires nai-vmm-vphone")
-        }
-    };
-
     // 6. Background event-driven RX pump delivering host->guest Ethernet frames into virtio-net
-    let rx_machine = Arc::clone(&machine);
-    let rx_nat = Arc::clone(&nat);
-    let _rx_pump = std::thread::Builder::new()
-        .name("nai-net-rx-pump".to_string())
-        .spawn(move || {
-            use nai_devices::NetFrameChannel;
-            while !rx_machine.shutdown_flag.load(Ordering::Relaxed) {
-                let delivered = rx_machine.pump_net_rx();
-                if delivered == 0 {
-                    rx_nat.wait_for_guest(Duration::from_millis(50));
-                }
-            }
-        })?;
+    let _rx_pump = if has_nic {
+        let rx_machine = Arc::clone(&machine);
+        let rx_nat = Arc::clone(&nat);
+        Some(
+            std::thread::Builder::new()
+                .name("nai-net-rx-pump".to_string())
+                .spawn(move || {
+                    use nai_devices::NetFrameChannel;
+                    while !rx_machine.shutdown_flag.load(Ordering::Relaxed) {
+                        let delivered = rx_machine.pump_net_rx();
+                        if delivered == 0 {
+                            rx_nat.wait_for_guest(Duration::from_millis(50));
+                        }
+                    }
+                })?,
+        )
+    } else {
+        None
+    };
 
     // 6b. Background UVC camera frame pump (zero-overhead when unattached/idle)
     let _cam_pump = if machine.xhci.is_some() {
@@ -787,16 +862,19 @@ async fn async_main(args: Args) -> Result<()> {
                 if rec_machine.reclaim.active_mode() != nai_protocol::MemoryReclaimMode::Balloon {
                     continue;
                 }
-                let polled_agent = rec_machine.reclaim.needs_agent_poll();
+                let polled_agent = has_nic && rec_machine.reclaim.needs_agent_poll();
                 let agent_stats = if polled_agent {
                     control_rpc::query_agent_mem_stats_quiet(&rec_dial_sock).await
                 } else {
                     None
                 };
                 let blk_ops = rec_machine.root_blk_backend.io_ops();
-                let net_frames = rec_machine.net_backend.io_frames();
+                let net_frames = rec_machine
+                    .net_backend
+                    .as_ref()
+                    .map_or(0, |net| net.io_frames());
                 let gpu_frames = rec_machine
-                    .gpu_stats()
+                    .display_stats()
                     .map(|s| s.guest_present_count)
                     .unwrap_or(0);
                 rec_machine.reclaim.evaluate_tick(
@@ -811,10 +889,10 @@ async fn async_main(args: Args) -> Result<()> {
     }
 
     // 7. Live Control Socket (`status`, `snapshot`, `shutdown`)
-    let control_sock = if config.control_sock.as_os_str().is_empty() {
+    let control_sock = if config.runtime.control_sock.as_os_str().is_empty() {
         run_dir.join(format!("vm-{}.ctrl.sock", config.vm_id))
     } else {
-        config.control_sock.clone()
+        config.runtime.control_sock.clone()
     };
     let _ = std::fs::remove_file(&control_sock);
     let ctrl_listener = UnixListener::bind(&control_sock)
@@ -843,7 +921,7 @@ async fn async_main(args: Args) -> Result<()> {
     });
 
     // Optional detached zero-copy Metal window (keeps `nai-vmm` strictly headless-capable).
-    let mut viewer_child = if args.window && machine.gpu.is_some() {
+    let mut viewer_child = if args.window && machine.display.is_some() {
         let exe = std::env::current_exe().context("resolve nai-vmm executable path")?;
         let title = format!("nai — {}", config.vm_id);
         let child = std::process::Command::new(exe)
@@ -861,7 +939,7 @@ async fn async_main(args: Args) -> Result<()> {
 
     // Optional automatic background hardware screen recording (`--record <out.mp4>`).
     if let Some(record_out) = args.record.clone() {
-        if machine.gpu.is_some() {
+        if machine.display.is_some() {
             let codec = nai_gpu::recorder::VideoCodec::parse(&args.record_codec)?;
             let max_fps = if args.record_fps == 0 {
                 None
@@ -892,8 +970,8 @@ async fn async_main(args: Args) -> Result<()> {
 
     tracing::info!(
         vm_id = %config.vm_id,
-        cpus = config.cpus,
-        ram_mib = config.memory_mib,
+        cpus = config.vm.cpus,
+        ram_mib = config.vm.memory_mib,
         dial_sock = %dial_sock.display(),
         control_sock = %control_sock.display(),
         serial_log = %serial_path.display(),
@@ -902,7 +980,10 @@ async fn async_main(args: Args) -> Result<()> {
 
     let run_machine = Arc::clone(&machine);
     let run_res = tokio::task::spawn_blocking(move || {
-        run_machine.run_live_in(entry_pc, restored_blob, Some(&run_dir))
+        run_machine.run_live_in(handover, restored_blob, Some(&run_dir), || {
+            nai_protocol::wait_for_manager()?;
+            Ok(())
+        })
     })
     .await?;
     // Durably flush root and writable data disks (F_FULLFSYNC) before exit so offline layer

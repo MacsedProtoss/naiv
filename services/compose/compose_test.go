@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -383,14 +384,17 @@ func TestReviewFixesForkDecodeBuildRecreateCommandExecRemoteFirmwareAndIgnoreUpl
 			createCalls++
 			var body struct {
 				Config struct {
-					VmID     string            `json:"vm_id"`
-					BootMode map[string]any    `json:"boot_mode"`
-					Labels   map[string]string `json:"labels"`
+					VmID    string            `json:"vm_id"`
+					Machine map[string]any    `json:"machine"`
+					Labels  map[string]string `json:"labels"`
 				} `json:"config"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			// Verify remote-safe firmware omission: firmware_path must NOT be hardcoded to client path!
-			if _, hasFW := body.Config.BootMode["firmware_path"]; hasFW {
+			if _, guessed := body.Config.Machine["kind"]; guessed {
+				t.Errorf("wrong machine %v", body.Config.Machine)
+			}
+			if _, hasFW := body.Config.Machine["firmware_path"]; hasFW {
 				http.Error(w, "firmware_path should be omitted by default", http.StatusBadRequest)
 				return
 			}
@@ -503,7 +507,9 @@ services:
 	if len(execSeen) != 1 || execSeen[0].Name != "app" {
 		t.Fatalf("expected ExecCommandHook invoked once for app, got %+v", execSeen)
 	}
-	if forkPayloadSeen == nil || forkPayloadSeen["display_width"] != float64(1600) || forkPayloadSeen["display_hidpi"] != true || forkPayloadSeen["camera"] != "test-pattern" {
+	if !reflect.DeepEqual(forkPayloadSeen["display_size"], []any{float64(1600), float64(900)}) ||
+		forkPayloadSeen["display"] != true || forkPayloadSeen["hidpi"] != true || forkPayloadSeen["camera"] != "test-pattern" ||
+		forkPayloadSeen["cpus"] != nil || forkPayloadSeen["memory_mib"] != nil {
 		t.Fatalf("fork payload missing display/camera fields: %+v", forkPayloadSeen)
 	}
 

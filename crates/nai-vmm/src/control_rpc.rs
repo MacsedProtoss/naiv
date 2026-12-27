@@ -9,7 +9,7 @@ use nai_machine::{HostPressureLevel, VmMachine};
 use nai_net::VmUserspaceNat;
 use nai_protocol::{
     AgentMemStats, DiskMountMode, MemoryReclaimMode, RpcRequest, RpcResponse, SnapshotCommitMode,
-    VmNetworkPolicy, VmNetworkRoutingSnapshot, NAI_AGENT_GUEST_PORT,
+    NAI_AGENT_GUEST_PORT,
 };
 use nai_snapshot::SnapshotStore;
 use std::path::PathBuf;
@@ -70,9 +70,9 @@ async fn request_agent_quiesce_trim_ubc(dial_sock: &std::path::Path) {
     }
 }
 
-pub(crate) async fn serve_control_sock(
+pub(crate) async fn serve_control_sock<M: nai_machine::Machine>(
     listener: UnixListener,
-    machine: Arc<VmMachine>,
+    machine: Arc<VmMachine<M>>,
     store: Arc<SnapshotStore>,
     run_dir: PathBuf,
     recorder: Arc<RecorderSupervisor>,
@@ -106,12 +106,9 @@ pub(crate) async fn serve_control_sock(
                     }
                 };
                 if req.method == "display_subscribe" {
-                    let Some(ref gpu) = machine.gpu else {
-                        let resp = RpcResponse::err(
-                            req.id,
-                            -32000,
-                            "VM has no active ParavirtualizedGraphics display",
-                        );
+                    let Some(ref display) = machine.display else {
+                        let resp =
+                            RpcResponse::err(req.id, -32000, "VM has no active display backend");
                         let _ = wr
                             .write_all(
                                 format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes(),
@@ -136,13 +133,13 @@ pub(crate) async fn serve_control_sock(
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     let _recorder_guard = is_recorder.then(|| recorder.acquire_external_guard());
-                    let _viewer_guard = gpu.attach_viewer_paced(max_fps);
+                    let _viewer_guard = display.attach_viewer_paced(max_fps);
                     machine.reclaim.note_activity();
-                    let mut frame_rx = gpu.subscribe_frames();
-                    let mut cursor_rx = gpu.subscribe_cursor();
+                    let mut frame_rx = display.subscribe_frames();
+                    let mut cursor_rx = display.subscribe_cursor();
                     let mut last_sent_glyph_hash: u64 = 0;
 
-                    if let Ok(info) = gpu.display_info() {
+                    if let Ok(info) = display.display_info() {
                         let msg = serde_json::json!({ "event": "frame", "frame": info });
                         if wr.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
                             break;
@@ -238,7 +235,10 @@ fn parse_mouse_button(val: Option<&serde_json::Value>) -> MouseButton {
     }
 }
 
-fn resolve_abs_coords(params: &serde_json::Value, machine: &VmMachine) -> Option<(u32, u32)> {
+fn resolve_abs_coords(
+    params: &serde_json::Value,
+    machine: &VmMachine<impl nai_machine::Machine>,
+) -> Option<(u32, u32)> {
     if let (Some(xn), Some(yn)) = (
         params.get("x_norm").and_then(|v| v.as_u64()),
         params.get("y_norm").and_then(|v| v.as_u64()),
@@ -253,21 +253,18 @@ fn resolve_abs_coords(params: &serde_json::Value, machine: &VmMachine) -> Option
         params.get("y").and_then(|v| v.as_f64()),
     ) {
         let (w, h) = machine
-            .gpu_stats()
+            .display_stats()
             .filter(|s| s.width > 0 && s.height > 0)
             .map(|s| (s.width, s.height))
-            .unwrap_or((
-                machine.config.display_width.unwrap_or(1280),
-                machine.config.display_height.unwrap_or(800),
-            ));
+            .unwrap_or_else(|| machine.config.vm.devices.display_size());
         return Some(pixels_to_abs(x, y, w, h));
     }
     None
 }
 
-async fn handle_control_rpc(
+async fn handle_control_rpc<M: nai_machine::Machine>(
     req: RpcRequest,
-    machine: &Arc<VmMachine>,
+    machine: &Arc<VmMachine<M>>,
     store: &Arc<SnapshotStore>,
     run_dir: &std::path::Path,
     recorder: &Arc<RecorderSupervisor>,
@@ -276,7 +273,7 @@ async fn handle_control_rpc(
 ) -> RpcResponse {
     match req.method.as_str() {
         "status" => {
-            let gpu = machine.gpu_stats().map(|s| {
+            let gpu = machine.display_stats().map(|s| {
                 serde_json::json!({
                     "width": s.width,
                     "height": s.height,
@@ -292,13 +289,13 @@ async fn handle_control_rpc(
                 req.id,
                 serde_json::json!({
                     "vm_id": machine.config.vm_id,
-                    "profile": machine.config.profile,
-                    "cpus": machine.config.cpus,
-                    "memory_mib": machine.config.memory_mib,
+                    "devices": machine.config.vm.devices,
+                    "cpus": machine.config.vm.cpus,
+                    "memory_mib": machine.config.vm.memory_mib,
                     "running": !machine.shutdown_flag.load(Ordering::Relaxed),
                     "paused": machine.control.is_paused(),
                     "panicked": machine.pvpanic.has_panicked(),
-                    "gpu": gpu,
+                    "display": gpu,
                     "input": {
                         "keyboard": machine.input_kbd.is_some(),
                         "trackpad": machine.input_trackpad().is_some(),
@@ -310,25 +307,18 @@ async fn handle_control_rpc(
             )
         }
         "display_info" => {
-            let Some(ref gpu) = machine.gpu else {
-                return RpcResponse::err(
-                    req.id,
-                    -32000,
-                    "VM has no active ParavirtualizedGraphics display",
-                );
+            let Some(ref display) = machine.display else {
+                return RpcResponse::err(req.id, -32000, "VM has no active display backend");
             };
-            match gpu.display_info() {
+            match display.display_info() {
                 Ok(info) => RpcResponse::ok(req.id, serde_json::to_value(info).unwrap()),
                 Err(e) => RpcResponse::err(req.id, -32000, format!("display_info failed: {e:#}")),
             }
         }
         "display_resize" => {
-            let Some(ref gpu) = machine.gpu else {
-                return RpcResponse::err(
-                    req.id,
-                    -32000,
-                    "VM has no active ParavirtualizedGraphics display",
-                );
+            let _operation = machine.lock_operation();
+            let Some(ref display) = machine.display else {
+                return RpcResponse::err(req.id, -32000, "VM has no active display backend");
             };
             if recorder.is_recording() {
                 return RpcResponse::err(
@@ -362,7 +352,7 @@ async fn handle_control_rpc(
                     "specify both 'width' and 'height' (in logical points), and/or 'scale' (1..=3) / 'hidpi' (bool)",
                 );
             }
-            let stats = gpu.stats();
+            let stats = display.stats();
             let cur_scale = stats.scale_factor.clamp(1, 3);
             let new_scale = explicit_scale.unwrap_or(cur_scale);
             let effective_hidpi = new_scale >= 2;
@@ -387,7 +377,7 @@ async fn handle_control_rpc(
                 .unwrap_or(60) as u32;
             let (phys_w, phys_h) =
                 nai_gpu::logical_to_physical_dims_scaled(logical_w, logical_h, new_scale);
-            match gpu.reconfigure_display_scaled(phys_w, phys_h, refresh_hz, explicit_scale) {
+            match display.reconfigure_display_scaled(phys_w, phys_h, refresh_hz, explicit_scale) {
                 Ok(()) => RpcResponse::ok(
                     req.id,
                     serde_json::json!({
@@ -851,7 +841,7 @@ async fn handle_control_rpc(
                     }
                     let (w, h) = m.capture_screenshot_png(&out_for_task)?;
                     let bytes = std::fs::metadata(&out_for_task)?.len();
-                    Ok((w, h, bytes, m.gpu_stats()))
+                    Ok((w, h, bytes, m.display_stats()))
                 },
             )
             .await;
@@ -884,7 +874,7 @@ async fn handle_control_rpc(
                 .get("parent_id")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
-                .or_else(|| machine.config.snapshot_parent_id.clone());
+                .or_else(|| machine.config.disk_parent.clone());
             let mode = match req.params.get("mode").and_then(|v| v.as_str()) {
                 Some("committed") => SnapshotCommitMode::Committed,
                 _ => SnapshotCommitMode::Sealed,
@@ -906,10 +896,10 @@ async fn handle_control_rpc(
                 .map(|ms| Duration::from_millis(ms.clamp(200, 60_000)));
 
             let was_paused = machine.control.is_paused();
-            let dial_sock = if machine.config.dial_sock.as_os_str().is_empty() {
+            let dial_sock = if machine.config.runtime.dial_sock.as_os_str().is_empty() {
                 run_dir.join(format!("vm-{}.dial.sock", machine.config.vm_id))
             } else {
-                machine.config.dial_sock.clone()
+                machine.config.runtime.dial_sock.clone()
             };
             // Flush cold guest UBC file cache (`vm.naios_reclaim_now=1` on `naios-xnu`, or
             // `/usr/sbin/purge` on Stock macOS) BEFORE querying `mem_stats` and inflating Balloon
@@ -935,24 +925,15 @@ async fn handle_control_rpc(
             let m = Arc::clone(machine);
             let s = Arc::clone(store);
             let res = tokio::task::spawn_blocking(move || {
-                let was_paused = m.control.is_paused();
-                m.reclaim.prepare_for_snapshot(
+                m.snapshot(
+                    &s,
+                    &snap_id,
+                    parent_id,
+                    mode,
                     reclaim_before_save,
-                    was_paused,
                     pre_save_agent_stats.as_ref(),
                     reclaim_timeout,
-                );
-                if !was_paused {
-                    tracing::info!(snapshot_id = %snap_id, "pausing all vCPUs for live snapshot");
-                    m.control.pause_all();
-                }
-                let saved = m.save_snapshot(&s, &snap_id, parent_id, mode);
-                if !was_paused {
-                    m.control.resume_all();
-                    tracing::info!(snapshot_id = %snap_id, ok = saved.is_ok(), "resumed all vCPUs after live snapshot");
-                }
-                m.reclaim.finish_snapshot();
-                saved
+                )
             })
             .await;
             match res {
@@ -993,23 +974,10 @@ async fn handle_control_rpc(
                         .map(|d| Arc::clone(&d.backend))
                         .ok_or_else(|| anyhow::anyhow!("unknown data disk id '{id}'"))?,
                 };
-                let was_paused = m.control.is_paused();
-                if !was_paused {
-                    tracing::info!(dest = %dest_path.display(), "pausing all vCPUs for live seal_layer");
-                    m.control.pause_all();
-                }
-                let seal_res = (|| -> anyhow::Result<nai_storage::SealResult> {
+                let seal_res = m.with_paused(|| -> anyhow::Result<nai_storage::SealResult> {
                     target_disk.flush()?;
                     target_disk.seal_layer(&dest_path, compression.as_deref())
-                })();
-                if !was_paused {
-                    m.control.resume_all();
-                    tracing::info!(
-                        dest = %dest_path.display(),
-                        ok = seal_res.is_ok(),
-                        "resumed all vCPUs after live seal_layer"
-                    );
-                }
+                });
                 let outcome = seal_res?;
                 let lower_layers: Vec<String> = target_disk
                     .lower_layers()
@@ -1153,7 +1121,7 @@ async fn handle_control_rpc(
                 return RpcResponse::err(
                     req.id,
                     -32000,
-                    "VM has no virtual xHCI USB camera controller (requires macos-gui profile)",
+                    "VM has no virtual xHCI USB camera controller",
                 );
             };
             RpcResponse::ok(req.id, serde_json::to_value(xhci.camera_status()).unwrap())
@@ -1163,7 +1131,7 @@ async fn handle_control_rpc(
                 return RpcResponse::err(
                     req.id,
                     -32000,
-                    "VM has no virtual xHCI USB camera controller (requires macos-gui profile)",
+                    "VM has no virtual xHCI USB camera controller",
                 );
             };
             let Some(source_str) = req.params.get("source").and_then(|v| v.as_str()) else {
@@ -1184,7 +1152,7 @@ async fn handle_control_rpc(
                 return RpcResponse::err(
                     req.id,
                     -32000,
-                    "VM has no virtual xHCI USB camera controller (requires macos-gui profile)",
+                    "VM has no virtual xHCI USB camera controller",
                 );
             };
             let label = req.params.get("label").and_then(|v| v.as_str());
@@ -1196,19 +1164,15 @@ async fn handle_control_rpc(
                 return RpcResponse::err(
                     req.id,
                     -32000,
-                    "VM has no virtual xHCI USB camera controller (requires macos-gui profile)",
+                    "VM has no virtual xHCI USB camera controller",
                 );
             };
             xhci.detach_camera();
             RpcResponse::ok(req.id, serde_json::to_value(xhci.camera_status()).unwrap())
         }
         "record_start" => {
-            if machine.gpu.is_none() {
-                return RpcResponse::err(
-                    req.id,
-                    -32000,
-                    "VM has no active ParavirtualizedGraphics display (requires macos-gui profile)",
-                );
+            if machine.display.is_none() {
+                return RpcResponse::err(req.id, -32000, "VM has no active display backend");
             }
             let Some(output_str) = req
                 .params
@@ -1309,13 +1273,7 @@ async fn handle_control_rpc(
         "pause" => {
             let m = Arc::clone(machine);
             match tokio::task::spawn_blocking(move || {
-                if !m.control.is_paused() {
-                    tracing::info!("pausing VM vCPUs and GPU via control RPC");
-                    m.control.pause_all();
-                    if let Some(ref gpu) = m.gpu {
-                        gpu.pause();
-                    }
-                }
+                m.pause();
             })
             .await
             {
@@ -1326,13 +1284,7 @@ async fn handle_control_rpc(
         "resume" => {
             let m = Arc::clone(machine);
             match tokio::task::spawn_blocking(move || {
-                if m.control.is_paused() {
-                    tracing::info!("resuming VM GPU and vCPUs via control RPC");
-                    if let Some(ref gpu) = m.gpu {
-                        gpu.unpause();
-                    }
-                    m.control.resume_all();
-                }
+                m.resume();
                 m.reclaim.note_activity();
             })
             .await
@@ -1415,58 +1367,13 @@ async fn handle_control_rpc(
                 ),
             }
         }
-        "network_sync" => match serde_json::from_value::<VmNetworkRoutingSnapshot>(req.params) {
-            Ok(snapshot) => match nat.sync_routing(snapshot) {
-                Ok(()) => RpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
-                Err(e) => RpcResponse::err(
-                    req.id,
-                    -32602,
-                    format!("invalid network_sync snapshot: {e:#}"),
-                ),
-            },
-            Err(e) => RpcResponse::err(req.id, -32602, format!("parse network_sync params: {e}")),
-        },
-        "network_update_policy" => {
-            let policy: VmNetworkPolicy = match req.params.get("policy") {
-                Some(v) => match serde_json::from_value(v.clone()) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return RpcResponse::err(
-                            req.id,
-                            -32602,
-                            format!("parse network_update_policy `policy`: {e}"),
-                        );
-                    }
-                },
-                None => nat.current_policy().raw_policy.clone(),
-            };
-            let airgapped = req.params.get("airgapped").and_then(|v| v.as_bool());
-            let terminate_existing = req
-                .params
-                .get("terminate_existing")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            match nat
-                .update_policy_applied(policy, airgapped, terminate_existing)
-                .await
-            {
-                Ok(snap) => RpcResponse::ok(
-                    req.id,
-                    serde_json::json!({
-                        "ok": true,
-                        "generation": snap.generation,
-                        "airgapped": snap.airgapped,
-                        "policy": snap.policy,
-                    }),
-                ),
-                Err(e) => {
-                    RpcResponse::err(req.id, -32602, format!("invalid network policy: {e:#}"))
-                }
-            }
+        "network_sync" | "network_update_policy" | "network_stats"
+            if machine.net_backend.is_none() =>
+        {
+            RpcResponse::err(req.id, -32602, "VM has no network interface")
         }
-        "network_stats" => {
-            let stats = nat.stats();
-            RpcResponse::ok(req.id, serde_json::to_value(stats).unwrap_or_default())
+        "network_sync" | "network_update_policy" | "network_stats" => {
+            nai_net::network_rpc(nat, req).await
         }
         "shutdown" => {
             machine.control.request_shutdown();

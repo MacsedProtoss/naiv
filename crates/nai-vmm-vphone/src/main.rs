@@ -19,8 +19,9 @@ use parking_lot::Mutex;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -38,6 +39,9 @@ unsafe extern "C" fn on_vmm_exit(code: c_int, reason: *const c_char, _ctx: *mut 
     stop_main_runloop();
 }
 
+// The NBD disk geometry is independent of the registry cache block size.
+const SECTOR_SIZE: u32 = 4096;
+
 fn open_overlaybd_backend(
     cfg: &ResolvedRuntimeConfig,
     rt_handle: &tokio::runtime::Handle,
@@ -49,10 +53,10 @@ fn open_overlaybd_backend(
                 &cfg.layers,
                 Some(&cfg.obd_upper_dir),
                 false,
-                cfg.storage_block_size,
+                SECTOR_SIZE,
                 Some(rt_handle.clone()),
                 Some(&cfg.vm_id),
-                Some(u64::from(cfg.storage_block_size)),
+                cfg.storage_block_size.map(u64::from),
                 cfg.startup_manifest.as_deref().and_then(|p| p.to_str()),
             );
         }
@@ -63,7 +67,7 @@ fn open_overlaybd_backend(
             &cache_dir,
             Some(&cfg.obd_upper_dir),
             false,
-            cfg.storage_block_size,
+            SECTOR_SIZE,
             Some(rt_handle.clone()),
         )
     } else {
@@ -77,15 +81,36 @@ fn open_overlaybd_backend(
             &cfg.obd_upper_dir,
             &lowers,
             cap,
-            cfg.storage_block_size,
+            SECTOR_SIZE,
             "zstd",
             Some(rt_handle.clone()),
         )
     }
 }
 
+// Drop this after the session, NBD export and Tokio runtime. The manager
+// can also find the short directory via nbd.sock after a forced termination.
+struct RuntimeSockets<'a> {
+    short_dir: PathBuf,
+    paths: [&'a Path; 4],
+}
+
+impl Drop for RuntimeSockets<'_> {
+    fn drop(&mut self) {
+        for path in self.paths {
+            if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
+                || std::fs::read_link(path)
+                    .is_ok_and(|target| target.parent() == Some(&self.short_dir))
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.short_dir);
+    }
+}
+
 fn main() -> Result<()> {
-    // 1. Intercept `--sep-worker` immediately before ObjC / Tokio / tracing initialization!
+    // Intercept `--sep-worker` immediately before ObjC / Tokio / tracing initialization!
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if raw_args.iter().any(|a| a.as_os_str() == "--sep-worker") {
         let mut c_strs: Vec<CString> = raw_args
@@ -122,10 +147,10 @@ fn main() -> Result<()> {
 
     ensure!(
         !cfg.layers.is_empty(),
-        "no OverlayBD layers found in VmConfig or template Disk.obd"
+        "no OverlayBD layers found in LaunchConfig or template Disk.obd"
     );
 
-    // 2. Stage per-instance firmware, isolated NVRAM & SEPStorage, and writable obd_upper
+    // Stage per-instance firmware, isolated NVRAM & SEPStorage, and writable obd_upper
     let fw_dir = cfg.template_dir.join("hv-fw");
     let sep_rom = cfg.template_dir.join("OpenSEP.bin");
     ensure!(fw_dir.is_dir(), "missing fw_dir {}", fw_dir.display());
@@ -137,14 +162,7 @@ fn main() -> Result<()> {
 
     let nvram_dst = cfg.run_dir.join("nvram.bin");
     let sep_storage_dst = cfg.run_dir.join("SEPStorage");
-    let nvram_src = cfg.template_dir.join("nvram.bin");
-    if nvram_src.is_file() {
-        std::fs::copy(&nvram_src, &nvram_dst)?;
-    }
-    let sep_storage_src = cfg.template_dir.join("SEPStorage");
-    if sep_storage_src.is_file() {
-        std::fs::copy(&sep_storage_src, &sep_storage_dst)?;
-    }
+    nai_vmm_vphone::config::initialize_private_state(&cfg.template_dir, &cfg.run_dir)?;
     std::fs::create_dir_all(&cfg.obd_upper_dir)?;
 
     // Short runtime fallback dir `/tmp/nai-vp-<pid>` so macOS 104-byte `SUN_LEN` never overflows!
@@ -155,16 +173,23 @@ fn main() -> Result<()> {
     ));
     {
         use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&short_dir)?;
+        std::fs::DirBuilder::new().mode(0o700).create(&short_dir)?;
     }
 
+    let nbd_link = cfg.run_dir.join("nbd.sock");
+    let _cleanup = RuntimeSockets {
+        short_dir: short_dir.clone(),
+        paths: [
+            &cfg.control_sock_requested,
+            &cfg.dial_sock_requested,
+            &cfg.vsock_sock_requested,
+            &nbd_link,
+        ],
+    };
     let vsock_sock = prepare_sun_safe_path(&cfg.vsock_sock_requested, &short_dir, "vsock.sock")?;
     let dial_sock = prepare_sun_safe_path(&cfg.dial_sock_requested, &short_dir, "dial.sock")?;
 
-    // 4. Start Tokio runtime and open `nbd+unix://` disk export BEFORE `HvSession::create_and_start`!
+    // Start the NBD export before entering the hypervisor.
     let tokio_rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -178,11 +203,29 @@ fn main() -> Result<()> {
         let _enter = rt_handle.enter();
         NbdServer::bind(&short_dir.join("nbd.sock"), "disk", Arc::new(backend))?
     };
+    if nbd_link.is_symlink() {
+        std::fs::remove_file(&nbd_link)?;
+    }
+    std::os::unix::fs::symlink(nbd_session.socket_path(), &nbd_link)?;
     let nbd_url_str = nbd_session.nbd_url().to_string();
 
-    // 5. Create `nai-net` `VmUserspaceNat` + 4 MiB `SOCK_DGRAM` socketpair
+    // Bring up the policy and network bridge before the guest can send packets.
     let (host_net_fd, vmm_net_fd) = create_dgram_socketpair_4mb()?;
-    let nat = VmUserspaceNat::new(dial_sock);
+    let nat = VmUserspaceNat::with_snapshot(dial_sock, cfg.network)?;
+    let (ctrl_listener, actual_ctrl_sock, _port_fwds) = tokio_rt.block_on(async {
+        let _nat_task = nat.spawn()?;
+        std::fs::set_permissions(nat.dial_sock_path(), std::fs::Permissions::from_mode(0o600))?;
+        spawn_dgram_nat_bridge(host_net_fd, Arc::clone(&nat))?;
+        let fwds =
+            nai_net::spawn_port_forwards(nat.dial_sock_path().to_path_buf(), &cfg.ports).await?;
+        let (listener, path) = bind_unix_listener_safe(
+            &cfg.control_sock_requested,
+            &short_dir,
+            "control.sock",
+            0o600,
+        )?;
+        Ok::<_, anyhow::Error>((listener, path, fwds))
+    })?;
 
     let c_fw = CString::new(fw_dir.as_os_str().as_bytes())?;
     let c_disk = CString::new(nbd_url_str.as_str())?;
@@ -193,7 +236,7 @@ fn main() -> Result<()> {
     let c_mac = CString::new(cfg.mac_address.as_str())?;
     let c_boot_args = cfg.boot_args.as_deref().map(CString::new).transpose()?;
 
-    let raw_vmm_fd = std::mem::ManuallyDrop::new(vmm_net_fd).as_raw_fd();
+    let raw_vmm_fd = vmm_net_fd.as_raw_fd();
     let t_vmm = Instant::now();
     let params = NaiVphoneHvParams {
         fw_dir: c_fw.as_ptr(),
@@ -208,6 +251,12 @@ fn main() -> Result<()> {
             .map_or(std::ptr::null(), |c| c.as_ptr()),
         ecid: cfg.ecid,
         cpu_count: cfg.cpus,
+        min_memory_bytes: cfg
+            .reclaim
+            .min_memory_mib
+            .map(|m| m * 1024 * 1024)
+            .unwrap_or(memory_bytes / 2),
+        disable_balloon: !cfg.reclaim.mode.attaches_balloon_on_cold_boot(),
         memory_bytes,
         screen_width: cfg.width,
         screen_height: cfg.height,
@@ -218,32 +267,33 @@ fn main() -> Result<()> {
         on_exit: Some(on_vmm_exit),
         on_exit_ctx: std::ptr::null_mut(),
     };
+    // session_create can already start SEP. Do not enter the library before GO.
+    let manager = nai_protocol::wait_for_manager()?;
     let hv_session = match HvSession::create_and_start(&params) {
         Ok(s) => s,
         Err(e) => {
             nbd_session.close_clean(&rt_handle);
-            let _ = std::fs::remove_dir_all(&short_dir);
+
             return Err(e);
         }
     };
     let vmm_init_ms = t_vmm.elapsed().as_secs_f64() * 1000.0;
 
-    let ctrl_sock_preview = if cfg.control_sock_requested.as_os_str().len() < 98 {
-        cfg.control_sock_requested.clone()
-    } else {
-        short_dir.join("control.sock")
-    };
+    ensure!(
+        hv_session.is_running(),
+        "vPhone session exited during startup"
+    );
 
     let state = Arc::new(RuntimeState {
         vm_id: cfg.vm_id.clone(),
-        profile: cfg.profile,
+        machine_type: cfg.machine_type,
         session: Mutex::new(Some(hv_session)),
         nbd_disk: Mutex::new(Some(nbd_session)),
         memory_mib: cfg.memory_mb,
         storaged_sock: cfg.storaged_sock.clone(),
         run_dir: cfg.run_dir.clone(),
         vsock_sock: vsock_sock.clone(),
-        control_sock: ctrl_sock_preview,
+        control_sock: actual_ctrl_sock,
         disk_path: PathBuf::from(&nbd_url_str),
         cpus: cfg.cpus,
         screen_width: cfg.width,
@@ -258,44 +308,14 @@ fn main() -> Result<()> {
         nat: Arc::clone(&nat),
     });
 
-    let bg_state = Arc::clone(&state);
-    let short_dir_bg = short_dir.clone();
-    let cfg_bg = cfg.clone();
-    let rt_bg = Arc::clone(&tokio_rt);
-    std::thread::Builder::new()
-        .name("nai-vphone-tokio".to_string())
-        .spawn(move || {
-            rt_bg.block_on(async move {
-                let _nat_task = bg_state.nat.spawn().expect("spawn VmUserspaceNat");
-                let _ = spawn_dgram_nat_bridge(host_net_fd, Arc::clone(&bg_state.nat));
+    let _control = tokio_rt.spawn(serve_nai_control_sock(ctrl_listener, Arc::clone(&state)));
+    if let Some(mut socket) = manager {
+        use std::io::Write;
+        socket.write_all(b"STARTED")?;
+    }
+    tracing::info!(vm_id=%state.vm_id, control_sock=%state.control_sock.display(), "vPhone control ready");
 
-                let _port_fwds = nai_net::spawn_port_forwards(
-                    bg_state.nat.dial_sock_path().to_path_buf(),
-                    &cfg_bg.ports,
-                )
-                .await;
-
-                // Bind `control.sock` (`nai-vmm` JSON-RPC, `0600` UDS)
-                let (ctrl_listener, actual_ctrl_sock) = bind_unix_listener_safe(
-                    &cfg_bg.control_sock_requested,
-                    &short_dir_bg,
-                    "control.sock",
-                    0o600,
-                )
-                .expect("bind control.sock");
-                tracing::info!(
-                    vm_id = %bg_state.vm_id,
-                    vmm_init_ms = format!("{:.2}", bg_state.vmm_init_ms),
-                    nbd_url = %bg_state.disk_path.display(),
-                    control_sock = %actual_ctrl_sock.display(),
-                    vsock_sock = %bg_state.vsock_sock.display(),
-                    "nai-vmm-vphone ready (control.sock + nbd+unix)"
-                );
-                serve_nai_control_sock(ctrl_listener, Arc::clone(&bg_state)).await;
-            });
-        })?;
-
-    // 6. Run macOS CFRunLoop on Thread 0 (required by ParavirtualizedGraphics PGDisplay)
+    // Run macOS CFRunLoop on Thread 0 (required by ParavirtualizedGraphics PGDisplay)
     run_main_runloop();
 
     let s_opt = state.session.lock().take();
@@ -303,7 +323,6 @@ fn main() -> Result<()> {
     if let Some(nbd) = state.nbd_disk.lock().take() {
         rt_handle.block_on(nbd.close())?;
     }
-    let _ = std::fs::remove_dir_all(&short_dir);
     HvSession::check_disk_after_destroy()?;
     let code = EXIT_CODE.load(Ordering::Acquire);
     ensure!(code == 0, "vPhone session exited with code {code}");

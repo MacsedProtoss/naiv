@@ -1085,20 +1085,23 @@ static bool build_devices_locked(
         }
     }
 
-    id<PGDisplay> disp = create_pg_display_for_device(
-        h,
-        pgdev,
-        h->cfg.display_width,
-        h->cfg.display_height,
-        h->cfg.display_refresh_hz,
-        normalize_display_scale(h->cfg.display_scale, h->cfg.display_hidpi),
-        restoring,
-        err_buf,
-        err_buf_len
-    );
-    if (!disp) {
-        [pgdev stop];
-        return false;
+    id<PGDisplay> disp = nil;
+    if (h->cfg.display_enabled) {
+        disp = create_pg_display_for_device(
+            h,
+            pgdev,
+            h->cfg.display_width,
+            h->cfg.display_height,
+            h->cfg.display_refresh_hz,
+            normalize_display_scale(h->cfg.display_scale, h->cfg.display_hidpi),
+            restoring,
+            err_buf,
+            err_buf_len
+        );
+        if (!disp) {
+            [pgdev stop];
+            return false;
+        }
     }
 
     if (restoring) {
@@ -1146,7 +1149,7 @@ NaiPvgHandle *nai_pvg_create(const NaiPvgConfig *cfg, char *err_buf, size_t err_
         uint32_t init_scale = normalize_display_scale(cfg->display_scale, cfg->display_hidpi);
         uint32_t init_w = cfg->display_width;
         uint32_t init_h = cfg->display_height;
-        sanitize_display_dims(&init_w, &init_h, init_scale);
+        if (cfg->display_enabled) sanitize_display_dims(&init_w, &init_h, init_scale);
         h->cfg.display_scale = init_scale;
         h->cfg.display_hidpi = (init_scale >= 2u);
         h->cfg.display_width = init_w;
@@ -1503,7 +1506,7 @@ bool nai_pvg_reconfigure_display(
     char         *err_buf,
     size_t        err_buf_len
 ) {
-    if (!h || !atomic_load_explicit(&h->alive, memory_order_acquire)) {
+    if (!h || !h->cfg.display_enabled || !atomic_load_explicit(&h->alive, memory_order_acquire)) {
         write_err(err_buf, err_buf_len, @"display handle not active");
         return false;
     }

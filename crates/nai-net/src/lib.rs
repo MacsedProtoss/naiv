@@ -15,6 +15,7 @@ pub mod fragment;
 pub mod icmp;
 pub mod l3_nat;
 pub mod nat;
+mod network_rpc;
 pub mod policy;
 pub mod proxy;
 pub mod tcp_bridge;
@@ -23,6 +24,7 @@ pub mod tunnel;
 pub use access::AccessTokenManager;
 pub use engine::{FramePool, SmoltcpEngine, TcpNatEngine};
 pub use nat::{dial_guest_tcp, dial_guest_tcp_quiet, VmUserspaceNat};
+pub use network_rpc::network_rpc;
 pub use policy::{CompiledNetworkPolicy, DenyReason, EgressDecision};
 pub use proxy::{
     default_proxy_domains, normalize_proxy_domains, parse_proxy_route,

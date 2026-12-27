@@ -236,7 +236,7 @@ pub struct VmPeerRoute {
 }
 
 /// Atomic network runtime snapshot pushed from `nai-manager` to `nai-vmm` via `control_sock`
-/// (`network_sync`) and also derived from `VmConfig` at VM boot.
+/// (`network_sync`) and also derived from `LaunchConfig` at VM boot.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmNetworkRoutingSnapshot {
     #[serde(default)]

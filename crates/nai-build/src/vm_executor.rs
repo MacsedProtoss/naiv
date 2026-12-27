@@ -949,8 +949,12 @@ impl VmmControlClient {
 pub enum LiveBindMount {
     /// Host context directory mounted inside Guest via `virtio-fs` at `guest_mount_path`.
     VirtioFs { guest_mount_path: String },
-    /// Read-only OverlayBD APFS image attached via `virtio-blk` with serial `disk_id`.
-    ApfsDisk { disk_id: String },
+    /// Read-only OverlayBD block image attached via `virtio-blk` with serial `disk_id` and
+    /// dispatched by `rootfs_fs` (`Apfs`, `Ext4`, extensible for future rootfs kinds).
+    BlockDisk {
+        disk_id: String,
+        rootfs_fs: RootfsFsKind,
+    },
 }
 
 /// Handle to a live build VM spawned by [`VmRuntimeProvider`] (implemented by `nai-manager`).
@@ -1048,8 +1052,12 @@ impl BuildExecutor for Stage1VmExecutor {
         RootfsFsKind::Apfs
     }
 
+    fn supports_rootfs_fs(&self, fs: RootfsFsKind) -> bool {
+        matches!(fs, RootfsFsKind::Apfs | RootfsFsKind::Ext4)
+    }
+
     fn image_kind(&self) -> ImageKind {
-        ImageKind::Macos
+        ImageKind::System
     }
 
     fn host_abi(&self) -> String {
@@ -1266,7 +1274,7 @@ impl Stage1VmSession {
         for base in apfs_roots {
             let q_base = shell_single_quote(base);
             let script = format!(
-                "for sub in preboot data sys; do \
+                "for sub in preboot data sys ext4; do \
                    /sbin/umount -f -- {q_base}/$sub >/dev/null 2>&1 || true; \
                  done; \
                  /bin/rm -rf -- {q_base} >/dev/null 2>&1 || true"
@@ -1425,6 +1433,102 @@ resolve_apfs_rel() {{
       ;;
   esac
 }}"#
+    )
+}
+
+/// Dispatch guest read-only bind-mount script generation by [`RootfsFsKind`].
+/// Clean extension boundary for future rootfs kinds (`Hfs`, etc.) without OS-name branching.
+fn build_guest_block_bind_script(
+    disk_id: &str,
+    rootfs_fs: RootfsFsKind,
+    mount_base: &str,
+    src_rel: &str,
+    target_clean: &str,
+    parent: &str,
+    stash: &str,
+) -> String {
+    match rootfs_fs {
+        RootfsFsKind::Apfs => {
+            build_guest_apfs_bind_script(disk_id, mount_base, src_rel, target_clean, parent, stash)
+        }
+        RootfsFsKind::Ext4 => {
+            build_guest_ext4_bind_script(disk_id, mount_base, src_rel, target_clean, parent, stash)
+        }
+    }
+}
+
+/// Generate a pure POSIX `/bin/sh` guest script that locates a read-only ext4 VirtIO-BLK disk
+/// matching `disk_id` via `ioreg` (supporting both PureDarwin `IOVirtIOBlock` and Apple
+/// `AppleVirtIOBlockStorageDevice`), mounts its partition read-only with `/sbin/mount -t ext4`,
+/// and links `target_clean` to `src_rel`.
+fn build_guest_ext4_bind_script(
+    disk_id: &str,
+    mount_base: &str,
+    src_rel: &str,
+    target_clean: &str,
+    parent: &str,
+    stash: &str,
+) -> String {
+    let q_id = shell_single_quote(disk_id);
+    let q_base = shell_single_quote(mount_base);
+    let q_rel = shell_single_quote(src_rel);
+    let q_target = shell_single_quote(target_clean);
+    let q_parent = shell_single_quote(parent);
+    let q_stash = shell_single_quote(stash);
+    format!(
+        r#"set -eu
+BASE={q_base}
+REL={q_rel}
+ID={q_id}
+/bin/mkdir -p -- "$BASE/ext4"
+WHOLE=""; SLICE=""
+IN_DEV=0
+TMP_IOREG="$BASE/.ioreg.txt"
+{{ /usr/sbin/ioreg -r -c IOVirtIOBlock -l 2>/dev/null || true; /usr/sbin/ioreg -r -c AppleVirtIOBlockStorageDevice -l 2>/dev/null || true; }} > "$TMP_IOREG"
+while IFS= read -r line; do
+  case "$line" in
+    *"<class IOVirtIOBlock"*|*"<class AppleVirtIOBlockStorageDevice"*)
+      IN_DEV=0
+      ;;
+  esac
+  case "$line" in
+    *"\"$ID\""*|*" $ID Media"*)
+      IN_DEV=1
+      ;;
+  esac
+  if [ "$IN_DEV" -ne 1 ]; then continue; fi
+  case "$line" in
+    *'"BSD Name" = "'*)
+      v="${{line#*\"BSD Name\" = \"}}"
+      bsd="${{v%%\"*}}"
+      case "$bsd" in
+        disk*s*) if [ -z "$SLICE" ]; then SLICE="/dev/$bsd"; fi ;;
+        disk*)   if [ -z "$WHOLE" ]; then WHOLE="/dev/$bsd"; fi ;;
+      esac
+      ;;
+  esac
+done < "$TMP_IOREG"
+/bin/rm -f -- "$TMP_IOREG"
+DEV="${{SLICE:-$WHOLE}}"
+if [ -z "$DEV" ]; then
+  echo "bind mount disk '$ID' not found via ioreg" >&2
+  exit 1
+fi
+/sbin/mount -t ext4 -o rdonly "$DEV" "$BASE/ext4"
+SRC="$BASE/ext4"
+if [ -n "$REL" ] && [ "$REL" != "." ]; then
+  SRC="$BASE/ext4/$REL"
+fi
+test -e "$SRC"
+/bin/mkdir -p -- {q_parent}
+if [ -L {q_target} ]; then
+  /bin/rm -f -- {q_target}
+elif [ -e {q_target} ]; then
+  /bin/rm -rf -- {q_stash}
+  /bin/mv -- {q_target} {q_stash}
+fi
+/bin/ln -s -- "$SRC" {q_target}
+"#
     )
 }
 
@@ -1722,9 +1826,12 @@ impl BuildSession for Stage1VmSession {
         let live_bind = self.vm.bind_mounts.get(slot_id).ok_or_else(|| {
             anyhow!("COPY --from stage bind slot '{slot_id}' was not attached to build VM")
         })?;
-        let LiveBindMount::ApfsDisk { disk_id } = live_bind else {
-            bail!("COPY --from stage bind slot '{slot_id}' is not an APFS disk mount");
+        let LiveBindMount::BlockDisk { disk_id, rootfs_fs } = live_bind else {
+            bail!("COPY --from stage bind slot '{slot_id}' is not an APFS/ext4 block disk mount");
         };
+        if *rootfs_fs != RootfsFsKind::Apfs {
+            bail!("zero-copy COPY --from stage bind only supports APFS rootfs (got {rootfs_fs:?})");
+        }
         let disk_id = disk_id.clone();
         let apfs_base = format!("/tmp/.nai-copy-apfs-{disk_id}-{}", ctx.step_index);
         let script = build_guest_apfs_copy_script(
@@ -2061,12 +2168,13 @@ impl BuildSession for Stage1VmSession {
                              /bin/ln -s -- {q_backing} {q_target}"
                         )
                     }
-                    LiveBindMount::ApfsDisk { disk_id } => {
-                        let apfs_base = format!("/tmp/.nai-bind-apfs-{disk_id}");
-                        mounted_bind_apfs_roots.push(apfs_base.clone());
-                        build_guest_apfs_bind_script(
+                    LiveBindMount::BlockDisk { disk_id, rootfs_fs } => {
+                        let mount_base = format!("/tmp/.nai-bind-blk-{disk_id}");
+                        mounted_bind_apfs_roots.push(mount_base.clone());
+                        build_guest_block_bind_script(
                             disk_id,
-                            &apfs_base,
+                            *rootfs_fs,
+                            &mount_base,
                             src_rel,
                             target_clean,
                             &parent,

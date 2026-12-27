@@ -8,7 +8,7 @@ use crate::plan::{
     StartupManifestMode,
 };
 use anyhow::{anyhow, bail, Result};
-use nai_protocol::{ImageKind, ImageRecommendConfig, MachineProfile};
+use nai_protocol::{Devices, ImageKind, ImageRecommendConfig, MachineType, RootfsFsKind};
 use parse_dockerfile::{Command as AstCommand, Flag as AstFlag, Instruction, Source as AstSource};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -63,13 +63,16 @@ pub fn normalize_compression(value: &str) -> Result<&'static str> {
     }
 }
 
-/// Normalize a machine profile string (`macos-headless`, `headless`, `macos-gui`, `gui`, `vphone`).
-pub fn parse_profile_value(value: &str) -> Result<MachineProfile> {
-    MachineProfile::parse(value).ok_or_else(|| {
-        anyhow::anyhow!(
+/// Normalize a machine profile string (`macos-headless`, `headless`, `macos-gui`, `gui`).
+pub fn parse_profile_value(value: &str) -> Result<Devices> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "headless" | "macos-headless" => Ok(Devices::default()),
+        "gui" | "macos-gui" => Ok(Devices::desktop()),
+        "vphone" | "ios" | "ipados" | "iphone" | "iphone-duo" => Ok(Devices::vphone()),
+        _ => bail!(
             "invalid machine profile '{value}' (expected macos-headless, headless, macos-gui, gui, or vphone)"
-        )
-    })
+        ),
+    }
 }
 
 /// Parse a build network mode (`nat` or `none`).
@@ -147,49 +150,6 @@ pub fn parse_duration_secs(value: &str) -> Result<u64> {
         bail!("duration '{value}' ({secs}s) out of range (expected 1s..=24h)");
     }
     Ok(secs)
-}
-
-/// Parse and validate a display spec `<W>x<H>` or `<W>x<H>@<scale>x` (`640..=7680` x `480..=4320`, scale `1..=3`).
-pub fn parse_display_spec(value: &str) -> Result<String> {
-    let s = value.trim();
-    let (dims, scale) = match s.split_once('@') {
-        Some((d, sc)) => {
-            let sc_lower = sc.to_ascii_lowercase();
-            let sc_num = sc_lower
-                .strip_suffix('x')
-                .ok_or_else(|| {
-                    anyhow!("invalid display spec '{value}' (expected <W>x<H> or <W>x<H>@<1-3>x)")
-                })?
-                .parse::<u32>()
-                .map_err(|_| {
-                    anyhow!("invalid display scale in '{value}' (expected @1x, @2x, or @3x)")
-                })?;
-            if !(1..=3).contains(&sc_num) {
-                bail!("display scale in '{value}' out of range (expected 1..=3)");
-            }
-            (d, Some(sc_num))
-        }
-        None => (s, None),
-    };
-    let (w_str, h_str) = dims
-        .split_once('x')
-        .or_else(|| dims.split_once('X'))
-        .ok_or_else(|| {
-            anyhow!("invalid display spec '{value}' (expected <W>x<H> or <W>x<H>@<1-3>x)")
-        })?;
-    let w: u32 = w_str
-        .parse()
-        .map_err(|_| anyhow!("invalid display width in '{value}'"))?;
-    let h: u32 = h_str
-        .parse()
-        .map_err(|_| anyhow!("invalid display height in '{value}'"))?;
-    if !(640..=7680).contains(&w) || !(480..=4320).contains(&h) {
-        bail!("display resolution '{w}x{h}' out of range (expected 640..=7680 x 480..=4320)");
-    }
-    Ok(match scale {
-        Some(sc) => format!("{w}x{h}@{sc}x"),
-        None => format!("{w}x{h}"),
-    })
 }
 
 fn parse_directive_bool(value: &str, key: &str, line: usize) -> Result<bool> {
@@ -299,7 +259,7 @@ pub fn parse_nai_directives(input: &str) -> Result<BuildDirectives> {
 /// Well-known runtime recommendation labels parsed from `org.nai-vm.*` OCI labels.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedRecommendLabels {
-    pub profile: Option<MachineProfile>,
+    pub devices: Option<Devices>,
     pub recommend: ImageRecommendConfig,
     /// `None` = not set (inherit from base); `Some(None)` = explicitly cleared (`""`); `Some(Some(s))` = overridden.
     pub boot_args: Option<Option<String>>,
@@ -309,11 +269,18 @@ pub struct ParsedRecommendLabels {
 pub fn parse_recommend_labels(labels: &BTreeMap<String, String>) -> Result<ParsedRecommendLabels> {
     let mut parsed = ParsedRecommendLabels::default();
 
-    if let Some(v) = labels.get("org.nai-vm.recommend.profile") {
-        parsed.profile = Some(
-            parse_profile_value(v)
-                .map_err(|e| anyhow!("LABEL org.nai-vm.recommend.profile: {e}"))?,
-        );
+    for key in [
+        "org.naios.profile",
+        "org.nai-vm.recommend.profile",
+        "org.nai-vm.recommend.display",
+    ] {
+        if labels.contains_key(key) {
+            bail!("LABEL {key} was removed, declare org.nai-vm.devices instead");
+        }
+    }
+    if let Some(v) = labels.get("org.nai-vm.devices") {
+        parsed.devices =
+            Some(serde_json::from_str(v).map_err(|e| anyhow!("LABEL org.nai-vm.devices: {e}"))?);
     }
     if let Some(v) = labels.get("org.nai-vm.recommend.cpus") {
         parsed.recommend.cpus =
@@ -323,12 +290,6 @@ pub fn parse_recommend_labels(labels: &BTreeMap<String, String>) -> Result<Parse
         parsed.recommend.memory_mb = Some(
             parse_explicit_size_mib(v)
                 .map_err(|e| anyhow!("LABEL org.nai-vm.recommend.memory: {e}"))?,
-        );
-    }
-    if let Some(v) = labels.get("org.nai-vm.recommend.display") {
-        parsed.recommend.display = Some(
-            parse_display_spec(v)
-                .map_err(|e| anyhow!("LABEL org.nai-vm.recommend.display: {e}"))?,
         );
     }
     if let Some(v) = labels.get("org.nai-vm.boot-args") {
@@ -1309,6 +1270,8 @@ fn parse_import_op(
     let mut aux: Option<String> = None;
     let mut kernel: Option<String> = None;
     let mut kind: Option<ImageKind> = None;
+    let mut boot: Option<MachineType> = None;
+    let mut fs: Option<RootfsFsKind> = None;
 
     for tok in tokens {
         let exp = expand_vars(&tok, scope);
@@ -1332,12 +1295,30 @@ fn parse_import_op(
                 "kernel" => kernel = Some(val),
                 "kind" => {
                     kind = Some(match val.to_ascii_lowercase().as_str() {
-                        "macos" => ImageKind::Macos,
-                        "linux" => ImageKind::Linux,
+                        "system" | "macos" | "linux" => ImageKind::System,
                         "data-disk" | "datadisk" => ImageKind::DataDisk,
-                        "ios" | "vphone" => ImageKind::Ios,
                         other => bail!(
-                            "Dockerfile line {line_no}: invalid IMPORT kind='{other}' (expected macos, linux, ios, or data-disk)"
+                            "Dockerfile line {line_no}: invalid IMPORT kind='{other}' (expected system or data-disk)"
+                        ),
+                    });
+                }
+                "machine" | "boot" | "boot-contract" | "machine_type" => {
+                    boot = Some(match val.to_ascii_lowercase().as_str() {
+                        "vphone600ap-v1" | "vphone" => MachineType::Vphone600apV1,
+                        "vmapple-v1" | "vmapple-direct" | "vmapple" | "ambrosia" => {
+                            MachineType::VmappleV1
+                        }
+                        other => bail!(
+                            "Dockerfile line {line_no}: invalid IMPORT machine '{other}' (expected vmapple-v1 or vphone600ap-v1)"
+                        ),
+                    });
+                }
+                "fs" | "rootfs-fs" | "rootfs_fs" => {
+                    fs = Some(match val.to_ascii_lowercase().as_str() {
+                        "apfs" => RootfsFsKind::Apfs,
+                        "ext4" => RootfsFsKind::Ext4,
+                        other => bail!(
+                            "Dockerfile line {line_no}: invalid IMPORT fs='{other}' (expected apfs or ext4)"
                         ),
                     });
                 }
@@ -1370,6 +1351,8 @@ fn parse_import_op(
         if disk.is_some()
             || diff_base.is_some()
             || kind.is_some()
+            || boot.is_some()
+            || fs.is_some()
             || (kernel.is_none() && aux.is_none())
         {
             bail!(
@@ -1386,6 +1369,8 @@ fn parse_import_op(
         aux,
         kernel,
         kind,
+        boot,
+        fs,
     })
 }
 
@@ -2010,25 +1995,22 @@ RUN echo ok
 fn parse_recommend_labels_valid_and_invalid() {
     let mut labels = BTreeMap::new();
     labels.insert(
-        "org.nai-vm.recommend.profile".to_string(),
-        "gui".to_string(),
+        "org.nai-vm.devices".to_string(),
+        r#"[{"type":"display","width":1920,"height":1080,"scale":2},{"type":"gpu"}]"#.to_string(),
     );
     labels.insert("org.nai-vm.recommend.cpus".to_string(), "8".to_string());
     labels.insert(
         "org.nai-vm.recommend.memory".to_string(),
         "16GiB".to_string(),
     );
-    labels.insert(
-        "org.nai-vm.recommend.display".to_string(),
-        "1920x1080@2x".to_string(),
-    );
+
     labels.insert("org.nai-vm.boot-args".to_string(), "-v".to_string());
 
     let parsed = parse_recommend_labels(&labels).unwrap();
-    assert_eq!(parsed.profile, Some(MachineProfile::MacosGui));
+    assert_eq!(parsed.devices.unwrap().display_size(), (1920, 1080));
     assert_eq!(parsed.recommend.cpus, Some(8));
     assert_eq!(parsed.recommend.memory_mb, Some(16 * 1024));
-    assert_eq!(parsed.recommend.display.as_deref(), Some("1920x1080@2x"));
+
     assert_eq!(parsed.boot_args, Some(Some("-v".to_string())));
 
     // Explicit empty boot-args clears inherited value

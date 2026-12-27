@@ -26,7 +26,7 @@ use nai_oci::{
     download_layer_blob, fetch_manifest, push_oci_image, OciDescriptor, OciManifest, PushArgs,
     NAI_LAYER_MEDIA_TYPE, NAI_LZ4_LAYER_MEDIA_TYPE, NAI_RAW_LAYER_MEDIA_TYPE,
 };
-use nai_protocol::{BootContractKind, ImageKind, ImageLineage, LayerRef, RootfsFsKind};
+use nai_protocol::{ImageKind, ImageLineage, LayerRef, MachineType, RootfsFsKind};
 use nai_storage::{
     flatten_layers_to_layer, seal_upper_offline, BlockBackend, LazyOciConfig, OverlayBdBackend,
 };
@@ -670,11 +670,12 @@ async fn run_pack_inner(opts: &PackOpts, input: PackInput, t0: Instant) -> Resul
                 ecid: None,
                 boot_args: None,
                 extra_tags: extra_tags.clone(),
-                profile: format!("pack-{}", fs.as_str()),
+                devices: Default::default(),
                 runtime_config: None,
+                recommend: None,
                 image_kind: ImageKind::DataDisk,
                 rootfs_fs: fs.rootfs_fs_kind(),
-                boot_contract: BootContractKind::default(),
+                machine_type: MachineType::default(),
                 block_size_hint: Some(opts.consumer_block_size),
                 prefetch_hint: Some("on-demand".to_string()),
                 startup_manifest_path: None,
@@ -1033,11 +1034,12 @@ async fn run_pack_inner(opts: &PackOpts, input: PackInput, t0: Instant) -> Resul
             ecid: None,
             boot_args: None,
             extra_tags: extra_tags.clone(),
-            profile: format!("pack-{}", detected_fs.as_str()),
+            devices: Default::default(),
             runtime_config: None,
+            recommend: None,
             image_kind: ImageKind::DataDisk,
             rootfs_fs: detected_fs.rootfs_fs_kind(),
-            boot_contract: BootContractKind::default(),
+            machine_type: MachineType::default(),
             block_size_hint: Some(opts.consumer_block_size),
             prefetch_hint: Some("on-demand".to_string()),
             startup_manifest_path: None,

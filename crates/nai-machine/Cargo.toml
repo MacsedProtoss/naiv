@@ -18,6 +18,7 @@ nai-protocol.workspace = true
 nai-snapshot.workspace = true
 nai-storage.workspace = true
 parking_lot.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

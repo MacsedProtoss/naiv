@@ -1,5 +1,25 @@
 //! Shared protocol, configuration, manifest, and JSON-RPC types for `nai`.
 
+/// Hand off execution permission through the inherited socketpair. A standalone
+/// invocation has no manager. Backends that need a start receipt retain the stream.
+#[cfg(unix)]
+pub fn wait_for_manager() -> std::io::Result<Option<std::os::unix::net::UnixStream>> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+    if std::env::var_os("NAI_STARTUP_HANDSHAKE").is_none() {
+        return Ok(None);
+    }
+    let mut manager =
+        std::os::unix::net::UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    manager.write_all(b"READY")?;
+    let mut cmd = [0; 2];
+    manager.read_exact(&mut cmd)?;
+    if &cmd != b"GO" {
+        return Err(std::io::Error::other("manager aborted launch"));
+    }
+    Ok(Some(manager))
+}
+
 mod agent;
 pub mod api;
 pub mod display_stream;
@@ -71,96 +91,52 @@ pub fn default_firmware_path() -> PathBuf {
     home_fallback
 }
 
-// vmapple / Ambrosia 0.1.3 physical address map
-pub const FIRMWARE_BASE: u64 = 0x0010_0000;
-pub const FIRMWARE_SIZE: u64 = 0x0010_0000;
-pub const CONFIG_BLOCK_BASE: u64 = 0x0040_0000;
-pub const CONFIG_BLOCK_SIZE: u64 = 0x0001_0000;
-pub const DMA_DOORBELL_BASE: u64 = 0x004f_fff8;
-pub const DMA_DOORBELL_SIZE: u64 = 0x0000_0008;
-pub const GIC_DIST_BASE: u64 = 0x1000_0000;
-pub const GIC_REDIST_BASE: u64 = 0x1001_0000;
-pub const GIC_MSI_BASE: u64 = 0x1fff_0000;
-pub const GIC_MSI_SIZE: u64 = 0x0001_0000;
-pub const PL011_BASE: u64 = 0x2001_0000;
-pub const PL011_SIZE: u64 = 0x0001_0000;
-pub const PL031_BASE: u64 = 0x2005_0000;
-pub const PL031_SIZE: u64 = 0x0000_1000;
-pub const GPIO_BASE: u64 = 0x2006_0000;
-pub const GPIO_SIZE: u64 = 0x0000_1000;
-pub const PVPANIC_BASE: u64 = 0x2007_0000;
-pub const PVPANIC_SIZE: u64 = 0x0000_0002;
-pub const BDIF_BASE: u64 = 0x3000_0000;
-pub const BDIF_SIZE: u64 = 0x0020_0000;
-pub const APV_GFX_BASE: u64 = 0x3020_0000;
-pub const APV_GFX_SIZE: u64 = 0x0001_0000;
-pub const APV_IOSFC_BASE: u64 = 0x3021_0000;
-pub const APV_IOSFC_SIZE: u64 = 0x0001_0000;
-pub const VMAPPLE_AES0_BASE: u64 = 0x3022_0000;
-pub const VMAPPLE_AES1_BASE: u64 = 0x3023_0000;
-pub const VMAPPLE_AES_SIZE: u64 = 0x0000_4000;
-pub const AVP_RTC_BASE: u64 = 0x3024_0000;
-pub const AVP_RTC_SIZE: u64 = 0x0000_1000;
-pub const AVP_SEALED_REGS_BASE: u64 = 0x3027_0000;
-pub const AVP_SEALED_REGS_SIZE: u64 = 0x0000_1000;
-pub const PCIE_ECAM_BASE: u64 = 0x4000_0000;
-pub const PCIE_ECAM_SIZE: u64 = 0x1000_0000;
-pub const PCIE_MMIO_BASE: u64 = 0x5000_0000;
-pub const RAM_BASE_GPA: u64 = 0x1_0000_0000;
+mod devices;
+pub use devices::{Device, DevicePolicy, DeviceSpec, Devices};
 
-/// Nai Ambrosia config-block extension at `CONFIG_BLOCK_BASE + 0x0f00` (`"NAIG"`).
-/// When written by `nai-machine` for `MachineProfile::MacosGui`, patched Ambrosia
-/// preserves `/arm-io/gfx` and `/arm-io/iosurface-mapper` in the macOS DeviceTree.
-pub const NAI_CFG_GPU_MAGIC_OFFSET: usize = 0x0f00;
-pub const NAI_CFG_GPU_MAGIC: u32 = 0x4e41_4947;
-
-/// First-class VM machine profiles.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum MachineProfile {
-    /// Headless macOS/Darwin VM without GPU or WindowServer.
-    #[default]
-    MacosHeadless,
-    /// GUI macOS VM with upstream `reims-vgpu` acceleration (M2).
-    MacosGui,
-    /// Virtualized Apple Silicon iPhone / iPad (`vresearch1` / `vphone600ap`) via `nai-vmm-vphone`.
-    #[serde(
-        alias = "ios",
-        alias = "ipados",
-        alias = "iphone",
-        alias = "iphone-duo"
-    )]
-    Vphone,
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmappleAssets {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_disk: Option<PathBuf>,
+    /// Optional path to a detached `kernelcache.im4p` (or raw `MH_FILESET` Mach-O) injected into
+    /// Ambrosia's in-memory `bundle.cpio` as `override-kernelcache.im4p` (without mutating Preboot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_override: Option<PathBuf>,
+    /// Optional path to a detached `LocalPolicy` (`*.img4`) injected into Ambrosia's in-memory
+    /// `bundle.cpio` as `override-local-policy.img4` so Minimal disks need not keep boot policy
+    /// inside a writable `Apple_APFS_ISC` partition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_policy_override: Option<PathBuf>,
+    /// Optional path to a detached SFR `apticket.der` injected into Ambrosia's in-memory
+    /// `bundle.cpio` as `override-sfr-apticket.der`. When paired with `local_policy_override`,
+    /// Ambrosia skips opening the guest disk's `Apple_APFS_ISC` partition entirely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sfr_apticket_override: Option<PathBuf>,
 }
 
-impl MachineProfile {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::MacosHeadless => "macos-headless",
-            Self::MacosGui => "macos-gui",
-            Self::Vphone => "vphone",
-        }
-    }
-
-    /// Parse canonical profile names and common aliases (case-insensitive, trimmed).
-    /// Covers every serde wire name/alias plus the CLI shorthand labels (`headless`, `gui`).
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "macos-headless" | "headless" => Some(Self::MacosHeadless),
-            "macos-gui" | "gui" => Some(Self::MacosGui),
-            "vphone" | "ios" | "ipados" | "iphone" | "iphone-duo" => Some(Self::Vphone),
-            _ => None,
-        }
-    }
+/// Image launch overrides supplied before the Manager knows the image machine.
+/// Only resolved MachineConfig values are passed to a VMM.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageBootOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firmware_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_override: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_args: Option<String>,
 }
 
 /// Guest boot strategy — runtime is agnostic to guest SIP/SSV/kernel/userspace provenance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
-pub enum BootMode {
+pub enum MachineConfig {
     /// Boot via Ambrosia 0.1.3 firmware on the `vmapple` layout.
     /// Compatible with stock SIP-on macOS, SIP-off stripped macOS, and custom kernelcaches.
-    Ambrosia {
+    #[serde(rename = "vmapple-v1")]
+    VmappleV1 {
         #[serde(
             default = "default_firmware_path",
             skip_serializing_if = "is_empty_path"
@@ -171,19 +147,14 @@ pub enum BootMode {
         /// Optional ECID (must match the Auxiliary Storage image's ECID).
         #[serde(default)]
         ecid: Option<u64>,
-    },
-    /// Reserved for direct custom XNU / Darwin kernel boot without full firmware stack (M4).
-    DirectKernel {
-        kernel_path: PathBuf,
-        #[serde(default)]
-        dtb_path: Option<PathBuf>,
-        #[serde(default)]
-        initrd_path: Option<PathBuf>,
-        #[serde(default)]
-        boot_args: Option<String>,
+        #[serde(flatten)]
+        assets: VmappleAssets,
     },
     /// `vresearch1` / `vphone600ap` IMG4 + SPTM/TXM + OpenSEP dual-VM boot (`nai-vmm-vphone`).
-    Vphone {
+    #[serde(rename = "vphone600ap-v1")]
+    Vphone600apV1 {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aux_disk: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         template_dir: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,9 +165,24 @@ pub enum BootMode {
         screen_ppi: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         screen_scale: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mac_address: Option<String>,
     },
+}
+
+impl MachineConfig {
+    pub fn aux_disk(&self) -> Option<&PathBuf> {
+        match self {
+            Self::VmappleV1 { assets, .. } => assets.aux_disk.as_ref(),
+            Self::Vphone600apV1 { aux_disk, .. } => aux_disk.as_ref(),
+        }
+    }
+
+    pub fn machine_type(&self) -> MachineType {
+        match self {
+            Self::Vphone600apV1 { .. } => MachineType::Vphone600apV1,
+
+            Self::VmappleV1 { .. } => MachineType::VmappleV1,
+        }
+    }
 }
 
 /// Storage backend selection for guest block devices.
@@ -345,7 +331,7 @@ impl MemoryReclaimMode {
     }
 }
 
-/// Per-VM memory reclaim configuration embedded in `VmConfig`.
+/// Per-VM memory reclaim configuration embedded in `RuntimeConfig`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryReclaimConfig {
     #[serde(default)]
@@ -433,42 +419,158 @@ impl VcpuScheduling {
 
 /// Per-instance launch configuration passed from `nai-manager` (or CLI) to `nai-vmm`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct VmConfig {
+pub struct LaunchConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ResolvedImage>,
+    /// Persistent disk ancestry, also used when cold booting after stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_parent: Option<String>,
+    /// Only set on the first invocation of a fork.
+    #[serde(default)]
+    pub restore: bool,
     pub vm_id: String,
     pub name: String,
+    /// Optional registered image name/id.
     #[serde(default)]
-    pub profile: MachineProfile,
-    pub boot_mode: BootMode,
-    pub cpus: u32,
-    #[serde(default, skip_serializing_if = "VcpuScheduling::is_default")]
-    pub vcpu_scheduling: VcpuScheduling,
-    pub memory_mib: u64,
+    pub image_id: Option<String>,
+    /// Optional key-value labels attached to the VM (e.g., `com.docker.compose.project`,
+    /// `com.docker.compose.service`, `com.docker.compose.config-hash`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    // Keep the flat launch JSON shared with the gateway and standalone VMM tools.
+    #[serde(flatten)]
+    pub vm: VmConfig,
+    #[serde(flatten)]
+    pub runtime: RuntimeConfig,
+}
+
+/// Guest-visible NIC identity, independent of routing and access policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkInterface {
+    pub id: String,
+}
+
+impl NetworkInterface {
+    // Both the NAT and the board use the same fixed guest MAC today.
+    pub fn mac(&self) -> [u8; 6] {
+        GUEST_FIXED_MAC
+    }
+}
+
+pub fn default_network_interfaces() -> Vec<NetworkInterface> {
+    vec![NetworkInterface { id: "net0".into() }]
+}
+
+/// Both current ARM64 machines require a root drive.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RootDrive {
     #[serde(default)]
     pub disk_backend: DiskBackendKind,
     #[serde(default, skip_serializing_if = "is_empty_path")]
     pub root_disk: PathBuf,
-    #[serde(default)]
-    pub aux_disk: Option<PathBuf>,
     /// Optional OverlayBD read-only lower layers (bottom to top) when using `OverlayBd`.
     #[serde(default)]
     pub overlaybd_lower_layers: Vec<PathBuf>,
     /// Optional OverlayBD writable upper directory.
     #[serde(default)]
     pub overlaybd_upper_dir: Option<PathBuf>,
-    /// Optional registered image name/id.
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "StorageWire", into = "StorageWire")]
+pub struct Storage {
+    pub root: RootDrive,
+    pub data: Vec<DiskMountSpec>,
+    pub shares: Vec<BindMountSpec>,
+}
+
+impl Storage {
+    pub fn new(root: RootDrive, mounts: Vec<MountSpec>) -> Self {
+        let mut storage = Self {
+            root,
+            data: vec![],
+            shares: vec![],
+        };
+        storage.set_mounts(mounts);
+        storage
+    }
+
+    pub fn set_mounts(&mut self, mounts: Vec<MountSpec>) {
+        self.data.clear();
+        self.shares.clear();
+        for mount in mounts {
+            match mount {
+                MountSpec::Disk(disk) => self.data.push(disk),
+                MountSpec::Bind(share) => self.shares.push(share),
+            }
+        }
+    }
+
+    pub fn mounts(&self) -> Vec<MountSpec> {
+        self.data
+            .iter()
+            .cloned()
+            .map(MountSpec::Disk)
+            .chain(self.shares.iter().cloned().map(MountSpec::Bind))
+            .collect()
+    }
+}
+
+// CLI, Gateway and the agent exchange a single list of mount directives.
+#[derive(Serialize, Deserialize)]
+struct StorageWire {
+    #[serde(flatten)]
+    root: RootDrive,
     #[serde(default)]
-    pub image_id: Option<String>,
-    /// Optional snapshot id to restore/fork from instead of cold booting.
+    mounts: Vec<MountSpec>,
+}
+
+impl From<StorageWire> for Storage {
+    fn from(wire: StorageWire) -> Self {
+        Self::new(wire.root, wire.mounts)
+    }
+}
+
+impl From<Storage> for StorageWire {
+    fn from(storage: Storage) -> Self {
+        Self {
+            mounts: storage.mounts(),
+            root: storage.root,
+        }
+    }
+}
+
+/// Machine, boot assets and guest-visible hardware selected for this VM.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VmConfig {
+    #[serde(default, skip_serializing_if = "Devices::is_empty")]
+    pub devices: Devices,
+    pub machine: MachineConfig,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    #[serde(flatten)]
+    pub storage: Storage,
+    #[serde(default = "default_network_interfaces")]
+    pub network_interfaces: Vec<NetworkInterface>,
+    /// Number of pre-allocated unmounted `virtio-fs` slots (`nai-slot-0..N-1`) for dynamic COW fork rebinding.
     #[serde(default)]
-    pub snapshot_parent_id: Option<String>,
-    /// Optional snapshot directory to restore/fork from instead of cold booting.
-    #[serde(default)]
-    pub restore_from: Option<PathBuf>,
-    #[serde(default)]
-    pub network_mode: NetworkMode,
+    pub reserved_fs_slots: u8,
+    /// Optional SHA-256 digest (`sha256:...`) of the selected kernel recorded into `SnapshotManifest`
+    /// so Warm Snapshots are automatically invalidated when the image's kernel changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_digest: Option<String>,
+}
+
+/// Host-side services, resource policy and per-process bindings.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RuntimeConfig {
     /// Per-VM network attachments (`default`, `none`, or custom network names).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<NetworkAttachmentSpec>,
+    #[serde(default, skip_serializing_if = "VcpuScheduling::is_default")]
+    pub vcpu_scheduling: VcpuScheduling,
+    #[serde(default)]
+    pub network_mode: NetworkMode,
     /// Per-VM AgentENV-compatible network egress & ingress security policy.
     #[serde(default, skip_serializing_if = "VmNetworkPolicy::is_default")]
     pub network_policy: VmNetworkPolicy,
@@ -490,21 +592,6 @@ pub struct VmConfig {
     /// Inherited shared-flock lease file descriptors (passed across `exec` by `nai-manager`).
     #[serde(default)]
     pub inherited_lease_fds: Vec<i32>,
-    /// Virtual display width in logical points when `profile == MachineProfile::MacosGui` (default 1280).
-    #[serde(default)]
-    pub display_width: Option<u32>,
-    /// Virtual display height in logical points when `profile == MachineProfile::MacosGui` (default 800).
-    #[serde(default)]
-    pub display_height: Option<u32>,
-    /// Enable 2x Retina HiDPI display scaling (`macos-gui` profile; disabled by default).
-    #[serde(default)]
-    pub display_hidpi: bool,
-    /// Host directory (`virtio-fs`) and data disk (`virtio-blk`) mounts.
-    #[serde(default)]
-    pub mounts: Vec<MountSpec>,
-    /// Number of pre-allocated unmounted `virtio-fs` slots (`nai-slot-0..N-1`) for dynamic COW fork rebinding.
-    #[serde(default)]
-    pub reserved_fs_slots: u8,
     /// Docker `-p` style host-to-guest TCP port forwards (runtime-only, not stored in snapshots).
     #[serde(default)]
     pub ports: Vec<PortMapping>,
@@ -518,24 +605,6 @@ pub struct VmConfig {
     /// Unified host physical memory reclaim configuration (`auto|balloon|hvc|none`).
     #[serde(default)]
     pub memory_reclaim: MemoryReclaimConfig,
-    /// Optional path to a detached `kernelcache.im4p` (or raw `MH_FILESET` Mach-O) injected into
-    /// Ambrosia's in-memory `bundle.cpio` as `override-kernelcache.im4p` (without mutating Preboot).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kernel_override: Option<PathBuf>,
-    /// Optional SHA-256 digest (`sha256:...`) of `kernel_override` recorded into `SnapshotManifest`
-    /// so Warm Snapshots are automatically invalidated when the image's kernel changes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kernel_digest: Option<String>,
-    /// Optional path to a detached `LocalPolicy` (`*.img4`) injected into Ambrosia's in-memory
-    /// `bundle.cpio` as `override-local-policy.img4` so Minimal disks need not keep boot policy
-    /// inside a writable `Apple_APFS_ISC` partition.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_policy_override: Option<PathBuf>,
-    /// Optional path to a detached SFR `apticket.der` injected into Ambrosia's in-memory
-    /// `bundle.cpio` as `override-sfr-apticket.der`. When paired with `local_policy_override`,
-    /// Ambrosia skips opening the guest disk's `Apple_APFS_ISC` partition entirely.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sfr_apticket_override: Option<PathBuf>,
     /// Resolved host path to the immutable, content-addressed `nai-tools` directory
     /// (`<data_dir>/tools/macos-arm64/<sha256>/`, containing `bin/nai-agent` and optional `lib/`),
     /// attached read-only via `virtio-fs` (`tag="nai-tools"`, guest path `/opt/nai`).
@@ -554,30 +623,114 @@ pub struct VmConfig {
     /// restoration when `dax_mode == DaxMode::Auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dax_file: Option<PathBuf>,
-    /// Optional key-value labels attached to the VM (e.g., `com.docker.compose.project`,
-    /// `com.docker.compose.service`, `com.docker.compose.config-hash`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub labels: BTreeMap<String, String>,
-    /// Optional Unix domain socket path for `nai-vmm-vphone` HTTP/WS host API (`<run_dir>/api.sock`, `0600`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_sock: Option<PathBuf>,
 }
 
-impl VmConfig {
+/// Immutable inputs retained independently of image tags.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedImage {
+    pub digest: Option<String>,
+    pub root_path: PathBuf,
+    pub storage_block_size: Option<u64>,
+    pub startup_manifest_path: Option<PathBuf>,
+    pub runtime_config: ImageRuntimeConfig,
+}
+
+impl LaunchConfig {
+    pub fn restore_from(&self) -> Option<&String> {
+        self.disk_parent.as_ref().filter(|_| self.restore)
+    }
+
+    pub fn validate_bindings(&self) -> Result<(), String> {
+        if let MachineConfig::Vphone600apV1 {
+            aux_disk,
+            template_dir,
+            screen_scale,
+            screen_ppi,
+            ..
+        } = &self.vm.machine
+        {
+            self.vm
+                .devices
+                .validate_for_machine(MachineType::Vphone600apV1)?;
+            let reclaim = &self.runtime.memory_reclaim;
+            if reclaim.mode == MemoryReclaimMode::Hvc
+                || reclaim.target_headroom_mib.is_some()
+                || reclaim.idle_threshold_secs.is_some()
+                || reclaim.min_memory_mib.is_some_and(|m| {
+                    m > self.vm.memory_mib || reclaim.mode == MemoryReclaimMode::None
+                })
+            {
+                return Err("unsupported vPhone memory reclaim policy or floor".into());
+            }
+            if self.vm.network_interfaces.len() != 1 {
+                return Err(
+                    "vphone600ap-v1 requires exactly one NIC (use --network none for isolation)"
+                        .into(),
+                );
+            }
+            if !(1..=8).contains(&self.vm.cpus)
+                || self.vm.memory_mib < 512
+                || self.vm.memory_mib.checked_mul(1024 * 1024).is_none()
+            {
+                return Err("vphone600ap-v1 requires 1..=8 CPUs and at least 512 MiB".into());
+            }
+            if self.restore || self.disk_parent.is_some() || self.vm.kernel_digest.is_some() {
+                return Err("vphone600ap-v1 does not support restore or detached kernels".into());
+            }
+            if self.image.is_some() && template_dir.is_some() {
+                return Err("vPhone image requires its own aux template".into());
+            }
+            if aux_disk.is_some() == template_dir.is_some() {
+                return Err("vphone600ap-v1 requires exactly one firmware template (aux or local directory)".into());
+            }
+            if screen_scale.is_some_and(|v| !(1..=4).contains(&v)) || *screen_ppi == Some(0) {
+                return Err("invalid vPhone screen scale or PPI".into());
+            }
+            if self.vm.storage.root.disk_backend != DiskBackendKind::OverlayBd
+                || !self.vm.storage.mounts().is_empty()
+                || self.vm.reserved_fs_slots != 0
+                || self
+                    .image
+                    .as_ref()
+                    .is_some_and(|img| !img.runtime_config.volumes.is_empty())
+            {
+                return Err("vphone600ap-v1 supports one OverlayBD root disk and no additional mounts or slots".into());
+            }
+        }
+
+        if let Some(source) = &self.runtime.camera {
+            if !self.vm.devices.has(Device::Camera) {
+                return Err("camera source requires a camera controller".into());
+            }
+            if source.trim().is_empty() {
+                return Err("empty camera source".into());
+            }
+        } else if self.runtime.camera_label.is_some() {
+            return Err("camera label requires a source".into());
+        }
+        match self.vm.network_interfaces.as_slice() {
+            [] if !self.runtime.ports.is_empty() => Err("port forwarding requires a NIC".into()),
+            [] => Ok(()),
+            [nic] if nic.id.trim().is_empty() => Err("empty NIC id".into()),
+            [_] => Ok(()),
+            _ => Err("only one NIC is supported".into()),
+        }
+    }
+
     /// Build the initial runtime network routing & policy snapshot applied by `nai-vmm` at boot.
     pub fn initial_network_snapshot(&self) -> VmNetworkRoutingSnapshot {
-        let mut networks = self.networks.clone();
-        let mut airgapped = self.network_airgapped;
+        let mut networks = self.runtime.networks.clone();
+        let mut airgapped = self.runtime.network_airgapped;
         let _ = normalize_and_validate_networks(&mut networks, &mut airgapped);
         VmNetworkRoutingSnapshot {
             generation: 1,
             airgapped,
             all_internal: false,
-            always_denied_cidrs: self.always_denied_cidrs.clone(),
+            always_denied_cidrs: self.runtime.always_denied_cidrs.clone(),
             memberships: Vec::new(),
             peers: Vec::new(),
             dns_records: BTreeMap::new(),
-            policy: self.network_policy.clone(),
+            policy: self.runtime.network_policy.clone(),
         }
     }
 }
@@ -658,10 +811,44 @@ pub struct DiskSnapshotArtifact {
     pub base_lower_layers: Vec<PathBuf>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hardware {
+    pub cpus: u32,
+    pub memory_mib: u64,
+    pub devices: Devices,
+    pub network_interfaces: Vec<NetworkInterface>,
+}
+impl VmConfig {
+    pub fn hardware(&self) -> Hardware {
+        Hardware {
+            cpus: self.cpus,
+            memory_mib: self.memory_mib,
+            devices: self.devices.canonical(),
+            network_interfaces: self.network_interfaces.clone(),
+        }
+    }
+}
+impl SnapshotManifest {
+    pub fn hardware(&self) -> Hardware {
+        Hardware {
+            cpus: self.cpus,
+            memory_mib: self.memory_bytes / (1024 * 1024),
+            devices: self.devices.canonical(),
+            network_interfaces: self.network_interfaces.clone(),
+        }
+    }
+}
+
 /// Snapshot metadata stored as `<snapshot_dir>/manifest.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotManifest {
+    pub machine: MachineConfig,
+    pub balloon: bool,
+    pub image: Option<ResolvedImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_version: Option<String>,
     pub schema_version: u32,
+    pub network_interfaces: Vec<NetworkInterface>,
     pub snapshot_id: String,
     pub name: String,
     #[serde(default)]
@@ -673,7 +860,7 @@ pub struct SnapshotManifest {
     pub durable: bool,
     pub boot_session_uuid: String,
     pub created_at_unix_ms: u64,
-    pub profile: MachineProfile,
+    pub devices: Devices,
     pub cpus: u32,
     pub memory_bytes: u64,
     pub page_size: u64,
@@ -710,6 +897,9 @@ pub struct SnapshotManifest {
     /// Split-Mapping DAX window active when this snapshot was captured (`None` if DAX was inactive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dax: Option<DaxSnapshotInfo>,
+    /// Guest boot contract active when this snapshot was captured,
+    /// preserved across COW forks so PCIe MMIO windows and VirtIO device IDs match verbatim.
+    pub machine_type: MachineType,
 }
 
 /// Canonical local host ABI fingerprint (`<os>-<arch>-cpu<cpufamily>-<osbuild>` on macOS).
@@ -817,17 +1007,13 @@ pub struct ResumeContext {
     pub unmount_paths: Vec<PathBuf>,
 }
 
-/// Guest OS / artifact class of a registered image (`macos` / `linux` bootable rootfs, or
-/// `data-disk` standalone read-only APFS data disk mounted via `--mount type=image`).
+/// Image purpose is independent of the guest OS and machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ImageKind {
     #[default]
-    Macos,
-    Linux,
+    System,
     DataDisk,
-    #[serde(alias = "vphone")]
-    Ios,
 }
 
 /// Guest rootfs filesystem type.
@@ -842,11 +1028,34 @@ pub enum RootfsFsKind {
 /// Guest boot contract used to cold-boot the image.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum BootContractKind {
+pub enum MachineType {
     #[default]
-    VmappleDirect,
-    DirectKernel,
-    VphoneImg4,
+    #[serde(rename = "vmapple-v1")]
+    VmappleV1,
+    #[serde(rename = "vphone600ap-v1")]
+    Vphone600apV1,
+}
+
+impl MachineType {
+    pub fn os(self) -> &'static str {
+        match self {
+            Self::Vphone600apV1 => "ios",
+            Self::VmappleV1 => "darwin",
+        }
+    }
+}
+
+/// Distributed boot assets use content digests, never host paths.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageBoot {
+    pub machine: MachineType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecid: Option<u64>,
 }
 
 /// Single OverlayBD read-only layer reference in an image stack (bottom-to-top).
@@ -998,13 +1207,11 @@ pub struct ImageRecommendConfig {
     pub cpus: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display: Option<String>,
 }
 
 impl ImageRecommendConfig {
     pub fn is_empty(&self) -> bool {
-        self.cpus.is_none() && self.memory_mb.is_none() && self.display.is_none()
+        self.cpus.is_none() && self.memory_mb.is_none()
     }
 
     /// Overlay `other`'s non-None fields onto `self`, returning `None` if all fields remain unset.
@@ -1012,7 +1219,6 @@ impl ImageRecommendConfig {
         let merged = Self {
             cpus: other.cpus.or(self.cpus),
             memory_mb: other.memory_mb.or(self.memory_mb),
-            display: other.display.clone().or_else(|| self.display.clone()),
         };
         if merged.is_empty() {
             None
@@ -1075,6 +1281,9 @@ impl ImageLineage {
 /// Registered guest image in `nai-manager`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRecord {
+    /// Computed by the owning node when registering or loading the image.
+    #[serde(skip)]
+    pub content_version: Option<String>,
     pub name: String,
     pub backend: DiskBackendKind,
     pub root_path: PathBuf,
@@ -1116,15 +1325,14 @@ pub struct ImageRecord {
     /// Optional OCI manifest digest (`sha256:...`).
     #[serde(default)]
     pub oci_digest: Option<String>,
-    /// Machine profile (`macos-headless` or `macos-gui`) preserved across pull, build, and push.
-    #[serde(default)]
-    pub profile: MachineProfile,
+    /// Guest device declarations preserved across pull, build and push.
+    #[serde(default, skip_serializing_if = "Devices::is_empty")]
+    pub devices: Devices,
     #[serde(default)]
     pub kind: ImageKind,
     #[serde(default)]
     pub rootfs_fs: RootfsFsKind,
-    #[serde(default)]
-    pub boot_contract: BootContractKind,
+    pub machine_type: MachineType,
     #[serde(default)]
     pub runtime_config: ImageRuntimeConfig,
     /// Optional recommended runtime VM hardware defaults (`LABEL org.nai-vm.recommend.*`).
@@ -1139,7 +1347,42 @@ pub struct ImageRecord {
     pub created_at_unix_ms: u64,
 }
 
+impl ImageKind {
+    pub fn validate_boot(
+        self,
+        machine: MachineType,
+        kernel: bool,
+        aux: bool,
+        ecid: Option<u64>,
+        args: Option<&str>,
+        devices: &Devices,
+    ) -> Result<(), String> {
+        match self {
+            Self::System if machine == MachineType::Vphone600apV1 && (kernel || !aux) => {
+                Err("vphone600ap-v1 requires an aux template and rejects a detached kernel".into())
+            }
+            Self::DataDisk
+                if kernel || aux || ecid.is_some() || args.is_some() || !devices.is_empty() =>
+            {
+                Err("data-disk cannot declare boot assets or devices".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 impl ImageRecord {
+    pub fn validate_boot(&self) -> Result<(), String> {
+        self.kind.validate_boot(
+            self.machine_type,
+            self.kernel_path.is_some(),
+            self.aux_path.is_some(),
+            self.ecid,
+            self.boot_args.as_deref(),
+            &self.devices,
+        )
+    }
+
     /// Return the authoritative ordered layer list (bottom-to-top), falling back to legacy `layers`
     /// or `root_path` when `layer_refs` is empty.
     pub fn effective_layer_refs(&self) -> Vec<LayerRef> {
@@ -1181,7 +1424,7 @@ impl ImageRecord {
 pub struct VmRecord {
     pub vm_id: String,
     pub name: String,
-    pub profile: MachineProfile,
+    pub devices: Devices,
     pub state: VmState,
     pub pid: Option<u32>,
     pub cpus: u32,
@@ -1210,6 +1453,7 @@ pub struct VmRecord {
 #[serde(rename_all = "kebab-case")]
 pub enum VmState {
     Created,
+    Starting,
     Running,
     Paused,
     Stopped,
@@ -1278,6 +1522,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hardware_uses_effective_display_size() {
+        assert!(serde_json::from_str::<MachineConfig>(r#"{"kind":"restore"}"#).is_err());
+        let mut explicit = Devices::desktop();
+        explicit
+            .configure_display(Some((1280, 800)), false)
+            .unwrap();
+        assert_eq!(explicit.canonical(), Devices::desktop().canonical());
+        let native = MachineType::VmappleV1;
+        let empty = Devices::default();
+        assert!(ImageKind::DataDisk
+            .validate_boot(native, true, false, None, None, &empty)
+            .is_err());
+    }
+
+    #[test]
+    fn boot_assets_belong_to_vmapple() {
+        let machine: MachineConfig = serde_json::from_value(serde_json::json!({
+            "kind": "vmapple-v1", "aux_disk": "/aux", "kernel_override": "/kc",
+            "local_policy_override": "/policy", "sfr_apticket_override": "/ticket"
+        }))
+        .unwrap();
+        let wire = serde_json::to_value(machine).unwrap();
+        assert_eq!(wire["aux_disk"], "/aux");
+        assert_eq!(wire["kernel_override"], "/kc");
+        assert_eq!(wire["local_policy_override"], "/policy");
+        assert_eq!(wire["sfr_apticket_override"], "/ticket");
+    }
+
+    #[test]
+    fn storage_separates_shares_from_disks_on_the_wire_roundtrip() {
+        let request = serde_json::json!({
+            "vm_id":"test", "name":"test", "cpus":1, "memory_mib":1024,
+            "machine":{"kind":"vmapple-v1","firmware_path":"/kernel"},
+            "root_disk":"/root", "mounts":[
+                {"type":"bind","tag":"dir","host_path":"/host","guest_path":"/guest"},
+                {"type":"disk","id":"data","source_path":"/disk"}
+            ]
+        });
+        let cfg: LaunchConfig = serde_json::from_value(request).unwrap();
+        assert_eq!(cfg.vm.storage.root.root_disk, PathBuf::from("/root"));
+        assert_eq!(cfg.vm.storage.data[0].id, "data");
+        assert_eq!(cfg.vm.storage.shares[0].tag, "dir");
+        let flat = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(flat["mounts"][0]["type"], "disk");
+        let restored: LaunchConfig = serde_json::from_value(flat).unwrap();
+        assert_eq!(restored.vm.storage.mounts(), cfg.vm.storage.mounts());
+    }
+
+    #[test]
+    fn launch_config_preserves_flat_wire_format_and_separates_host_state() {
+        let mut request = serde_json::json!({
+            "vm_id": "pd", "name": "pd", "cpus": 2, "memory_mib": 1024,
+            "machine": {"kind": "vmapple-v1", "firmware_path": "/kernel"},
+            "control_sock": "/run/ctrl", "inherited_lease_fds": [12],
+            "network_airgapped": true
+        });
+        let launch: LaunchConfig = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(launch.vm.cpus, 2);
+        assert_eq!(launch.vm.network_interfaces, default_network_interfaces());
+        let mut bare = launch.clone();
+        bare.vm.network_interfaces.clear();
+        let wire = serde_json::to_value(&bare).unwrap();
+        assert_eq!(wire["network_interfaces"], serde_json::json!([]));
+        let mut decoded: LaunchConfig = serde_json::from_value(wire).unwrap();
+        assert!(decoded.vm.network_interfaces.is_empty());
+        assert!(decoded.validate_bindings().is_ok());
+        decoded.vm.network_interfaces = vec![NetworkInterface { id: "net0".into() }; 2];
+        assert!(decoded.validate_bindings().is_err());
+        assert!(launch.runtime.network_airgapped);
+        let vm = serde_json::to_value(&launch.vm).unwrap();
+        for key in [
+            "control_sock",
+            "inherited_lease_fds",
+            "network_airgapped",
+            "restore_from",
+            "vm_id",
+        ] {
+            assert!(
+                vm.get(key).is_none(),
+                "{key} leaked into guest configuration"
+            );
+        }
+        let flat = serde_json::to_value(&launch).unwrap();
+        assert!(flat.get("vm").is_none() && flat.get("runtime").is_none());
+        request["machine"] = serde_json::to_value(&launch.vm.machine).unwrap();
+        for (key, value) in request.as_object().unwrap() {
+            assert_eq!(&flat[key], value);
+        }
+    }
+
+    #[test]
     fn vcpu_scheduling_wire_defaults_and_roundtrip() {
         let default: VcpuScheduling = serde_json::from_str("{}").unwrap();
         assert!(default.is_default());
@@ -1302,8 +1637,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_image_record_deserializes_with_defaults() {
-        let legacy_json = r#"{
+    fn image_record_requires_machine_but_defaults_to_no_devices() {
+        let record = r#"{
+            "machine_type": "vmapple-v1",
             "name": "macos:26.5",
             "backend": "overlay-bd",
             "root_path": "/tmp/base.obd",
@@ -1311,11 +1647,15 @@ mod tests {
             "virtual_size": 68719476736,
             "created_at_unix_ms": 1700000000000
         }"#;
-        let rec: ImageRecord = serde_json::from_str(legacy_json).expect("parse legacy ImageRecord");
+        let mut value: serde_json::Value = serde_json::from_str(record).unwrap();
+        value.as_object_mut().unwrap().remove("machine_type");
+        assert!(serde_json::from_value::<ImageRecord>(value).is_err());
+        let rec: ImageRecord = serde_json::from_str(record).unwrap();
+        assert!(rec.devices.is_empty());
         assert_eq!(rec.name, "macos:26.5");
-        assert_eq!(rec.kind, ImageKind::Macos);
+        assert_eq!(rec.kind, ImageKind::System);
         assert_eq!(rec.rootfs_fs, RootfsFsKind::Apfs);
-        assert_eq!(rec.boot_contract, BootContractKind::VmappleDirect);
+        assert_eq!(rec.machine_type, MachineType::VmappleV1);
         assert!(rec.layer_refs.is_empty());
         assert!(rec.runtime_config.is_empty());
         assert!(rec.warm_snapshot_id.is_none());
@@ -1457,41 +1797,20 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod profile_parse_tests {
-    use super::MachineProfile;
-
-    #[test]
-    fn machine_profile_parse_matches_serde_aliases() {
-        let serde_wire_cases = [
-            ("macos-headless", MachineProfile::MacosHeadless),
-            ("macos-gui", MachineProfile::MacosGui),
-            ("vphone", MachineProfile::Vphone),
-            ("ios", MachineProfile::Vphone),
-            ("ipados", MachineProfile::Vphone),
-            ("iphone", MachineProfile::Vphone),
-            ("iphone-duo", MachineProfile::Vphone),
-        ];
-        for (wire, expected) in serde_wire_cases {
-            let from_serde: MachineProfile =
-                serde_json::from_str(&format!("\"{wire}\"")).expect("serde deserialize");
-            assert_eq!(from_serde, expected, "serde alias {wire}");
-            assert_eq!(
-                MachineProfile::parse(wire),
-                Some(expected),
-                "parse wire {wire}"
-            );
-            assert_eq!(
-                MachineProfile::parse(&wire.to_ascii_uppercase()),
-                Some(expected),
-                "parse uppercase {wire}"
-            );
-        }
-        assert_eq!(
-            MachineProfile::parse("headless"),
-            Some(MachineProfile::MacosHeadless)
-        );
-        assert_eq!(MachineProfile::parse("gui"), Some(MachineProfile::MacosGui));
-        assert_eq!(MachineProfile::parse("unknown"), None);
-    }
+#[test]
+fn vphone_machine_contract() {
+    let machine = MachineType::Vphone600apV1;
+    let wire = serde_json::json!("vphone600ap-v1");
+    assert_eq!(serde_json::to_value(machine).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<MachineType>(wire).unwrap(),
+        machine
+    );
+    assert_eq!(machine.os(), "ios");
+    assert!(ImageKind::System
+        .validate_boot(machine, false, true, None, None, &Devices::default())
+        .is_ok());
+    assert!(ImageKind::System
+        .validate_boot(machine, true, true, None, None, &Devices::default())
+        .is_err());
 }

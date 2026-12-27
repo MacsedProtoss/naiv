@@ -298,7 +298,7 @@ pub async fn handle_ps(client: &NaiClient, args: PsArgs, out: OutputCtx) -> Resu
         match k.as_str() {
             "status" | "state" => vms.retain(|vm| format_vm_state(vm.state) == v),
             "profile" => vms.retain(|vm| {
-                let p = format_profile(vm.profile);
+                let p = format_profile(&vm.devices);
                 p == v || format!("macos-{p}") == *v
             }),
             "image" => vms.retain(|vm| {

@@ -1,37 +1,35 @@
 use anyhow::{bail, Context, Result};
 use nai_machine::{MachineAttachments, MountSlotAttach};
 use nai_protocol::{
-    DiskMountMode, DiskMountSpec, FsCacheMode, FsXattrMode, MountSlotKind, MountSpec,
-    SnapshotManifest, VmConfig, NAI_TOOLS_GUEST_MOUNT_PATH, NAI_TOOLS_VIRTIOFS_TAG,
+    DiskMountMode, DiskMountSpec, FsCacheMode, FsXattrMode, LaunchConfig, MountSlotKind, MountSpec,
+    SnapshotManifest, NAI_TOOLS_GUEST_MOUNT_PATH, NAI_TOOLS_VIRTIOFS_TAG,
 };
 use nai_snapshot::SnapshotStore;
 use nai_storage::{open_data_disk_with_remote, DataDiskRemoteCtx};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn build_machine_attachments(
-    config: &VmConfig,
+    config: &LaunchConfig,
     run_dir: &Path,
     store: &SnapshotStore,
-    parent_manifest: Option<&SnapshotManifest>,
+    ancestor_chain: &[SnapshotManifest],
     storaged_sock: Option<&Path>,
     remote_cache_dir: &Path,
 ) -> Result<MachineAttachments> {
     let mut slots = Vec::new();
 
-    if let Some(pm) = parent_manifest.filter(|m| !m.mount_slots.is_empty()) {
+    if let Some(pm) = ancestor_chain.last().filter(|m| !m.mount_slots.is_empty()) {
         // Restore path: walk `parent_manifest.mount_slots` in EXACT slot order so every
         // restored PCIe device keeps its identical `dev_index`, BAR0 address, and MSI-X table.
-        let ancestor_chain = config
-            .snapshot_parent_id
-            .as_deref()
-            .and_then(|sid| store.resolve_ancestor_chain(sid).ok())
-            .unwrap_or_default();
-
         for slot in &pm.mount_slots {
             match slot.kind {
                 MountSlotKind::VirtioFs => {
                     if slot.tag_or_id == NAI_TOOLS_VIRTIOFS_TAG {
-                        let host_path = config.tools_dir.clone().or_else(|| slot.host_path.clone());
+                        let host_path = config
+                            .runtime
+                            .tools_dir
+                            .clone()
+                            .or_else(|| slot.host_path.clone());
                         slots.push(MountSlotAttach::VirtioFs {
                             tag: NAI_TOOLS_VIRTIOFS_TAG.to_string(),
                             guest_path: Some(PathBuf::from(NAI_TOOLS_GUEST_MOUNT_PATH)),
@@ -45,10 +43,12 @@ pub(crate) fn build_machine_attachments(
                         });
                         continue;
                     }
-                    let matched_bind = config.mounts.iter().find_map(|m| match m {
-                        MountSpec::Bind(b) if b.tag == slot.tag_or_id => Some(b),
-                        _ => None,
-                    });
+                    let matched_bind = config
+                        .vm
+                        .storage
+                        .shares
+                        .iter()
+                        .find(|b| b.tag == slot.tag_or_id);
                     if let Some(b) = matched_bind {
                         slots.push(MountSlotAttach::VirtioFs {
                             tag: slot.tag_or_id.clone(),
@@ -76,10 +76,13 @@ pub(crate) fn build_machine_attachments(
                     }
                 }
                 MountSlotKind::VirtioBlk => {
-                    let matched_disk = config.mounts.iter().find_map(|m| match m {
-                        MountSpec::Disk(d) if d.id == slot.tag_or_id => Some(d.clone()),
-                        _ => None,
-                    });
+                    let matched_disk = config
+                        .vm
+                        .storage
+                        .data
+                        .iter()
+                        .find(|d| d.id == slot.tag_or_id)
+                        .cloned();
                     let spec = if let Some(d) = matched_disk {
                         d
                     } else if let Some(ref host_path) = slot.host_path {
@@ -113,12 +116,13 @@ pub(crate) fn build_machine_attachments(
 
                     // Collect snapshotted layers for this disk across the ancestor chain
                     let mut snap_layers: Vec<PathBuf> = Vec::new();
-                    for anc in &ancestor_chain {
+                    for anc in ancestor_chain {
                         if let Some(art) = anc.data_disks.iter().find(|a| a.id == spec.id) {
                             let p = store
                                 .snapshot_dir(&anc.snapshot_id)
                                 .join(&art.disk_artifact.relative_path);
-                            if p.exists() && !snap_layers.contains(&p) {
+                            anyhow::ensure!(p.is_file(), "missing snapshot disk {}", p.display());
+                            if !snap_layers.contains(&p) {
                                 snap_layers.push(p);
                             }
                         }
@@ -143,18 +147,18 @@ pub(crate) fn build_machine_attachments(
         }
     } else {
         // Fresh boot (or legacy snapshot with no mount_slots): validate and attach configured mounts
+        let mounts = config.vm.storage.mounts();
         nai_protocol::validate_mount_specs(
-            config.profile,
-            config.aux_disk.is_some(),
-            &config.mounts,
-            config.reserved_fs_slots,
+            config.mount_budget(),
+            &mounts,
+            config.vm.reserved_fs_slots,
         )
         .map_err(|e| anyhow::anyhow!(e))?;
 
         let mut used_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
         // Attach host-injected read-only `nai-tools` (`bin/nai-agent`, `lib/...`) at a fixed
         // leading PCIe slot so guest bootstrap can mount `/opt/nai` immediately at boot.
-        if let Some(ref tools_dir) = config.tools_dir {
+        if let Some(ref tools_dir) = config.runtime.tools_dir {
             used_tags.insert(NAI_TOOLS_VIRTIOFS_TAG.to_string());
             slots.push(MountSlotAttach::VirtioFs {
                 tag: NAI_TOOLS_VIRTIOFS_TAG.to_string(),
@@ -168,7 +172,8 @@ pub(crate) fn build_machine_attachments(
                 xattr: FsXattrMode::NoQuarantine,
             });
         }
-        for mount in &config.mounts {
+        // Sort only on cold boot. Restore follows the exact slots frozen in the manifest.
+        for mount in cold_mount_order(&mounts) {
             match mount {
                 MountSpec::Disk(d) => {
                     let disk_run_dir = run_dir.join("data-disks").join(&d.id);
@@ -208,7 +213,7 @@ pub(crate) fn build_machine_attachments(
 
         // Pre-allocate `--mount-slots` unbound virtio-fs slots for future COW-fork rebinding
         let mut slot_num = 0usize;
-        for _ in 0..config.reserved_fs_slots {
+        for _ in 0..config.vm.reserved_fs_slots {
             let tag = loop {
                 let candidate = format!("nai-slot-{slot_num}");
                 slot_num += 1;
@@ -231,4 +236,34 @@ pub(crate) fn build_machine_attachments(
     }
 
     Ok(MachineAttachments { slots })
+}
+
+fn cold_mount_order(mounts: &[MountSpec]) -> Vec<&MountSpec> {
+    let mut slots: Vec<_> = mounts.iter().collect();
+    slots.sort_by_key(|mount| match mount {
+        MountSpec::Disk(d) => (0, d.id.as_str()),
+        MountSpec::Bind(b) => (1, b.tag.as_str()),
+    });
+    slots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cold_slots_are_independent_of_request_order() {
+        let mounts: Vec<MountSpec> = serde_json::from_value(serde_json::json!([
+            {"type":"bind", "tag":"z", "host_path":"/host", "guest_path":"/z"},
+            {"type":"disk", "id":"data", "source_path":"/disk"},
+            {"type":"bind", "tag":"a", "host_path":"/host", "guest_path":"/a"}
+        ]))
+        .unwrap();
+        let mut reversed = mounts.clone();
+        reversed.reverse();
+        assert_eq!(cold_mount_order(&mounts), cold_mount_order(&reversed));
+        assert_eq!(
+            cold_mount_order(&mounts),
+            [&mounts[1], &mounts[2], &mounts[0]]
+        );
+    }
 }

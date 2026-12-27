@@ -601,14 +601,14 @@ func TestGatewayMilestone3ANestedConfigAndSnapshotFork(t *testing.T) {
 		},
 	})
 
-	// 1. Nested Milestone 3A `config` with `profile: macos-gui` must land on mac-snap (only GUI node).
+	// 1. Nested Milestone 3A `config` with `display device` must land on mac-snap (only GUI node).
 	resp, body := mustDo(t, http.MethodPost, gwHTTP.URL+"/v1/vms", map[string]any{
 		"config": map[string]any{
 			"vm_id":      "vm-gui-1",
 			"image_id":   "macos-26.5",
 			"cpus":       4,
 			"memory_mib": 8192,
-			"profile":    "macos-gui",
+			"devices":    []map[string]string{{"type": "display"}},
 		},
 	}, nil)
 	if resp.StatusCode != http.StatusCreated || resp.Header.Get(HeaderNodeID) != "mac-snap" {

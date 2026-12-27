@@ -1163,6 +1163,17 @@ func readBodyWithLimit(src io.Reader, limit int64) ([]byte, error) {
 }
 
 func parseCreateScheduleHint(r *http.Request, body []byte) model.ScheduleRequest {
+	type device struct {
+		Type string `json:"type"`
+	}
+	hasDisplay := func(devices []device) bool {
+		for _, d := range devices {
+			if d.Type == "display" {
+				return true
+			}
+		}
+		return false
+	}
 	var payload struct {
 		ID            string            `json:"id"`
 		VmID          string            `json:"vm_id"`
@@ -1180,21 +1191,21 @@ func parseCreateScheduleHint(r *http.Request, body []byte) model.ScheduleRequest
 		DiskGB        int               `json:"disk_gb"`
 		Gui           bool              `json:"gui"`
 		GuiEnabled    bool              `json:"gui_enabled"`
-		Profile       string            `json:"profile"`
+		Devices       []device          `json:"devices"`
 		WorkloadKind  string            `json:"workload_kind"`
 		PreferRegion  string            `json:"prefer_region"`
 		PreferDC      string            `json:"prefer_dc"`
 		PreferNodeID  string            `json:"prefer_node_id"`
 		RequireLabels map[string]string `json:"require_labels"`
 		Config        *struct {
-			VmID             string `json:"vm_id"`
-			ImageID          string `json:"image_id"`
-			SnapshotParentID string `json:"snapshot_parent_id"`
-			CPUs             int    `json:"cpus"`
-			Vcpus            int    `json:"vcpus"`
-			MemoryMiB        int    `json:"memory_mib"`
-			MemoryMB         int    `json:"memory_mb"`
-			Profile          string `json:"profile"`
+			VmID             string   `json:"vm_id"`
+			ImageID          string   `json:"image_id"`
+			SnapshotParentID string   `json:"snapshot_parent_id"`
+			CPUs             int      `json:"cpus"`
+			Vcpus            int      `json:"vcpus"`
+			MemoryMiB        int      `json:"memory_mib"`
+			MemoryMB         int      `json:"memory_mb"`
+			Devices          []device `json:"devices"`
 		} `json:"config"`
 	}
 	if len(body) > 0 {
@@ -1215,7 +1226,7 @@ func parseCreateScheduleHint(r *http.Request, body []byte) model.ScheduleRequest
 	if memMB == 0 {
 		memMB = payload.MemoryMiB
 	}
-	guiEnabled := payload.Gui || payload.GuiEnabled || strings.EqualFold(payload.Profile, "macos-gui")
+	guiEnabled := payload.Gui || payload.GuiEnabled || hasDisplay(payload.Devices)
 
 	if payload.Config != nil {
 		if vmID == "" {
@@ -1239,7 +1250,7 @@ func parseCreateScheduleHint(r *http.Request, body []byte) model.ScheduleRequest
 				memMB = payload.Config.MemoryMB
 			}
 		}
-		if strings.EqualFold(payload.Config.Profile, "macos-gui") {
+		if hasDisplay(payload.Config.Devices) {
 			guiEnabled = true
 		}
 	}

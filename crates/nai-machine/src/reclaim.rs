@@ -3,9 +3,7 @@
 
 use anyhow::{bail, Result};
 use nai_devices::{VirtioBalloonBackend, VirtioPciDevice};
-use nai_protocol::{
-    AgentMemStats, MachineProfile, MemoryReclaimConfig, MemoryReclaimMode, MemoryReclaimSummary,
-};
+use nai_protocol::{AgentMemStats, MemoryReclaimConfig, MemoryReclaimMode, MemoryReclaimSummary};
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -86,27 +84,25 @@ pub struct MemoryReclaimCoordinator {
 
 impl MemoryReclaimCoordinator {
     pub fn new(
-        profile: MachineProfile,
+        has_display: bool,
         guest_ram_bytes: u64,
         cfg: &MemoryReclaimConfig,
         is_fork_restore: bool,
         restored_hvc_observed: bool,
         balloon: Option<(Arc<VirtioBalloonBackend>, Arc<VirtioPciDevice>)>,
     ) -> Arc<Self> {
-        let default_min_bytes = match profile {
-            MachineProfile::MacosHeadless => (1536 * MIB).max(guest_ram_bytes * 40 / 100),
-            MachineProfile::MacosGui | MachineProfile::Vphone => {
-                (2048 * MIB).max(guest_ram_bytes * 50 / 100)
-            }
+        let default_min_bytes = match has_display {
+            false => (1536 * MIB).max(guest_ram_bytes * 40 / 100),
+            true => (2048 * MIB).max(guest_ram_bytes * 50 / 100),
         }
         .min(guest_ram_bytes);
         let min_memory_bytes = cfg
             .min_memory_mib
             .map(|m| (m * MIB).clamp(512 * MIB, guest_ram_bytes))
             .unwrap_or(default_min_bytes);
-        let default_headroom_mib = match profile {
-            MachineProfile::MacosHeadless => 512,
-            MachineProfile::MacosGui | MachineProfile::Vphone => 768,
+        let default_headroom_mib = match has_display {
+            false => 512,
+            true => 768,
         };
         let target_headroom_bytes = cfg
             .target_headroom_mib
@@ -823,7 +819,7 @@ mod tests {
         let ram = 4096 * MIB;
         let b = make_balloon(ram);
         let coord = MemoryReclaimCoordinator::new(
-            MachineProfile::MacosHeadless,
+            false,
             ram,
             &MemoryReclaimConfig::default(),
             false,
@@ -837,7 +833,7 @@ mod tests {
         assert_eq!(coord.active_mode(), MemoryReclaimMode::Hvc);
 
         let coord_balloon = MemoryReclaimCoordinator::new(
-            MachineProfile::MacosHeadless,
+            false,
             ram,
             &MemoryReclaimConfig {
                 mode: MemoryReclaimMode::Balloon,
@@ -850,7 +846,7 @@ mod tests {
         assert!(!coord_balloon.allow_hvc());
 
         let coord_none = MemoryReclaimCoordinator::new(
-            MachineProfile::MacosHeadless,
+            false,
             ram,
             &MemoryReclaimConfig {
                 mode: MemoryReclaimMode::None,
@@ -868,7 +864,7 @@ mod tests {
     fn pre_save_target_formula_adds_to_current_balloon_and_clamps() {
         let ram = 4096 * MIB;
         let coord = MemoryReclaimCoordinator::new(
-            MachineProfile::MacosHeadless,
+            false,
             ram,
             &MemoryReclaimConfig {
                 mode: MemoryReclaimMode::Balloon,
@@ -894,7 +890,7 @@ mod tests {
     fn memorystatus_level_scales_against_boot_ram_not_effective_ram() {
         let ram = 8192 * MIB;
         let coord = MemoryReclaimCoordinator::new(
-            MachineProfile::MacosHeadless,
+            false,
             ram,
             &MemoryReclaimConfig::default(),
             false,
@@ -914,7 +910,7 @@ mod tests {
         let ram = 4096 * MIB;
         let (backend, dev) = make_balloon(ram);
         let coord = MemoryReclaimCoordinator::new(
-            MachineProfile::MacosHeadless,
+            false,
             ram,
             &MemoryReclaimConfig::default(),
             true,

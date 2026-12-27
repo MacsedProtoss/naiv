@@ -8,8 +8,8 @@ use nai_build::{
     RunOutcome, SessionStartReq, StepExecCtx,
 };
 use nai_protocol::{
-    BootContractKind, BuildEvent, BuildRequest, BuilderPruneRequest, ImageKind, ImageRuntimeConfig,
-    LayerRef, MachineProfile, RootfsFsKind,
+    BuildEvent, BuildRequest, BuilderPruneRequest, Devices, ImageKind, ImageRuntimeConfig,
+    LayerRef, MachineType, RootfsFsKind,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
@@ -368,7 +368,7 @@ impl BuildExecutor for MockBuildExecutor {
         RootfsFsKind::Apfs
     }
     fn image_kind(&self) -> ImageKind {
-        ImageKind::Macos
+        ImageKind::System
     }
     fn host_abi(&self) -> String {
         "darwin-arm64-mock-v1".to_string()
@@ -649,10 +649,10 @@ fn hybrid_base_image() -> ResolvedBaseImage {
     ResolvedBaseImage {
         base_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             .to_string(),
-        image_kind: ImageKind::Macos,
+        image_kind: ImageKind::System,
         rootfs_fs: RootfsFsKind::Apfs,
-        boot_contract: BootContractKind::VmappleDirect,
-        profile: MachineProfile::MacosHeadless,
+        machine_type: MachineType::VmappleV1,
+        devices: Devices::default(),
         os_version: Some("26.5".to_string()),
         lineage: Default::default(),
         kernel_path: None,
@@ -1139,7 +1139,7 @@ async fn multistage_copy_from_isolates_same_basename_preserves_gui_profile_and_c
     std::fs::write(&base_aux_src, b"BASE-AUX-NVRAM-DEFAULT").unwrap();
 
     let mut base = hybrid_base_image();
-    base.profile = MachineProfile::MacosGui;
+    base.devices = Devices::desktop();
     base.aux_path = Some(base_aux_src.clone());
 
     let (executor, exec_state) = MockBuildExecutor::new();
@@ -1177,7 +1177,7 @@ COPY --from=builder /dir_b/app.bin /out/beta/
         .unwrap();
 
     // P1 #3: GUI profile preserved!
-    assert_eq!(out1.primary_image.profile, MachineProfile::MacosGui);
+    assert_eq!(out1.primary_image.devices, Devices::desktop());
     // P2 #6: BOTH same-basename upstream paths arrived cleanly at their distinct destinations!
     {
         let copied = exec_state.last_copied_files.lock().unwrap();
@@ -1718,7 +1718,7 @@ RUN --mount=type=disk,id=core,from=l0-preboot:preboot,mode=cow \
 FROM scratch AS headless
 IMPORT --from=l0-preboot disk=preboot lineage=/out/lineage.json
 IMPORT --from=l1-core    disk=core    diff-base=l0-preboot:preboot
-LABEL org.naios.variant="minimal" org.naios.profile="macos-headless"
+LABEL org.naios.variant="minimal" org.nai-vm.devices=[]
 "#;
 
     // 1. Cold build: executes l0-preboot (VM 1) + l1-core (VM 2), then zero-VM FROM scratch!
@@ -1832,7 +1832,7 @@ async fn m3_kernel_dockerfile_zero_disk_rebuild_os_build_fail_fast_and_data_disk
     let mut gui_base = hybrid_base_image();
     gui_base.lineage.os_version = Some("26.5".to_string());
     gui_base.lineage.os_build = Some("25F71".to_string());
-    gui_base.profile = MachineProfile::MacosGui;
+    gui_base.devices = Devices::desktop();
 
     let (executor, exec_state) = MockBuildExecutor::new();
     let orch = BuildOrchestrator::new(
@@ -2064,7 +2064,7 @@ async fn zero_copy_stage_bind_copy_from_skips_host_export_and_deduplicates_slots
             RootfsFsKind::Apfs
         }
         fn image_kind(&self) -> ImageKind {
-            ImageKind::Macos
+            ImageKind::System
         }
         fn host_abi(&self) -> String {
             "darwin-arm64-bindcopy-v1".to_string()
@@ -2383,7 +2383,7 @@ fn effective_build_options_priority_and_clamp_warnings() {
     assert_eq!(eff2.cpus, 4);
     assert_eq!(eff2.memory_mib, 4096);
     assert_eq!(eff2.step_timeout_secs, Some(600));
-    assert_eq!(eff2.profile_override, Some(MachineProfile::MacosGui));
+    assert_eq!(eff2.profile_override, Some(Devices::desktop()));
     assert!(warns2.is_empty());
 }
 
@@ -2401,16 +2401,15 @@ async fn multistage_recommend_labels_inherit_override_and_persist_to_manifest() 
     let df = "\
 FROM base:26.5 AS base
 RUN echo base
-LABEL org.nai-vm.recommend.profile=\"macos-headless\" \\
+LABEL org.nai-vm.devices=[] \\
       org.nai-vm.recommend.cpus=\"4\" \\
       org.nai-vm.recommend.memory=\"8G\" \\
       org.nai-vm.boot-args=\"-v keepsyms=1\"
 
 FROM base AS gui
 RUN echo gui
-LABEL org.nai-vm.recommend.profile=\"macos-gui\" \\
+LABEL org.nai-vm.devices='[{\"type\":\"display\",\"width\":1920,\"height\":1080,\"scale\":2},{\"type\":\"gpu\"}]' \\
       org.nai-vm.recommend.cpus=\"8\" \\
-      org.nai-vm.recommend.display=\"1920x1080@2x\" \\
       org.nai-vm.boot-args=\"\"
 ";
 
@@ -2435,10 +2434,7 @@ LABEL org.nai-vm.recommend.profile=\"macos-gui\" \\
         )
         .await
         .unwrap();
-    assert_eq!(
-        out_base.primary_image.profile,
-        MachineProfile::MacosHeadless
-    );
+    assert_eq!(out_base.primary_image.devices, Devices::default());
     assert_eq!(
         out_base.primary_image.boot_args.as_deref(),
         Some("-v keepsyms=1")
@@ -2446,7 +2442,6 @@ LABEL org.nai-vm.recommend.profile=\"macos-gui\" \\
     let rec_base = out_base.primary_image.recommend.as_ref().unwrap();
     assert_eq!(rec_base.cpus, Some(4));
     assert_eq!(rec_base.memory_mb, Some(8192));
-    assert_eq!(rec_base.display, None);
 
     // Build `gui` target -> inherits memory=8G, overrides cpus=8 & profile=gui, adds display, clears boot-args
     let out_gui = orch
@@ -2469,23 +2464,26 @@ LABEL org.nai-vm.recommend.profile=\"macos-gui\" \\
         )
         .await
         .unwrap();
-    assert_eq!(out_gui.primary_image.profile, MachineProfile::MacosGui);
+    assert_eq!(out_gui.primary_image.devices.display_size(), (1920, 1080));
     assert_eq!(out_gui.primary_image.boot_args, None);
     let rec_gui = out_gui.primary_image.recommend.as_ref().unwrap();
     assert_eq!(rec_gui.cpus, Some(8));
     assert_eq!(rec_gui.memory_mb, Some(8192));
-    assert_eq!(rec_gui.display.as_deref(), Some("1920x1080@2x"));
+    assert!(out_gui.primary_image.devices.hidpi());
 
     // Verify OCI config.json on disk carries `nai.recommend`
     let dir = out_gui.primary_image.layers[0].parent().unwrap();
     let cfg: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
-    assert_eq!(cfg["nai"]["profile"], "macos-gui");
+    assert_eq!(
+        cfg["nai"]["devices"],
+        serde_json::json!(out_gui.primary_image.devices)
+    );
     assert_eq!(cfg["nai"]["recommend"]["cpus"], 8);
     assert_eq!(cfg["nai"]["recommend"]["memoryMb"], 8192);
-    assert_eq!(cfg["nai"]["recommend"]["display"], "1920x1080@2x");
+    assert!(cfg["nai"]["recommend"].get("display").is_none());
 
-    // CLI `--profile headless` overrides `LABEL org.nai-vm.recommend.profile="macos-gui"`
+    // CLI `--profile headless` overrides `LABEL org.nai-vm.devices`
     let out_cli_override = orch
         .execute(
             BuildJob {
@@ -2507,10 +2505,7 @@ LABEL org.nai-vm.recommend.profile=\"macos-gui\" \\
         )
         .await
         .unwrap();
-    assert_eq!(
-        out_cli_override.primary_image.profile,
-        MachineProfile::MacosHeadless
-    );
+    assert_eq!(out_cli_override.primary_image.devices, Devices::default());
 }
 
 #[tokio::test]

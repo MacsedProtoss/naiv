@@ -1,8 +1,8 @@
 //! Shared OpenAPI v1 (`~/.nai/nai.sock`) wire types for `nai-manager`, `nai-cli`, and Desktop GUI.
 
 use crate::{
-    BootContractKind, ImageKind, ImageLineage, ImageRecommendConfig, ImageRuntimeConfig, LayerRef,
-    MachineProfile, RootfsFsKind, SnapshotCommitMode, VmState,
+    Devices, ImageKind, ImageLineage, ImageRecommendConfig, ImageRuntimeConfig, LayerRef,
+    MachineType, RootfsFsKind, SnapshotCommitMode, VmState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -202,13 +202,13 @@ pub struct ImageDetail {
     #[serde(default)]
     pub boot_args: Option<String>,
     #[serde(default)]
-    pub profile: MachineProfile,
+    pub devices: Devices,
     #[serde(default)]
     pub image_kind: ImageKind,
     #[serde(default)]
     pub rootfs_fs: RootfsFsKind,
     #[serde(default)]
-    pub boot_contract: BootContractKind,
+    pub machine_type: MachineType,
     #[serde(default)]
     pub layer_refs: Vec<LayerRef>,
     #[serde(default)]
@@ -275,7 +275,7 @@ pub struct SnapshotSummary {
     pub layer_depth: u32,
     pub commit_state: SnapshotCommitMode,
     pub durable: bool,
-    pub profile: MachineProfile,
+    pub devices: Devices,
     pub cpus: u32,
     pub memory_bytes: u64,
     pub ram_size_bytes: u64,

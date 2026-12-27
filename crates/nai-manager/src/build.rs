@@ -23,9 +23,9 @@ use nai_build::{
 };
 use nai_oci::{pull_oci_image, push_oci_image, PullArgs, PushArgs};
 use nai_protocol::{
-    BindMountSpec, BootMode, BuildContextUploadResp, BuildEvent, BuildRequest, BuilderPruneRequest,
-    DiskBackendKind, DiskMountMode, DiskMountSpec, MountSpec, NetworkMode, VmConfig,
-    NAI_AGENT_GUEST_PORT,
+    BindMountSpec, BuildContextUploadResp, BuildEvent, BuildRequest, BuilderPruneRequest,
+    DiskBackendKind, DiskMountMode, DiskMountSpec, LaunchConfig, MachineConfig, MountSpec,
+    NetworkMode, NAI_AGENT_GUEST_PORT,
 };
 use nai_storage::BlockBackend;
 use serde_json::json;
@@ -185,8 +185,8 @@ fn image_record_to_resolved_base(rec: nai_protocol::ImageRecord) -> ResolvedBase
         base_digest,
         image_kind: rec.kind,
         rootfs_fs: rec.rootfs_fs,
-        boot_contract: rec.boot_contract,
-        profile: rec.profile,
+        machine_type: rec.machine_type,
+        devices: rec.devices.clone(),
         os_version,
         lineage: rec.lineage,
         kernel_path: rec.kernel_path,
@@ -577,6 +577,7 @@ impl ManagerVmProvider {
                 SessionBindBacking::ImageLayers {
                     layers,
                     virtual_size,
+                    rootfs_fs,
                 } => {
                     let mut lower_layers: Vec<PathBuf> = Vec::new();
                     for l in layers {
@@ -589,15 +590,17 @@ impl ManagerVmProvider {
                     if lower_layers.is_empty() {
                         bail!("bind mount '{}' resolved to zero image layers", bm.id);
                     }
-                    let mask_obd = scratch_dir.join(format!("isc-mask-{}.zstd.obd", bm.id));
-                    let mask_layers = lower_layers.clone();
-                    let vsize = *virtual_size;
-                    if let Ok(Ok(Some(masked))) = tokio::task::spawn_blocking(move || {
-                        maybe_create_isc_mask_delta(&mask_layers, vsize, &mask_obd)
-                    })
-                    .await
-                    {
-                        lower_layers.push(masked);
+                    if *rootfs_fs == nai_protocol::RootfsFsKind::Apfs {
+                        let mask_obd = scratch_dir.join(format!("isc-mask-{}.zstd.obd", bm.id));
+                        let mask_layers = lower_layers.clone();
+                        let vsize = *virtual_size;
+                        if let Ok(Ok(Some(masked))) = tokio::task::spawn_blocking(move || {
+                            maybe_create_isc_mask_delta(&mask_layers, vsize, &mask_obd)
+                        })
+                        .await
+                        {
+                            lower_layers.push(masked);
+                        }
                     }
                     let source_path = lower_layers[0].clone();
                     specs.push(MountSpec::Disk(DiskMountSpec {
@@ -617,8 +620,9 @@ impl ManagerVmProvider {
                     }));
                     live_map.insert(
                         bm.id.clone(),
-                        LiveBindMount::ApfsDisk {
+                        LiveBindMount::BlockDisk {
                             disk_id: bm.id.clone(),
+                            rootfs_fs: *rootfs_fs,
                         },
                     );
                 }
@@ -686,6 +690,14 @@ impl VmRuntimeProvider for ManagerVmProvider {
         let (disk_specs, disk_mounts_map) = Self::build_raw_disk_mount_specs(&req.disk_mounts);
         mounts.extend(disk_specs);
 
+        let (devices, cpus, memory_mib) = crate::state::resolve_image_hardware(
+            req.machine_type,
+            &req.devices,
+            None,
+            Some(req.cpus.max(1)),
+            Some(req.memory_mib.max(512)),
+            &[],
+        )?;
         // 1. Prefer instant COW fork ONLY when the snapshot carries no un-chained `disk.obd`
         // delta outside `req.base_layers`. Ordinary image warm snapshots (`warm-*`) record
         // boot-time APFS writes into `snapshots/<id>/disk.obd` which is NOT part of
@@ -698,7 +710,17 @@ impl VmRuntimeProvider for ManagerVmProvider {
                     snapshot_id = %snap_id,
                     "skipping warm snapshot fork for build VM: snapshot carries un-chained disk delta outside base_layers; using clean cold boot"
                 );
-            } else if self.state.snapshots.load_manifest(snap_id).is_ok() {
+            } else if self.state.snapshots.load_manifest(snap_id).is_ok_and(|m| {
+                m.published
+                    && m.schema_version == nai_protocol::SNAPSHOT_SCHEMA_VERSION
+                    && m.machine_type == req.machine_type
+                    && m.devices == devices
+                    && m.cpus == cpus
+                    && m.memory_bytes == memory_mib.saturating_mul(1024 * 1024)
+                    && m.kernel_digest == req.kernel_digest
+                    && m.network_interfaces == nai_protocol::default_network_interfaces()
+                    && m.tools_digest == self.state.resolve_tools().map(|t| t.digest)
+            }) {
                 let fork_res = self
                     .state
                     .dispatch_rpc(
@@ -756,58 +778,71 @@ impl VmRuntimeProvider for ManagerVmProvider {
         let root_disk = lower_layers[0].clone();
         // Reserve up to 4 empty `virtio-fs` slots on build VMs so Warm Snapshots captured at
         // build completion can immediately accept `-v host:guest` bind mounts on `nai run` COW forks!
-        let slot_budget =
-            nai_protocol::max_mount_slots_for_profile(req.profile, req.aux_path.is_some());
-        let reserved_fs_slots = slot_budget.saturating_sub(mounts.len()).min(4) as u8;
-        let config = VmConfig {
-            vm_id: vm_id.clone(),
-            name: format!("builder-{}", req.stage_name),
-            profile: req.profile,
-            cpus: req.cpus.max(1),
-            memory_mib: req.memory_mib.max(512),
-            disk_backend: DiskBackendKind::OverlayBd,
-            root_disk,
-            overlaybd_lower_layers: lower_layers,
-            overlaybd_upper_dir: Some(run_dir.join("root-upper")),
-            aux_disk: req.aux_path.clone(),
-            boot_mode: BootMode::Ambrosia {
+        let machine = match req.machine_type {
+            nai_protocol::MachineType::Vphone600apV1 => {
+                anyhow::bail!("vphone does not support Dockerfile RUN")
+            }
+            nai_protocol::MachineType::VmappleV1 => MachineConfig::VmappleV1 {
                 firmware_path: nai_protocol::default_firmware_path(),
                 ecid: req.ecid,
+                assets: nai_protocol::VmappleAssets {
+                    aux_disk: req.aux_path.clone(),
+                    kernel_override: req.kernel_path.clone(),
+                    ..Default::default()
+                },
                 boot_args: req.boot_args.clone(),
             },
-            restore_from: None,
-            serial_log: Some(run_dir.join("serial.log")),
-            vsock_sock: None,
-            inherited_lease_fds: Vec::new(),
-            display_width: None,
-            display_height: None,
-            display_hidpi: false,
-            camera: None,
-            camera_label: None,
-            network_mode: self.network_mode.clone(),
-            networks: Vec::new(),
-            network_policy: Default::default(),
-            network_airgapped: self.base_airgapped,
-            always_denied_cidrs: Vec::new(),
-            ports: Vec::new(),
-            mounts,
-            reserved_fs_slots,
-            dial_sock: PathBuf::new(),
-            control_sock: PathBuf::new(),
-            snapshot_parent_id: None,
+        };
+        let slot_budget =
+            nai_protocol::max_mount_slots_for_devices(&devices, machine.aux_disk().is_some());
+        let reserved_fs_slots = slot_budget.saturating_sub(mounts.len()).min(4) as u8;
+        let config = LaunchConfig {
+            vm_id: vm_id.clone(),
+            name: format!("builder-{}", req.stage_name),
+            restore: false,
+            image: None,
+            disk_parent: None,
             image_id: None,
-            vcpu_scheduling: Default::default(),
-            memory_reclaim: Default::default(),
-            kernel_override: req.kernel_path.clone(),
-            kernel_digest: req.kernel_digest.clone(),
-            local_policy_override: None,
-            sfr_apticket_override: None,
-            tools_dir: None,
-            tools_digest: None,
-            dax_mode: nai_protocol::DaxMode::Auto,
-            dax_file: None,
             labels: BTreeMap::new(),
-            api_sock: None,
+            vm: nai_protocol::VmConfig {
+                devices,
+                cpus,
+                memory_mib,
+                machine,
+                network_interfaces: nai_protocol::default_network_interfaces(),
+                storage: nai_protocol::Storage::new(
+                    nai_protocol::RootDrive {
+                        disk_backend: DiskBackendKind::OverlayBd,
+                        root_disk,
+                        overlaybd_lower_layers: lower_layers,
+                        overlaybd_upper_dir: Some(run_dir.join("root-upper")),
+                    },
+                    mounts,
+                ),
+                reserved_fs_slots,
+                kernel_digest: req.kernel_digest.clone(),
+            },
+            runtime: nai_protocol::RuntimeConfig {
+                networks: Vec::new(),
+                serial_log: Some(run_dir.join("serial.log")),
+                vsock_sock: None,
+                inherited_lease_fds: Vec::new(),
+                camera: None,
+                camera_label: None,
+                network_mode: self.network_mode.clone(),
+                network_policy: Default::default(),
+                network_airgapped: self.base_airgapped,
+                always_denied_cidrs: Vec::new(),
+                ports: Vec::new(),
+                dial_sock: PathBuf::new(),
+                control_sock: PathBuf::new(),
+                vcpu_scheduling: Default::default(),
+                memory_reclaim: Default::default(),
+                tools_dir: None,
+                tools_digest: None,
+                dax_mode: nai_protocol::DaxMode::Auto,
+                dax_file: None,
+            },
         };
 
         let _ = self
@@ -1566,12 +1601,12 @@ async fn push_built_image_record(
             aux_disk: rec.aux_path.clone(),
             ecid: rec.ecid,
             boot_args: rec.boot_args.clone(),
-            profile: rec.profile.as_str().to_string(),
+            devices: rec.devices.clone(),
             runtime_config,
             recommend: rec.recommend.clone().filter(|r| !r.is_empty()),
             image_kind: rec.kind,
             rootfs_fs: rec.rootfs_fs,
-            boot_contract: rec.boot_contract,
+            machine_type: rec.machine_type,
             block_size_hint: rec.storage_block_size,
             prefetch_hint: rec.storage_prefetch.clone(),
             startup_manifest_path: rec.startup_manifest_path.clone(),
@@ -1974,7 +2009,17 @@ mod tests {
         std::fs::write(&disk_path, b"non-empty-apfs-boot-delta").unwrap();
 
         let manifest = nai_protocol::SnapshotManifest {
-            schema_version: 1,
+            image: None,
+            balloon: true,
+            machine: nai_protocol::MachineConfig::VmappleV1 {
+                firmware_path: Default::default(),
+                boot_args: None,
+                ecid: None,
+                assets: Default::default(),
+            },
+            warm_version: None,
+            schema_version: nai_protocol::SNAPSHOT_SCHEMA_VERSION,
+            network_interfaces: nai_protocol::default_network_interfaces(),
             snapshot_id: snap_id.to_string(),
             name: snap_id.to_string(),
             parent_id: None,
@@ -1984,7 +2029,8 @@ mod tests {
             durable: false,
             boot_session_uuid: "boot-1".to_string(),
             created_at_unix_ms: 1,
-            profile: nai_protocol::MachineProfile::MacosHeadless,
+            devices: nai_protocol::Devices::default(),
+            machine_type: Default::default(),
             cpus: 4,
             memory_bytes: 4096 * 1024 * 1024,
             page_size: 16384,

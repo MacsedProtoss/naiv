@@ -146,9 +146,8 @@ pub enum ImageCmd {
         /// Memory size (e.g. `4G`, `4096M`; default `4G`).
         #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"])]
         memory: Option<String>,
-        /// Machine profile (`headless` or `gui`; defaults to the image's profile).
-        #[arg(long)]
-        profile: Option<String>,
+        #[command(flatten)]
+        devices: crate::cmd::run::DeviceArgs,
         /// Pre-allocated empty `virtio-fs` slots for dynamic `-v` bind mounts on COW fork (default `4`).
         #[arg(long)]
         mount_slots: Option<u8>,
@@ -279,7 +278,7 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
         recommend,
         image_kind,
         rootfs_fs,
-        boot_contract,
+        machine_type,
         inherited_block_size,
         inherited_prefetch,
         inherited_startup_manifest,
@@ -331,9 +330,10 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
         } else {
             Some(detail.runtime_config)
         };
-        let eff_profile = args
-            .profile
-            .unwrap_or_else(|| detail.profile.as_str().to_string());
+        let eff_profile = match args.profile {
+            Some(p) => crate::parse::parse_profile(&p)?,
+            None => detail.devices,
+        };
         (
             push_ref,
             layers,
@@ -346,7 +346,7 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             detail.recommend.filter(|r| !r.is_empty()),
             detail.image_kind,
             detail.rootfs_fs,
-            detail.boot_contract,
+            detail.machine_type,
             detail.storage_block_size,
             detail.storage_prefetch,
             detail.startup_manifest_path.map(PathBuf::from),
@@ -362,7 +362,7 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             args.aux_disk,
             ecid,
             args.boot_args,
-            args.profile.unwrap_or_else(|| "macos-gui".to_string()),
+            crate::parse::parse_profile(args.profile.as_deref().unwrap_or("gui"))?,
             None,
             None,
             Default::default(),
@@ -437,12 +437,12 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             ecid: parsed_ecid,
             boot_args,
             extra_tags: args.extra_tags,
-            profile,
+            devices: profile,
             runtime_config,
             recommend,
             image_kind,
             rootfs_fs,
-            boot_contract,
+            machine_type,
             block_size_hint,
             prefetch_hint,
             startup_manifest_path,
@@ -548,7 +548,7 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
             image,
             cpus,
             memory,
-            profile,
+            devices,
             mount_slots,
             timeout,
             force,
@@ -558,19 +558,12 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
                 .map(crate::parse::parse_memory_mib)
                 .transpose()?;
             let url = format!("/v1/images/{}/warm", percent_encode(&image));
-            let val = client
-                .post_json(
-                    &url,
-                    &json!({
-                        "cpus": cpus,
-                        "memory_mib": memory_mib,
-                        "profile": profile,
-                        "mount_slots": mount_slots,
-                        "timeout_secs": timeout,
-                        "force": force,
-                    }),
-                )
-                .await?;
+            let mut body = json!({
+                "cpus": cpus, "memory_mib": memory_mib, "mount_slots": mount_slots,
+                "timeout_secs": timeout, "force": force,
+            });
+            devices.apply(&mut body)?;
+            let val = client.post_json(&url, &body).await?;
             if out.is_json() {
                 out.print_value(&val)
             } else if out.quiet {
@@ -698,12 +691,11 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
                 };
                 let parsed_ecid = ecid.as_deref().map(oci::parse_ecid).transpose()?;
                 let eff_profile = match profile.as_deref() {
-                    Some("headless" | "macos-headless") => {
-                        nai_protocol::MachineProfile::MacosHeadless
-                    }
-                    _ => nai_protocol::MachineProfile::MacosGui,
+                    Some("headless" | "macos-headless") => nai_protocol::Devices::default(),
+                    _ => nai_protocol::Devices::desktop(),
                 };
                 let rec = nai_protocol::ImageRecord {
+                    content_version: None,
                     name: image_id.clone(),
                     backend: nai_protocol::DiskBackendKind::OverlayBd,
                     root_path: layer_path.clone(),
@@ -725,10 +717,10 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
                     boot_args,
                     oci_reference: None,
                     oci_digest: None,
-                    profile: eff_profile,
-                    kind: nai_protocol::ImageKind::Macos,
+                    devices: eff_profile,
+                    kind: nai_protocol::ImageKind::System,
                     rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
-                    boot_contract: nai_protocol::BootContractKind::VmappleDirect,
+                    machine_type: nai_protocol::MachineType::VmappleV1,
                     runtime_config: Default::default(),
                     recommend: None,
                     warm_snapshot_id: None,

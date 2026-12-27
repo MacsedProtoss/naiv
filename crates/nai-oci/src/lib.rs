@@ -5,8 +5,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use nai_protocol::{
-    BootContractKind, DiskBackendKind, ImageKind, ImageLineage, ImageRecord, ImageRuntimeConfig,
-    LayerRef, RootfsFsKind,
+    DiskBackendKind, ImageKind, ImageLineage, ImageRecord, ImageRuntimeConfig, LayerRef,
+    MachineType, RootfsFsKind,
 };
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
@@ -1334,12 +1334,12 @@ pub struct PushArgs {
     pub ecid: Option<u64>,
     pub boot_args: Option<String>,
     pub extra_tags: Vec<String>,
-    pub profile: String,
+    pub devices: nai_protocol::Devices,
     pub runtime_config: Option<ImageRuntimeConfig>,
     pub recommend: Option<nai_protocol::ImageRecommendConfig>,
     pub image_kind: ImageKind,
     pub rootfs_fs: RootfsFsKind,
-    pub boot_contract: BootContractKind,
+    pub machine_type: MachineType,
     /// Optional per-image recommended lazy cache block size in bytes (`org.naios.storage.block-size`).
     pub block_size_hint: Option<u64>,
     /// Optional prefetch policy hint (`org.naios.storage.prefetch`: `on-demand`, `startup-manifest`, `background`).
@@ -1412,6 +1412,16 @@ pub async fn push_oci_image_with_progress(
     args: PushArgs,
     progress: Option<ProgressSink>,
 ) -> Result<Value> {
+    args.image_kind
+        .validate_boot(
+            args.machine_type,
+            args.kernel_path.is_some(),
+            args.aux_disk.is_some(),
+            args.ecid,
+            args.boot_args.as_deref(),
+            &args.devices,
+        )
+        .map_err(anyhow::Error::msg)?;
     let effective_refs: Vec<LayerRef> = if !args.layer_refs.is_empty() {
         args.layer_refs.clone()
     } else {
@@ -1699,26 +1709,28 @@ pub async fn push_oci_image_with_progress(
     let mut cfg = json!({
         "schemaVersion": 1,
         "os": match args.image_kind {
-            ImageKind::Macos => "macos",
-            ImageKind::Linux => "linux",
+            ImageKind::System => args.machine_type.os(),
             ImageKind::DataDisk => "data-disk",
-            ImageKind::Ios => "ios",
+
         },
         "architecture": "arm64",
-        "profile": args.profile,
         "diskBackend": "overlaybd",
         "compression": compression,
         "imageKind": args.image_kind,
         "rootfsFs": args.rootfs_fs,
-        "bootContract": args.boot_contract,
         "layers": layer_names,
         "hasAuxDisk": args.aux_disk.is_some(),
     });
-    if let Some(ecid) = args.ecid {
-        cfg["ecid"] = json!(format!("0x{ecid:016x}"));
+    if !args.devices.is_empty() {
+        cfg["devices"] = serde_json::to_value(&args.devices)?;
     }
-    if let Some(ref ba) = args.boot_args {
-        cfg["bootArgs"] = json!(ba);
+    if args.image_kind != ImageKind::DataDisk {
+        cfg["boot"] = serde_json::to_value(nai_protocol::ImageBoot {
+            machine: args.machine_type,
+            kernel: uploaded_kernel_digest.clone(),
+            args: args.boot_args.clone(),
+            ecid: args.ecid,
+        })?;
     }
     if let Some(ref rc) = args.runtime_config {
         if !rc.is_empty() {
@@ -1890,90 +1902,53 @@ pub async fn pull_oci_image_with_progress(
     tokio::fs::create_dir_all(&img_dir).await?;
     tokio::fs::write(img_dir.join("manifest.json"), &manifest_bytes).await?;
 
-    let mut img_ecid: Option<u64> = None;
-    let mut img_boot_args: Option<String> = None;
-    let mut img_profile = nai_protocol::MachineProfile::default();
-    let mut img_kind = ImageKind::default();
-    let mut img_rootfs_fs = RootfsFsKind::default();
-    let mut img_boot_contract = BootContractKind::default();
-    let mut img_runtime_config = ImageRuntimeConfig::default();
-    let mut img_recommend: Option<nai_protocol::ImageRecommendConfig> = None;
-    if let Ok(cfg_bytes) = client.get_blob_bytes(&manifest.config.digest).await {
-        let _ = tokio::fs::write(img_dir.join("config.json"), &cfg_bytes).await;
-        if let Ok(cfg_val) = serde_json::from_slice::<Value>(&cfg_bytes) {
-            // Support both legacy flat v1 config JSON and `nai build` v2 `oci-spec` + `nai` block.
-            let nai_sec = cfg_val.get("nai").unwrap_or(&cfg_val);
-            if let Some(ecid_str) = nai_sec
-                .get("ecid")
-                .or_else(|| cfg_val.get("ecid"))
-                .and_then(|v| v.as_str())
-            {
-                img_ecid = parse_ecid(ecid_str).ok();
-            } else if let Some(ecid_num) = nai_sec
-                .get("ecid")
-                .or_else(|| cfg_val.get("ecid"))
-                .and_then(|v| v.as_u64())
-            {
-                img_ecid = Some(ecid_num);
-            }
-            if let Some(ba) = nai_sec
-                .get("bootArgs")
-                .or_else(|| cfg_val.get("bootArgs"))
-                .and_then(|v| v.as_str())
-            {
-                if !ba.trim().is_empty() {
-                    img_boot_args = Some(ba.to_string());
-                }
-            }
-            if let Some(p) = nai_sec
-                .get("profile")
-                .or_else(|| cfg_val.get("profile"))
-                .and_then(|v| {
-                    serde_json::from_value::<nai_protocol::MachineProfile>(v.clone()).ok()
-                })
-            {
-                img_profile = p;
-            }
-            if let Some(k) = nai_sec
-                .get("imageKind")
-                .or_else(|| cfg_val.get("imageKind"))
-                .and_then(|v| serde_json::from_value::<ImageKind>(v.clone()).ok())
-            {
-                img_kind = k;
-            }
-            if let Some(fs) = nai_sec
-                .get("rootfsFs")
-                .or_else(|| cfg_val.get("rootfsFs"))
-                .and_then(|v| serde_json::from_value::<RootfsFsKind>(v.clone()).ok())
-            {
-                img_rootfs_fs = fs;
-            }
-            if let Some(bc) = nai_sec
-                .get("bootContract")
-                .or_else(|| cfg_val.get("bootContract"))
-                .and_then(|v| serde_json::from_value::<BootContractKind>(v.clone()).ok())
-            {
-                img_boot_contract = bc;
-            }
-            if let Some(rc) = nai_sec
-                .get("runtimeConfig")
-                .or_else(|| cfg_val.get("runtimeConfig"))
-                .and_then(|v| serde_json::from_value::<ImageRuntimeConfig>(v.clone()).ok())
-            {
-                img_runtime_config = rc;
-            }
-            if let Some(rec) = nai_sec
-                .get("recommend")
-                .or_else(|| cfg_val.get("recommend"))
-                .and_then(|v| {
-                    serde_json::from_value::<nai_protocol::ImageRecommendConfig>(v.clone()).ok()
-                })
-                .filter(|r| !r.is_empty())
-            {
-                img_recommend = Some(rec);
-            }
-        }
+    let cfg_bytes = client.get_blob_bytes(&manifest.config.digest).await?;
+    let cfg_val: Value = serde_json::from_slice(&cfg_bytes).context("parse image config")?;
+    let nai_sec = cfg_val.get("nai").unwrap_or(&cfg_val);
+    let img_kind: ImageKind = serde_json::from_value(nai_sec["imageKind"].clone())?;
+    if img_kind != ImageKind::DataDisk && cfg_val["architecture"] != "arm64" {
+        anyhow::bail!(
+            "system image requires arm64 architecture for the supported machines, got {}",
+            cfg_val["architecture"]
+        );
     }
+    let img_rootfs_fs: RootfsFsKind = serde_json::from_value(nai_sec["rootfsFs"].clone())?;
+    let img_devices: nai_protocol::Devices = nai_sec
+        .get("devices")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let img_runtime_config: ImageRuntimeConfig = nai_sec
+        .get("runtimeConfig")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let img_recommend: Option<nai_protocol::ImageRecommendConfig> = nai_sec
+        .get("recommend")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?;
+    let boot: Option<nai_protocol::ImageBoot> = nai_sec
+        .get("boot")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?;
+    let (img_machine_type, img_ecid, img_boot_args, expected_kernel) = match (img_kind, boot) {
+        (ImageKind::System, Some(b)) => {
+            anyhow::ensure!(
+                cfg_val["os"] == b.machine.os(),
+                "OCI OS does not match boot machine"
+            );
+            (b.machine, b.ecid, b.args, b.kernel)
+        }
+        (ImageKind::DataDisk, None) if img_devices.is_empty() => {
+            (MachineType::default(), None, None, None)
+        }
+        _ => anyhow::bail!("image kind does not match boot or device declarations"),
+    };
+    tokio::fs::write(img_dir.join("config.json"), &cfg_bytes).await?;
 
     let oci_scheme = if img.scheme == "http" {
         "oci+http"
@@ -2123,6 +2098,9 @@ pub async fn pull_oci_image_with_progress(
         // Always materialize small non-disk artifacts (`aux.img`, `kernelcache.im4p`,
         // `startup-manifest.json`) even in `--lazy` mode so boot injection and derived `FROM`
         // builds inherit them locally without extra fetches.
+        if is_kernel && expected_kernel.as_ref() != Some(&layer.digest) {
+            anyhow::bail!("kernel layer does not match boot.kernel");
+        }
         if effective_lazy && !is_aux && !is_kernel && !is_startup_manifest {
             emit_layer(
                 progress.as_ref(),
@@ -2259,6 +2237,20 @@ pub async fn pull_oci_image_with_progress(
         let _ = &plan.media_type;
     }
 
+    img_kind
+        .validate_boot(
+            img_machine_type,
+            kernel_path.is_some(),
+            aux_path.is_some(),
+            img_ecid,
+            img_boot_args.as_deref(),
+            &img_devices,
+        )
+        .map_err(anyhow::Error::msg)?;
+    if expected_kernel.is_some() && kernel_path.is_none() {
+        anyhow::bail!("missing boot.kernel layer");
+    }
+
     // Fallback: if the manifest annotated `org.naios.storage.startup-manifest.digest` without a
     // matching layer entry, still fetch that tiny blob so derived images inherit it seamlessly.
     if startup_manifest_path.is_none() {
@@ -2299,6 +2291,7 @@ pub async fn pull_oci_image_with_progress(
         .as_millis() as u64;
 
     Ok(ImageRecord {
+        content_version: None,
         name: local_name,
         backend: DiskBackendKind::OverlayBd,
         root_path,
@@ -2316,10 +2309,10 @@ pub async fn pull_oci_image_with_progress(
         boot_args: img_boot_args,
         oci_reference: Some(args.reference),
         oci_digest: Some(manifest_digest),
-        profile: img_profile,
+        devices: img_devices,
         kind: img_kind,
         rootfs_fs: img_rootfs_fs,
-        boot_contract: img_boot_contract,
+        machine_type: img_machine_type,
         runtime_config: img_runtime_config,
         recommend: img_recommend,
         warm_snapshot_id: None,
@@ -2766,15 +2759,14 @@ mod tests {
                 ecid: Some(99),
                 boot_args: Some("-v".to_string()),
                 extra_tags: Vec::new(),
-                profile: "macos-headless".to_string(),
-                image_kind: ImageKind::Macos,
+                devices: Default::default(),
+                image_kind: ImageKind::System,
                 rootfs_fs: RootfsFsKind::Apfs,
-                boot_contract: BootContractKind::VmappleDirect,
+                machine_type: MachineType::VmappleV1,
                 runtime_config: Some(rc.clone()),
                 recommend: Some(nai_protocol::ImageRecommendConfig {
                     cpus: Some(8),
                     memory_mb: Some(16384),
-                    display: Some("1920x1080@2x".to_string()),
                 }),
                 block_size_hint: Some(262_144),
                 prefetch_hint: None,
@@ -2849,7 +2841,6 @@ mod tests {
             Some(nai_protocol::ImageRecommendConfig {
                 cpus: Some(8),
                 memory_mb: Some(16384),
-                display: Some("1920x1080@2x".to_string()),
             })
         );
         assert_eq!(pulled.ecid, Some(99));
@@ -2882,6 +2873,70 @@ mod tests {
             pulled.lineage.kernel_digest.as_deref(),
             Some(expected_kc_digest.as_str())
         );
+
+        let ios_layer = tmp.path().join("system.zstd.obd");
+        // Valid ZFile v1 header (CompressOptions at offset 72, algo=2 => zstd), as required
+        // by `nai_oci::encoding::LayerEncoding::detect` on push/pull.
+        let mut ios_bytes = vec![0u8; 77];
+        ios_bytes[..8].copy_from_slice(b"ZFile\0\x01\0");
+        ios_bytes[76] = 2;
+        std::fs::write(&ios_layer, &ios_bytes).unwrap();
+        // iOS is a system image with a separate template, no detached kernel.
+        let reference = format!("http://{addr}/nai-vm/ios:phone");
+        let template = tmp.path().join("phone.tar");
+        std::fs::write(&template, b"phone-template").unwrap();
+        push_oci_image(
+            tmp.path(),
+            PushArgs {
+                reference: reference.clone(),
+                machine_type: MachineType::Vphone600apV1,
+                rootfs_fs: RootfsFsKind::Apfs,
+                aux_disk: Some(template),
+                kernel_path: None,
+                boot_args: None,
+                lineage: Default::default(),
+                layers: Vec::new(),
+                layer_refs: vec![LayerRef::Local {
+                    path: ios_layer.clone(),
+                    digest: None,
+                    size_bytes: Some(ios_bytes.len() as u64),
+                }],
+                ecid: None,
+                extra_tags: Vec::new(),
+                devices: Default::default(),
+                image_kind: ImageKind::System,
+                runtime_config: None,
+                recommend: None,
+                extra_annotations: Default::default(),
+                block_size_hint: None,
+                prefetch_hint: None,
+                startup_manifest_path: None,
+                username: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+        let ios_pull_dir = tempfile::tempdir().unwrap();
+        let phone = pull_oci_image(
+            ios_pull_dir.path(),
+            PullArgs {
+                reference,
+                local_name: Some("ios:phone".into()),
+                username: None,
+                password: None,
+                lazy: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(phone.machine_type, MachineType::Vphone600apV1);
+        assert_eq!(phone.kind, ImageKind::System);
+        assert!(phone.kernel_path.is_none());
+        assert_eq!(
+            std::fs::read(phone.aux_path.unwrap()).unwrap(),
+            b"phone-template"
+        );
     }
 
     #[tokio::test]
@@ -2892,7 +2947,7 @@ mod tests {
 
         let layer_a = vec![1u8; 4096];
         let layer_b = vec![2u8; 8192];
-        let cfg = br#"{"architecture":"arm64","os":"macos"}"#.to_vec();
+        let cfg = br#"{"architecture":"arm64","os":"darwin","imageKind":"system","rootfsFs":"apfs","boot":{"machine":"vmapple-v1"}}"#.to_vec();
         let da = sha256_bytes(&layer_a);
         let db = sha256_bytes(&layer_b);
         let dc = sha256_bytes(&cfg);

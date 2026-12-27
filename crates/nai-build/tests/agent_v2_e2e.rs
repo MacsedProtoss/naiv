@@ -7,7 +7,7 @@ use nai_build::{
     RunCommand, RunMount, RunNetworkMode, RunOp, SessionStartReq, Stage1VmExecutor, StepExecCtx,
     VmRuntimeProvider, VmmControlClient,
 };
-use nai_protocol::{AgentExecStreamParams, AgentQuiesceFsParams, BuildEvent, MachineProfile};
+use nai_protocol::{AgentExecStreamParams, AgentQuiesceFsParams, BuildEvent, Devices};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
@@ -427,7 +427,9 @@ async fn stage1_vm_session_creates_missing_workdir_and_cleans_up_cache_symlink()
                 boot_args: None,
                 ecid: None,
                 virtual_size: 0,
-                profile: MachineProfile::MacosHeadless,
+                machine_type: nai_protocol::MachineType::VmappleV1,
+                rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
+                devices: Devices::default(),
                 cpus: 2,
                 memory_mib: 1024,
                 warm_snapshot_id: None,

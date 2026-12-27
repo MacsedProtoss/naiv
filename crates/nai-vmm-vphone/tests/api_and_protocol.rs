@@ -1,5 +1,5 @@
 //! Headless integration tests for `nai-vmm-vphone`:
-//! - `--config <VmConfig.json>` CLI contract + `aux.img` firmware bundle resolution
+//! - `--config <LaunchConfig.json>` CLI contract + `aux.img` firmware bundle resolution
 //! - `control.sock` JSON-RPC (`status`, `display_info`, `display_subscribe`,
 //!   `screenshot`, `input_*`, `balloon_set_target`) aligned with `nai-vmm`
 //! - Global `kIOSurfaceIsGlobal` `IOSurface` export + PNG screenshot capture
@@ -7,7 +7,9 @@
 
 use clap::Parser;
 use nai_net::VmUserspaceNat;
-use nai_protocol::{BootMode, DiskBackendKind, MachineProfile, RpcRequest, RpcResponse, VmConfig};
+use nai_protocol::{
+    DiskBackendKind, MachineConfig, MachineType, RpcRequest, RpcResponse, VmConfig,
+};
 use nai_vmm_vphone::config::{bind_unix_listener_safe, CliArgs, ResolvedRuntimeConfig};
 use nai_vmm_vphone::control_sock::serve_nai_control_sock;
 use nai_vmm_vphone::ffi::RetainedIoSurface;
@@ -31,9 +33,7 @@ fn coords_and_macos_vk_mapping() {
     assert_eq!(macos_vk_to_key_name(0x31), Some("space"));
 }
 
-#[test]
-fn vm_config_and_aux_bundle_resolution() {
-    let tmp = tempfile::tempdir().unwrap();
+fn launch_fixture(tmp: &tempfile::TempDir) -> nai_protocol::LaunchConfig {
     let stage = tmp.path().join("aux-src");
     std::fs::create_dir_all(stage.join("hv-fw")).unwrap();
     std::fs::write(stage.join("OpenSEP.bin"), b"sep").unwrap();
@@ -78,60 +78,61 @@ fn vm_config_and_aux_bundle_resolution() {
     }
 
     let run_dir = tmp.path().join("run-vm1");
-    let cfg_json = tmp.path().join("vm1.json");
-    let vm_cfg = VmConfig {
+    let mut vm_cfg = nai_protocol::LaunchConfig {
+        image: None,
+        disk_parent: None,
+        restore: false,
         vm_id: "vm-from-mgr".to_string(),
         name: "vm-from-mgr".to_string(),
-        profile: MachineProfile::Vphone,
-        boot_mode: BootMode::Vphone {
-            template_dir: None,
-            ecid: None,
-            boot_args: Some("serial=3".to_string()),
-            screen_ppi: None,
-            screen_scale: None,
-            mac_address: None,
+        vm: VmConfig {
+            devices: nai_protocol::Devices::vphone(),
+            network_interfaces: nai_protocol::default_network_interfaces(),
+            machine: MachineConfig::Vphone600apV1 {
+                aux_disk: Some(aux_tar),
+                template_dir: None,
+                ecid: None,
+                boot_args: Some("serial=3".to_string()),
+                screen_ppi: None,
+                screen_scale: None,
+            },
+            cpus: 2,
+            memory_mib: 6144,
+            storage: nai_protocol::Storage::new(
+                nai_protocol::RootDrive {
+                    disk_backend: DiskBackendKind::OverlayBd,
+                    root_disk: PathBuf::from("oci://registry.example.com/nai/ios:latest"),
+
+                    overlaybd_lower_layers: vec![PathBuf::from(
+                        "oci://registry.example.com/nai/ios:latest",
+                    )],
+                    overlaybd_upper_dir: Some(run_dir.join("upper")),
+                },
+                vec![],
+            ),
+            reserved_fs_slots: 0,
+            kernel_digest: None,
         },
-        cpus: 2,
-        memory_mib: 6144,
-        disk_backend: DiskBackendKind::OverlayBd,
-        root_disk: PathBuf::from("oci://registry.example.com/nai/ios:latest"),
-        aux_disk: Some(aux_tar),
-        overlaybd_lower_layers: vec![PathBuf::from("oci://registry.example.com/nai/ios:latest")],
-        overlaybd_upper_dir: Some(run_dir.join("upper")),
         image_id: Some("ios:latest".to_string()),
-        snapshot_parent_id: None,
-        restore_from: None,
-        network_mode: nai_protocol::NetworkMode::DynamicProxy,
-        serial_log: None,
-        control_sock: run_dir.join("control.sock"),
-        dial_sock: run_dir.join("dial.sock"),
-        vsock_sock: Some(run_dir.join("vsock.sock")),
-        inherited_lease_fds: vec![],
-        display_width: None,
-        display_height: None,
-        display_hidpi: false,
-        mounts: vec![],
-        reserved_fs_slots: 0,
-        ports: vec![],
-        camera: None,
-        camera_label: None,
-        vcpu_scheduling: Default::default(),
-        memory_reclaim: Default::default(),
-        kernel_override: None,
-        kernel_digest: None,
-        local_policy_override: None,
-        sfr_apticket_override: None,
-        tools_dir: None,
-        tools_digest: None,
-        dax_mode: nai_protocol::DaxMode::Disabled,
-        dax_file: None,
         labels: Default::default(),
-        networks: vec![],
-        network_policy: Default::default(),
-        network_airgapped: false,
-        always_denied_cidrs: vec![],
-        api_sock: None,
+        runtime: nai_protocol::RuntimeConfig {
+            control_sock: run_dir.join("control.sock"),
+            dial_sock: run_dir.join("dial.sock"),
+            vsock_sock: Some(run_dir.join("vsock.sock")),
+            ..Default::default()
+        },
     };
+    vm_cfg.runtime.network_airgapped = true;
+    vm_cfg.runtime.network_policy.allow_internet_access = false;
+    vm_cfg.runtime.always_denied_cidrs = vec!["192.0.2.0/24".into()];
+    vm_cfg
+}
+
+#[test]
+fn vm_config_and_aux_bundle_resolution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vm_cfg = launch_fixture(&tmp);
+    let cfg_json = tmp.path().join("vm1.json");
+    let run_dir = tmp.path().join("run-vm1");
     std::fs::write(&cfg_json, serde_json::to_vec(&vm_cfg).unwrap()).unwrap();
 
     let cli = CliArgs::parse_from([
@@ -143,13 +144,118 @@ fn vm_config_and_aux_bundle_resolution() {
     ]);
     let resolved = ResolvedRuntimeConfig::from_cli(cli).unwrap();
     assert_eq!(resolved.vm_id, "vm-from-mgr");
-    assert_eq!(resolved.profile, MachineProfile::Vphone);
+    assert_eq!(resolved.machine_type, MachineType::Vphone600apV1);
     assert_eq!(resolved.ecid, 0x1122334455667788);
     assert_eq!(resolved.width, 1398);
     assert_eq!(resolved.height, 2034);
     assert_eq!(resolved.ppi, 460);
     assert_eq!(resolved.scale, 3);
     assert!(resolved.template_dir.join("hv-fw").is_dir());
+    assert_eq!((resolved.cpus, resolved.memory_mb), (2, 6144));
+    assert!(resolved.network.airgapped);
+    assert!(!resolved.network.policy.allow_internet_access);
+    assert_eq!(resolved.network.always_denied_cidrs, ["192.0.2.0/24"]);
+    assert_eq!(resolved.storage_block_size, None);
+
+    let invalid: [fn(&mut nai_protocol::LaunchConfig); 7] = [
+        |cfg| cfg.vm.cpus = 9,
+        |cfg| cfg.vm.memory_mib = 511,
+        |cfg| cfg.vm.network_interfaces.clear(),
+        |cfg| cfg.vm.kernel_digest = Some("detached".into()),
+        |cfg| cfg.vm.reserved_fs_slots = 1,
+        |cfg| cfg.runtime.memory_reclaim.mode = nai_protocol::MemoryReclaimMode::Hvc,
+        |cfg| cfg.restore = true,
+    ];
+    for change in invalid {
+        let mut bad = vm_cfg.clone();
+        change(&mut bad);
+        assert!(bad.validate_bindings().is_err());
+    }
+}
+
+#[test]
+fn ready_exposes_nbd_but_does_not_enter_the_hypervisor_before_go() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = launch_fixture(&tmp);
+    let run_dir = tmp.path().join("run-vm1");
+    let disk = tmp.path().join("root.obd");
+    nai_storage::create_empty_obd_disk(&disk, 8 << 20).unwrap();
+    cfg.vm.storage.root.overlaybd_lower_layers = vec![disk];
+    let config = tmp.path().join("vm.json");
+    std::fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let (mut manager, child) = UnixStream::pair().unwrap();
+    manager
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let proc = Command::new(env!("CARGO_BIN_EXE_nai-vmm-vphone"))
+        .arg("--config")
+        .arg(config)
+        .arg("--run-dir")
+        .arg(&run_dir)
+        .args(["--storage-block-size", "262144"])
+        .env("NAI_STARTUP_HANDSHAKE", "1")
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(child)))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut msg = [0; 5];
+    manager.read_exact(&mut msg).unwrap();
+    assert_eq!(&msg, b"READY");
+    let nbd_link = run_dir.join("nbd.sock");
+    let nbd = std::fs::read_link(&nbd_link).unwrap();
+    let mut client = UnixStream::connect(&nbd).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut magic = [0; 8];
+    client.read_exact(&mut magic).unwrap();
+    assert_eq!(&magic, b"NBDMAGIC");
+    drop(client);
+    assert!(cfg.runtime.dial_sock.exists() && cfg.runtime.control_sock.exists());
+    drop(manager);
+    let output = proc.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("nai_vphone_hv_create"));
+    for socket in [
+        cfg.runtime.control_sock,
+        cfg.runtime.dial_sock,
+        nbd_link,
+        nbd,
+    ] {
+        assert!(std::fs::symlink_metadata(socket).is_err());
+    }
+}
+
+#[test]
+fn writable_firmware_is_private_and_survives_restart() {
+    use nai_vmm_vphone::config::initialize_private_state;
+    let template = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let files = ["nvram.bin", "SEPStorage"];
+    for name in files {
+        let path = template.path().join(name);
+        std::fs::write(&path, b"clean").unwrap();
+        let mut permissions = path.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+    }
+    initialize_private_state(template.path(), first.path()).unwrap();
+    for name in files {
+        std::fs::write(first.path().join(name), b"dirty").unwrap();
+    }
+    initialize_private_state(template.path(), first.path()).unwrap();
+    initialize_private_state(template.path(), second.path()).unwrap();
+    for name in files {
+        assert_eq!(std::fs::read(first.path().join(name)).unwrap(), b"dirty");
+        assert_eq!(std::fs::read(second.path().join(name)).unwrap(), b"clean");
+        assert_eq!(std::fs::read(template.path().join(name)).unwrap(), b"clean");
+    }
 }
 
 #[tokio::test]
@@ -270,7 +376,7 @@ async fn aligned_control_sock_status_screenshot_display_and_input() {
     let nat = VmUserspaceNat::new(short_dir.join("dial.sock"));
     let state = Arc::new(RuntimeState {
         vm_id: "test-vm-42".to_string(),
-        profile: MachineProfile::Vphone,
+        machine_type: MachineType::Vphone600apV1,
         session: Mutex::new(None),
         nbd_disk: Mutex::new(None),
         memory_mib: 6144,
@@ -343,6 +449,12 @@ async fn aligned_control_sock_status_screenshot_display_and_input() {
                 "input_button",
                 json!({ "name": "home", "down": false }),
             ),
+            (
+                10,
+                "network_update_policy",
+                json!({"airgapped": true, "policy":{"allow_internet_access":false}}),
+            ),
+            (11, "network_stats", json!({})),
         ] {
             let req = RpcRequest {
                 id,
@@ -369,6 +481,8 @@ async fn aligned_control_sock_status_screenshot_display_and_input() {
             }
         }
     }
+    assert!(state.nat.current_policy().airgapped);
+    assert!(!state.nat.current_policy().raw_policy.allow_internet_access);
     let png_bytes = std::fs::read(&png_path).unwrap();
     assert_eq!(
         &png_bytes[0..8],

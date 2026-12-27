@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use nai_protocol::{
-    parse_image_mount_flag, parse_mount_flag, parse_volume_flag, DiskBackendKind, MachineProfile,
+    parse_image_mount_flag, parse_mount_flag, parse_volume_flag, Devices, DiskBackendKind,
     MountSpec, PortMapping,
 };
 use std::path::{Path, PathBuf};
@@ -136,13 +136,8 @@ pub fn parse_display(s: &str) -> Result<(u32, u32)> {
     Ok((width, height))
 }
 
-pub fn parse_profile(s: &str) -> Result<MachineProfile> {
-    MachineProfile::parse(s).ok_or_else(|| {
-        anyhow::anyhow!(
-            "unknown --profile '{}' (expected headless, gui, or vphone)",
-            s.trim()
-        )
-    })
+pub fn parse_profile(s: &str) -> Result<Devices> {
+    nai_build::dockerfile::parse_profile_value(s)
 }
 
 pub fn parse_disk_backend(s: &str) -> Result<DiskBackendKind> {
@@ -216,19 +211,10 @@ mod tests {
         assert!(parse_display("1280").is_err());
         assert!(parse_display("0x800").is_err());
 
-        assert_eq!(
-            parse_profile("headless").unwrap(),
-            MachineProfile::MacosHeadless
-        );
-        assert_eq!(
-            parse_profile("macos-headless").unwrap(),
-            MachineProfile::MacosHeadless
-        );
-        assert_eq!(parse_profile("gui").unwrap(), MachineProfile::MacosGui);
-        assert_eq!(
-            parse_profile("macos-gui").unwrap(),
-            MachineProfile::MacosGui
-        );
+        assert_eq!(parse_profile("headless").unwrap(), Devices::default());
+        assert_eq!(parse_profile("macos-headless").unwrap(), Devices::default());
+        assert_eq!(parse_profile("gui").unwrap(), Devices::desktop());
+        assert_eq!(parse_profile("macos-gui").unwrap(), Devices::desktop());
         assert!(parse_profile("linux").is_err());
     }
 

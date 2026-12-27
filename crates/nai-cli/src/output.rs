@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::ValueEnum;
 use nai_protocol::api::{ImageDetail, SnapshotSummary, SnapshotTree, TaskInfo, TaskStatus};
-use nai_protocol::{GcReport, MachineProfile, PortMapping, SnapshotCommitMode, VmRecord, VmState};
+use nai_protocol::{Devices, GcReport, PortMapping, SnapshotCommitMode, VmRecord, VmState};
 use serde::Serialize;
 use serde_json::Value;
 use std::io::IsTerminal;
@@ -93,7 +93,7 @@ pub fn render_vms(out: OutputCtx, vms: &[VmRecord]) -> Result<()> {
         .map(|vm| VmTableRow {
             id: vm.vm_id.clone(),
             state: format_vm_state(vm.state).to_string(),
-            profile: format_profile(vm.profile).to_string(),
+            profile: format_profile(&vm.devices).to_string(),
             source: vm
                 .parent_snapshot
                 .as_ref()
@@ -202,7 +202,7 @@ pub fn render_snapshots(out: OutputCtx, snaps: &[SnapshotSummary]) -> Result<()>
             },
             parent: s.parent_id.clone().unwrap_or_else(|| "-".to_string()),
             depth: s.layer_depth,
-            profile: format_profile(s.profile).to_string(),
+            profile: format_profile(&s.devices).to_string(),
             size: format_bytes(s.total_size_bytes),
             leased: if s.leased {
                 format!("yes ({})", s.lease_holders.len())
@@ -481,6 +481,7 @@ pub fn render_gc_report(out: OutputCtx, report: &GcReport) -> Result<()> {
 pub fn format_vm_state(state: VmState) -> &'static str {
     match state {
         VmState::Created => "created",
+        VmState::Starting => "starting",
         VmState::Running => "running",
         VmState::Paused => "paused",
         VmState::Stopped => "stopped",
@@ -488,12 +489,8 @@ pub fn format_vm_state(state: VmState) -> &'static str {
     }
 }
 
-pub fn format_profile(profile: MachineProfile) -> &'static str {
-    match profile {
-        MachineProfile::MacosHeadless => "headless",
-        MachineProfile::MacosGui => "gui",
-        MachineProfile::Vphone => "vphone",
-    }
+pub fn format_profile(profile: &Devices) -> &'static str {
+    profile.as_str()
 }
 
 pub fn format_mib(mib: u64) -> String {

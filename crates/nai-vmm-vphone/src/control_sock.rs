@@ -42,7 +42,7 @@ fn build_status_json(state: &RuntimeState) -> Value {
     let fi = state.current_frame_info();
     let (running, paused, balloon) = match state.session.lock().as_ref() {
         Some(s) => (
-            true,
+            s.is_running(),
             s.is_paused(),
             serde_json::to_value(s.balloon_query()).unwrap_or_default(),
         ),
@@ -50,10 +50,10 @@ fn build_status_json(state: &RuntimeState) -> Value {
     };
     json!({
         "vm_id": state.vm_id,
-        "profile": state.profile,
+        "machine_type": state.machine_type,
         "running": running,
         "paused": paused,
-        "state": "running",
+        "state": if paused {"paused"} else if running {"running"} else {"stopped"},
         "pid": std::process::id(),
         "engine": "nai-vmm-vphone",
         "cpus": state.cpus,
@@ -168,6 +168,9 @@ fn ok_or_rpc_err(id: u64, res: anyhow::Result<()>) -> RpcResponse {
 
 async fn handle_nai_rpc(state: &Arc<RuntimeState>, req: RpcRequest) -> RpcResponse {
     match req.method.as_str() {
+        "network_sync" | "network_update_policy" | "network_stats" => {
+            nai_net::network_rpc(&state.nat, req).await
+        }
         "status" => RpcResponse::ok(req.id, build_status_json(state)),
         "display_info" => RpcResponse::ok(req.id, build_display_frame_info(state)),
         "screenshot" => {

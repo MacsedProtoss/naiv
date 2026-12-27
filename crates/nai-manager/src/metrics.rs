@@ -242,7 +242,7 @@ impl MetricsStore {
                         alloc_mem_bytes = alloc_mem_bytes.saturating_add(mem_b);
                         live_vms.push((
                             vm.record.vm_id.clone(),
-                            format!("{:?}", vm.record.profile).to_lowercase(),
+                            vm.record.devices.as_str().to_string(),
                             vm.record.cpus,
                             mem_b,
                         ));
@@ -252,6 +252,7 @@ impl MetricsStore {
                         let mem_b = vm.record.memory_mib.saturating_mul(1024 * 1024);
                         alloc_mem_bytes = alloc_mem_bytes.saturating_add(mem_b);
                     }
+                    VmState::Starting => {}
                     VmState::Created => created += 1,
                     VmState::Stopped => stopped += 1,
                     VmState::Failed => failed += 1,

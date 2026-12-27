@@ -5,7 +5,7 @@ use crate::mounts::{
     FsXattrMode, MountSpec, MAX_VIRTIO_BLK_SERIAL_LEN, MAX_VIRTIO_FS_TAG_LEN,
     NAI_TOOLS_GUEST_MOUNT_PATH, NAI_TOOLS_VIRTIOFS_TAG, RESERVED_FS_SLOT_PREFIX,
 };
-use crate::{DiskBackendKind, MachineProfile};
+use crate::{Devices, DiskBackendKind};
 use std::path::PathBuf;
 
 /// Return `true` if `s` is a remote lazy OverlayBD layer URI (`oci://`, `oci+http://`, `s3://`,
@@ -1037,19 +1037,34 @@ pub fn mounts_to_agent_directives(mounts: &[MountSpec]) -> Vec<AgentMountDirecti
         .collect()
 }
 
-/// Maximum number of additional mount PCIe devices (`virtio-fs` + data `virtio-blk` + reserved slots)
-/// that fit within the `vmapple` GICv2m 128-vector MSI-X budget and 31 PCIe Bus-0 slots.
-///
-/// Accounts for fixed base devices (`root`, `net`, optional `aux`, `virtio-balloon`, `nai-tools`)
-/// plus GUI-only devices (`avp-hid`, `virtio-input`, `xhci`).
-pub fn max_mount_slots_for_profile(profile: MachineProfile, has_aux: bool) -> usize {
-    let base_devices: usize = 4 /* root + net + balloon + nai-tools */
-        + usize::from(has_aux)
-        + match profile {
-            MachineProfile::MacosHeadless => 0,
-            MachineProfile::MacosGui => 3, // avp-hid + virtio-input + xhci
-            MachineProfile::Vphone => 4,   // vsock + input + snd + balloon
-        };
+/// Default planning allowance for builder and warm VMs with NIC, balloon and tools.
+pub fn max_mount_slots_for_devices(devices: &Devices, has_aux: bool) -> usize {
+    mount_budget(devices, 4 + usize::from(has_aux))
+}
+
+impl crate::LaunchConfig {
+    /// Cold boot only. Restore uses the frozen slots instead.
+    pub fn mount_budget(&self) -> usize {
+        let fixed = 1
+            + self.vm.network_interfaces.len()
+            + usize::from(self.vm.machine.aux_disk().is_some())
+            + usize::from(
+                self.runtime
+                    .memory_reclaim
+                    .mode
+                    .attaches_balloon_on_cold_boot(),
+            )
+            + usize::from(self.runtime.tools_dir.is_some());
+        mount_budget(&self.vm.devices, fixed)
+    }
+}
+
+fn mount_budget(devices: &Devices, fixed: usize) -> usize {
+    let base_devices = fixed
+        + 2 * usize::from(devices.display())
+        + usize::from(devices.virtio_gpu_2d())
+        + usize::from(devices.has(crate::Device::Camera))
+        + usize::from(devices.has(crate::Device::Audio));
     // Each VirtIO/xHCI PCI device uses up to 4 MSI-X vectors; 128 vectors cover all 31 Bus-0 slots.
     let max_by_msix = (128usize.saturating_sub(base_devices * 4)) / 4;
     let max_by_pcie = 31usize.saturating_sub(base_devices);
@@ -1063,8 +1078,7 @@ fn is_reserved_tools_path(path: &std::path::Path) -> bool {
 
 /// Validate mount specs for uniqueness, valid tags/ids, reserved paths/tags, and PCIe/MSI-X hardware budget.
 pub fn validate_mount_specs(
-    profile: MachineProfile,
-    has_aux: bool,
+    budget: usize,
     mounts: &[MountSpec],
     reserved_fs_slots: u8,
 ) -> Result<(), String> {
@@ -1142,12 +1156,10 @@ pub fn validate_mount_specs(
     }
 
     let total_slots = mounts.len() + reserved_fs_slots as usize;
-    let budget = max_mount_slots_for_profile(profile, has_aux);
     if total_slots > budget {
         return Err(format!(
-            "requested {total_slots} mount slots ({} mounts + {reserved_fs_slots} reserved), exceeding vmapple MSI-X/PCIe budget of {budget} for profile {:?}",
-            mounts.len(),
-            profile
+            "requested {total_slots} mount slots ({} mounts + {reserved_fs_slots} reserved), exceeding MSI-X/PCIe budget of {budget}",
+            mounts.len()
         ));
     }
     Ok(())
@@ -1156,7 +1168,7 @@ pub fn validate_mount_specs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::VmConfig;
+    use crate::LaunchConfig;
 
     #[test]
     fn parse_volume_app_bundle_with_spaces_and_ro() {
@@ -1247,26 +1259,18 @@ mod tests {
         assert!(long_tag.len() <= MAX_VIRTIO_FS_TAG_LEN);
         validate_virtiofs_tag(&long_tag).unwrap();
 
-        assert_eq!(
-            max_mount_slots_for_profile(MachineProfile::MacosGui, true),
-            23
-        );
-        assert_eq!(
-            max_mount_slots_for_profile(MachineProfile::MacosHeadless, true),
-            26
-        );
-        assert!(validate_mount_specs(MachineProfile::MacosGui, true, &[], 23).is_ok());
-        assert!(validate_mount_specs(MachineProfile::MacosGui, true, &[], 24).is_err());
+        assert_eq!(max_mount_slots_for_devices(&Devices::desktop(), true), 22);
+        assert_eq!(max_mount_slots_for_devices(&Devices::default(), true), 26);
+        assert!(validate_mount_specs(22, &[], 22).is_ok());
+        assert!(validate_mount_specs(22, &[], 23).is_err());
 
         // Reserved nai-tools tag and /opt/nai path must be rejected for user mounts
         let bad_tag = parse_mount_flag("type=bind,src=/tmp,dst=/mnt/x,tag=nai-tools").unwrap();
-        assert!(validate_mount_specs(MachineProfile::MacosHeadless, true, &[bad_tag], 0).is_err());
+        assert!(validate_mount_specs(22, &[bad_tag], 0).is_err());
         let bad_path = parse_mount_flag("type=bind,src=/tmp,dst=/opt/nai").unwrap();
-        assert!(validate_mount_specs(MachineProfile::MacosHeadless, true, &[bad_path], 0).is_err());
+        assert!(validate_mount_specs(22, &[bad_path], 0).is_err());
         let bad_subpath = parse_mount_flag("type=disk,src=/tmp/a.raw,dst=/opt/nai/bin").unwrap();
-        assert!(
-            validate_mount_specs(MachineProfile::MacosHeadless, true, &[bad_subpath], 0).is_err()
-        );
+        assert!(validate_mount_specs(22, &[bad_subpath], 0).is_err());
     }
 
     #[test]
@@ -1274,16 +1278,21 @@ mod tests {
         let json = r#"{
             "vm_id": "vm-1",
             "name": "legacy",
-            "boot_mode": {"kind": "ambrosia", "firmware_path": "/tmp/fw"},
+            "machine": {"kind": "vmapple-v1", "firmware_path": "/tmp/fw"},
             "cpus": 4,
             "memory_mib": 4096,
             "root_disk": "/tmp/root.raw",
             "control_sock": "/tmp/c.sock",
             "dial_sock": "/tmp/d.sock"
         }"#;
-        let cfg: VmConfig = serde_json::from_str(json).unwrap();
-        assert!(cfg.mounts.is_empty());
-        assert_eq!(cfg.reserved_fs_slots, 0);
+        let mut cfg: LaunchConfig = serde_json::from_str(json).unwrap();
+        let budget = cfg.mount_budget();
+        cfg.vm.network_interfaces.clear();
+        assert_eq!(cfg.mount_budget(), budget + 1);
+        cfg.runtime.tools_dir = Some("/tools".into());
+        assert_eq!(cfg.mount_budget(), budget);
+        assert!(cfg.vm.storage.mounts().is_empty());
+        assert_eq!(cfg.vm.reserved_fs_slots, 0);
     }
 
     #[test]
@@ -1460,7 +1469,7 @@ mod tests {
         // 5. Same leaf directory name in two `--image-mount`s MUST produce distinct disk IDs!
         let m1 = parse_image_mount_flag("/mnt/a/repo=oci://hub/org/repo-a:v1", false).unwrap();
         let m2 = parse_image_mount_flag("/mnt/b/repo=oci://hub/org/repo-b:v1", false).unwrap();
-        validate_mount_specs(MachineProfile::MacosHeadless, true, &[m1, m2], 0).unwrap();
+        validate_mount_specs(22, &[m1, m2], 0).unwrap();
 
         // 6. Strict negative checks:
         assert!(parse_mount_flag("type=image,src=oci://h/r:1,dst=/data,readonly=typo").is_err());

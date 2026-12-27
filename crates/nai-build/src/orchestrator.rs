@@ -28,9 +28,8 @@ use crate::plan::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use nai_protocol::{
-    BootContractKind, BuildEvent, BuildRequest, BuildSummary, ImageBuildProvenance, ImageKind,
-    ImageLineage, ImageRecommendConfig, ImageRecord, ImageRuntimeConfig, LayerRef, MachineProfile,
-    RootfsFsKind,
+    BuildEvent, BuildRequest, BuildSummary, Devices, ImageBuildProvenance, ImageKind, ImageLineage,
+    ImageRecommendConfig, ImageRecord, ImageRuntimeConfig, LayerRef, MachineType, RootfsFsKind,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -105,7 +104,7 @@ pub struct EffectiveBuildOptions {
     pub memory_mib: u64,
     pub build_network: BuildNetworkMode,
     pub step_timeout_secs: Option<u64>,
-    pub profile_override: Option<MachineProfile>,
+    pub profile_override: Option<Devices>,
 }
 
 /// Resolve effective build options from `BuildRequest` (CLI/API) + `BuildDirectives` (`# nai-*`)
@@ -231,8 +230,8 @@ struct StageResult {
     last_cache_key: String,
     image_kind: nai_protocol::ImageKind,
     rootfs_fs: nai_protocol::RootfsFsKind,
-    boot_contract: nai_protocol::BootContractKind,
-    profile: nai_protocol::MachineProfile,
+    machine_type: nai_protocol::MachineType,
+    devices: nai_protocol::Devices,
     os_version: Option<String>,
     lineage: nai_protocol::ImageLineage,
     kernel_path: Option<PathBuf>,
@@ -685,8 +684,8 @@ impl BuildOrchestrator {
                         base_digest: parent.last_cache_key.clone(),
                         image_kind: parent.image_kind,
                         rootfs_fs: parent.rootfs_fs,
-                        boot_contract: parent.boot_contract,
-                        profile: parent.profile,
+                        machine_type: parent.machine_type,
+                        devices: parent.devices.clone(),
                         os_version: parent.os_version.clone(),
                         lineage: parent.lineage.clone(),
                         kernel_path: parent.kernel_path.clone(),
@@ -709,7 +708,7 @@ impl BuildOrchestrator {
             };
 
             // Validate executor compatibility (`rootfs_fs` gate per §6.1)
-            if base.rootfs_fs != self.executor.rootfs_fs() {
+            if !self.executor.supports_rootfs_fs(base.rootfs_fs) {
                 bail!(
                     "base image rootfs_fs {:?} is incompatible with build executor {:?}",
                     base.rootfs_fs,
@@ -1362,6 +1361,7 @@ impl BuildOrchestrator {
                                             SessionBindBacking::ImageLayers {
                                                 layers: dep.layer_refs.clone(),
                                                 virtual_size: dep.virtual_size,
+                                                rootfs_fs: dep.rootfs_fs,
                                             }
                                         }
                                         BindSource::Image { reference } => {
@@ -1371,6 +1371,7 @@ impl BuildOrchestrator {
                                             SessionBindBacking::ImageLayers {
                                                 layers: img.layer_refs.clone(),
                                                 virtual_size: img.virtual_size,
+                                                rootfs_fs: img.rootfs_fs,
                                             }
                                         }
                                     };
@@ -1400,6 +1401,7 @@ impl BuildOrchestrator {
                                         backing: SessionBindBacking::ImageLayers {
                                             layers: dep.layer_refs.clone(),
                                             virtual_size: dep.virtual_size,
+                                            rootfs_fs: dep.rootfs_fs,
                                         },
                                     });
                                 }
@@ -1424,7 +1426,9 @@ impl BuildOrchestrator {
                             boot_args: base.boot_args.clone(),
                             ecid: base.ecid,
                             virtual_size: base.virtual_size,
-                            profile: base.profile,
+                            machine_type: base.machine_type,
+                            rootfs_fs: base.rootfs_fs,
+                            devices: base.devices.clone(),
                             cpus: eff.cpus,
                             memory_mib: eff.memory_mib,
                             warm_snapshot_id: warm_snapshot_candidate.clone(),
@@ -1911,7 +1915,7 @@ impl BuildOrchestrator {
                 .unwrap_or_else(|| base.base_digest.clone());
 
             let parsed_labels = parse_recommend_labels(&runtime_cfg.labels)?;
-            let stage_profile = parsed_labels.profile.unwrap_or(base.profile);
+            let stage_profile = parsed_labels.devices.unwrap_or(base.devices);
             let stage_recommend = base
                 .recommend
                 .as_ref()
@@ -1930,8 +1934,8 @@ impl BuildOrchestrator {
                     last_cache_key: last_key,
                     image_kind: self.executor.image_kind(),
                     rootfs_fs: base.rootfs_fs,
-                    boot_contract: base.boot_contract,
-                    profile: stage_profile,
+                    machine_type: base.machine_type,
+                    devices: stage_profile.clone(),
                     os_version: base.os_version,
                     lineage: effective_lineage,
                     kernel_path: effective_kernel_path,
@@ -1964,7 +1968,7 @@ impl BuildOrchestrator {
             .ok_or_else(|| anyhow!("target stage {} was not produced", plan.target_stage))?;
 
         if let Some(p) = eff.profile_override {
-            target_res.profile = p;
+            target_res.devices = p;
         }
 
         // Orthogonal CLI/API `--kernel <NAME|PATH>` override (never invalidates upstream disk Stage BuildCache!)
@@ -2015,8 +2019,8 @@ impl BuildOrchestrator {
                 data_dir: job.data_dir.clone(),
                 image_kind: target_res.image_kind,
                 rootfs_fs: target_res.rootfs_fs,
-                boot_contract: target_res.boot_contract,
-                profile: target_res.profile,
+                machine_type: target_res.machine_type,
+                devices: target_res.devices.clone(),
                 os_version: target_res.os_version.clone(),
                 lineage: target_res.lineage.clone(),
                 kernel_path: target_res.kernel_path.clone(),
@@ -2108,10 +2112,10 @@ impl BuildOrchestrator {
         compression: &str,
         observer: &dyn BuildObserver,
     ) -> Result<StageResult> {
-        let mut image_kind = ImageKind::Macos;
+        let mut image_kind = ImageKind::System;
         let mut rootfs_fs = RootfsFsKind::Apfs;
-        let mut boot_contract = BootContractKind::VmappleDirect;
-        let mut profile = MachineProfile::MacosHeadless;
+        let mut machine_type = MachineType::VmappleV1;
+        let mut profile = Devices::default();
         let mut os_version: Option<String> = None;
         let mut lineage = ImageLineage::default();
         let mut kernel_path: Option<PathBuf> = None;
@@ -2149,15 +2153,6 @@ impl BuildOrchestrator {
                                 "org.naios.boot_args" | "io.nai.boot-args" => {
                                     boot_args = Some(v.clone());
                                 }
-                                "org.naios.profile" => {
-                                    profile = match v.trim().to_ascii_lowercase().as_str() {
-                                        "macos-gui" | "gui" => MachineProfile::MacosGui,
-                                        "macos-headless" | "headless" => {
-                                            MachineProfile::MacosHeadless
-                                        }
-                                        _ => profile,
-                                    };
-                                }
                                 _ => {}
                             }
                         }
@@ -2172,6 +2167,12 @@ impl BuildOrchestrator {
                     if let Some(k) = imp.kind {
                         image_kind = k;
                     }
+                    if let Some(b) = imp.boot {
+                        machine_type = b;
+                    }
+                    if let Some(f) = imp.fs {
+                        rootfs_fs = f;
+                    }
 
                     // 1. Whole-image inheritance: `IMPORT --from=<image>` (zero disk rebuild!)
                     if let ImportSource::Image(ref img_ref) = imp.from {
@@ -2183,9 +2184,9 @@ impl BuildOrchestrator {
                             let resolved = self.resolver.resolve_base_image(img_ref).await?;
                             base_digest = resolved.base_digest;
                             image_kind = imp.kind.unwrap_or(resolved.image_kind);
-                            rootfs_fs = resolved.rootfs_fs;
-                            boot_contract = resolved.boot_contract;
-                            profile = resolved.profile;
+                            rootfs_fs = imp.fs.unwrap_or(resolved.rootfs_fs);
+                            machine_type = imp.boot.unwrap_or(resolved.machine_type);
+                            profile = resolved.devices;
                             os_version = resolved.os_version;
                             lineage = resolved.lineage;
                             kernel_path = resolved.kernel_path;
@@ -2200,60 +2201,95 @@ impl BuildOrchestrator {
                         }
                     }
 
-                    // 2. Host-side OverlayBD layer import from an upstream stage disk artifact!
+                    // 2. Host-side OverlayBD layer import from an upstream stage disk artifact OR
+                    //    directly from the build context (`FROM scratch` zero-macOS bootstrap!).
                     if let Some(ref disk_id) = imp.disk {
-                        let ImportSource::Stage(src_s) = imp.from else {
-                            bail!("IMPORT disk='{disk_id}' requires --from=<stage>");
+                        let (target_raw, target_sz): (PathBuf, u64) = match &imp.from {
+                            ImportSource::Stage(src_s) => {
+                                let dep = stage_results.get(src_s).ok_or_else(|| {
+                                    anyhow!("IMPORT source stage {src_s} missing")
+                                })?;
+                                let (p, sz) = dep.exported_disks.get(disk_id).ok_or_else(|| {
+                                    anyhow!(
+                                        "IMPORT: stage {src_s} did not produce disk '{disk_id}'"
+                                    )
+                                })?;
+                                // Only `VmappleDirect` (Ambrosia/macOS) images inherit Apple aux/ecid defaults.
+                                if !inherited_builder_meta
+                                    && image_kind != ImageKind::DataDisk
+                                    && machine_type == MachineType::VmappleV1
+                                {
+                                    if aux_path.is_none() {
+                                        aux_path = dep.aux_path.clone();
+                                        aux_digest = dep.aux_digest.clone();
+                                    }
+                                    if ecid.is_none() {
+                                        ecid = dep.ecid;
+                                    }
+                                    if os_version.is_none() {
+                                        os_version = dep.os_version.clone();
+                                    }
+                                    if lineage.os_version.is_none() {
+                                        lineage.os_version = dep.lineage.os_version.clone();
+                                    }
+                                    if lineage.os_build.is_none() {
+                                        lineage.os_build = dep.lineage.os_build.clone();
+                                    }
+                                    inherited_builder_meta = true;
+                                }
+                                (p.clone(), *sz)
+                            }
+                            ImportSource::Context => {
+                                let host_raw = resolve_import_file_path(
+                                    &ImportSource::Context,
+                                    disk_id,
+                                    job,
+                                    stage_results,
+                                )?;
+                                let sz = std::fs::metadata(&host_raw)
+                                    .with_context(|| {
+                                        format!("stat IMPORT context disk '{}'", host_raw.display())
+                                    })?
+                                    .len();
+                                if sz == 0 {
+                                    bail!("IMPORT context disk '{}' is empty", host_raw.display());
+                                }
+                                (host_raw, sz)
+                            }
+                            ImportSource::Image(_) => {
+                                bail!("IMPORT disk='{disk_id}' requires --from=<stage> or build context");
+                            }
                         };
-                        let dep = stage_results
-                            .get(&src_s)
-                            .ok_or_else(|| anyhow!("IMPORT source stage {src_s} missing"))?;
-                        let (target_raw, target_sz) =
-                            dep.exported_disks.get(disk_id).ok_or_else(|| {
-                                anyhow!("IMPORT: stage {src_s} did not produce disk '{disk_id}'")
-                            })?;
                         if virtual_size == 0 {
-                            virtual_size = *target_sz;
-                        }
-                        if !inherited_builder_meta && image_kind != ImageKind::DataDisk {
-                            // Inherit builder's aux/ecid/os defaults unless overridden explicitly
-                            if aux_path.is_none() {
-                                aux_path = dep.aux_path.clone();
-                                aux_digest = dep.aux_digest.clone();
-                            }
-                            if ecid.is_none() {
-                                ecid = dep.ecid;
-                            }
-                            if os_version.is_none() {
-                                os_version = dep.os_version.clone();
-                            }
-                            if lineage.os_version.is_none() {
-                                lineage.os_version = dep.lineage.os_version.clone();
-                            }
-                            if lineage.os_build.is_none() {
-                                lineage.os_build = dep.lineage.os_build.clone();
-                            }
-                            inherited_builder_meta = true;
+                            virtual_size = target_sz;
                         }
 
                         let tmp_obd = scratch_tmp
                             .path()
                             .join(format!("import-{local_idx}-{disk_id}.obd"));
-                        // For macOS bootable images (`kind != DataDisk`), ensure GPT `p1` is
-                        // restored from `BASIC_DATA` (masked during Builder VM runs) back to
-                        // `Apple_APFS_ISC` on a <1ms APFS CoW temp clone before OverlayBD sealing!
+                        let tmp_obd = if tmp_obd.parent() != Some(scratch_tmp.path()) {
+                            scratch_tmp.path().join(format!("import-{local_idx}.obd"))
+                        } else {
+                            tmp_obd
+                        };
+                        // Restore GPT `p1` from `BASIC_DATA` back to `Apple_APFS_ISC` ONLY for
+                        // Apple `VmappleDirect` + `Apfs` boot disks — never touch ext4 / DirectKernel / DataDisk!
+                        let needs_isc_restore = image_kind == ImageKind::System
+                            && machine_type == MachineType::VmappleV1
+                            && rootfs_fs == RootfsFsKind::Apfs;
                         let restore_isc_clone = |raw: &Path, tag: &str| -> Result<PathBuf> {
-                            if image_kind == ImageKind::DataDisk {
+                            if !needs_isc_restore {
                                 return Ok(raw.to_path_buf());
                             }
+                            let safe_tag = tag.replace(['/', '\\'], "_");
                             let c = scratch_tmp
                                 .path()
-                                .join(format!("isc-restored-{local_idx}-{tag}.raw"));
+                                .join(format!("isc-restored-{local_idx}-{safe_tag}.raw"));
                             cow_clone_raw_disk(raw, &c)?;
                             let _ = restore_gpt_p1_apple_apfs_isc(&c);
                             Ok(c)
                         };
-                        let eff_target_raw = restore_isc_clone(target_raw, disk_id)?;
+                        let eff_target_raw = restore_isc_clone(&target_raw, disk_id)?;
                         if let Some((base_s, ref base_id)) = imp.diff_base {
                             let base_dep = stage_results.get(&base_s).ok_or_else(|| {
                                 anyhow!("IMPORT diff-base stage {base_s} missing")
@@ -2368,6 +2404,11 @@ impl BuildOrchestrator {
             ecid = None;
             boot_args = None;
             kernel_path = None;
+        } else if machine_type != MachineType::VmappleV1 {
+            // DirectKernel images (PureDarwin / Linux) never carry Apple NVRAM aux.img or ECID.
+            aux_path = None;
+            aux_digest = None;
+            ecid = None;
         }
 
         if layer_refs.is_empty() {
@@ -2380,7 +2421,7 @@ impl BuildOrchestrator {
             .unwrap_or_else(|| "scratch".to_string());
 
         let parsed_labels = parse_recommend_labels(&runtime_cfg.labels)?;
-        let final_profile = parsed_labels.profile.unwrap_or(profile);
+        let final_profile = parsed_labels.devices.unwrap_or(profile);
         let final_boot_args = match parsed_labels.boot_args {
             Some(override_val) => override_val,
             None => boot_args,
@@ -2396,8 +2437,8 @@ impl BuildOrchestrator {
             last_cache_key,
             image_kind,
             rootfs_fs,
-            boot_contract,
-            profile: final_profile,
+            machine_type,
+            devices: final_profile.clone(),
             os_version,
             lineage,
             kernel_path,

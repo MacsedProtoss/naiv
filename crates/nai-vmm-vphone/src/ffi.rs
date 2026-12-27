@@ -26,6 +26,8 @@ pub struct NaiVphoneHvParams {
     pub ecid: u64,
     pub cpu_count: u32,
     pub memory_bytes: u64,
+    pub min_memory_bytes: u64,
+    pub disable_balloon: bool,
     pub screen_width: u32,
     pub screen_height: u32,
     pub screen_ppi: u32,
@@ -56,6 +58,7 @@ extern "C" {
         err_cap: usize,
     ) -> *mut VphoneHvWrapOpaque;
     pub fn nai_vphone_hv_start(s: *mut VphoneHvWrapOpaque) -> c_int;
+    fn nai_vphone_hv_is_running(s: *mut VphoneHvWrapOpaque) -> bool;
     fn vphone_hv_last_disk_error() -> c_int;
     pub fn nai_vphone_hv_stop(s: *mut VphoneHvWrapOpaque);
     pub fn nai_vphone_hv_destroy(s: *mut VphoneHvWrapOpaque);
@@ -155,6 +158,10 @@ impl HvSession {
             bail!("nai_vphone_hv_resume failed (rc={rc})");
         }
         Ok(())
+    }
+
+    pub fn is_running(&self) -> bool {
+        unsafe { nai_vphone_hv_is_running(self.ptr) }
     }
 
     pub fn check_disk_after_destroy() -> Result<()> {

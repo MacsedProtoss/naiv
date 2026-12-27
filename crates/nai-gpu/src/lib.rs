@@ -1,8 +1,8 @@
 //! `nai-gpu`: Apple `ParavirtualizedGraphics.framework` + `Metal.framework` vGPU subsystem
-//! for `vmapple` ARM64 macOS guests (`macos-gui` profile).
+//! for `vmapple` ARM64 macOS guests with or without a display.
 //!
 //! Exposes the two native Apple Silicon paravirtualized MMIO devices:
-//! - `/arm-io/gfx` (`0x3020_0000`, 64 KiB, SPI `32 + 0x11 = 49`) -> `PGDevice` + `PGDisplay`
+//! - `/arm-io/gfx` (`0x3020_0000`, 64 KiB, SPI `32 + 0x11 = 49`) -> `PGDevice` and optional `PGDisplay`
 //! - `/arm-io/iosurface-mapper` (`0x3021_0000`, 64 KiB, SPI `32 + 0x10 = 48`) -> `PGIOSurfaceHostDevice`
 //!
 //! Both share a single `PGMemoryMapDescriptor` mapped directly to `CanonicalMemory`'s contiguous
@@ -20,6 +20,10 @@ pub(crate) mod boot_log;
 pub mod recorder;
 pub mod streamer;
 pub mod window;
+
+/// Apple PVG register block sizes used by both the device and its bus mappings.
+pub const APV_GFX_SIZE: u64 = 0x1_0000;
+pub const APV_IOSFC_SIZE: u64 = 0x1_0000;
 
 use anyhow::{bail, Result};
 use nai_devices::{GpuSnapshotState, IrqSink, MmioDevice};
@@ -202,6 +206,7 @@ struct NaiPvgConfig {
     display_height: u32,
     display_refresh_hz: u32,
     display_hidpi: bool,
+    display_enabled: bool,
     display_scale: u32,
     gfx_irq_cb: NaiIrqCallback,
     iosfc_irq_cb: NaiIrqCallback,
@@ -433,9 +438,36 @@ impl ParavirtGpuSubsystem {
         display_scale: u32,
         restore_state: Option<&GpuSnapshotState>,
     ) -> Result<Arc<Self>> {
+        Self::new_with_optional_display(
+            ram_gpa,
+            ram_len,
+            ram_hva,
+            irq_sink,
+            gfx_spi_intid,
+            iosfc_spi_intid,
+            Some((display_width, display_height, display_scale)),
+            restore_state,
+        )
+    }
+
+    /// None keeps the accelerator and IOSurface mapper, without a PGDisplay.
+    /// The display tuple is physical width, physical height and backing scale.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_optional_display(
+        ram_gpa: u64,
+        ram_len: u64,
+        ram_hva: *mut c_void,
+        irq_sink: Arc<dyn IrqSink>,
+        gfx_spi_intid: u32,
+        iosfc_spi_intid: u32,
+        display: Option<(u32, u32, u32)>,
+        restore_state: Option<&GpuSnapshotState>,
+    ) -> Result<Arc<Self>> {
+        let display_enabled = display.is_some();
+        let (display_width, display_height, display_scale) = display.unwrap_or((0, 0, 1));
         let scale_factor = display_scale.clamp(1, 3);
         let display_hidpi = scale_factor >= 2;
-        let width = if display_width == 0 {
+        let width = if display_enabled && display_width == 0 {
             match scale_factor {
                 3 => 1178,
                 2 => 2560,
@@ -444,7 +476,7 @@ impl ParavirtGpuSubsystem {
         } else {
             display_width
         };
-        let height = if display_height == 0 {
+        let height = if display_enabled && display_height == 0 {
             match scale_factor {
                 3 => 2556,
                 2 => 1600,
@@ -485,12 +517,13 @@ impl ParavirtGpuSubsystem {
             ram_gpa,
             ram_len,
             ram_hva,
-            gfx_mmio_len: nai_protocol::APV_GFX_SIZE,
-            iosfc_mmio_len: nai_protocol::APV_IOSFC_SIZE,
+            gfx_mmio_len: APV_GFX_SIZE,
+            iosfc_mmio_len: APV_IOSFC_SIZE,
             display_width: width,
             display_height: height,
             display_refresh_hz: 60,
             display_hidpi,
+            display_enabled,
             display_scale: scale_factor,
             gfx_irq_cb: on_gfx_irq,
             iosfc_irq_cb: on_iosfc_irq,
@@ -845,6 +878,49 @@ mod tests {
     use nai_devices::NullIrqSink;
 
     #[test]
+    fn headless_gpu_stays_displayless_across_live_recreate_and_restore() {
+        let ram_len: usize = 64 * 1024 * 1024;
+        let ram_hva = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                ram_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ram_hva, libc::MAP_FAILED);
+
+        let create = |saved| {
+            ParavirtGpuSubsystem::new_with_optional_display(
+                0x1_0000_0000,
+                ram_len as u64,
+                ram_hva,
+                Arc::new(NullIrqSink),
+                32 + 0x11,
+                32 + 0x10,
+                None,
+                saved,
+            )
+            .unwrap()
+        };
+        let gpu = create(None);
+        assert!(gpu.display_info().is_err());
+        assert!(gpu.reconfigure_display(1440, 900, 60, Some(true)).is_err());
+        let saved = gpu.suspend_and_save(true).unwrap();
+        assert!(gpu.display_info().is_err());
+        assert!(!saved.pg_device_state.is_empty());
+        drop(gpu);
+        let restored = create(Some(&saved));
+        assert!(restored.display_info().is_err());
+        drop(restored);
+        unsafe {
+            libc::munmap(ram_hva, ram_len);
+        }
+    }
+
+    #[test]
     fn pvg_create_suspend_restore_and_live_recreate_roundtrip() {
         let ram_len: usize = 64 * 1024 * 1024;
         let ram_hva = unsafe {
@@ -860,7 +936,7 @@ mod tests {
         assert_ne!(ram_hva, libc::MAP_FAILED);
 
         let gpu = ParavirtGpuSubsystem::new(
-            nai_protocol::RAM_BASE_GPA,
+            0x1_0000_0000,
             ram_len as u64,
             ram_hva,
             Arc::new(NullIrqSink),
@@ -909,7 +985,7 @@ mod tests {
 
         // Restore into a second independent instance (COW fork child)
         let gpu_child = ParavirtGpuSubsystem::new(
-            nai_protocol::RAM_BASE_GPA,
+            0x1_0000_0000,
             ram_len as u64,
             ram_hva,
             Arc::new(NullIrqSink),
@@ -964,7 +1040,7 @@ mod tests {
         assert_eq!((phys_w, phys_h), (2560, 1600));
 
         let gpu = ParavirtGpuSubsystem::new(
-            nai_protocol::RAM_BASE_GPA,
+            0x1_0000_0000,
             ram_len as u64,
             ram_hva,
             Arc::new(NullIrqSink),
@@ -1035,7 +1111,7 @@ mod tests {
         assert_eq!((pw, ph), (1178, 2556));
 
         let gpu = ParavirtGpuSubsystem::new_with_scale(
-            nai_protocol::RAM_BASE_GPA,
+            0x1_0000_0000,
             ram_len as u64,
             ram_hva,
             Arc::new(NullIrqSink),
@@ -1074,7 +1150,7 @@ mod tests {
 
         // Restore round-trip preserves 3x scale and foldable geometry.
         let gpu_restored = ParavirtGpuSubsystem::new_with_scale(
-            nai_protocol::RAM_BASE_GPA,
+            0x1_0000_0000,
             ram_len as u64,
             ram_hva,
             Arc::new(NullIrqSink),
