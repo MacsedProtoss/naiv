@@ -21,9 +21,11 @@ use std::os::raw::{c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+
+static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
 unsafe extern "C" fn on_vmm_exit(code: c_int, reason: *const c_char, _ctx: *mut c_void) {
     let r = if reason.is_null() {
@@ -32,6 +34,7 @@ unsafe extern "C" fn on_vmm_exit(code: c_int, reason: *const c_char, _ctx: *mut 
         CStr::from_ptr(reason).to_str().unwrap_or("unknown")
     };
     eprintln!("[nai-vmm-vphone] VMM session exited: code={code} reason={r}");
+    EXIT_CODE.store(code, Ordering::Release);
     stop_main_runloop();
 }
 
@@ -298,8 +301,11 @@ fn main() -> Result<()> {
     let s_opt = state.session.lock().take();
     drop(s_opt);
     if let Some(nbd) = state.nbd_disk.lock().take() {
-        nbd.close_clean(&rt_handle);
+        rt_handle.block_on(nbd.close())?;
     }
     let _ = std::fs::remove_dir_all(&short_dir);
+    HvSession::check_disk_after_destroy()?;
+    let code = EXIT_CODE.load(Ordering::Acquire);
+    ensure!(code == 0, "vPhone session exited with code {code}");
     Ok(())
 }

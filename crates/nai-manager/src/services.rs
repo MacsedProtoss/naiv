@@ -898,6 +898,7 @@ impl ManagerState {
     }
 
     pub(crate) async fn create_vm_snapshot(&self, vm_id: &str, params: Value) -> Result<Value> {
+        let _operation = self.reserve_vm(vm_id)?;
         let mut p = if params.is_object() {
             params
         } else {

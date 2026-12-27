@@ -70,7 +70,15 @@ pub(crate) struct VolumeRecord {
     pub remote_layers: Vec<String>,
 }
 
+pub(crate) struct VmOperation<'a>(&'a Mutex<HashSet<String>>, &'a str);
+impl Drop for VmOperation<'_> {
+    fn drop(&mut self) {
+        self.0.lock().remove(self.1);
+    }
+}
+
 pub(crate) struct ManagerState {
+    vm_operations: Mutex<HashSet<String>>,
     pub(crate) data_dir: PathBuf,
     vmm_bin: PathBuf,
     pub(crate) vmm_vphone_bin: PathBuf,
@@ -137,6 +145,7 @@ impl ManagerState {
             data_dir,
             vmm_bin: crate::default_vmm_bin(),
             vmm_vphone_bin: crate::default_vmm_vphone_bin(),
+            vm_operations: Default::default(),
             tools_source: Mutex::new(crate::tools::ToolsSource::default()),
             proxy_bind,
             storaged_sock,
@@ -379,7 +388,13 @@ impl ManagerState {
         let mut exited: Vec<(String, bool)> = Vec::new();
         {
             let mut children = self.children.lock();
-            let ids: Vec<String> = children.keys().cloned().collect();
+            // An in-flight stop owns the exit status until it publishes the final state.
+            let busy = self.vm_operations.lock();
+            let ids: Vec<String> = children
+                .keys()
+                .filter(|id| !busy.contains(*id))
+                .cloned()
+                .collect();
             for id in ids {
                 if let Some(child) = children.get_mut(&id) {
                     if let Ok(Some(status)) = child.try_wait() {
@@ -468,6 +483,14 @@ impl ManagerState {
             Ok(val) => RpcResponse::ok(id, val),
             Err(e) => RpcResponse::err(id, -32000, format!("{e:#}")),
         }
+    }
+
+    pub(crate) fn reserve_vm<'a>(&'a self, id: &'a str) -> Result<VmOperation<'a>> {
+        anyhow::ensure!(
+            self.vm_operations.lock().insert(id.to_owned()),
+            "VM {id} is busy"
+        );
+        Ok(VmOperation(&self.vm_operations, id))
     }
 
     pub(crate) async fn dispatch_rpc(&self, method: &str, params: Value) -> Result<Value> {
@@ -679,6 +702,7 @@ impl ManagerState {
             "delete_vm" => {
                 self.reap_exited_children();
                 let vm_id = req_str(&params, "vm_id")?;
+                let _operation = self.reserve_vm(vm_id)?;
                 let force = params
                     .get("force")
                     .and_then(|v| v.as_bool())
@@ -778,6 +802,8 @@ impl ManagerState {
                 if safe_child_path(&self.data_dir.join("run"), &config.vm_id).is_none() {
                     bail!("invalid vm_id '{}'", config.vm_id);
                 }
+                let id = config.vm_id.clone();
+                let _operation = self.reserve_vm(&id)?;
                 if self.vms.lock().contains_key(&config.vm_id) {
                     bail!("VM '{}' already exists", config.vm_id);
                 }
@@ -840,11 +866,13 @@ impl ManagerState {
             }
             "start_vm" => {
                 let vm_id = req_str(&params, "vm_id")?;
+                let _operation = self.reserve_vm(vm_id)?;
                 let rec = self.start_vm(vm_id, None)?;
                 Ok(serde_json::to_value(rec)?)
             }
             "stop_vm" => {
                 let vm_id = req_str(&params, "vm_id")?;
+                let _operation = self.reserve_vm(vm_id)?;
                 let timeout_secs = params
                     .get("timeout_secs")
                     .or_else(|| params.get("timeout"))
@@ -860,12 +888,14 @@ impl ManagerState {
             "pause_vm" => {
                 self.reap_exited_children();
                 let vm_id = req_str(&params, "vm_id")?;
+                let _operation = self.reserve_vm(vm_id)?;
                 let rec = self.pause_vm(vm_id).await?;
                 Ok(serde_json::to_value(rec)?)
             }
             "resume_vm" => {
                 self.reap_exited_children();
                 let vm_id = req_str(&params, "vm_id")?;
+                let _operation = self.reserve_vm(vm_id)?;
                 let rec = self.resume_vm(vm_id).await?;
                 Ok(serde_json::to_value(rec)?)
             }
@@ -938,6 +968,7 @@ impl ManagerState {
                 if safe_child_path(&self.data_dir.join("run"), &new_vm_id).is_none() {
                     bail!("invalid vm_id '{new_vm_id}'");
                 }
+                let _operation = self.reserve_vm(&new_vm_id)?;
                 if self.vms.lock().contains_key(&new_vm_id) {
                     bail!("VM '{new_vm_id}' already exists");
                 }
@@ -1845,28 +1876,18 @@ impl ManagerState {
         let Some(child) = children.get_mut(vm_id) else {
             return false;
         };
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                children.remove(vm_id);
-                false
-            }
-            Ok(None) => true,
-            Err(_) => {
-                children.remove(vm_id);
-                false
-            }
-        }
+        // Child caches its exit status. The reaper or stop_vm consumes it.
+        matches!(child.try_wait(), Ok(None))
     }
 
     pub(crate) async fn wait_child_exit(&self, vm_id: &str, timeout: Duration) -> bool {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if !self.is_child_alive(vm_id) {
-                return true;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return false;
-            }
+        tokio::time::timeout(timeout, self.wait_for_exit(vm_id))
+            .await
+            .is_ok()
+    }
+
+    async fn wait_for_exit(&self, vm_id: &str) {
+        while self.is_child_alive(vm_id) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -2725,88 +2746,75 @@ impl ManagerState {
     }
 
     async fn stop_vm(&self, vm_id: &str, timeout_secs: u64, force: bool) -> Result<VmRecord> {
-        let (state, profile, dial_sock, control_sock, child_pid) = {
+        let (state, machine, dial_sock, control_sock) = {
             let vms = self.vms.lock();
             let entry = vms
                 .get(vm_id)
                 .with_context(|| format!("unknown vm_id {vm_id}"))?;
-            let pid = self
-                .children
-                .lock()
-                .get(vm_id)
-                .map(|c| c.id())
-                .or(entry.record.pid);
             (
                 entry.record.state,
                 entry.record.profile,
                 entry.record.dial_sock.clone(),
                 entry.record.control_sock.clone(),
-                pid,
             )
         };
 
-        if !force && matches!(state, VmState::Running | VmState::Paused) {
-            let mut stopped = !self.is_child_alive(vm_id);
-
-            // Tier 1: Ask in-guest `nai-agent` to perform a clean OS shutdown (`PSCI_SYSTEM_OFF`).
-            if !stopped
-                && profile_supports_guest_agent(profile)
-                && state == VmState::Running
-                && timeout_secs > 0
-                && dial_sock.exists()
-            {
-                let agent_res = tokio::time::timeout(
-                    Duration::from_millis(1500),
-                    push_agent_request(
-                        &dial_sock,
-                        json!({
-                            "op": "poweroff",
-                            "timeout_secs": timeout_secs,
-                        }),
-                    ),
-                )
-                .await;
-                if matches!(agent_res, Ok(Ok(_))) {
-                    tracing::info!(
-                        vm_id = %vm_id,
-                        timeout_secs,
-                        "guest poweroff requested via nai-agent; waiting for clean VMM exit"
-                    );
-                    stopped = self
-                        .wait_child_exit(vm_id, Duration::from_secs(timeout_secs))
-                        .await;
+        if !force
+            && timeout_secs > 0
+            && matches!(state, VmState::Running | VmState::Paused)
+            && self.is_child_alive(vm_id)
+        {
+            // One budget covers both the shutdown request and teardown. An ACK
+            // only means shutdown was requested, not that disks are closed.
+            let graceful = async {
+                let mut requested = false;
+                if profile_supports_guest_agent(machine)
+                    && state == VmState::Running
+                    && dial_sock.exists()
+                {
+                    // Bound the agent probe so an unavailable guest leaves time for the VMM.
+                    let response = tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        push_agent_request(
+                            &dial_sock,
+                            json!({"op":"poweroff","timeout_secs":timeout_secs}),
+                        ),
+                    )
+                    .await;
+                    requested = matches!(response, Ok(Ok(reply)) if reply["ok"] == true);
                 }
-            }
-
-            // Tier 2: Ask `nai-vmm` control socket to shut down cleanly.
-            if !stopped && control_sock.exists() {
-                let vmm_res = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    send_uds_rpc(&control_sock, "shutdown", json!({})),
-                )
-                .await;
-                if matches!(vmm_res, Ok(Ok(_))) {
-                    stopped = self.wait_child_exit(vm_id, Duration::from_secs(3)).await;
-                }
-            }
-
-            // Tier 3: Send SIGTERM and give VMM 1s to flush before falling through to SIGKILL.
-            if !stopped {
-                if let Some(pid) = child_pid {
-                    unsafe {
-                        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                if !requested && self.is_child_alive(vm_id) {
+                    if control_sock.exists() {
+                        if let Err(err) = send_uds_rpc(&control_sock, "shutdown", json!({})).await {
+                            tracing::warn!(vm_id, %err, "VMM shutdown request failed");
+                        }
+                    } else if let Some(child) = self.children.lock().get(vm_id) {
+                        // VMMs without a control socket use SIGTERM for graceful shutdown.
+                        unsafe {
+                            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                        }
                     }
-                    let _ = self.wait_child_exit(vm_id, Duration::from_secs(1)).await;
                 }
-            }
+                self.wait_for_exit(vm_id).await;
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(timeout_secs), graceful).await;
         }
 
-        // Final tier (or immediate when `force == true`): SIGKILL and reap.
-        if let Some(mut child) = self.children.lock().remove(vm_id) {
-            if matches!(child.try_wait(), Ok(None)) {
+        let mut failure = None;
+        let child = self.children.lock().remove(vm_id);
+        if let Some(mut child) = child {
+            let still_running = matches!(child.try_wait(), Ok(None));
+            if still_running {
                 let _ = child.kill();
             }
-            let _ = child.wait();
+            let exit = child.wait();
+            if !force && !exit.is_ok_and(|status| status.success()) {
+                failure = Some(if still_running {
+                    format!("VM shutdown timed out after {timeout_secs}s")
+                } else {
+                    "VMM exited uncleanly".to_string()
+                });
+            }
         }
         if let Some(run_dir) = safe_child_path(&self.data_dir.join("run"), vm_id) {
             cleanup_short_socket_dirs(&run_dir);
@@ -2816,7 +2824,11 @@ impl ManagerState {
         let entry = vms
             .get_mut(vm_id)
             .with_context(|| format!("unknown vm_id {vm_id}"))?;
-        entry.record.state = VmState::Stopped;
+        entry.record.state = if failure.is_some() {
+            VmState::Failed
+        } else {
+            VmState::Stopped
+        };
         entry.record.pid = None;
         let out = Self::normalized_vm_record(entry);
         drop(vms);
@@ -2825,8 +2837,11 @@ impl ManagerState {
             "vm.state_changed",
             "vm",
             vm_id,
-            json!({ "vm_id": vm_id, "state": VmState::Stopped }),
+            json!({ "vm_id": vm_id, "state": out.state }),
         );
+        if let Some(reason) = failure {
+            anyhow::bail!("{reason}; disk writeback was not confirmed");
+        }
         Ok(out)
     }
 }
@@ -3432,8 +3447,8 @@ mod tests {
             .error
             .is_none());
 
-        let child = std::process::Command::new("/bin/sleep")
-            .arg("30")
+        let child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
             .spawn()
             .unwrap();
         let child_pid = child.id();
@@ -3451,6 +3466,7 @@ mod tests {
         let paused_clone = Arc::clone(&paused_flag);
         let shutdown_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_clone = Arc::clone(&shutdown_called);
+        let manager = Arc::clone(&st);
         let listener = UnixListener::bind(&ctrl_path).unwrap();
         tokio::spawn(async move {
             loop {
@@ -3459,6 +3475,7 @@ mod tests {
                 };
                 let pf = Arc::clone(&paused_clone);
                 let sf = Arc::clone(&shutdown_clone);
+                let manager = Arc::clone(&manager);
                 tokio::spawn(async move {
                     let mut br = BufReader::new(stream);
                     let mut line = String::new();
@@ -3481,9 +3498,13 @@ mod tests {
                         ),
                         "shutdown" => {
                             sf.store(true, std::sync::atomic::Ordering::SeqCst);
-                            unsafe {
-                                let _ = libc::kill(child_pid as libc::pid_t, libc::SIGTERM);
-                            }
+                            manager
+                                .children
+                                .lock()
+                                .get_mut("vm-live")
+                                .unwrap()
+                                .stdin
+                                .take();
                             RpcResponse::ok(req.id, json!({ "ok": true }))
                         }
                         _ => RpcResponse::err(req.id, -32601, "unknown"),
@@ -4273,6 +4294,89 @@ mod tests {
         assert_eq!(detail.remote_compressed_bytes, 3_000);
         assert_eq!(detail.local_cached_bytes, 0);
         assert_eq!(detail.cache_ratio, 0.0);
+    }
+
+    async fn mock_shutdown(
+        st: &ManagerState,
+        cfg: VmConfig,
+        ack_delay: Duration,
+        exit_after: u64,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let id = cfg.vm_id.as_str();
+        let sock = cfg.control_sock.clone();
+        st.dispatch_rpc("create_vm", json!({"config":cfg}))
+            .await
+            .unwrap();
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let child = Command::new("/bin/sleep")
+            .arg(exit_after.to_string())
+            .spawn()
+            .unwrap();
+        {
+            let mut vms = st.vms.lock();
+            let record = &mut vms.get_mut(id).unwrap().record;
+            record.control_sock = sock;
+            record.state = VmState::Running;
+            record.pid = Some(child.id());
+        }
+        st.children.lock().insert(id.into(), child);
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<RpcRequest>(&line).unwrap().method,
+                "shutdown"
+            );
+            tokio::time::sleep(ack_delay).await;
+            stream
+                .write_all(b"{\"id\":1,\"result\":{}}\n")
+                .await
+                .unwrap();
+        })
+    }
+
+    #[tokio::test]
+    async fn stop_deadline_includes_rpc_and_exit_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = test_state(&tmp);
+        let cfg = dummy_vm_config(tmp.path(), "slow", "demo");
+        let server = mock_shutdown(&st, cfg, Duration::from_millis(600), 30).await;
+        let start = tokio::time::Instant::now();
+        let err = st.stop_vm("slow", 1, false).await.unwrap_err();
+        let elapsed = start.elapsed();
+        server.await.unwrap();
+        assert!(err.to_string().contains("timed out"));
+        assert!(
+            (Duration::from_secs(1)..Duration::from_millis(1450)).contains(&elapsed),
+            "{elapsed:?}"
+        );
+        assert_eq!(st.vms.lock()["slow"].record.state, VmState::Failed);
+        assert!(!st.children.lock().contains_key("slow"));
+    }
+
+    #[tokio::test]
+    async fn vphone_stop_waits_for_writeback_after_shutdown_ack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = test_state(&tmp);
+        let mut cfg = dummy_vm_config(tmp.path(), "vp-stop", "demo");
+        cfg.profile = MachineProfile::Vphone;
+        cfg.boot_mode = BootMode::Vphone {
+            template_dir: None,
+            ecid: None,
+            boot_args: None,
+            screen_ppi: None,
+            screen_scale: None,
+            mac_address: None,
+        };
+        let server = mock_shutdown(&st, cfg, Duration::ZERO, 4).await;
+        let record = st.stop_vm("vp-stop", 6, false).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(record.state, VmState::Stopped);
     }
 
     #[tokio::test]

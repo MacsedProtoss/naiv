@@ -321,12 +321,9 @@ async fn handle_nai_rpc(state: &Arc<RuntimeState>, req: RpcRequest) -> RpcRespon
             ok_or_rpc_err(req.id, dispatch_host_input(state, &p).await)
         }
         "shutdown" => {
-            let st_c = Arc::clone(state);
+            // Keep destruction on the main thread, before NBD shutdown.
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(30)).await;
-                if let Some(s) = st_c.session.lock().take() {
-                    s.stop();
-                }
                 stop_main_runloop();
             });
             RpcResponse::ok(req.id, json!({ "shutting_down": true }))
