@@ -115,24 +115,22 @@ fn image_version(rec: &ImageRecord) -> Option<String> {
     Some(hex::encode(Sha256::digest(inputs)))
 }
 
+// Ambrosia can be replaced or installed while the manager is running.
+fn firmware_digest(path: &std::path::Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    Some(hex::encode(Sha256::digest(std::fs::read(path).ok()?)))
+}
+
 /// Host dependencies are independent of the image and shared across its aliases.
 pub(crate) fn warm_version(rec: &ImageRecord) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    static FIRMWARE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     if rec.machine_type == nai_protocol::MachineType::Vphone600apV1 {
         return None;
     }
     let version = rec.content_version.as_ref()?;
     let firmware = if rec.machine_type == nai_protocol::MachineType::VmappleV1 {
-        FIRMWARE
-            .get_or_init(|| {
-                std::fs::read(nai_protocol::default_firmware_path())
-                    .ok()
-                    .map(|v| hex::encode(Sha256::digest(v)))
-            })
-            .as_deref()?
+        firmware_digest(&nai_protocol::default_firmware_path())?
     } else {
-        ""
+        String::new()
     };
     Some(format!(
         "v{}:{version}:{firmware}",
@@ -5086,6 +5084,17 @@ exit 1
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn firmware_digest_tracks_installation_and_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ambrosia.bin");
+        assert!(firmware_digest(&path).is_none());
+        std::fs::write(&path, b"firmware A").unwrap();
+        let first = firmware_digest(&path).unwrap();
+        std::fs::write(&path, b"firmware B").unwrap();
+        assert_ne!(first, firmware_digest(&path).unwrap());
     }
 
     #[test]
