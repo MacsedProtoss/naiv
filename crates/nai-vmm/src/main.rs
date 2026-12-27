@@ -921,6 +921,30 @@ async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<()> 
         .await;
     });
 
+    // 6c. Background linear-FB presenter for DirectKernel GUI (zero overhead when idle or once
+    //     guest `IOVirtIOGPU` takes over scanout via `RESOURCE_FLUSH`).
+    let _display_pump = if matches!(
+        machine.display,
+        Some(nai_machine::DisplayBackend::DirectKernel(_))
+    ) {
+        let disp_machine = Arc::clone(&machine);
+        Some(
+            std::thread::Builder::new()
+                .name("nai-display-fb-pump".to_string())
+                .spawn(move || {
+                    while !disp_machine.shutdown_flag.load(Ordering::Relaxed) {
+                        if disp_machine.pump_display() {
+                            std::thread::sleep(Duration::from_millis(33));
+                        } else {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                })?,
+        )
+    } else {
+        None
+    };
+
     // Optional detached zero-copy Metal window (keeps `nai-vmm` strictly headless-capable).
     let mut viewer_child = if args.window && machine.display.is_some() {
         let exe = std::env::current_exe().context("resolve nai-vmm executable path")?;

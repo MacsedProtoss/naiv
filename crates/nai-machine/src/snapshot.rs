@@ -118,6 +118,10 @@ impl<M: crate::Machine> VmMachine<M> {
         parent_id: Option<String>,
         mode: SnapshotCommitMode,
     ) -> Result<SnapshotManifest> {
+        if matches!(&self.display, Some(crate::DisplayBackend::DirectKernel(d)) if d.virtio_gpu.is_some())
+        {
+            anyhow::bail!("cannot snapshot virtio-gpu until its device state can be restored");
+        }
         ensure!(
             parent_id == self.config.disk_parent,
             "snapshot parent differs from disk ancestry"

@@ -1,6 +1,7 @@
 //! Boot payload, Ambrosia config block, DirectKernel XNU loader, and boot-args helpers.
 
 use crate::adt::{build_direct_kernel_adt, DirectKernelAdtConfig};
+use crate::display::BootVideoConfig;
 use crate::macho::{align_up_16k, is_macho64, load_macho64_into_ram};
 use crate::vmapple::{
     CONFIG_BLOCK_BASE, FIRMWARE_BASE, FIRMWARE_SIZE, NAI_CFG_GPU_MAGIC, NAI_CFG_GPU_MAGIC_OFFSET,
@@ -42,6 +43,33 @@ pub fn encode_xnu_boot_args(
     cmdline: &str,
     mem_size_actual: u64,
 ) -> [u8; XNU_BOOT_ARGS_SIZE] {
+    encode_xnu_boot_args_with_video(
+        virt_base,
+        phys_base,
+        mem_size,
+        top_of_kernel_data,
+        device_tree_va,
+        device_tree_len,
+        cmdline,
+        mem_size_actual,
+        None,
+    )
+}
+
+/// Encode XNU arm64 `struct boot_args` with optional `Boot_Video` framebuffer geometry
+/// (`0x028..0x058`: `v_baseAddr`, `v_display`, `v_rowBytes`, `v_width`, `v_height`, `v_depth`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_xnu_boot_args_with_video(
+    virt_base: u64,
+    phys_base: u64,
+    mem_size: u64,
+    top_of_kernel_data: u64,
+    device_tree_va: u64,
+    device_tree_len: u32,
+    cmdline: &str,
+    mem_size_actual: u64,
+    video: Option<BootVideoConfig>,
+) -> [u8; XNU_BOOT_ARGS_SIZE] {
     let mut buf = [0u8; XNU_BOOT_ARGS_SIZE];
     // Revision = 2 (kBootArgsRevision2), Version = 2 (kBootArgsVersion2)
     buf[0x000..0x002].copy_from_slice(&2u16.to_le_bytes());
@@ -50,6 +78,15 @@ pub fn encode_xnu_boot_args(
     buf[0x010..0x018].copy_from_slice(&phys_base.to_le_bytes());
     buf[0x018..0x020].copy_from_slice(&mem_size.to_le_bytes());
     buf[0x020..0x028].copy_from_slice(&top_of_kernel_data.to_le_bytes());
+    if let Some(v) = video {
+        // Boot_Video: 6 * u64 at 0x028..0x058
+        buf[0x028..0x030].copy_from_slice(&v.base_pa.to_le_bytes()); // v_baseAddr
+        buf[0x030..0x038].copy_from_slice(&1u64.to_le_bytes()); // v_display = GRAPHICS_MODE (1)
+        buf[0x038..0x040].copy_from_slice(&(v.row_bytes as u64).to_le_bytes()); // v_rowBytes
+        buf[0x040..0x048].copy_from_slice(&(v.width as u64).to_le_bytes()); // v_width
+        buf[0x048..0x050].copy_from_slice(&(v.height as u64).to_le_bytes()); // v_height
+        buf[0x050..0x058].copy_from_slice(&(v.depth as u64).to_le_bytes()); // v_depth
+    }
     // 0x058..0x05c: machineType = 0
     buf[0x060..0x068].copy_from_slice(&device_tree_va.to_le_bytes());
     buf[0x068..0x06c].copy_from_slice(&device_tree_len.to_le_bytes());
@@ -160,6 +197,7 @@ pub(crate) fn load_direct_macho_kernel(
     initrd_bytes: Option<&[u8]>,
     boot_args_str: &str,
     root_uuid: Option<String>,
+    boot_video: Option<BootVideoConfig>,
 ) -> Result<BootHandover> {
     let ram_end = ram_base
         .checked_add(ram_size)
@@ -169,8 +207,13 @@ pub(crate) fn load_direct_macho_kernel(
         "guest RAM ({ram_size} bytes) too small for DirectKernel XNU boot"
     );
 
+    // Reserve 16 KiB at the top of RAM for `/pram` (panic log), and when GUI linear framebuffer
+    // is enabled, keep `usable_ram_end` below `boot_video.base_pa` so XNU pmap never overwrites it.
     let pram_pa = align_up_16k(ram_end - DIRECT_KERNEL_PRAM_SIZE);
-    let usable_ram_end = pram_pa;
+    let usable_ram_end = match boot_video {
+        Some(v) => v.base_pa.min(pram_pa),
+        None => pram_pa,
+    };
 
     // Place `phys_base` on a 32 MiB L2 block boundary (both ARM64 layouts are already aligned)
     // so XNU `start.s`'s 32 MiB L2 block KVA mapping matches `(virt_base - phys_base)` with zero skew.
@@ -242,7 +285,7 @@ pub(crate) fn load_direct_macho_kernel(
 
     let adt_va = loaded.virt_base + (adt_pa - loaded.phys_base);
     let mem_size = usable_ram_end - loaded.phys_base;
-    let ba_bytes = encode_xnu_boot_args(
+    let ba_bytes = encode_xnu_boot_args_with_video(
         loaded.virt_base,
         loaded.phys_base,
         mem_size,
@@ -251,6 +294,7 @@ pub(crate) fn load_direct_macho_kernel(
         adt_bytes.len() as u32,
         boot_args_str,
         ram_size,
+        boot_video,
     );
     ram.write_bytes(boot_args_pa, &ba_bytes)?;
 
@@ -433,6 +477,7 @@ impl VmMachine<crate::NaiVirt> {
                 initrd_bytes.as_deref(),
                 boot_args.as_deref().unwrap_or(""),
                 effective_root_uuid,
+                self.display.as_ref().and_then(|d| d.boot_video()),
             )
         } else {
             // Raw ARM64 binary fallback (used by HVF self-tests & flat test kernels).
@@ -1301,6 +1346,7 @@ mod tests {
             None,
             Some(&ramdisk),
             "serial=3 rd=md0",
+            None,
             None,
         )
         .unwrap();

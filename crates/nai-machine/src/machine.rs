@@ -27,6 +27,7 @@ pub struct MemoryLayout {
 
 /// Exclusive access during board construction. No host resources survive here.
 pub struct MachineContext<'a> {
+    pub(crate) uart: &'a Arc<Pl011Uart>,
     pub(crate) config: &'a nai_protocol::VmConfig,
     pub(crate) bus: &'a mut MmioBus,
     pub(crate) memory: &'a Arc<MachineMemory>,
