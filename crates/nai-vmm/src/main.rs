@@ -22,6 +22,7 @@ use nai_protocol::{DiskBackendKind, LaunchConfig, MachineConfig, VmNetworkRoutin
 use nai_snapshot::{CanonicalMemory, SnapshotStore, VmStateBlob};
 use nai_storage::{is_remote_layer_uri, BlockBackend, OverlayBdBackend, RawApfsBackend};
 use std::fs::OpenOptions;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -184,6 +185,10 @@ fn main() -> Result<()> {
         }
     }
     tracing_subscriber::fmt()
+        .with_ansi(
+            std::io::stdout().is_terminal()
+                && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
+        )
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),

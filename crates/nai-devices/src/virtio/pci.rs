@@ -6,6 +6,36 @@ use crate::bus::{GuestMemory, IrqSink, MmioDevice};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, Default)]
+struct MalformedWarnState {
+    last_key: Option<(u16, u16)>,
+    count: u64,
+}
+
+impl MalformedWarnState {
+    /// Record a rejected malformed descriptor chain at `(last_avail, head_desc)`.
+    /// Returns `Some(count)` only on the 1st occurrence and powers of two thereafter
+    /// so repeated guest notifications on a stuck queue index do not flood logs.
+    fn record(&mut self, key: (u16, u16)) -> Option<u64> {
+        if self.last_key == Some(key) {
+            self.count = self.count.saturating_add(1);
+        } else {
+            self.last_key = Some(key);
+            self.count = 1;
+        }
+        if self.count == 1 || self.count.is_power_of_two() {
+            Some(self.count)
+        } else {
+            None
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last_key = None;
+        self.count = 0;
+    }
+}
+
 struct VirtioPciInner {
     config_space: [u8; 256],
     bar0_base: u64,
@@ -25,6 +55,7 @@ struct VirtioPciInner {
     queue_select: u16,
     isr_status: u8,
     queues: Vec<VirtQueueState>,
+    malformed_warns: Vec<MalformedWarnState>,
 }
 
 /// Modern Virtio-PCI device with strictly ascending capability layout (including MSI-X)
@@ -179,6 +210,7 @@ impl VirtioPciDevice {
                 queue_select: 0,
                 isr_status: 0,
                 queues,
+                malformed_warns: vec![MalformedWarnState::default(); num_queues],
             }),
         }
     }
@@ -536,6 +568,25 @@ impl VirtioPciDevice {
                 }
             }
             if !ok || chain.is_empty() {
+                let occurrences = {
+                    let mut g = self.inner.lock();
+                    g.malformed_warns
+                        .get_mut(q_idx)
+                        .map_or(Some(1), |st| st.record((last_avail, head_desc)))
+                };
+                if let Some(occurrences) = occurrences {
+                    tracing::warn!(
+                        dev = self.dev_index,
+                        pci_id = format_args!("{:#x}", self.backend.pci_device_id()),
+                        q_idx,
+                        last_avail,
+                        head_desc,
+                        ok,
+                        chain_len = chain.len(),
+                        occurrences,
+                        "virtio-pci: rejected malformed descriptor chain"
+                    );
+                }
                 break;
             }
 
@@ -559,6 +610,9 @@ impl VirtioPciDevice {
                 let mut g = self.inner.lock();
                 if let Some(q) = g.queues.get_mut(q_idx) {
                     q.last_avail_idx = last_avail.wrapping_add(1);
+                }
+                if let Some(st) = g.malformed_warns.get_mut(q_idx) {
+                    st.reset();
                 }
             }
             completed += 1;
@@ -630,6 +684,7 @@ impl VirtioPciDevice {
             *dst = *src;
         }
         g.queues = snap.queues.clone();
+        g.malformed_warns = vec![MalformedWarnState::default(); g.queues.len()];
         let driver_ok = (snap.status & 4) != 0;
         let restored_features = snap.driver_features;
         drop(g);
@@ -772,6 +827,9 @@ impl MmioDevice for VirtioPciDevice {
                                 q.size = q.max_size;
                                 q.last_avail_idx = 0;
                             }
+                            for st in &mut g.malformed_warns {
+                                st.reset();
+                            }
                             did_reset = true;
                         } else if !prev_ok && (g.status & 4) != 0 {
                             became_driver_ok_features = Some(g.driver_features);
@@ -794,6 +852,16 @@ impl MmioDevice for VirtioPciDevice {
                     0x1c => {
                         if let Some(q) = g.queues.get_mut(qsel) {
                             q.ready = (value & 1) != 0;
+                            if self.backend.pci_device_id() == super::VIRTIO_PCI_DEVICE_FS {
+                                tracing::debug!(
+                                    dev = self.dev_index,
+                                    qsel,
+                                    ready = q.ready,
+                                    size = q.size,
+                                    msix_vector = q.msix_vector,
+                                    "virtio-fs queue ready updated"
+                                );
+                            }
                         }
                     }
                     0x20 => {
@@ -1288,5 +1356,61 @@ mod tests {
         dev.config_write(msix_off + 2, 2, 1 << 15);
         assert_eq!(dev.read(VirtioPciDevice::MSIX_PBA_OFF as u64, 4), 0);
         assert_eq!(irq.msis.lock().len(), 2);
+    }
+
+    #[test]
+    fn virtio_malformed_descriptor_chain_is_rejected_without_advancing_used_ring() {
+        let mem = Arc::new(VecMem(Mutex::new(vec![0u8; 64 * 1024])));
+        let backend = Arc::new(CaptureBackend {
+            seen: Mutex::new(Vec::new()),
+        });
+        let dev = VirtioPciDevice::new(
+            1,
+            0x5000_0000,
+            backend.clone(),
+            mem.clone(),
+            Arc::new(NullIrqSink),
+            41,
+        );
+
+        let desc_addr = 0x1000u64;
+        let avail_addr = 0x2000u64;
+        let used_addr = 0x3000u64;
+
+        dev.write(0x16, 2, 0);
+        dev.write(0x18, 2, 8); // queue_size = 8
+        dev.write(0x20, 8, desc_addr);
+        dev.write(0x28, 8, avail_addr);
+        dev.write(0x30, 8, used_addr);
+        dev.write(0x1c, 2, 1);
+
+        // Out-of-bounds head descriptor index (99 >= queue_size 8) must be rejected cleanly.
+        mem.write_bytes(avail_addr + 4, &99u16.to_le_bytes())
+            .unwrap();
+        mem.write_bytes(avail_addr + 2, &1u16.to_le_bytes())
+            .unwrap();
+
+        assert_eq!(dev.process_queue(0), 0);
+        assert!(backend.seen.lock().is_empty());
+        assert_eq!(mem.read_u16(used_addr + 2).unwrap(), 0);
+
+        // Repeated notifications on the stuck queue index are rate-limited and reset on device reset.
+        for _ in 0..5 {
+            assert_eq!(dev.process_queue(0), 0);
+        }
+        assert_eq!(dev.inner.lock().malformed_warns[0].count, 6);
+
+        dev.write(0x14, 1, 0); // device reset
+        assert_eq!(dev.inner.lock().malformed_warns[0].count, 0);
+        assert_eq!(dev.inner.lock().malformed_warns[0].last_key, None);
+    }
+
+    #[test]
+    fn malformed_warn_state_rate_limits_to_powers_of_two() {
+        let mut st = MalformedWarnState::default();
+        let logged: Vec<u64> = (0..10).filter_map(|_| st.record((0, 99))).collect();
+        assert_eq!(logged, vec![1, 2, 4, 8]);
+        // New (last_avail, head_desc) key resets the backoff window.
+        assert_eq!(st.record((1, 99)), Some(1));
     }
 }

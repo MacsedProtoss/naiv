@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -603,8 +603,243 @@ async fn run_in_builder_vm(
     .await
 }
 
+const MAX_SERIAL_DISPLAY_BYTES: usize = 256 * 1024;
+const MAX_MANAGER_LOG_READ_BYTES: usize = 256 * 1024;
+const MAX_MANAGER_VM_LINES: usize = 15;
+const MAX_MANAGER_UNSCOPED_LINES_WITH_VM: usize = 5;
+const MAX_MANAGER_UNSCOPED_LINES_FALLBACK: usize = 15;
+
 fn is_terminal_vm_state(state: &str) -> bool {
     matches!(state, "stopped" | "error" | "failed")
+}
+
+/// Read at most the last `max_bytes` of `path` and decode lossily as UTF-8.
+/// Returns `(decoded_tail, is_empty_file)` where `is_empty_file` is true when the
+/// source file is 0 bytes or (when not truncated) contains only whitespace.
+fn read_tail_lossy(path: &Path, max_bytes: usize) -> std::io::Result<(String, bool)> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    if len == 0 || max_bytes == 0 {
+        return Ok((String::new(), len == 0));
+    }
+    let truncated = len > max_bytes as u64;
+    if truncated {
+        f.seek(SeekFrom::End(-(max_bytes as i64)))?;
+    }
+    let mut buf = Vec::with_capacity(len.min(max_bytes as u64) as usize);
+    f.take(max_bytes as u64).read_to_end(&mut buf)?;
+    let mut slice = buf.as_slice();
+    if truncated {
+        if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+            slice = &slice[pos + 1..];
+        }
+    }
+    let text = String::from_utf8_lossy(slice).into_owned();
+    let is_empty = !truncated && text.trim().is_empty();
+    Ok((text, is_empty))
+}
+
+struct PreservedSerialLog {
+    saved_path: Option<PathBuf>,
+    excerpt: String,
+    is_empty: bool,
+}
+
+fn preserve_serial_log(data_dir: &Path, vm_id: &str) -> Option<PreservedSerialLog> {
+    let serial_path = data_dir.join("run").join(vm_id).join("serial.log");
+    let (excerpt, is_empty) = read_tail_lossy(&serial_path, MAX_SERIAL_DISPLAY_BYTES).ok()?;
+    let logs_dir = data_dir.join("logs");
+    let dest_path = logs_dir.join(format!("{vm_id}-serial.log"));
+    let saved_path = fs::create_dir_all(&logs_dir)
+        .and_then(|()| fs::copy(&serial_path, &dest_path))
+        .ok()
+        .map(|_| dest_path);
+    Some(PreservedSerialLog {
+        saved_path,
+        excerpt,
+        is_empty,
+    })
+}
+
+fn format_serial_diagnostics(saved_path: Option<&Path>, content: &str) -> String {
+    let key_lines: Vec<&str> = content
+        .lines()
+        .filter(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("[nai")
+                || low.contains("nai-agent")
+                || low.contains("nai_agent")
+                || low.contains("nai-firstboot")
+                || low.contains("virtiofs")
+                || low.contains("applevirtio")
+                || low.contains("mount_virtiofs")
+                || low.contains("nai-tools")
+                || low.contains("operation not permitted")
+                || low.contains("input/output error")
+                || low.contains("mdmoverrides")
+                || low.contains("tcc")
+                || low.contains("panicked")
+                || low.contains("9900")
+        })
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let tail: Vec<&str> = content
+        .lines()
+        .rev()
+        .take(30)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let mut out = String::new();
+    if let Some(path) = saved_path {
+        out.push_str(&format!("\nfull serial log saved to: {}", path.display()));
+    }
+    if !key_lines.is_empty() {
+        out.push_str("\n[nai/virtiofs log lines]:\n  ");
+        out.push_str(&key_lines.join("\n  "));
+    }
+    if !tail.is_empty() {
+        out.push_str("\nserial.log tail:\n  ");
+        out.push_str(&tail.join("\n  "));
+    }
+    out
+}
+
+fn is_vm_id_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn contains_vm_id_token(line: &str, vm_id: &str) -> bool {
+    if vm_id.is_empty() {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = line[offset..].find(vm_id) {
+        let start = offset + rel;
+        let end = start + vm_id.len();
+        let left_ok = start == 0 || !is_vm_id_char(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_vm_id_char(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+/// Extract VM IDs explicitly attributed on a `manager.log` line (e.g. `vm_id=...`, `vm=...`,
+/// `id=...` on VMM lines, or `/run/<vm_id>/` paths).
+fn line_attributed_vm_ids(line: &str) -> Vec<&str> {
+    let mut ids = Vec::new();
+    for prefix in ["vm_id=", "vm=", "id="] {
+        let mut rest = line;
+        while let Some(pos) = rest.find(prefix) {
+            let prefix_boundary_ok = pos == 0 || !is_vm_id_char(rest.as_bytes()[pos - 1]);
+            let after = &rest[pos + prefix.len()..];
+            if prefix_boundary_ok {
+                let trimmed = after
+                    .strip_prefix('"')
+                    .or_else(|| after.strip_prefix('\''))
+                    .unwrap_or(after);
+                let id_len = trimmed
+                    .bytes()
+                    .take_while(|&b| is_vm_id_char(b) || b == b'.')
+                    .count();
+                let candidate = trimmed[..id_len].trim_end_matches('.');
+                if !candidate.is_empty()
+                    && (prefix != "id="
+                        || line.contains("VMM")
+                        || line.contains("vmm")
+                        || line.contains("vm"))
+                {
+                    ids.push(candidate);
+                }
+            }
+            rest = after;
+        }
+    }
+    let mut rest = line;
+    while let Some(pos) = rest.find("/run/") {
+        let after = &rest[pos + "/run/".len()..];
+        if let Some(slash) = after.find('/') {
+            let candidate = &after[..slash];
+            if !candidate.is_empty() && candidate.bytes().all(is_vm_id_char) {
+                ids.push(candidate);
+            }
+        }
+        rest = after;
+    }
+    ids
+}
+
+fn is_high_signal_manager_line(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    low.contains("hv_denied")
+        || low.contains("hv_vm_create")
+        || low.contains("nai-vmm")
+        || low.contains("virtio-fs")
+        || low.contains(" error")
+        || low.contains(" warn")
+        || low.starts_with("error:")
+        || low.starts_with("warn:")
+}
+
+fn format_manager_log_diagnostics(data_dir: &Path, vm_id: &str) -> String {
+    let mgr_log = data_dir.join("manager.log");
+    let Ok((content, _)) = read_tail_lossy(&mgr_log, MAX_MANAGER_LOG_READ_BYTES) else {
+        return String::new();
+    };
+    let mut vm_lines: Vec<&str> = Vec::new();
+    let mut unscoped_lines: Vec<&str> = Vec::new();
+    for line in content.lines().rev() {
+        if contains_vm_id_token(line, vm_id) {
+            if vm_lines.len() < MAX_MANAGER_VM_LINES {
+                vm_lines.push(line);
+            }
+            continue;
+        }
+        let attributed = line_attributed_vm_ids(line);
+        if !attributed.is_empty() {
+            // Strictly exclude lines attributed to other VMs.
+            continue;
+        }
+        if is_high_signal_manager_line(line)
+            && unscoped_lines.len() < MAX_MANAGER_UNSCOPED_LINES_FALLBACK
+        {
+            unscoped_lines.push(line);
+        }
+    }
+    vm_lines.reverse();
+    if !vm_lines.is_empty() && unscoped_lines.len() > MAX_MANAGER_UNSCOPED_LINES_WITH_VM {
+        unscoped_lines.truncate(MAX_MANAGER_UNSCOPED_LINES_WITH_VM);
+    }
+    unscoped_lines.reverse();
+
+    if vm_lines.is_empty() && unscoped_lines.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    if !vm_lines.is_empty() {
+        out.push_str(&format!(
+            "\nrecent manager.log lines for {vm_id} ({}):\n  ",
+            mgr_log.display()
+        ));
+        out.push_str(&vm_lines.join("\n  "));
+    }
+    if !unscoped_lines.is_empty() {
+        out.push_str(&format!(
+            "\nrecent unscoped manager.log fallback lines ({}):\n  ",
+            mgr_log.display()
+        ));
+        out.push_str(&unscoped_lines.join("\n  "));
+    }
+    out
 }
 
 async fn wait_vm_agent_ready(
@@ -614,12 +849,25 @@ async fn wait_vm_agent_ready(
     timeout: Duration,
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_rpc_err: Option<String> = None;
     loop {
-        if let Ok(val) =
-            send_agent_rpc(dial_sock, json!({ "op": "ping" }), Duration::from_secs(5)).await
-        {
-            if val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        match send_agent_rpc(dial_sock, json!({ "op": "ping" }), Duration::from_secs(5)).await {
+            Ok(val) if val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) => {
                 return Ok(());
+            }
+            Ok(val) => {
+                let err = format!("unexpected agent ping response: {val}");
+                if last_rpc_err.as_deref() != Some(err.as_str()) {
+                    eprintln!("[init] waiting for nai-agent on {vm_id}: {err}");
+                    last_rpc_err = Some(err);
+                }
+            }
+            Err(e) => {
+                let err = format!("{e:#}");
+                if last_rpc_err.as_deref() != Some(err.as_str()) {
+                    eprintln!("[init] waiting for nai-agent on {vm_id}: {err}");
+                    last_rpc_err = Some(err);
+                }
             }
         }
         // Fail fast if VM exited prematurely
@@ -629,28 +877,45 @@ async fn wait_vm_agent_ready(
         {
             let state = info.get("state").and_then(|v| v.as_str()).unwrap_or("");
             if is_terminal_vm_state(state) {
-                bail!("temporary VM '{vm_id}' exited prematurely (state={state})");
+                let diag = preserve_serial_log(client.data_dir(), vm_id)
+                    .map(|preserved| {
+                        let mut s = format_serial_diagnostics(
+                            preserved.saved_path.as_deref(),
+                            &preserved.excerpt,
+                        );
+                        if preserved.is_empty {
+                            let mgr_log = client.data_dir().join("manager.log");
+                            s.push_str(&format!(
+                                "\nserial.log is empty (VMM likely failed before booting; check {} — e.g. re-sign nai-vmm with ./scripts/sign-vmm.sh if HV_DENIED)",
+                                mgr_log.display()
+                            ));
+                        }
+                        s
+                    })
+                    .unwrap_or_default();
+                let mgr_diag = format_manager_log_diagnostics(client.data_dir(), vm_id);
+                let rpc_hint = last_rpc_err
+                    .as_deref()
+                    .map(|e| format!("\nlast agent RPC error: {e}"))
+                    .unwrap_or_default();
+                bail!(
+                    "temporary VM '{vm_id}' exited prematurely (state={state}){rpc_hint}{diag}{mgr_diag}"
+                );
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            let serial_path = client.data_dir().join("run").join(vm_id).join("serial.log");
-            let hint = fs::read_to_string(&serial_path)
-                .ok()
-                .map(|s| {
-                    let tail: Vec<&str> = s.lines().rev().take(10).collect();
-                    let mut rev = tail;
-                    rev.reverse();
-                    rev.join("\n  ")
+            let diag = preserve_serial_log(client.data_dir(), vm_id)
+                .map(|preserved| {
+                    format_serial_diagnostics(preserved.saved_path.as_deref(), &preserved.excerpt)
                 })
                 .unwrap_or_default();
+            let mgr_diag = format_manager_log_diagnostics(client.data_dir(), vm_id);
+            let rpc_hint = last_rpc_err
+                .as_deref()
+                .map(|e| format!("\nlast agent RPC error: {e}"))
+                .unwrap_or_default();
             bail!(
-                "VM '{vm_id}' did not reach nai-agent readiness within {:?}{}",
-                timeout,
-                if hint.is_empty() {
-                    String::new()
-                } else {
-                    format!("\nserial.log tail:\n  {hint}")
-                }
+                "VM '{vm_id}' did not reach nai-agent readiness within {timeout:?}{rpc_hint}{diag}{mgr_diag}"
             );
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1753,5 +2018,174 @@ mod tests {
         assert!(!is_terminal_vm_state("running"));
         assert!(!is_terminal_vm_state("starting"));
         assert!(!is_terminal_vm_state(""));
+    }
+
+    #[test]
+    fn format_serial_diagnostics_surfaces_tcc_and_virtiofs_errors() {
+        let log = "\
+normal boot line 1
+[nai-agent-boot] attempt 1: mount_rc=0 but /opt/nai/bin/nai-agent is not executable (ls: Operation not permitted)
+AppleVirtIOFS: read failed with Input/output error
+normal boot line 2
+";
+        let out = format_serial_diagnostics(Some(Path::new("/tmp/test-serial.log")), log);
+        assert!(out.contains("full serial log saved to: /tmp/test-serial.log"));
+        assert!(out.contains("Operation not permitted"));
+        assert!(out.contains("Input/output error"));
+    }
+
+    #[test]
+    fn preserve_serial_log_copies_raw_invalid_utf8_and_decodes_lossy_excerpt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vm_id = "init-stock-utf8";
+        let run_dir = tmp.path().join("run").join(vm_id);
+        fs::create_dir_all(&run_dir).unwrap();
+        let raw_bytes: &[u8] =
+            b"early boot\xff\xfe\n[nai-agent-boot] attempt 1: Operation not permitted\n";
+        fs::write(run_dir.join("serial.log"), raw_bytes).unwrap();
+
+        let preserved = preserve_serial_log(tmp.path(), vm_id).expect("serial log should load");
+        let saved = preserved
+            .saved_path
+            .as_deref()
+            .expect("raw serial log should be copied");
+        assert_eq!(
+            saved,
+            tmp.path().join("logs").join(format!("{vm_id}-serial.log"))
+        );
+        assert_eq!(fs::read(saved).unwrap(), raw_bytes);
+        assert!(!preserved.is_empty);
+
+        let diag = format_serial_diagnostics(preserved.saved_path.as_deref(), &preserved.excerpt);
+        assert!(diag.contains(&format!("full serial log saved to: {}", saved.display())));
+        assert!(diag.contains("Operation not permitted"));
+    }
+
+    #[test]
+    fn preserve_serial_log_omits_saved_path_when_destination_is_unwritable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vm_id = "init-stock-unwritable";
+        let run_dir = tmp.path().join("run").join(vm_id);
+        fs::create_dir_all(&run_dir).unwrap();
+        let temp_serial = run_dir.join("serial.log");
+        fs::write(
+            &temp_serial,
+            b"boot line\nAppleVirtIOFS: Input/output error\n",
+        )
+        .unwrap();
+        // Block `data_dir/logs` creation with a regular file so fs::copy cannot succeed.
+        fs::write(tmp.path().join("logs"), b"not-a-directory").unwrap();
+
+        let preserved = preserve_serial_log(tmp.path(), vm_id).expect("excerpt should still load");
+        assert!(preserved.saved_path.is_none());
+
+        let diag = format_serial_diagnostics(preserved.saved_path.as_deref(), &preserved.excerpt);
+        assert!(!diag.contains("full serial log saved to:"));
+        assert!(!diag.contains(&temp_serial.display().to_string()));
+        assert!(diag.contains("Input/output error"));
+    }
+
+    #[test]
+    fn preserve_serial_log_bounds_display_excerpt_while_copying_full_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vm_id = "init-stock-large";
+        let run_dir = tmp.path().join("run").join(vm_id);
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let mut payload = Vec::with_capacity(MAX_SERIAL_DISPLAY_BYTES + 64 * 1024);
+        payload.extend_from_slice(b"EARLY_UNIQUE_HEADER_LINE\n");
+        let pad_line = b"padding boot output line 0123456789abcdef0123456789abcdef\n";
+        while payload.len() < MAX_SERIAL_DISPLAY_BYTES + 32 * 1024 {
+            payload.extend_from_slice(pad_line);
+        }
+        payload.extend_from_slice(b"[nai-agent-boot] FINAL_TAIL_MARKER\n");
+        fs::write(run_dir.join("serial.log"), &payload).unwrap();
+
+        let preserved = preserve_serial_log(tmp.path(), vm_id).unwrap();
+        let saved = preserved.saved_path.as_deref().unwrap();
+        assert_eq!(fs::metadata(saved).unwrap().len(), payload.len() as u64);
+        assert!(preserved.excerpt.len() <= MAX_SERIAL_DISPLAY_BYTES);
+        assert!(!preserved.excerpt.contains("EARLY_UNIQUE_HEADER_LINE"));
+        assert!(preserved.excerpt.contains("FINAL_TAIL_MARKER"));
+    }
+
+    #[test]
+    fn format_manager_log_diagnostics_filters_relevant_vmm_and_hv_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Missing manager.log returns empty string
+        assert!(format_manager_log_diagnostics(tmp.path(), "init-stock-1234").is_empty());
+
+        let mgr_log = tmp.path().join("manager.log");
+        fs::write(
+            &mgr_log,
+            "\
+2026-12-25T09:00:00Z INFO unrelated line
+2026-12-25T09:00:01Z INFO spawned nai-vmm vm_id=init-stock-1234 pid=999
+Error: HVF call hv_vm_create failed: HV_DENIED (missing com.apple.security.hypervisor entitlement?)
+2026-12-25T09:00:02Z WARN nai-vmm exited with error vm_id=init-stock-1234 exit_status=exit status: 1
+",
+        )
+        .unwrap();
+
+        let out = format_manager_log_diagnostics(tmp.path(), "init-stock-1234");
+        assert!(out.contains("recent manager.log lines for init-stock-1234"));
+        assert!(out.contains("recent unscoped manager.log fallback lines"));
+        assert!(out.contains("HV_DENIED"));
+        assert!(out.contains("init-stock-1234"));
+        assert!(!out.contains("unrelated line"));
+    }
+
+    #[test]
+    fn format_manager_log_diagnostics_scopes_to_target_vm_when_other_vm_warns_follow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr_log = tmp.path().join("manager.log");
+        let mut log = String::from(
+            "\
+2026-12-27T10:00:01Z INFO spawned nai-vmm vm_id=init-stock-target pid=1001
+2026-12-27T10:00:02Z WARN nai-vmm exited with error vm_id=init-stock-target exit_status=exit status: 1
+",
+        );
+        for i in 1..=15 {
+            log.push_str(&format!(
+                "2026-12-27T10:00:{:02}Z WARN nai-vmm exited with error vm_id=other-vm-9999 seq={i}\n",
+                10 + i
+            ));
+        }
+        // Also ensure prefix-matching VM IDs (init-stock-target-2) are excluded.
+        log.push_str(
+            "2026-12-27T10:00:40Z WARN nai-vmm exited with error vm_id=init-stock-target-2 seq=99\n",
+        );
+        fs::write(&mgr_log, log).unwrap();
+
+        let out = format_manager_log_diagnostics(tmp.path(), "init-stock-target");
+        assert!(out.contains("recent manager.log lines for init-stock-target"));
+        assert!(out.contains("pid=1001"));
+        assert!(out.contains("vm_id=init-stock-target exit_status=exit status: 1"));
+        assert!(!out.contains("other-vm-9999"));
+        assert!(!out.contains("init-stock-target-2"));
+        assert!(!out.contains("unscoped manager.log fallback"));
+    }
+
+    #[test]
+    fn format_manager_log_diagnostics_bounds_bytes_read_from_large_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr_log = tmp.path().join("manager.log");
+        let mut log = String::with_capacity(MAX_MANAGER_LOG_READ_BYTES + 64 * 1024);
+        log.push_str(
+            "2026-12-27T01:00:00Z WARN stale failure vm_id=init-stock-bound STALE_BEFORE_WINDOW\n",
+        );
+        let pad =
+            "2026-12-27T02:00:00Z INFO unrelated filler line 0123456789abcdef0123456789abcdef\n";
+        while log.len() < MAX_MANAGER_LOG_READ_BYTES + 32 * 1024 {
+            log.push_str(pad);
+        }
+        log.push_str(
+            "2026-12-27T03:00:00Z WARN recent failure vm_id=init-stock-bound RECENT_IN_WINDOW\n",
+        );
+        fs::write(&mgr_log, log).unwrap();
+
+        let out = format_manager_log_diagnostics(tmp.path(), "init-stock-bound");
+        assert!(out.contains("RECENT_IN_WINDOW"));
+        assert!(!out.contains("STALE_BEFORE_WINDOW"));
     }
 }

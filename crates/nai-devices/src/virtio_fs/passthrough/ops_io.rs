@@ -40,6 +40,15 @@ impl PassthroughFs {
             open_flags: Self::open_flags_for_cache(cache_mode),
             padding: 0,
         };
+        tracing::debug!(
+            tag = %self.tag,
+            nodeid,
+            fh,
+            fuse_flags = format_args!("{:#x}", arg.flags),
+            open_flags = format_args!("{:#x}", out.open_flags),
+            wants_write,
+            "virtio-fs FUSE_OPEN"
+        );
         Ok(struct_as_bytes(&out).to_vec())
     }
 
@@ -134,7 +143,8 @@ impl PassthroughFs {
 
         // Reserve 16 bytes for FuseOutHeader, stream file data directly into subsequent writable space
         let hdr_mark = writer.reserve_header();
-        let req_size = (arg.size as usize).min(writer.remaining());
+        let writer_rem = writer.remaining();
+        let req_size = (arg.size as usize).min(writer_rem);
         match writer.write_from_pread(fd.as_raw_fd(), arg.offset as libc::off_t, req_size) {
             Ok(bytes_read) => {
                 let total_len = (std::mem::size_of::<FuseOutHeader>() + bytes_read) as u32;
@@ -144,9 +154,30 @@ impl PassthroughFs {
                     unique: in_hdr.unique,
                 };
                 writer.patch_header(hdr_mark, &out_hdr);
+                tracing::debug!(
+                    tag = %self.tag,
+                    nodeid = in_hdr.nodeid,
+                    fh = arg.fh,
+                    offset = arg.offset,
+                    arg_size = arg.size,
+                    writer_rem,
+                    bytes_read,
+                    total_len,
+                    "virtio-fs FUSE_READ ok"
+                );
                 total_len
             }
             Err(neg_errno) => {
+                tracing::warn!(
+                    tag = %self.tag,
+                    nodeid = in_hdr.nodeid,
+                    fh = arg.fh,
+                    offset = arg.offset,
+                    arg_size = arg.size,
+                    writer_rem,
+                    error = neg_errno,
+                    "virtio-fs FUSE_READ failed"
+                );
                 let out_hdr = FuseOutHeader {
                     len: std::mem::size_of::<FuseOutHeader>() as u32,
                     error: neg_errno,
@@ -184,13 +215,33 @@ impl PassthroughFs {
         match reader.read_into_pwrite(fd.as_raw_fd(), arg.offset as libc::off_t, arg.size as usize)
         {
             Ok(written) => {
+                tracing::debug!(
+                    tag = %self.tag,
+                    nodeid = in_hdr.nodeid,
+                    fh = arg.fh,
+                    offset = arg.offset,
+                    arg_size = arg.size,
+                    written,
+                    "virtio-fs FUSE_WRITE ok"
+                );
                 let out = FuseWriteOut {
                     size: written as u32,
                     padding: 0,
                 };
                 write_fuse_reply(writer, in_hdr.unique, 0, struct_as_bytes(&out))
             }
-            Err(neg_errno) => write_fuse_reply(writer, in_hdr.unique, neg_errno, &[]),
+            Err(neg_errno) => {
+                tracing::warn!(
+                    tag = %self.tag,
+                    nodeid = in_hdr.nodeid,
+                    fh = arg.fh,
+                    offset = arg.offset,
+                    arg_size = arg.size,
+                    error = neg_errno,
+                    "virtio-fs FUSE_WRITE failed"
+                );
+                write_fuse_reply(writer, in_hdr.unique, neg_errno, &[])
+            }
         }
     }
 
