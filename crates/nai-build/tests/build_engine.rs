@@ -367,9 +367,6 @@ impl BuildExecutor for MockBuildExecutor {
     fn rootfs_fs(&self) -> RootfsFsKind {
         RootfsFsKind::Apfs
     }
-    fn image_kind(&self) -> ImageKind {
-        ImageKind::System
-    }
     fn host_abi(&self) -> String {
         "darwin-arm64-mock-v1".to_string()
     }
@@ -2063,9 +2060,6 @@ async fn zero_copy_stage_bind_copy_from_skips_host_export_and_deduplicates_slots
         fn rootfs_fs(&self) -> RootfsFsKind {
             RootfsFsKind::Apfs
         }
-        fn image_kind(&self) -> ImageKind {
-            ImageKind::System
-        }
         fn host_abi(&self) -> String {
             "darwin-arm64-bindcopy-v1".to_string()
         }
@@ -2509,6 +2503,44 @@ LABEL org.nai-vm.devices='[{\"type\":\"display\",\"width\":1920,\"height\":1080,
 }
 
 #[tokio::test]
+async fn run_cache_tracks_boot_inputs_on_an_unchanged_disk() {
+    let data = tempfile::tempdir().unwrap();
+    let mut base = hybrid_base_image();
+    for (i, expected) in [1, 0, 1, 1, 0].into_iter().enumerate() {
+        match i {
+            2 => base.lineage.kernel_digest = Some(format!("sha256:{}", "a".repeat(64))),
+            3 => base.boot_args = Some("-v serial=3".into()),
+            _ => {}
+        }
+        let (executor, _) = MockBuildExecutor::new();
+        let orch = BuildOrchestrator::new(
+            Arc::new(MockResolver { base: base.clone() }),
+            Arc::new(executor),
+        );
+        let result = orch
+            .execute(
+                BuildJob {
+                    build_id: format!("boot-{i}"),
+                    node_id: "local".into(),
+                    data_dir: data.path().to_owned(),
+                    request: BuildRequest {
+                        dockerfile_inline: Some("FROM base:26.5\nRUN uname -a > /release\n".into()),
+                        tags: vec!["cache:boot".into()],
+                        ..Default::default()
+                    },
+                    context_dir: None,
+                    secret_values: BTreeMap::new(),
+                },
+                CollectingObserver::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.executed_steps, expected, "build {i}");
+    }
+}
+
+#[tokio::test]
 async fn build_resource_directives_do_not_bust_cache_while_network_directive_does() {
     let data_dir = tempfile::tempdir().unwrap();
     let (executor, _state) = MockBuildExecutor::new();
@@ -2594,4 +2626,46 @@ async fn build_resource_directives_do_not_bust_cache_while_network_directive_doe
         .unwrap();
     assert_eq!(out3.executed_steps, 1);
     assert_eq!(out3.cached_steps, 0);
+}
+
+#[tokio::test]
+async fn stage_cannot_boot_data_or_use_replaced_assets_in_place() {
+    for (kind, steps, expected) in [
+        (
+            ImageKind::System,
+            "IMPORT kernel=kernel\nRUN uname -a",
+            "new FROM",
+        ),
+        (ImageKind::DataDisk, "WORKDIR /workspace", "data-disk"),
+        (ImageKind::DataDisk, "RUN true", "data-disk"),
+    ] {
+        let data = tempfile::tempdir().unwrap();
+        let mut base = hybrid_base_image();
+        base.image_kind = kind;
+        let (executor, state) = MockBuildExecutor::new();
+        let orch = BuildOrchestrator::new(Arc::new(MockResolver { base }), Arc::new(executor));
+        let result = orch
+            .execute(
+                BuildJob {
+                    build_id: "invalid-stage".into(),
+                    node_id: "local".into(),
+                    data_dir: data.path().to_owned(),
+                    request: BuildRequest {
+                        dockerfile_inline: Some(format!(
+                            "# syntax=ghcr.io/nai-vm/syntax:1\nFROM base:26.5\n{steps}\n"
+                        )),
+                        tags: vec!["invalid:test".into()],
+                        ..Default::default()
+                    },
+                    context_dir: None,
+                    secret_values: BTreeMap::new(),
+                },
+                CollectingObserver::new(),
+                CancellationToken::new(),
+            )
+            .await;
+        let err = result.err().expect("invalid build must fail");
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+        assert_eq!(state.sessions_started.load(Ordering::SeqCst), 0);
+    }
 }

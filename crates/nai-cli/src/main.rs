@@ -1007,17 +1007,17 @@ mod tests {
             panic!("expected Build");
         };
         assert!(b.no_snapshot && !b.snapshot);
+        for flag in ["--cpus", "--memory", "--mount-slots"] {
+            assert!(Cli::try_parse_from(["nai", "image", "warm", "demo:v1", flag, "4"]).is_err());
+        }
 
-        let c = Cli::try_parse_from([
-            "nai", "image", "warm", "demo:v1", "--cpus", "4", "-m", "4G", "--force",
-        ])
-        .unwrap();
+        let c = Cli::try_parse_from(["nai", "image", "warm", "demo:v1", "--force"]).unwrap();
         assert!(matches!(
             c.cmd,
             Cmd::Image {
                 sub: ImageCmd::Warm {
                     ref image,
-                    cpus: Some(4),
+
                     force: true,
                     ..
                 }

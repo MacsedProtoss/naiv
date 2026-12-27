@@ -222,7 +222,6 @@ pub trait BuildExecutor: Send + Sync {
     fn supports_rootfs_fs(&self, fs: RootfsFsKind) -> bool {
         fs == self.rootfs_fs()
     }
-    fn image_kind(&self) -> ImageKind;
     /// Current host ABI fingerprint used to verify whether cached Warm Builder Snapshots can fork.
     fn host_abi(&self) -> String;
 

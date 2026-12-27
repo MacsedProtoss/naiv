@@ -136,21 +136,10 @@ pub enum ImageCmd {
     Inspect { image: String },
     /// Prefetch all remote chunks of a lazy image into local storage.
     Materialize { image: String },
-    /// Capture a clean local APFS Warm Snapshot for instant `< 50 ms` `nai run` COW forks.
+    /// Warm the image with this host’s default hardware.
     Warm {
         /// Registered local image name.
         image: String,
-        /// Number of vCPUs for the warm template snapshot (default `4`).
-        #[arg(long, alias = "cpu")]
-        cpus: Option<u32>,
-        /// Memory size (e.g. `4G`, `4096M`; default `4G`).
-        #[arg(short = 'm', long = "memory", aliases = ["mem", "ram-mb"])]
-        memory: Option<String>,
-        #[command(flatten)]
-        devices: crate::cmd::run::DeviceArgs,
-        /// Pre-allocated empty `virtio-fs` slots for dynamic `-v` bind mounts on COW fork (default `4`).
-        #[arg(long)]
-        mount_slots: Option<u8>,
         /// Maximum seconds to wait for `nai-agent` readiness (default `180`).
         #[arg(long, default_value_t = 180)]
         timeout: u64,
@@ -546,23 +535,11 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
         }
         ImageCmd::Warm {
             image,
-            cpus,
-            memory,
-            devices,
-            mount_slots,
             timeout,
             force,
         } => {
-            let memory_mib = memory
-                .as_deref()
-                .map(crate::parse::parse_memory_mib)
-                .transpose()?;
             let url = format!("/v1/images/{}/warm", percent_encode(&image));
-            let mut body = json!({
-                "cpus": cpus, "memory_mib": memory_mib, "mount_slots": mount_slots,
-                "timeout_secs": timeout, "force": force,
-            });
-            devices.apply(&mut body)?;
+            let body = json!({"timeout_secs":timeout,"force":force});
             let val = client.post_json(&url, &body).await?;
             if out.is_json() {
                 out.print_value(&val)

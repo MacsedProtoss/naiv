@@ -197,10 +197,10 @@ func (e *Engine) Up(ctx context.Context, plan *Plan, opts UpOptions) error {
 				"labels": sp.Labels,
 			}
 			sp.applyHardware(forkPayload)
-			if sp.ExplicitCPUs {
+			if sp.Cpus != nil {
 				forkPayload["cpus"] = sp.Cpus
 			}
-			if sp.ExplicitMemory {
+			if sp.MemoryMiB != nil {
 				forkPayload["memory_mib"] = sp.MemoryMiB
 			}
 			if sp.Camera != "" {

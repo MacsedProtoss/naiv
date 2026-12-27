@@ -707,6 +707,28 @@ impl BuildOrchestrator {
                 BaseSource::Scratch => unreachable!("handled above"),
             };
 
+            // A session always boots the FROM image, even on a partial cache hit.
+            let mut attached = false;
+            for step in &stage.steps {
+                if step.mutates_disk()
+                    || matches!(step,BuildStep::Meta(MetaOp::Workdir{path}) if path!="/")
+                {
+                    if attached {
+                        bail!("start a new FROM stage after IMPORT kernel/aux before executing guest steps");
+                    }
+                    if base.image_kind == ImageKind::DataDisk {
+                        bail!("cannot boot a data-disk build stage");
+                    }
+                }
+                attached |= matches!(step, BuildStep::Import(_));
+            }
+            if stage_export_paths
+                .get(&stage_idx)
+                .is_some_and(|p| !p.is_empty())
+                && base.image_kind == ImageKind::DataDisk
+            {
+                bail!("cannot boot a data-disk for guest export");
+            }
             // Validate executor compatibility (`rootfs_fs` gate per §6.1)
             if !self.executor.supports_rootfs_fs(base.rootfs_fs) {
                 bail!(
@@ -746,7 +768,7 @@ impl BuildOrchestrator {
                 .clone()
                 .unwrap_or_else(|| "/".to_string());
             let mut cur_user = runtime_cfg.user.clone();
-            let mut parent_key = base.base_digest.clone();
+            let mut parent_key = execution_base_key(&base)?;
             let os_ver = base.os_version.as_deref().unwrap_or("26.5");
 
             let mut prepared = Vec::with_capacity(stage.steps.len());
@@ -777,7 +799,7 @@ impl BuildOrchestrator {
                             if stage_uses_bind_copy.contains(&stage_idx) {
                                 // Zero-copy RO APFS bind path: deterministic content hash derived
                                 // directly from the source stage's sealed `.obd` layer digests + paths.
-                                Some(compute_stage_bind_copy_hash(&dep.layer_refs, paths))
+                                Some(compute_layer_paths_hash(&dep.layer_refs, paths))
                             } else {
                                 let _export_root =
                                     dep.exported_stage_dir.as_ref().ok_or_else(|| {
@@ -1160,10 +1182,7 @@ impl BuildOrchestrator {
                 }
             }
 
-            let stage_last_key_for_exports = prepared
-                .last()
-                .map(|p| p.cache_key.clone())
-                .unwrap_or_else(|| base.base_digest.clone());
+            let stage_last_key_for_exports = parent_key.clone();
             let mut needs_export = stage_export_paths
                 .get(&stage_idx)
                 .map(|v| !v.is_empty())
@@ -1909,10 +1928,7 @@ impl BuildOrchestrator {
                 .cloned()
                 .or(base.boot_args.clone());
 
-            let last_key = prepared
-                .last()
-                .map(|p| p.cache_key.clone())
-                .unwrap_or_else(|| base.base_digest.clone());
+            let last_key = parent_key;
 
             let parsed_labels = parse_recommend_labels(&runtime_cfg.labels)?;
             let stage_profile = parsed_labels.devices.unwrap_or(base.devices);
@@ -1932,7 +1948,7 @@ impl BuildOrchestrator {
                 StageResult {
                     base_digest: base.base_digest,
                     last_cache_key: last_key,
-                    image_kind: self.executor.image_kind(),
+                    image_kind: base.image_kind,
                     rootfs_fs: base.rootfs_fs,
                     machine_type: base.machine_type,
                     devices: stage_profile.clone(),
@@ -2053,11 +2069,7 @@ impl BuildOrchestrator {
                 recommend: target_res.recommend.clone(),
                 history: target_res.history.clone(),
                 build_provenance: Some(provenance.clone()),
-                warm_snapshot_id: if eff.save_warm_snapshot {
-                    target_res.warm_snapshot_id.clone()
-                } else {
-                    None
-                },
+                warm_snapshot_id: None,
             })?;
             final_manifest_digest = assembled.manifest_digest;
             assembled_records.push(assembled.record);
@@ -2398,19 +2410,6 @@ impl BuildOrchestrator {
             });
         }
 
-        if image_kind == ImageKind::DataDisk {
-            aux_path = None;
-            aux_digest = None;
-            ecid = None;
-            boot_args = None;
-            kernel_path = None;
-        } else if machine_type != MachineType::VmappleV1 {
-            // DirectKernel images (PureDarwin / Linux) never carry Apple NVRAM aux.img or ECID.
-            aux_path = None;
-            aux_digest = None;
-            ecid = None;
-        }
-
         if layer_refs.is_empty() {
             bail!("FROM scratch stage '{stage_label}' produced zero layers");
         }
@@ -2432,6 +2431,16 @@ impl BuildOrchestrator {
             Some(parsed_labels.recommend)
         };
 
+        image_kind
+            .validate_boot(
+                machine_type,
+                kernel_path.is_some(),
+                aux_path.is_some(),
+                ecid,
+                final_boot_args.as_deref(),
+                &final_profile,
+            )
+            .map_err(anyhow::Error::msg)?;
         Ok(StageResult {
             base_digest,
             last_cache_key,
@@ -2463,7 +2472,29 @@ impl BuildOrchestrator {
     }
 }
 
-fn compute_stage_bind_copy_hash(layer_refs: &[LayerRef], paths: &[String]) -> String {
+// IMPORT and locally registered images can share a disk digest while booting
+// different kernels. RUN observes both the ordered disk layers and the boot contract.
+fn execution_base_key(base: &ResolvedBaseImage) -> Result<String> {
+    use sha2::Digest;
+    let inputs = serde_json::to_vec(&(
+        "nai-build-base-v1",
+        &base.base_digest,
+        compute_layer_paths_hash(&base.layer_refs, &[]),
+        base.virtual_size,
+        base.machine_type,
+        &base.devices,
+        &base.lineage.kernel_digest,
+        &base.aux_digest,
+        base.ecid,
+        &base.boot_args,
+    ))?;
+    Ok(format!(
+        "sha256:{}",
+        hex::encode(sha2::Sha256::digest(inputs))
+    ))
+}
+
+fn compute_layer_paths_hash(layer_refs: &[LayerRef], paths: &[String]) -> String {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
     h.update(b"nai-stage-bind-copy-v1\0");

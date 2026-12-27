@@ -138,6 +138,24 @@ pub(crate) fn warm_version(rec: &ImageRecord) -> Option<String> {
     ))
 }
 
+pub(crate) fn default_hardware(img: &ImageRecord) -> Result<nai_protocol::Hardware> {
+    let (devices, cpus, memory_mib) = resolve_image_hardware(
+        img.machine_type,
+        &img.devices,
+        img.recommend.as_ref(),
+        None,
+        None,
+        &[],
+    )?;
+    Ok(nai_protocol::Hardware {
+        devices: devices.canonical(),
+        cpus,
+        memory_mib,
+        network_interfaces: nai_protocol::default_network_interfaces(),
+    })
+}
+
+/// Resolve cold boot, warm and build hardware before consulting any snapshot.
 pub(crate) fn resolve_image_hardware(
     machine: nai_protocol::MachineType,
     devices: &nai_protocol::Devices,
@@ -164,9 +182,12 @@ pub(crate) fn resolve_image_hardware(
                 u32::MAX
             })
     });
-    let memory = memory
-        .or_else(|| recommend.and_then(|r| r.memory_mb))
-        .unwrap_or(4096);
+    let memory = memory.unwrap_or_else(|| {
+        recommend
+            .and_then(|r| r.memory_mb)
+            .unwrap_or(4096)
+            .min(limits.max_memory_mib)
+    });
     check_node_limits(cpus, memory, &limits)?;
     Ok((devices, cpus, memory))
 }
@@ -441,6 +462,7 @@ pub(crate) struct ManagerState {
     /// Per-reference single-flight locks serializing concurrent on-demand OCI pulls on this node.
     pub(crate) pull_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Single-flight set of canonical image names currently undergoing background warm-snapshot refresh.
+    pub(crate) warm_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub(crate) rewarm_in_flight: Mutex<HashSet<String>>,
     pub(crate) vms: Mutex<HashMap<String, PersistedVm>>,
     pub(crate) volumes: Mutex<HashMap<String, VolumeRecord>>,
@@ -507,6 +529,7 @@ impl ManagerState {
             network_update_lock: tokio::sync::Mutex::new(()),
             images: Mutex::new(images),
             pull_locks: Mutex::new(HashMap::new()),
+            warm_locks: Mutex::new(HashMap::new()),
             rewarm_in_flight: Mutex::new(HashSet::new()),
             vms: Mutex::new(vms),
             volumes: Mutex::new(volumes),
@@ -2730,14 +2753,74 @@ impl ManagerState {
         true
     }
 
+    pub(crate) fn warm_manifest(
+        &self,
+        id: &str,
+        verify_state: bool,
+    ) -> Result<Option<SnapshotManifest>> {
+        let manifest = match self.snapshots.load_manifest(id) {
+            Ok(m) => Some(m),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() != std::io::ErrorKind::NotFound) =>
+            {
+                return Err(e)
+            }
+            Err(_) => None,
+        };
+        if let Some(m) = manifest {
+            if self.snapshots.warm_files_intact(&m, verify_state)? {
+                return Ok(Some(m));
+            }
+        }
+        // Detach aliases only. Existing children may still depend on the disk.
+        self.invalidate_warm(id);
+        Ok(None)
+    }
+
+    fn invalidate_warm(&self, id: &str) {
+        let mut images = self.images.lock();
+        let mut changed = false;
+        for image in images.values_mut() {
+            if image.warm_snapshot_id.as_deref() == Some(id) {
+                image.warm_snapshot_id = None;
+                changed = true;
+            }
+        }
+        drop(images);
+        if changed {
+            if let Err(e) = self.persist_images() {
+                tracing::error!(%e,"persist warm invalidation");
+            }
+        }
+    }
+
+    /// Attempt to start a VM via its image's local APFS Warm Snapshot (`Template = Warm Snapshot
+    /// COW Fork`). Returns `Some(VmRecord JSON)` on instant COW fork hit, or `None` (with a clear
+    /// structured log message) whenever cold boot should be used instead.
     pub(crate) async fn try_start_from_image_warm_snapshot(
         self: &Arc<Self>,
         config: &LaunchConfig,
         img: &ImageRecord,
     ) -> Option<Value> {
         let snap_id = img.warm_snapshot_id.as_deref()?;
-        let manifest = self.snapshots.load_manifest(snap_id).ok()?;
-        if manifest.warm_version.as_ref() != Some(&warm_version(img)?) {
+        let hardware = default_hardware(img).ok()?;
+        if hardware != config.vm.hardware()
+            || !config
+                .runtime
+                .memory_reclaim
+                .mode
+                .attaches_balloon_on_cold_boot()
+        {
+            return None;
+        }
+        let version = warm_version(img)?;
+        let Some(manifest) = self.warm_manifest(snap_id, false).ok()? else {
+            self.spawn_background_rewarm(img.name.clone(), "damaged warm snapshot");
+            return None;
+        };
+        if manifest.warm_version.as_ref() != Some(&version) || manifest.hardware() != hardware {
+            self.spawn_background_rewarm(img.name.clone(), "default hardware or image changed");
             return None;
         }
         let local_abi = nai_protocol::current_host_abi();
@@ -2790,6 +2873,9 @@ impl ManagerState {
                 Some(val)
             }
             Err(e) => {
+                if matches!(self.warm_manifest(snap_id, true), Ok(None)) {
+                    self.spawn_background_rewarm(img.name.clone(), "damaged warm snapshot");
+                }
                 tracing::warn!(
                     vm_id = %config.vm_id,
                     image = %img.name,
@@ -4283,6 +4369,30 @@ exit 1
     }
 
     #[test]
+    fn image_limits_bound_recommendations_only() {
+        let l = nai_build::BuildResourceLimits::host_default();
+        let rec = nai_protocol::ImageRecommendConfig {
+            cpus: Some(l.max_cpus + 1),
+            memory_mb: Some(l.max_memory_mib + 1),
+        };
+        let resolve = |c, m| {
+            resolve_image_hardware(
+                Default::default(),
+                &Devices::default(),
+                Some(&rec),
+                c,
+                m,
+                &[],
+            )
+        };
+        let (_, c, m) = resolve(None, None).unwrap();
+        assert_eq!((c, m), (l.max_cpus, l.max_memory_mib));
+        assert_eq!(resolve(Some(1), None).unwrap().1, 1);
+        assert!(resolve(Some(c + 1), None).is_err());
+        assert!(resolve(None, Some(m + 1)).is_err());
+    }
+
+    #[test]
     fn evaluate_warm_snapshot_eligibility_checks_abi_geometry_boot_and_mounts() {
         let local_abi = "macos-aarch64-cpu6f5129ac-25F71";
         let mut manifest = SnapshotManifest {
@@ -4708,6 +4818,37 @@ exit 1
         let saved = st.vms.lock()["vm-from-warm"].config.clone();
         assert!(!saved.restore);
         assert_eq!(saved.disk_parent.as_deref(), Some("snap-ok"));
+        // A damaged cache must be detached from all aliases, without deleting
+        // the disk still owned by the previously launched VM.
+        st.dispatch_rpc(
+            "tag_image",
+            json!({"source":"warm-img:v1","target":"alias:v1"}),
+        )
+        .await
+        .unwrap();
+        st.rewarm_in_flight.lock().insert("warm-img:v1".into());
+        let img = st.find_image_record("warm-img:v1").unwrap();
+        std::fs::write(
+            st.snapshots.snapshot_dir("snap-ok").join("vmstate.bin"),
+            b"bad",
+        )
+        .unwrap();
+        assert!(st
+            .try_start_from_image_warm_snapshot(&cfg, &img)
+            .await
+            .is_none());
+        for name in ["warm-img:v1", "alias:v1"] {
+            assert!(st
+                .find_image_record(name)
+                .unwrap()
+                .warm_snapshot_id
+                .is_none());
+        }
+        assert!(st
+            .snapshots
+            .snapshot_dir("snap-ok")
+            .join("disk.obd")
+            .exists());
         // Regression check (Finding #1): `warm_image` fails fast when the VMM exits early
         // The mock exits immediately after the startup handshake.
         let t0 = std::time::Instant::now();

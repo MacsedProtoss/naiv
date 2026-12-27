@@ -955,17 +955,34 @@ impl ManagerState {
         {
             bail!("only Darwin system images support warm snapshots");
         }
-        let overrides = crate::state::device_overrides(&params)?;
-        let (profile, cpus, memory_mib) = crate::state::resolve_image_hardware(
-            rec.machine_type,
-            &rec.devices,
-            rec.recommend.as_ref(),
-            serde_json::from_value(params["cpus"].clone())?,
-            serde_json::from_value(params["memory_mib"].clone())?,
-            &overrides,
-        )?;
+        if params.as_object().is_some_and(|o| {
+            o.keys()
+                .any(|k| !matches!(k.as_str(), "force" | "timeout_secs"))
+        }) {
+            bail!("warm uses default hardware; use snapshot create for custom hardware");
+        }
         let version = crate::state::warm_version(&rec)
             .context("cannot warm image without verified content digests")?;
+        let lock = {
+            let mut locks = self.warm_locks.lock();
+            locks.retain(|_, l| l.strong_count() > 0);
+            let entry = locks.entry(version.clone()).or_default();
+            let lock = entry.upgrade().unwrap_or_default();
+            *entry = std::sync::Arc::downgrade(&lock);
+            lock
+        };
+        let _guard = lock.lock().await;
+        let current = self
+            .find_image_record(image_id)
+            .context("image removed while warming")?;
+        if crate::state::warm_version(&current).as_ref() != Some(&version) {
+            bail!("image changed while warming");
+        }
+        let hardware = crate::state::default_hardware(&current)?;
+        let nai_protocol::Hardware {
+            cpus, memory_mib, ..
+        } = hardware.clone();
+        let profile = current.devices.resolve(&[]).map_err(anyhow::Error::msg)?;
         let timeout_secs = params
             .get("timeout_secs")
             .and_then(|v| v.as_u64())
@@ -973,14 +990,10 @@ impl ManagerState {
             .clamp(5, 900);
         let slot_budget =
             nai_protocol::max_mount_slots_for_devices(&profile, rec.aux_path.is_some());
-        let reserved_fs_slots = params
-            .get("mount_slots")
-            .and_then(|v| v.as_u64())
-            .map(|v| (v as usize).min(slot_budget) as u8)
-            .unwrap_or_else(|| slot_budget.min(4) as u8);
+        let reserved_fs_slots = slot_budget.min(4) as u8;
         if !force {
-            if let Some(ref existing_snap) = rec.warm_snapshot_id {
-                if let Ok(m) = self.snapshots.load_manifest(existing_snap) {
+            if let Some(ref existing_snap) = current.warm_snapshot_id {
+                if let Some(m) = self.warm_manifest(existing_snap, true)? {
                     let abi_ok = m.host_abi.as_deref().is_none_or(|a| a == local_abi);
                     let kernel_ok = m.kernel_digest == rec.lineage.kernel_digest;
                     let tools_ok = m.tools_digest == self.resolve_tools().map(|t| t.digest);
@@ -988,9 +1001,7 @@ impl ManagerState {
                         && m.warm_version.as_ref() == Some(&version)
                         && m.schema_version == nai_protocol::SNAPSHOT_SCHEMA_VERSION
                         && m.balloon
-                        && m.devices == profile
-                        && m.cpus == cpus
-                        && m.memory_bytes == memory_mib * 1024 * 1024
+                        && m.hardware() == hardware
                         && abi_ok
                         && kernel_ok
                         && tools_ok
@@ -1327,8 +1338,9 @@ impl ManagerState {
                 let mut imgs = self.images.lock();
                 let latest = imgs.get(&canonical_name).context("warm source removed")?;
                 if latest.content_version != rec.content_version
+                    || crate::state::default_hardware(latest)? != hardware
                 {
-                    bail!("image changed during warm");
+                    bail!("image or default hardware changed during warm");
                 }
                 for (name, entry) in imgs.iter_mut() {
                     if entry.content_version != rec.content_version {

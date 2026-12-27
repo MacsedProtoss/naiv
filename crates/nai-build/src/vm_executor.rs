@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use nai_protocol::{
     decode_agent_frame_header, decode_exit_payload, encode_agent_frame_header,
     encode_signal_payload, posix_exit_code, AgentCopyFromPathParams, AgentExecStreamParams,
-    AgentPathStat, AgentQuiesceFsParams, AgentStreamTag, BuildEvent, ImageKind, ResumeContext,
-    RootfsFsKind, AGENT_FRAME_HEADER_LEN, NAI_AGENT_PROTOCOL_VERSION,
+    AgentPathStat, AgentQuiesceFsParams, AgentStreamTag, BuildEvent, ResumeContext, RootfsFsKind,
+    AGENT_FRAME_HEADER_LEN, NAI_AGENT_PROTOCOL_VERSION,
 };
 use nai_storage::{seal_upper_offline, SealResult};
 use serde::Deserialize;
@@ -1054,10 +1054,6 @@ impl BuildExecutor for Stage1VmExecutor {
 
     fn supports_rootfs_fs(&self, fs: RootfsFsKind) -> bool {
         matches!(fs, RootfsFsKind::Apfs | RootfsFsKind::Ext4)
-    }
-
-    fn image_kind(&self) -> ImageKind {
-        ImageKind::System
     }
 
     fn host_abi(&self) -> String {
