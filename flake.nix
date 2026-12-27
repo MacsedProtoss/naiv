@@ -266,6 +266,7 @@
           rustToolchain = rustToolchainFor pkgs;
         in {
           default = pkgs.mkShell {
+            NAI_VPHONE_HV_DIR = "${vphoneHvFor system}";
             packages = with pkgs; [
               cacert
               rustToolchain

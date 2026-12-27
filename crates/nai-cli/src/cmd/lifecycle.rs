@@ -36,7 +36,7 @@ pub struct StopArgs {
     /// One or more VM IDs to stop.
     #[arg(required = true)]
     pub vms: Vec<String>,
-    /// Seconds to wait for graceful guest poweroff before escalating to VMM shutdown / SIGKILL.
+    /// Total seconds for graceful shutdown, including VMM exit, before SIGKILL.
     #[arg(short = 't', long = "time", default_value_t = 15)]
     pub time: u64,
     /// Immediately terminate the VM process with SIGKILL.

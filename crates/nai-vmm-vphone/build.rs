@@ -32,6 +32,21 @@ fn main() {
         hv_dir.join("vphone_hv_embed.h").display()
     );
 
+    // Use the same Xcode SDK as the pinned Hypervisor library. The SDK in
+    // the Nix compiler wrapper can predate the GIC and SME symbols it uses.
+    let sdk = std::process::Command::new("/usr/bin/xcrun")
+        .env_remove("SDKROOT")
+        .env_remove("DEVELOPER_DIR")
+        .args(["--sdk", "macosx", "--show-sdk-path"])
+        .output()
+        .expect("locate Xcode SDK");
+    assert!(sdk.status.success(), "xcrun could not locate the macOS SDK");
+    let sdk = String::from_utf8(sdk.stdout).unwrap();
+    println!(
+        "cargo:rustc-link-search=framework={}/System/Library/Frameworks",
+        sdk.trim()
+    );
+
     cc::Build::new()
         .file("objc/shim.m")
         .include(&hv_dir)

@@ -56,6 +56,7 @@ extern "C" {
         err_cap: usize,
     ) -> *mut VphoneHvWrapOpaque;
     pub fn nai_vphone_hv_start(s: *mut VphoneHvWrapOpaque) -> c_int;
+    fn vphone_hv_last_disk_error() -> c_int;
     pub fn nai_vphone_hv_stop(s: *mut VphoneHvWrapOpaque);
     pub fn nai_vphone_hv_destroy(s: *mut VphoneHvWrapOpaque);
     pub fn nai_vphone_hv_pause(s: *mut VphoneHvWrapOpaque) -> c_int;
@@ -152,6 +153,17 @@ impl HvSession {
         let rc = unsafe { nai_vphone_hv_resume(self.ptr) };
         if rc != 0 {
             bail!("nai_vphone_hv_resume failed (rc={rc})");
+        }
+        Ok(())
+    }
+
+    pub fn check_disk_after_destroy() -> Result<()> {
+        let errno = unsafe { vphone_hv_last_disk_error() };
+        if errno != 0 {
+            bail!(
+                "vPhone disk writeback failed: {}",
+                std::io::Error::from_raw_os_error(errno)
+            );
         }
         Ok(())
     }

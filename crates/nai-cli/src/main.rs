@@ -132,7 +132,7 @@ enum Cmd {
     Ps(PsArgs),
     /// Start one or more created/stopped VMs.
     Start(StartArgs),
-    /// Stop one or more running VMs (graceful guest poweroff -> VMM shutdown -> SIGKILL).
+    /// Stop one or more running VMs, allowing each VM time to shut down cleanly.
     Stop(StopArgs),
     /// Pause all vCPUs and GPU of one or more running VMs.
     Pause(PauseArgs),
