@@ -18,11 +18,11 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use nai_machine::{Machine, NaiVirt, VmMachine, Vmapple};
 use nai_net::VmUserspaceNat;
-use nai_protocol::{DiskBackendKind, LaunchConfig, MachineConfig};
+use nai_protocol::{DiskBackendKind, LaunchConfig, MachineConfig, VmNetworkRoutingSnapshot};
 use nai_snapshot::{CanonicalMemory, SnapshotStore, VmStateBlob};
 use nai_storage::{is_remote_layer_uri, BlockBackend, OverlayBdBackend, RawApfsBackend};
 use std::fs::OpenOptions;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -682,15 +682,14 @@ async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<()> 
     } else {
         config.runtime.dial_sock.clone()
     };
-    let nat = VmUserspaceNat::with_snapshot(&dial_sock, config.initial_network_snapshot())?;
-    if let Some(port) = restored_blob
-        .as_ref()
-        .and_then(|b| b.nat_next_ephemeral_port)
-    {
-        use nai_devices::NetFrameChannel;
-        nat.set_next_ephemeral_port(port);
-    }
-    let _nat_task = has_nic.then(|| nat.spawn()).transpose()?;
+    let (nat, _nat_task, _dial_sock_guard) = start_userspace_nat(
+        &dial_sock,
+        config.initial_network_snapshot(),
+        restored_blob
+            .as_ref()
+            .and_then(|b| b.nat_next_ephemeral_port),
+        has_nic,
+    )?;
     let port_forwards =
         nai_net::spawn_port_forwards(dial_sock.clone(), &config.runtime.ports).await?;
     for pf in &port_forwards {
@@ -1056,7 +1055,6 @@ async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<()> 
         nat.notify_shutdown();
     }
     let _ = std::fs::remove_file(&control_sock);
-    let _ = std::fs::remove_file(&dial_sock);
     if let Some(ref mut child) = viewer_child {
         let _ = child.kill();
         let _ = child.wait();
@@ -1232,4 +1230,112 @@ fn run_camera_producer(
         }
     }
     Ok(())
+}
+
+/// RAII guard that removes a bound Unix socket path on normal shutdown or early startup failure
+/// (e.g. `hv_vm_create` returning `HV_DENIED`) so stale dead sockets never linger.
+struct SocketCleanupGuard(PathBuf);
+
+impl Drop for SocketCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Compile the initial network policy snapshot, optionally bind `dial_sock` when the VM has a NIC,
+/// and arm `SocketCleanupGuard` only after `nat.spawn()` succeeds so pre-bind errors never unlink
+/// an existing listener's socket path.
+fn start_userspace_nat(
+    dial_sock: &Path,
+    snapshot: VmNetworkRoutingSnapshot,
+    restored_next_ephemeral_port: Option<u16>,
+    has_nic: bool,
+) -> Result<(
+    Arc<VmUserspaceNat>,
+    Option<tokio::task::JoinHandle<()>>,
+    Option<SocketCleanupGuard>,
+)> {
+    let nat = VmUserspaceNat::with_snapshot(dial_sock, snapshot)?;
+    if let Some(port) = restored_next_ephemeral_port {
+        use nai_devices::NetFrameChannel;
+        nat.set_next_ephemeral_port(port);
+    }
+    let nat_task = has_nic.then(|| nat.spawn()).transpose()?;
+    let dial_sock_guard = nat_task
+        .as_ref()
+        .map(|_| SocketCleanupGuard(dial_sock.to_path_buf()));
+    Ok((nat, nat_task, dial_sock_guard))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
+
+    #[tokio::test]
+    async fn pre_bind_policy_failure_leaves_existing_listener_reachable() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "nai-vmm-pre-bind-test-{}.dial.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let existing_listener = StdUnixListener::bind(&sock_path).unwrap();
+        existing_listener.set_nonblocking(true).unwrap();
+
+        let mut invalid_snapshot = VmNetworkRoutingSnapshot::default();
+        invalid_snapshot
+            .always_denied_cidrs
+            .push("not-a-valid-cidr".to_string());
+
+        let err = start_userspace_nat(&sock_path, invalid_snapshot, None, true)
+            .err()
+            .expect("invalid CIDR must fail before bind");
+        assert!(
+            !err.to_string().is_empty(),
+            "expected policy compilation error"
+        );
+        assert!(
+            sock_path.exists(),
+            "pre-bind failure must not unlink existing listener socket"
+        );
+        let _client = StdUnixStream::connect(&sock_path)
+            .expect("existing listener must remain reachable after pre-bind failure");
+        let _accepted = existing_listener
+            .accept()
+            .expect("existing listener must accept connection");
+
+        drop(existing_listener);
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn post_bind_startup_failure_removes_vmm_dial_socket() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "nai-vmm-post-bind-test-{}.dial.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let startup = || -> Result<()> {
+            let (nat, _nat_task, _dial_sock_guard) =
+                start_userspace_nat(&sock_path, VmNetworkRoutingSnapshot::default(), None, true)?;
+            assert!(
+                sock_path.exists(),
+                "dial.sock must exist after successful nat.spawn()"
+            );
+            {
+                use nai_devices::NetFrameChannel;
+                nat.notify_shutdown();
+            }
+            anyhow::bail!("simulated hv_vm_create HV_DENIED failure");
+        };
+
+        let err = startup().unwrap_err();
+        assert!(err.to_string().contains("HV_DENIED"));
+        assert!(
+            !sock_path.exists(),
+            "stale dial.sock must be removed on post-bind startup failure"
+        );
+    }
 }
