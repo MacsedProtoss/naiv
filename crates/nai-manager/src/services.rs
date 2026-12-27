@@ -994,18 +994,15 @@ impl ManagerState {
         if !force {
             if let Some(ref existing_snap) = current.warm_snapshot_id {
                 if let Some(m) = self.warm_manifest(existing_snap, true)? {
-                    let abi_ok = m.host_abi.as_deref().is_none_or(|a| a == local_abi);
-                    let kernel_ok = m.kernel_digest == rec.lineage.kernel_digest;
-                    let tools_ok = m.tools_digest == self.resolve_tools().map(|t| t.digest);
-                    if m.published
-                        && m.warm_version.as_ref() == Some(&version)
-                        && m.schema_version == nai_protocol::SNAPSHOT_SCHEMA_VERSION
-                        && m.balloon
-                        && m.hardware() == hardware
-                        && abi_ok
-                        && kernel_ok
-                        && tools_ok
-                        && m.machine_type == rec.machine_type
+                    if crate::state::validate_warm_snapshot(
+                        &m,
+                        &current,
+                        &version,
+                        &hardware,
+                        &local_abi,
+                        self.resolve_tools().map(|t| t.digest).as_deref(),
+                    )
+                    .is_ok()
                     {
                         return Ok(json!({
                             "image_id": canonical_name,

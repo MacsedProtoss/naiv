@@ -733,20 +733,27 @@ impl VmRuntimeProvider for ManagerVmProvider {
                         })
                         .cloned();
                     source.is_some_and(|image| {
-                        m.warm_version.is_some()
-                            && m.warm_version == crate::state::warm_version(&image)
-                            && crate::state::default_hardware(&image)
-                                .is_ok_and(|h| h == m.hardware())
-                    }) && m.balloon
-                        && m.published
-                        && m.schema_version == nai_protocol::SNAPSHOT_SCHEMA_VERSION
-                        && m.machine_type == req.machine_type
+                        let Some(version) = crate::state::warm_version(&image) else {
+                            return false;
+                        };
+                        let Ok(hardware) = crate::state::default_hardware(&image) else {
+                            return false;
+                        };
+                        crate::state::validate_warm_snapshot(
+                            &m,
+                            &image,
+                            &version,
+                            &hardware,
+                            &nai_protocol::current_host_abi(),
+                            self.state.resolve_tools().map(|t| t.digest).as_deref(),
+                        )
+                        .is_ok()
+                    }) && m.machine_type == req.machine_type
                         && m.devices == devices
                         && m.cpus == cpus
                         && m.memory_bytes == memory_mib.saturating_mul(1024 * 1024)
                         && m.kernel_digest == req.kernel_digest
                         && m.network_interfaces == nai_protocol::default_network_interfaces()
-                        && m.tools_digest == self.state.resolve_tools().map(|t| t.digest)
                 })
             {
                 let fork_res = self
