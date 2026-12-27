@@ -12,6 +12,7 @@
 
 mod balloon;
 mod blk;
+mod gpu;
 mod net;
 mod pci;
 mod rng;
@@ -20,6 +21,7 @@ mod vsock;
 
 pub use balloon::*;
 pub use blk::*;
+pub use gpu::*;
 pub use net::*;
 pub use pci::*;
 pub use rng::*;

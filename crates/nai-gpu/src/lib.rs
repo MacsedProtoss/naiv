@@ -18,8 +18,11 @@
 
 pub(crate) mod boot_log;
 pub mod recorder;
+pub mod software_display;
 pub mod streamer;
 pub mod window;
+
+pub use software_display::{SoftwareDisplayRing, SoftwareViewerGuard};
 
 /// Apple PVG register block sizes used by both the device and its bus mappings.
 pub const APV_GFX_SIZE: u64 = 0x1_0000;

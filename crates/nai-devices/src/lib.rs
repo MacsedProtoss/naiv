@@ -23,8 +23,8 @@ pub use bus::{
 };
 pub use input::{
     ascii_char_to_evdev, key_name_to_evdev, macos_vk_to_evdev, pixels_to_abs, MouseButton,
-    VirtioInputBackend, VirtioInputEvent, VirtioInputHandle, VirtioInputKind, ABS_COORD_MAX,
-    VIRTIO_PCI_DEVICE_INPUT,
+    SerialHidFallback, VirtioInputBackend, VirtioInputEvent, VirtioInputHandle, VirtioInputKind,
+    ABS_COORD_MAX, VIRTIO_PCI_DEVICE_INPUT,
 };
 pub use platform::{
     AvpRtc, AvpSealedRegs, DmaConfigDoorbell, GicV2m, GpioDevice, Pl011State, Pl011Uart, Pl031Rtc,
@@ -36,12 +36,13 @@ pub use usb::{
 };
 pub use virtio::{
     AppleBlkVariant, BalloonStatsSnapshot, BlkDeviceKind, PciDevice, PciEcam, PciMmioWindow,
-    VirtioBackend, VirtioBalloonBackend, VirtioBalloonSnapshot, VirtioBlkBackend, VirtioNetBackend,
-    VirtioNetOffloadConfig, VirtioPciDevice, VirtioPciSnapshot, VirtioRngBackend, VirtioSndBackend,
-    VirtioVsockBackend, VIRTIO_BLK_APPLE_SUBSYS_ID, VIRTIO_NET_F_CSUM, VIRTIO_NET_F_CTRL_VQ,
-    VIRTIO_NET_F_GUEST_CSUM, VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_MTU,
-    VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_PCI_DEVICE_BALLOON,
-    VIRTIO_PCI_DEVICE_FS,
+    VirtioBackend, VirtioBalloonBackend, VirtioBalloonSnapshot, VirtioBlkBackend, VirtioGpuBackend,
+    VirtioGpuDisplaySink, VirtioNetBackend, VirtioNetOffloadConfig, VirtioPciDevice,
+    VirtioPciSnapshot, VirtioRngBackend, VirtioSndBackend, VirtioVsockBackend, VIRTIO_BLK_APPLE_SUBSYS_ID,
+    VIRTIO_GPU_EVENT_DISPLAY, VIRTIO_NET_F_CSUM, VIRTIO_NET_F_CTRL_VQ, VIRTIO_NET_F_GUEST_CSUM,
+    VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_MTU, VIRTIO_NET_HDR_F_NEEDS_CSUM,
+    VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_PCI_DEVICE_BALLOON, VIRTIO_PCI_DEVICE_FS,
+    VIRTIO_PCI_DEVICE_GPU,
 };
 pub use virtio_fs::{SnapshotInode, VirtioFsBackend, VirtioFsSnapshot};
 

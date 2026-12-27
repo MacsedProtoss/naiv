@@ -248,18 +248,21 @@ impl Devices {
                     .into(),
             );
         }
-        if machine == crate::MachineType::NaiVirtArm64V1
-            && (self.display() || self.has(Device::Gpu))
-        {
-            return Err("nai-virt-arm64-v1 requires a headless configuration".into());
-        }
-        if self.virtio_gpu_2d() {
+        if self.virtio_gpu_2d() && machine != crate::MachineType::NaiVirtArm64V1 {
             return Err(format!(
                 "{machine:?} does not support VirtIO GPU 2D scanout"
             ));
         }
         if machine == crate::MachineType::VmappleV1 && self.display() && !self.has(Device::Gpu) {
             return Err("vmapple-v1 display requires GPU acceleration (PVG)".into());
+        }
+        if self.has(Device::Gpu) {
+            match machine {
+                crate::MachineType::NaiVirtArm64V1 => {
+                    return Err("nai-virt-arm64-v1 has no accelerated GPU backend".into())
+                }
+                crate::MachineType::VmappleV1 | crate::MachineType::Vphone600apV1 => {}
+            }
         }
         Ok(())
     }
@@ -278,7 +281,7 @@ mod tests {
 
     #[test]
     fn machine_support_is_checked_after_selecting_gpu_and_display() {
-        use crate::MachineType::VmappleV1;
+        use crate::MachineType::{NaiVirtArm64V1, VmappleV1};
         let image: Devices = serde_json::from_str(
             r#"[{"type":"gpu","policy":"optional"},{"type":"display","policy":"optional"}]"#,
         )
@@ -287,6 +290,7 @@ mod tests {
             let devices = image
                 .resolve(&[(Device::Gpu, gpu), (Device::Display, display)])
                 .unwrap();
+            assert_eq!(devices.validate_for_machine(NaiVirtArm64V1).is_ok(), !gpu);
             assert_eq!(
                 devices.validate_for_machine(VmappleV1).is_ok(),
                 gpu || !display
@@ -309,6 +313,9 @@ mod tests {
         d.configure_display(Some((1920, 1080)), true).unwrap();
         assert_eq!(d.display_size(), (1920, 1080));
         assert!(d.hidpi() && d.virtio_gpu_2d() && !d.has(Device::Gpu));
+        assert!(d
+            .validate_for_machine(crate::MachineType::NaiVirtArm64V1)
+            .is_ok());
         assert!(d
             .validate_for_machine(crate::MachineType::VmappleV1)
             .is_err());

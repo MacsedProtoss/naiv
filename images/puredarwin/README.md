@@ -38,4 +38,6 @@ python3 images/puredarwin/smoke.py --vmm /path/to/signed/nai-vmm \
   --img /path/to/arm64-virt-minimal.img --kernel /path/to/kernel
 ```
 
-The test boots a headless guest with 1 GiB RAM and two vCPUs, checks Darwin, ext4 and memory size over UART, then powers off.
+The script starts three HVF guests with two vCPUs each. Each checks Darwin, ext4 and the configured memory size over UART, then powers off. The first runs headless with 1 GiB. The other two use 4 GiB to exercise RAM on both sides of the DMA32 boundary. Both check that the guest publishes a 1024×768 framebuffer and that the host can capture a frame. The last guest also enables VirtIO GPU 2D via `virtio_gpu_2d: true` on the display device.
+
+For the VirtIO GPU test, a separate read-only disk carries [scanout.c](scanout.c) compiled with clang. The program uses the stock IOVirtIOGPU framebuffer client to draw a gradient. Swift and AppKit sample the captured PNG to catch blank or stale output. The test prints the paths of the serial log, VMM log and screenshot. The minimal OCI target continues to declare no display devices.

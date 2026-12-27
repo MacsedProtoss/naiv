@@ -497,11 +497,208 @@ enum InputBackendHandle {
 }
 
 /// High-level controller bound to a `VirtioInputBackend` (or `AvpHidKeyboardBackend`) + its
+/// PureDarwin `PDSerialHID` (`\x01k ...` / `\x01r ...`) fallback attached to `VirtioInputHandle`
+/// for `DirectKernel` GUI guests whose kernel lacks `IOVirtIOInput.kext` (e.g. unmodified
+/// official PureDarwin `v2026.12.1` prebuilt KCs). Automatically yields to standard
+/// `virtio-input` (`0x1af4:0x1052`) as soon as `VirtioPciDevice::is_driver_ok()` becomes true!
+pub struct SerialHidFallback {
+    uart: Arc<crate::platform::Pl011Uart>,
+    state: Mutex<SerialHidState>,
+}
+
+struct SerialHidState {
+    width: u32,
+    height: u32,
+    mods: u8,
+    keys: [u8; 6],
+    buttons: u8,
+    homed: bool,
+    cur_x: i32,
+    cur_y: i32,
+}
+
+impl SerialHidFallback {
+    pub fn new(uart: Arc<crate::platform::Pl011Uart>, width: u32, height: u32) -> Arc<Self> {
+        Arc::new(Self {
+            uart,
+            state: Mutex::new(SerialHidState {
+                width: width.max(1),
+                height: height.max(1),
+                mods: 0,
+                keys: [0; 6],
+                buttons: 0,
+                homed: false,
+                cur_x: 0,
+                cur_y: 0,
+            }),
+        })
+    }
+
+    pub fn set_display_size(&self, width: u32, height: u32) {
+        let mut s = self.state.lock();
+        s.width = width.max(1);
+        s.height = height.max(1);
+        s.homed = false;
+    }
+
+    pub fn send_events(&self, events: &[VirtioInputEvent]) -> usize {
+        let mut s = self.state.lock();
+        let mut kbd_dirty = false;
+        let mut abs_x: Option<u32> = None;
+        let mut abs_y: Option<u32> = None;
+        let mut rel_dx: i32 = 0;
+        let mut rel_dy: i32 = 0;
+        let mut btn_dirty = false;
+
+        for ev in events {
+            match ev.type_ {
+                EV_ABS => match ev.code {
+                    ABS_X => abs_x = Some((ev.value.max(0) as u32).min(ABS_COORD_MAX)),
+                    ABS_Y => abs_y = Some((ev.value.max(0) as u32).min(ABS_COORD_MAX)),
+                    _ => {}
+                },
+                EV_REL => match ev.code {
+                    REL_X => rel_dx = rel_dx.saturating_add(ev.value),
+                    REL_Y => rel_dy = rel_dy.saturating_add(ev.value),
+                    _ => {}
+                },
+                EV_KEY => {
+                    let pressed = ev.value != 0;
+                    match ev.code {
+                        BTN_LEFT => {
+                            let next = if pressed {
+                                s.buttons | 1
+                            } else {
+                                s.buttons & !1
+                            };
+                            if next != s.buttons {
+                                s.buttons = next;
+                                btn_dirty = true;
+                            }
+                        }
+                        BTN_RIGHT => {
+                            let next = if pressed {
+                                s.buttons | 2
+                            } else {
+                                s.buttons & !2
+                            };
+                            if next != s.buttons {
+                                s.buttons = next;
+                                btn_dirty = true;
+                            }
+                        }
+                        BTN_MIDDLE => {
+                            let next = if pressed {
+                                s.buttons | 4
+                            } else {
+                                s.buttons & !4
+                            };
+                            if next != s.buttons {
+                                s.buttons = next;
+                                btn_dirty = true;
+                            }
+                        }
+                        code => {
+                            if let Some((0x07, usage_u16)) =
+                                crate::avp_hid::evdev_to_hid_usage(code)
+                            {
+                                let usage = usage_u16 as u8;
+                                if (0xE0..=0xE7).contains(&usage) {
+                                    let bit = 1u8 << (usage - 0xE0);
+                                    if pressed {
+                                        s.mods |= bit;
+                                    } else {
+                                        s.mods &= !bit;
+                                    }
+                                    kbd_dirty = true;
+                                } else if usage != 0 {
+                                    if pressed {
+                                        if !s.keys.contains(&usage) {
+                                            if let Some(slot) = s.keys.iter_mut().find(|k| **k == 0)
+                                            {
+                                                *slot = usage;
+                                            }
+                                        }
+                                    } else {
+                                        for slot in &mut s.keys {
+                                            if *slot == usage {
+                                                *slot = 0;
+                                            }
+                                        }
+                                    }
+                                    kbd_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut sent = 0usize;
+        if kbd_dirty {
+            let line = format!(
+                "\x01k {} {} {} {} {} {} {}\n",
+                s.mods, s.keys[0], s.keys[1], s.keys[2], s.keys[3], s.keys[4], s.keys[5]
+            );
+            self.uart.push_rx(line.as_bytes());
+            sent += 1;
+        }
+
+        if abs_x.is_some() || abs_y.is_some() {
+            let w = s.width as i32;
+            let h = s.height as i32;
+            let target_x = abs_x
+                .map(|xn| {
+                    (((xn as u64) * (w.saturating_sub(1) as u64) + (ABS_COORD_MAX as u64 / 2))
+                        / ABS_COORD_MAX as u64) as i32
+                })
+                .unwrap_or(s.cur_x);
+            let target_y = abs_y
+                .map(|yn| {
+                    (((yn as u64) * (h.saturating_sub(1) as u64) + (ABS_COORD_MAX as u64 / 2))
+                        / ABS_COORD_MAX as u64) as i32
+                })
+                .unwrap_or(s.cur_y);
+
+            if !s.homed {
+                // Slam cursor into top-left corner `(0, 0)` once, pausing briefly so PureDarwin's
+                // 8ms `neuswc` HID poll loop drains the multi-step `pushRelative` burst before we
+                // send the target offset.
+                let home = format!("\x01r {} {} 0\n", -(w + 64), -(h + 64));
+                self.uart.push_rx(home.as_bytes());
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                s.cur_x = 0;
+                s.cur_y = 0;
+                s.homed = true;
+            }
+            let dx = target_x - s.cur_x;
+            let dy = target_y - s.cur_y;
+            s.cur_x = target_x;
+            s.cur_y = target_y;
+            if dx != 0 || dy != 0 || btn_dirty {
+                let line = format!("\x01r {} {} {}\n", dx, dy, s.buttons);
+                self.uart.push_rx(line.as_bytes());
+                sent += 1;
+            }
+        } else if rel_dx != 0 || rel_dy != 0 || btn_dirty {
+            s.cur_x = (s.cur_x + rel_dx).clamp(0, s.width as i32);
+            s.cur_y = (s.cur_y + rel_dy).clamp(0, s.height as i32);
+            let line = format!("\x01r {} {} {}\n", rel_dx, rel_dy, s.buttons);
+            self.uart.push_rx(line.as_bytes());
+            sent += 1;
+        }
+        sent
+    }
+}
+
 /// `VirtioPciDevice` so host RPCs and the native Metal window can inject events and immediately trigger IRQ.
 #[derive(Clone)]
 pub struct VirtioInputHandle {
     backend: InputBackendHandle,
     device: Arc<VirtioPciDevice>,
+    serial_hid: Option<Arc<SerialHidFallback>>,
 }
 
 impl VirtioInputHandle {
@@ -509,7 +706,13 @@ impl VirtioInputHandle {
         Self {
             backend: InputBackendHandle::Virtio(backend),
             device,
+            serial_hid: None,
         }
+    }
+
+    pub fn with_serial_hid(mut self, fallback: Arc<SerialHidFallback>) -> Self {
+        self.serial_hid = Some(fallback);
+        self
     }
 
     pub fn new_avp_keyboard(
@@ -519,6 +722,7 @@ impl VirtioInputHandle {
         Self {
             backend: InputBackendHandle::AvpHidKeyboard(backend),
             device,
+            serial_hid: None,
         }
     }
 
@@ -530,9 +734,16 @@ impl VirtioInputHandle {
     }
 
     /// Enqueue events + trailing `EV_SYN/SYN_REPORT` and pump `eventq` immediately.
+    /// When a `DirectKernel` guest has not initialized `IOVirtIOInput` (`!is_driver_ok()`),
+    /// transparently falls back to PureDarwin `PDSerialHID` (`\x01k` / `\x01r`) if attached.
     pub fn send_frame(&self, events: &[VirtioInputEvent]) -> usize {
         if events.is_empty() {
             return 0;
+        }
+        if !self.device.is_driver_ok() {
+            if let Some(ref sh) = self.serial_hid {
+                return sh.send_events(events);
+            }
         }
         match &self.backend {
             InputBackendHandle::Virtio(b) => {
@@ -1073,5 +1284,46 @@ mod tests {
         assert_eq!(macos_vk_to_evdev(0x37), Some(KEY_LEFTMETA));
         assert_eq!(macos_vk_to_evdev(0x24), Some(KEY_ENTER));
         assert_eq!(pixels_to_abs(640.0, 400.0, 1280, 800), (16384, 16384));
+    }
+
+    #[test]
+    fn serial_hid_fallback_encodes_soh_keyboard_and_relative_mouse_frames() {
+        use crate::bus::{MmioDevice, NullIrqSink};
+        let uart = Arc::new(crate::platform::Pl011Uart::new(
+            Arc::new(NullIrqSink),
+            33,
+            None,
+        ));
+        let fb = SerialHidFallback::new(Arc::clone(&uart), 1280, 800);
+
+        // Press LeftShift + 'a' -> SOH k 2 4 0 0 0 0
+        fb.send_events(&[VirtioInputEvent::key(KEY_LEFTSHIFT, true)]);
+        fb.send_events(&[VirtioInputEvent::key(KEY_A, true)]);
+        fb.send_events(&[VirtioInputEvent::key(KEY_A, false)]);
+        fb.send_events(&[VirtioInputEvent::key(KEY_LEFTSHIFT, false)]);
+
+        let mut drained = Vec::new();
+        while (uart.read(0x18, 4) & (1 << 4)) == 0 {
+            drained.push((uart.read(0x00, 4) & 0xff) as u8);
+        }
+        let text = String::from_utf8(drained).unwrap();
+        assert!(text.contains("\x01k 2 0 0 0 0 0 0\n"), "got: {text:?}");
+        assert!(text.contains("\x01k 2 4 0 0 0 0 0\n"), "got: {text:?}");
+        assert!(text.contains("\x01k 0 0 0 0 0 0 0\n"), "got: {text:?}");
+
+        // Absolute mouse move + left click -> homes once, then exact relative move + button mask
+        let (xn, yn) = pixels_to_abs(400.0, 300.0, 1280, 800);
+        fb.send_events(&[
+            VirtioInputEvent::abs(ABS_X, xn as i32),
+            VirtioInputEvent::abs(ABS_Y, yn as i32),
+            VirtioInputEvent::key(BTN_LEFT, true),
+        ]);
+        let mut drained_m = Vec::new();
+        while (uart.read(0x18, 4) & (1 << 4)) == 0 {
+            drained_m.push((uart.read(0x00, 4) & 0xff) as u8);
+        }
+        let mtext = String::from_utf8(drained_m).unwrap();
+        assert!(mtext.contains("\x01r -1344 -864 0\n"), "got: {mtext:?}");
+        assert!(mtext.contains("\x01r 400 300 1\n"), "got: {mtext:?}");
     }
 }

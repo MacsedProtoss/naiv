@@ -8,10 +8,10 @@ mod boot;
 pub mod display;
 mod machine;
 pub mod macho;
-mod naivirt;
-pub use naivirt::NaiVirt;
 mod memory;
+mod naivirt;
 pub use machine::{Machine, MachineContext, MemoryLayout};
+pub use naivirt::NaiVirt;
 pub use vmapple::Vmapple;
 pub mod reclaim;
 mod snapshot;
@@ -19,8 +19,10 @@ mod vcpu;
 mod vcpu_sched;
 mod vmapple;
 
-pub use boot::{encode_xnu_boot_args, BootHandover, XNU_BOOT_ARGS_SIZE};
-pub use display::{DisplayBackend, DisplayViewerGuardHandle};
+pub use boot::{
+    encode_xnu_boot_args, encode_xnu_boot_args_with_video, BootHandover, XNU_BOOT_ARGS_SIZE,
+};
+pub use display::{BootVideoConfig, DirectKernelDisplay, DisplayBackend, DisplayViewerGuardHandle};
 pub use memory::{LiveControl, MachineMemory};
 pub use reclaim::{HostPressureLevel, MemoryReclaimCoordinator};
 
@@ -30,11 +32,11 @@ use nai_devices::bus::{MachineState, PciSlot};
 use nai_devices::{
     AppleBlkVariant, AvpHidKeyboardBackend, DeviceStates, GicV2m, IrqSink, MemoryDiscardSink,
     MmioBus, NetFrameChannel, PciDevice, PciEcam, PciMmioWindow, Pl011Uart, Pl031Rtc, PvPanic,
-    VirtioBalloonBackend, VirtioBlkBackend, VirtioFsBackend, VirtioInputBackend, VirtioInputHandle,
-    VirtioInputKind, VirtioNetBackend, VirtioPciDevice, VirtioSndBackend, VirtioVsockBackend,
-    XhciPciDevice, XHCI_BAR0_SIZE,
+    SerialHidFallback, VirtioBalloonBackend, VirtioBlkBackend, VirtioFsBackend, VirtioGpuBackend,
+    VirtioInputBackend, VirtioInputHandle, VirtioInputKind, VirtioNetBackend, VirtioPciDevice,
+    VirtioSndBackend, VirtioVsockBackend, XhciPciDevice, XHCI_BAR0_SIZE,
 };
-use nai_gpu::{GpuDisplayStats, ParavirtGpuSubsystem};
+use nai_gpu::{GpuDisplayStats, ParavirtGpuSubsystem, SoftwareDisplayRing};
 use nai_hvf::{GicConfig, HvfVm, VcpuState};
 use nai_protocol::{
     DiskMountSpec, FsCacheMode, FsXattrMode, LaunchConfig, MountSlotKind, SnapshotMountSlot,
@@ -235,6 +237,7 @@ impl<M: Machine> VmMachine<M> {
         bus.register(layout.pvpanic, layout.pvpanic_size, pvpanic.clone());
         let aux_disk_for_machine = aux_disk.clone();
         let mut board = MachineContext {
+            uart: &uart,
             config: &config.vm,
             bus: &mut bus,
             memory: &memory,
@@ -603,6 +606,13 @@ impl<M: Machine> VmMachine<M> {
             .as_ref()
             .context("screenshot requires a display")?;
         display.capture_screenshot_png(&self.memory.ram, path)
+    }
+
+    /// Pump linear boot framebuffer to live viewers when DirectKernel GUI is still on boot FB.
+    pub fn pump_display(&self) -> bool {
+        self.display
+            .as_ref()
+            .is_some_and(|d| d.pump_linear_fb_if_viewed(&self.memory.ram))
     }
 
     /// Return current virtual display dimensions and frame counters (`None` for `macos-headless`).
