@@ -3,6 +3,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
+use blob_store::BlobStore;
 use futures_util::StreamExt;
 use nai_protocol::{
     BootContractKind, DiskBackendKind, ImageKind, ImageLineage, ImageRecord, ImageRuntimeConfig,
@@ -1280,9 +1281,9 @@ pub async fn download_layer_blob(
     let img = ImageRef::parse_with_config(reference, &nai_cfg)?;
     let auth = resolve_auth(&img.host, &nai_cfg, username, password);
     let mut client = OciClient::new(img, auth, "pull")?;
-    let blobs_dir = data_dir.join("blobs/sha256");
+    let store = BlobStore::new(data_dir);
     client
-        .download_blob_to_store(&blobs_dir, digest, expected_size, label, 0, None)
+        .download_blob_to_store(&store, digest, expected_size, label, 0, None)
         .await
 }
 
@@ -1336,7 +1337,7 @@ pub async fn push_oci_image_with_progress(
     );
     let mut client = OciClient::new(img.clone(), auth, "pull,push")?;
 
-    let blobs_dir = data_dir.join("blobs/sha256");
+    let store = BlobStore::new(data_dir);
     let mut layer_descs =
         Vec::with_capacity(effective_refs.len() + usize::from(args.aux_disk.is_some()));
     let mut layer_names = Vec::with_capacity(effective_refs.len());
@@ -1367,7 +1368,7 @@ pub async fn push_oci_image_with_progress(
         let data_dir = data_dir.to_path_buf();
         let nai_cfg = nai_cfg.clone();
         let img = img.clone();
-        let blobs_dir = blobs_dir.clone();
+        let store = &store;
         let username = args.username.clone();
         let password = args.password.clone();
         let progress = progress.clone();
@@ -1497,7 +1498,7 @@ pub async fn push_oci_image_with_progress(
                             let mut src_client = OciClient::new(src_img, src_auth, "pull")?;
                             let local_blob = src_client
                                 .download_blob_to_store(
-                                    &blobs_dir,
+                                    store,
                                     &digest,
                                     size_bytes,
                                     &label,
@@ -1782,7 +1783,7 @@ pub async fn pull_oci_image_with_progress(
         bail!("OCI manifest has no layers");
     }
 
-    let blobs_dir = data_dir.join("blobs/sha256");
+    let store = BlobStore::new(data_dir);
     let local_name = args.local_name.unwrap_or_else(|| img.default_local_name());
     let img_dir = data_dir.join("images").join(&local_name);
     tokio::fs::create_dir_all(&img_dir).await?;
@@ -1968,16 +1969,11 @@ pub async fn pull_oci_image_with_progress(
                 continue;
             }
             has_disk_layer = true;
-            let Some(hex_hash) = layer.digest.strip_prefix("sha256:") else {
+            let Ok(blob_path) = store.blob_path(&layer.digest) else {
                 all_cached = false;
                 break;
             };
-            let blob_path = blobs_dir.join(hex_hash);
-            let ok = tokio::fs::metadata(&blob_path)
-                .await
-                .map(|m| m.is_file() && m.len() == layer.size)
-                .unwrap_or(false);
-            if !ok {
+            if !download::is_cached(&blob_path, layer.size).await {
                 all_cached = false;
                 break;
             }
@@ -2073,12 +2069,12 @@ pub async fn pull_oci_image_with_progress(
     let mut first_err: Option<anyhow::Error> = None;
     let downloads = futures_util::stream::iter(plans.iter().cloned().map(|plan| {
         let mut worker = client.fork();
-        let blobs_dir = blobs_dir.clone();
+        let store = &store;
         let progress = progress.clone();
         async move {
             let res = worker
                 .download_blob_to_store(
-                    &blobs_dir,
+                    store,
                     &plan.digest,
                     plan.size,
                     &plan.title,
@@ -2163,21 +2159,21 @@ pub async fn pull_oci_image_with_progress(
         if let Some(ref sm_dig) = annotated_sm_digest {
             if let Ok(sm_bytes) = client.get_blob_bytes(sm_dig).await {
                 if sha256_bytes(&sm_bytes).eq_ignore_ascii_case(sm_dig) {
-                    let hex_hash = sm_dig.strip_prefix("sha256:").unwrap_or(sm_dig);
-                    let blob_path = blobs_dir.join(hex_hash);
-                    if !blob_path.is_file() {
-                        let _ = tokio::fs::write(&blob_path, &sm_bytes).await;
+                    let store = store.clone();
+                    if let Ok((_, _, blob_path)) =
+                        tokio::task::spawn_blocking(move || store.ingest_bytes(&sm_bytes)).await?
+                    {
+                        let link_path = img_dir.join("startup-manifest.json");
+                        if link_path.exists() || link_path.symlink_metadata().is_ok() {
+                            let _ = tokio::fs::remove_file(&link_path).await;
+                        }
+                        #[cfg(unix)]
+                        let _ = tokio::fs::symlink(&blob_path, &link_path).await;
+                        #[cfg(not(unix))]
+                        let _ = tokio::fs::copy(&blob_path, &link_path).await;
+                        startup_manifest_path = Some(link_path);
+                        startup_manifest_digest = Some(sm_dig.clone());
                     }
-                    let link_path = img_dir.join("startup-manifest.json");
-                    if link_path.exists() || link_path.symlink_metadata().is_ok() {
-                        let _ = tokio::fs::remove_file(&link_path).await;
-                    }
-                    #[cfg(unix)]
-                    let _ = tokio::fs::symlink(&blob_path, &link_path).await;
-                    #[cfg(not(unix))]
-                    let _ = tokio::fs::copy(&blob_path, &link_path).await;
-                    startup_manifest_path = Some(link_path);
-                    startup_manifest_digest = Some(sm_dig.clone());
                 }
             }
         }
@@ -2890,11 +2886,13 @@ mod tests {
         .unwrap();
         assert_eq!(rec.layers.len(), 2);
 
-        let events = events.lock().unwrap();
-        for (idx, size) in [
-            (0usize, layer_a.len() as u64),
-            (1usize, layer_b.len() as u64),
-        ] {
+        let store = BlobStore::new(tmp.path());
+        let events = std::mem::take(&mut *events.lock().unwrap());
+        for (idx, digest, layer) in [(0, &da, &layer_a), (1, &db, &layer_b)] {
+            let path = store.blob_path(digest).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), *layer);
+            assert!(path.metadata().unwrap().permissions().readonly());
+            let size = layer.len() as u64;
             let for_layer: Vec<_> = events.iter().filter(|e| e.index == idx).collect();
             assert!(
                 for_layer.iter().any(|e| e.phase == LayerPhase::Waiting),

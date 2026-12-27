@@ -9,6 +9,10 @@ enum Reply {
     Serve(usize),
     /// Always send the whole blob with `200 OK`.
     IgnoreRange,
+    /// A 206 with a caller-supplied Content-Range and otherwise correct bytes.
+    RangeHeader(&'static str, usize),
+    /// End the first HTTP chunk exactly at the expected blob size.
+    ExtraChunk,
     Status(&'static str),
 }
 
@@ -51,6 +55,20 @@ async fn registry(blob: Vec<u8>, replies: Vec<Reply>) -> Registry {
                     format!("HTTP/1.1 200 OK\r\nContent-Length: {total}"),
                     &blob[..],
                 ),
+                Reply::RangeHeader(header, end) => {
+                    let start = range.unwrap_or(0);
+                    (
+                        format!("HTTP/1.1 206 Partial Content\r\nContent-Range: {header}\r\nContent-Length: {}", end - start),
+                        &blob[start..end],
+                    )
+                }
+                Reply::ExtraChunk => {
+                    let head = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{total:x}\r\n");
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&blob).await;
+                    let _ = sock.write_all(b"\r\n1\r\nx\r\n0\r\n\r\n").await;
+                    continue;
+                }
                 Reply::Serve(limit) => {
                     let start = range.unwrap_or(0);
                     let status = match range {
@@ -85,16 +103,23 @@ async fn registry(blob: Vec<u8>, replies: Vec<Reply>) -> Registry {
 }
 
 impl Registry {
-    async fn pull(&self, dir: &Path, digest: &str, size: usize) -> Result<PathBuf> {
+    async fn pull(&self, store: &BlobStore, digest: &str, size: usize) -> Result<PathBuf> {
         self.client
             .fork()
-            .download_blob_to_store(dir, digest, size as u64, "layer", 0, None)
+            .download_blob_to_store(store, digest, size as u64, "layer", 0, None)
             .await
     }
 
     fn offsets(&self) -> Vec<Option<usize>> {
         self.offsets.lock().unwrap().clone()
     }
+}
+
+fn test_store() -> (tempfile::TempDir, BlobStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::new(dir.path());
+    std::fs::create_dir_all(store.root()).unwrap();
+    (dir, store)
 }
 
 fn sample_blob(len: usize) -> (Vec<u8>, String) {
@@ -117,28 +142,28 @@ fn file_names(dir: &Path) -> Vec<String> {
 #[tokio::test]
 async fn dropped_connection_resumes_from_current_offset() {
     let (blob, digest) = sample_blob(10_000);
-    let dir = tempfile::tempdir().unwrap();
+    let (_dir, store) = test_store();
     let reg = registry(blob.clone(), vec![Reply::Serve(4_000)]).await;
-    let path = reg.pull(dir.path(), &digest, blob.len()).await.unwrap();
+    let path = reg.pull(&store, &digest, blob.len()).await.unwrap();
     assert_eq!(std::fs::read(path).unwrap(), blob);
     assert_eq!(reg.offsets(), [None, Some(4_000), Some(8_000)]);
-    assert_eq!(file_names(dir.path()), [&digest["sha256:".len()..]]);
+    assert_eq!(file_names(store.root()), [&digest["sha256:".len()..]]);
 }
 
 #[tokio::test]
 async fn failed_pull_keeps_bytes_for_the_next_one() {
     let (blob, digest) = sample_blob(10_000);
-    let dir = tempfile::tempdir().unwrap();
+    let (_dir, store) = test_store();
     let down = Reply::Status("503 Service Unavailable");
     let reg = registry(blob.clone(), vec![Reply::Serve(6_000), down]).await;
-    let err = reg.pull(dir.path(), &digest, blob.len()).await.unwrap_err();
+    let err = reg.pull(&store, &digest, blob.len()).await.unwrap_err();
     assert!(format!("{err:#}").contains("6000/10000"), "{err:#}");
     assert_eq!(reg.offsets().len(), 1 + MAX_STALLED_RETRIES as usize);
-    let kept = std::fs::read(partial_path(dir.path(), &digest)).unwrap();
+    let kept = std::fs::read(partial_path(store.root(), &digest)).unwrap();
     assert_eq!(kept, blob[..6_000]);
 
     let reg = registry(blob.clone(), vec![Reply::Serve(usize::MAX)]).await;
-    let path = reg.pull(dir.path(), &digest, blob.len()).await.unwrap();
+    let path = reg.pull(&store, &digest, blob.len()).await.unwrap();
     assert_eq!(std::fs::read(path).unwrap(), blob);
     assert_eq!(reg.offsets(), [Some(6_000)]);
 }
@@ -150,10 +175,10 @@ async fn registry_without_usable_ranges_restarts_the_blob() {
         Reply::IgnoreRange,
         Reply::Status("416 Range Not Satisfiable"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(partial_path(dir.path(), &digest), &blob[..3_000]).unwrap();
+        let (_dir, store) = test_store();
+        std::fs::write(partial_path(store.root(), &digest), &blob[..3_000]).unwrap();
         let reg = registry(blob.clone(), vec![reply, Reply::Serve(usize::MAX)]).await;
-        let path = reg.pull(dir.path(), &digest, blob.len()).await.unwrap();
+        let path = reg.pull(&store, &digest, blob.len()).await.unwrap();
         assert_eq!(std::fs::read(path).unwrap(), blob);
     }
 }
@@ -167,10 +192,10 @@ async fn corrupt_partial_is_downloaded_again() {
         (10_000, vec![None]),
         (12_000, vec![None]),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(partial_path(dir.path(), &digest), vec![0xff; len]).unwrap();
+        let (_dir, store) = test_store();
+        std::fs::write(partial_path(store.root(), &digest), vec![0xff; len]).unwrap();
         let reg = registry(blob.clone(), vec![Reply::Serve(usize::MAX)]).await;
-        let path = reg.pull(dir.path(), &digest, blob.len()).await.unwrap();
+        let path = reg.pull(&store, &digest, blob.len()).await.unwrap();
         assert_eq!(std::fs::read(path).unwrap(), blob);
         assert_eq!(reg.offsets(), offsets);
     }
@@ -179,40 +204,124 @@ async fn corrupt_partial_is_downloaded_again() {
 #[tokio::test]
 async fn permanent_failures_are_not_retried() {
     let (blob, digest) = sample_blob(10_000);
-    let dir = tempfile::tempdir().unwrap();
+    let (_dir, store) = test_store();
     let reg = registry(blob.clone(), vec![Reply::Status("404 Not Found")]).await;
-    let err = reg.pull(dir.path(), &digest, blob.len()).await.unwrap_err();
+    let err = reg.pull(&store, &digest, blob.len()).await.unwrap_err();
     assert!(err.to_string().contains("404"), "{err:#}");
     assert_eq!(reg.offsets().len(), 1);
 
     let (_, other) = sample_blob(9_999);
     let reg = registry(blob.clone(), vec![Reply::Serve(usize::MAX)]).await;
-    let err = reg.pull(dir.path(), &other, blob.len()).await.unwrap_err();
+    let err = reg.pull(&store, &other, blob.len()).await.unwrap_err();
     assert!(err.to_string().contains("digest mismatch"), "{err:#}");
     assert_eq!(reg.offsets().len(), 1);
-    assert!(!partial_path(dir.path(), &other).exists());
+    assert!(!partial_path(store.root(), &other).exists());
 }
 
 #[tokio::test]
 async fn concurrent_pulls_of_one_blob_do_not_share_a_file() {
     let (blob, digest) = sample_blob(3_000_000);
-    let dir = tempfile::tempdir().unwrap();
+    let (_dir, store) = test_store();
     let reg = registry(blob.clone(), vec![Reply::Serve(1_700_000)]).await;
-    let pulls = (0..4).map(|_| reg.pull(dir.path(), &digest, blob.len()));
+    let pulls = (0..4).map(|_| reg.pull(&store, &digest, blob.len()));
     for res in futures_util::future::join_all(pulls).await {
         assert_eq!(std::fs::read(res.unwrap()).unwrap(), blob);
     }
-    assert_eq!(file_names(dir.path()), [&digest["sha256:".len()..]]);
+    assert_eq!(file_names(store.root()), [&digest["sha256:".len()..]]);
 }
 
 #[tokio::test]
 async fn locked_partial_falls_back_to_a_private_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let owner = PartialBlob::open(dir.path(), "abc").unwrap();
+    let (_dir, store) = test_store();
+    let owner = PartialBlob::open(store.root(), "abc").unwrap();
     assert!(owner.private.is_none());
-    let other = PartialBlob::open(dir.path(), "abc").unwrap();
+    let other = PartialBlob::open(store.root(), "abc").unwrap();
     assert!(other.private.is_some());
     assert_ne!(owner.path, other.path);
     drop(other);
-    assert_eq!(file_names(dir.path()), ["abc.partial"]);
+    assert_eq!(file_names(store.root()), ["abc.partial"]);
+}
+
+#[tokio::test]
+async fn oversized_response_never_publishes_a_blob() {
+    let (blob, digest) = sample_blob(256);
+    for (reply, size) in [(Reply::IgnoreRange, 128), (Reply::ExtraChunk, 256)] {
+        let (_dir, store) = test_store();
+        let reg = registry(blob.clone(), vec![reply]).await;
+        let err = reg.pull(&store, &digest, size).await.unwrap_err();
+        assert!(err.to_string().contains("size mismatch"), "{err:#}");
+        assert_eq!(reg.offsets(), [None]);
+        assert!(file_names(store.root()).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn capped_ranges_continue_from_the_returned_end() {
+    let (blob, digest) = sample_blob(256);
+    let (_dir, store) = test_store();
+    std::fs::write(partial_path(store.root(), &digest), &blob[..128]).unwrap();
+    let reg = registry(
+        blob.clone(),
+        vec![
+            Reply::RangeHeader("bytes 128-191/256", 192),
+            Reply::Serve(usize::MAX),
+        ],
+    )
+    .await;
+    let path = reg.pull(&store, &digest, blob.len()).await.unwrap();
+    assert_eq!(reg.offsets(), [Some(128), Some(192)]);
+    assert_eq!(std::fs::read(path).unwrap(), blob);
+}
+
+#[tokio::test]
+async fn invalid_content_range_restarts_without_appending() {
+    let (blob, digest) = sample_blob(256);
+    for header in [
+        "bytes 1-255/256",
+        "bytes 128-255/257",
+        "bytes 128-256/256",
+        "bytes 128-garbage",
+    ] {
+        let (_dir, store) = test_store();
+        std::fs::write(partial_path(store.root(), &digest), &blob[..128]).unwrap();
+        let reg = registry(
+            blob.clone(),
+            vec![Reply::RangeHeader(header, blob.len()), Reply::IgnoreRange],
+        )
+        .await;
+        let path = reg.pull(&store, &digest, blob.len()).await.unwrap();
+        assert_eq!(reg.offsets(), [Some(128), None], "{header}");
+        assert_eq!(std::fs::read(path).unwrap(), blob);
+    }
+}
+
+#[tokio::test]
+async fn complete_partial_repairs_truncated_cache_without_a_request() {
+    let (blob, digest) = sample_blob(256);
+    let (_dir, store) = test_store();
+    let path = store.blob_path(&digest).unwrap();
+    std::fs::write(&path, &blob[..128]).unwrap();
+    std::fs::write(partial_path(store.root(), &digest), &blob).unwrap();
+    let reg = registry(blob.clone(), vec![Reply::Status("404 Not Found")]).await;
+    let stored = reg.pull(&store, &digest, blob.len()).await.unwrap();
+    assert_eq!(stored, path);
+    assert_eq!(std::fs::read(&path).unwrap(), blob);
+    assert!(path.metadata().unwrap().permissions().readonly());
+    assert!(reg.offsets().is_empty());
+    assert_eq!(file_names(store.root()).len(), 1);
+}
+
+#[tokio::test]
+async fn invalid_digest_is_rejected_before_opening_a_partial() {
+    let (_dir, store) = test_store();
+    let reg = registry(vec![], vec![Reply::Status("404 Not Found")]).await;
+    for digest in [
+        "sha256:bad",
+        "sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        "sha256:01234567890é",
+    ] {
+        assert!(reg.pull(&store, digest, 1).await.is_err());
+    }
+    assert!(reg.offsets().is_empty());
+    assert!(file_names(store.root()).is_empty());
 }

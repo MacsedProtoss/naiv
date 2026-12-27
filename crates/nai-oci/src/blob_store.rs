@@ -54,13 +54,15 @@ impl BlobStore {
             None => sha256_file(src_path)?,
         };
         let dst = self.blob_path(&digest)?;
-        if dst.is_file() {
-            // Content-addressed dedup: already stored immutably!
-            let _ = std::fs::remove_file(src_path);
-            let existing_sz = std::fs::metadata(&dst)
-                .map(|m| m.len())
-                .unwrap_or(size_bytes);
-            return Ok((digest, existing_sz, dst));
+        // A truncated entry must not win deduplication over a verified replacement.
+        if dst
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == size_bytes)
+        {
+            if src_path != dst {
+                let _ = std::fs::remove_file(src_path);
+            }
+            return Ok((digest, size_bytes, dst));
         }
 
         // Write into a unique staging temp file in the same directory so final rename is atomic.

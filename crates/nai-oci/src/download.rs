@@ -7,7 +7,7 @@
 
 use super::*;
 use reqwest::header::RANGE;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use tokio::io::AsyncSeekExt;
 
 /// Consecutive attempts without meaningful progress before a download gives up.
@@ -75,7 +75,6 @@ impl PartialBlob {
         } else {
             let (file, temp) = tempfile::Builder::new()
                 .prefix(&format!("{hex_hash}.tmp."))
-                .permissions(std::fs::Permissions::from_mode(0o644))
                 .tempfile_in(blobs_dir)
                 .with_context(|| format!("create temporary blob in {}", blobs_dir.display()))?
                 .into_parts();
@@ -92,8 +91,10 @@ impl PartialBlob {
 
     /// Hash the bytes left by an earlier download, leaving the cursor at the end of the file.
     async fn load_existing(&mut self, expected_size: u64) -> Result<()> {
-        if self.file.metadata().await?.len() > expected_size {
-            return Ok(self.reset().await?);
+        match self.file.metadata().await?.len() {
+            0 => return Ok(()),
+            size if size > expected_size => return Ok(self.reset().await?),
+            _ => {}
         }
         let mut buf = vec![0u8; 1024 * 1024];
         loop {
@@ -121,27 +122,40 @@ impl PartialBlob {
         Ok(())
     }
 
-    async fn persist(mut self, final_path: &Path) -> Result<()> {
+    async fn persist(mut self, store: &BlobStore, digest: String) -> Result<PathBuf> {
         self.file.flush().await?;
-        match self.private.take() {
-            Some(temp) => temp.persist(final_path)?,
-            None => tokio::fs::rename(&self.path, final_path).await?,
+        let store = store.clone();
+        // Keep the lock and any private TempPath alive until the blocking commit finishes,
+        // even if the caller cancels the pull while the filesystem is syncing.
+        tokio::task::spawn_blocking(move || {
+            let partial = self;
+            let (_, _, path) = store.ingest_file(&partial.path, Some(&digest))?;
+            Ok(path)
+        })
+        .await?
+    }
+
+    async fn discard(&self) {
+        if self.private.is_none() {
+            let _ = tokio::fs::remove_file(&self.path).await;
         }
-        Ok(())
-    }
-
-    async fn discard(self) {
-        let _ = tokio::fs::remove_file(&self.path).await;
     }
 }
 
-fn content_range_start(resp: &reqwest::Response) -> Option<u64> {
+/// Exclusive end of a single matching range. A server may cap an open-ended range.
+fn range_end(resp: &reqwest::Response, offset: u64, size: u64) -> Option<u64> {
     let value = resp.headers().get(CONTENT_RANGE)?.to_str().ok()?;
-    let (start, _) = value.strip_prefix("bytes ")?.split_once('-')?;
-    start.trim().parse().ok()
+    let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let (start, last) = range.split_once('-')?;
+    if start.parse::<u64>().ok()? != offset || (total != "*" && total.parse::<u64>().ok()? != size)
+    {
+        return None;
+    }
+    let end = last.parse::<u64>().ok()?.checked_add(1)?;
+    (offset < end && end <= size).then_some(end)
 }
 
-async fn is_cached(path: &Path, expected_size: u64) -> bool {
+pub(super) async fn is_cached(path: &Path, expected_size: u64) -> bool {
     tokio::fs::metadata(path)
         .await
         .is_ok_and(|m| m.is_file() && m.len() == expected_size)
@@ -150,24 +164,23 @@ async fn is_cached(path: &Path, expected_size: u64) -> bool {
 impl OciClient {
     pub(super) async fn download_blob_to_store(
         &mut self,
-        blobs_dir: &Path,
+        store: &BlobStore,
         digest: &str,
         expected_size: u64,
         label: &str,
         index: usize,
         progress: Option<&ProgressSink>,
     ) -> Result<PathBuf> {
-        let emit = |phase: LayerPhase, done: u64| {
-            if let Some(sink) = progress {
-                sink(LayerProgress {
-                    index,
-                    label: label.to_string(),
-                    digest: Some(digest.to_string()),
-                    phase,
-                    bytes_done: done,
-                    bytes_total: expected_size,
-                });
-            }
+        let emit = |phase, done| {
+            emit_layer(
+                progress,
+                index,
+                label,
+                Some(digest),
+                phase,
+                done,
+                expected_size,
+            );
         };
         let log = |msg: String| {
             if progress.is_none() {
@@ -178,9 +191,8 @@ impl OciClient {
         let hex_hash = digest
             .strip_prefix("sha256:")
             .ok_or_else(|| anyhow!("unsupported digest algorithm (expected sha256): {digest}"))?;
-        let short_hash = &hex_hash[..hex_hash.len().min(12)];
-        tokio::fs::create_dir_all(blobs_dir).await?;
-        let final_path = blobs_dir.join(hex_hash);
+        let final_path = store.blob_path(digest)?;
+        let short_hash = &hex_hash[..12];
         let cached = || {
             emit(LayerPhase::Cached, expected_size);
             log(format!(
@@ -193,7 +205,8 @@ impl OciClient {
             return Ok(final_path);
         }
 
-        let mut partial = PartialBlob::open(blobs_dir, hex_hash)?;
+        tokio::fs::create_dir_all(store.root()).await?;
+        let mut partial = PartialBlob::open(store.root(), hex_hash)?;
         // Another download may have finished this blob before we took the lock.
         if is_cached(&final_path, expected_size).await {
             partial.discard().await;
@@ -251,7 +264,7 @@ impl OciClient {
             partial.reset().await?;
         }
 
-        partial.persist(&final_path).await?;
+        let final_path = partial.persist(store, digest.to_owned()).await?;
         emit(LayerPhase::Done, expected_size);
         log(format!(
             "downloaded ({:.1} MiB in {:.1}s, sha256:{short_hash})",
@@ -279,11 +292,11 @@ impl OciClient {
                 .fetch_once(partial, digest, expected_size, on_chunk)
                 .await
             {
-                Ok(()) => return Ok(()),
+                Ok(()) => continue,
                 Err(FetchError::Fatal(err)) => return Err(err),
                 Err(FetchError::Transient(err)) => err,
             };
-            if partial.len >= high_water + MIN_PROGRESS_BYTES {
+            if partial.len.saturating_sub(high_water) >= MIN_PROGRESS_BYTES {
                 high_water = partial.len;
                 stalled = 0;
             }
@@ -326,16 +339,25 @@ impl OciClient {
             .await
             .map_err(FetchError::from_request)?;
         let status = resp.status();
-        match status {
-            StatusCode::PARTIAL_CONTENT if content_range_start(&resp) == Some(partial.len) => {}
-            // The registry ignored the range and is sending the whole blob.
-            StatusCode::OK => partial.reset().await?,
+        let end = match status {
+            StatusCode::OK => {
+                // A registry that ignores Range sends the whole blob.
+                if partial.len != 0 {
+                    partial.reset().await?;
+                }
+                expected_size
+            }
             StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE => {
                 let offset = partial.len;
-                partial.reset().await?;
-                return Err(FetchError::Transient(anyhow!(
-                    "GET blob {digest}: registry could not resume at offset {offset} ({status})"
-                )));
+                let end = range_end(&resp, offset, expected_size);
+                if let (StatusCode::PARTIAL_CONTENT, Some(end)) = (status, end) {
+                    end
+                } else {
+                    partial.reset().await?;
+                    return Err(FetchError::Transient(anyhow!(
+                        "GET blob {digest}: registry could not resume at offset {offset} ({status})"
+                    )));
+                }
             }
             _ => {
                 let body = resp.text().await.unwrap_or_default();
@@ -351,21 +373,33 @@ impl OciClient {
                     FetchError::Fatal(err)
                 });
             }
+        };
+
+        let oversized = || {
+            FetchError::Fatal(anyhow!(
+                "GET blob {digest}: size mismatch, response exceeds offset {end}"
+            ))
+        };
+        if resp.content_length().is_some_and(|n| n > end - partial.len) {
+            partial.discard().await;
+            return Err(oversized());
         }
 
+        // Read through EOF. Extra bytes can arrive in a separate chunk even when the
+        // prefix already has the expected length and digest.
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk
                 .context("read OCI blob stream")
                 .map_err(FetchError::Transient)?;
+            if chunk.len() as u64 > end - partial.len {
+                partial.discard().await;
+                return Err(oversized());
+            }
             partial.append(&chunk).await?;
             on_chunk(chunk.len() as u64, partial.len);
-            // Oversized bodies are rejected by the digest check.
-            if partial.len >= expected_size {
-                return Ok(());
-            }
         }
-        if partial.len < expected_size {
+        if partial.len < end {
             return Err(FetchError::Transient(anyhow!(
                 "GET blob {digest}: connection closed at {}/{expected_size} bytes",
                 partial.len
