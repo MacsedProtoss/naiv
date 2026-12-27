@@ -385,54 +385,64 @@ impl ManagerState {
     }
 
     pub(crate) fn reap_exited_children(&self) {
-        let mut exited: Vec<(String, bool)> = Vec::new();
-        {
+        // try_wait caches the status. Leave ownership with the map until we
+        // can reserve the VM, then recheck in case the VM has restarted.
+        let exited: Vec<_> = self
+            .children
+            .lock()
+            .iter_mut()
+            .filter_map(|(id, child)| child.try_wait().ok().flatten().map(|_| id.clone()))
+            .collect();
+        for id in exited {
+            let Ok(_operation) = self.reserve_vm(&id) else {
+                continue;
+            };
+            if let Err(err) = self.collect_exit(&id, false) {
+                tracing::warn!(%id, %err, "failed to collect VMM exit");
+            }
+        }
+    }
+
+    // Caller owns the VM reservation through persistence and notification.
+    fn collect_exit(&self, vm_id: &str, forced: bool) -> Result<Option<VmRecord>> {
+        let status = {
             let mut children = self.children.lock();
-            // An in-flight stop owns the exit status until it publishes the final state.
-            let busy = self.vm_operations.lock();
-            let ids: Vec<String> = children
-                .keys()
-                .filter(|id| !busy.contains(*id))
-                .cloned()
-                .collect();
-            for id in ids {
-                if let Some(child) = children.get_mut(&id) {
-                    if let Ok(Some(status)) = child.try_wait() {
-                        exited.push((id.clone(), status.success()));
-                        children.remove(&id);
-                    }
-                }
-            }
+            let Some(child) = children.get_mut(vm_id) else {
+                return Ok(None);
+            };
+            let Some(status) = child.try_wait()? else {
+                return Ok(None);
+            };
+            children.remove(vm_id);
+            status
+        };
+        let clean = status.success()
+            || (forced
+                && std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL));
+        if let Some(run_dir) = safe_child_path(&self.data_dir.join("run"), vm_id) {
+            cleanup_short_socket_dirs(&run_dir);
         }
-        if exited.is_empty() {
-            return;
-        }
-        let mut changed: Vec<(String, VmState)> = Vec::new();
-        {
-            let mut vms = self.vms.lock();
-            for (id, ok) in &exited {
-                self.dial_registry.unregister(id);
-                if let Some(entry) = vms.get_mut(id) {
-                    let new_state = if *ok {
-                        VmState::Stopped
-                    } else {
-                        VmState::Failed
-                    };
-                    entry.record.state = new_state;
-                    entry.record.pid = None;
-                    changed.push((id.clone(), new_state));
-                }
-            }
-        }
-        let _ = self.persist_vms();
-        for (id, state) in changed {
-            self.events.emit(
-                "vm.state_changed",
-                "vm",
-                &id,
-                json!({ "vm_id": id, "state": state }),
-            );
-        }
+        self.dial_registry.unregister(vm_id);
+        let mut vms = self.vms.lock();
+        let entry = vms
+            .get_mut(vm_id)
+            .with_context(|| format!("unknown vm_id {vm_id}"))?;
+        entry.record.state = if !clean {
+            VmState::Failed
+        } else {
+            VmState::Stopped
+        };
+        entry.record.pid = None;
+        let out = Self::normalized_vm_record(entry);
+        drop(vms);
+        self.persist_vms()?;
+        self.events.emit(
+            "vm.state_changed",
+            "vm",
+            vm_id,
+            json!({ "vm_id": vm_id, "state": out.state }),
+        );
+        Ok(Some(out))
     }
 
     /// Anchor node-owned per-VM runtime paths under this node's `run_dir` and resolve an omitted
@@ -2800,47 +2810,46 @@ impl ManagerState {
             let _ = tokio::time::timeout(Duration::from_secs(timeout_secs), graceful).await;
         }
 
-        let mut failure = None;
-        let child = self.children.lock().remove(vm_id);
-        if let Some(mut child) = child {
-            let still_running = matches!(child.try_wait(), Ok(None));
-            if still_running {
-                let _ = child.kill();
+        // Never detach a live child, even on error or task cancellation.
+        let killed = {
+            let mut children = self.children.lock();
+            let Some(child) = children.get_mut(vm_id) else {
+                return match state {
+                    VmState::Created | VmState::Stopped => {
+                        Ok(Self::normalized_vm_record(&self.vms.lock()[vm_id]))
+                    }
+                    VmState::Failed => {
+                        anyhow::bail!("VMM previously failed; disk writeback was not confirmed")
+                    }
+                    _ => {
+                        anyhow::bail!("cannot confirm exit of VM {vm_id} without its child handle")
+                    }
+                };
+            };
+            let running = child.try_wait()?.is_none();
+            if running {
+                child.kill().context("failed to kill VMM")?;
             }
-            let exit = child.wait();
-            if !force && !exit.is_ok_and(|status| status.success()) {
-                failure = Some(if still_running {
-                    format!("VM shutdown timed out after {timeout_secs}s")
-                } else {
-                    "VMM exited uncleanly".to_string()
-                });
-            }
-        }
-        if let Some(run_dir) = safe_child_path(&self.data_dir.join("run"), vm_id) {
-            cleanup_short_socket_dirs(&run_dir);
-        }
-        self.dial_registry.unregister(vm_id);
-        let mut vms = self.vms.lock();
-        let entry = vms
-            .get_mut(vm_id)
-            .with_context(|| format!("unknown vm_id {vm_id}"))?;
-        entry.record.state = if failure.is_some() {
-            VmState::Failed
-        } else {
-            VmState::Stopped
+            running
         };
-        entry.record.pid = None;
-        let out = Self::normalized_vm_record(entry);
-        drop(vms);
-        self.persist_vms()?;
-        self.events.emit(
-            "vm.state_changed",
-            "vm",
-            vm_id,
-            json!({ "vm_id": vm_id, "state": out.state }),
-        );
-        if let Some(reason) = failure {
-            anyhow::bail!("{reason}; disk writeback was not confirmed");
+        // The graceful deadline has expired. Bound SIGKILL collection separately.
+        let out = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(record) = self.collect_exit(vm_id, force && killed)? {
+                    return Ok::<_, anyhow::Error>(record);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("could not confirm VMM exit after kill")??;
+        if out.state == VmState::Failed {
+            if killed {
+                anyhow::bail!(
+                    "VM shutdown timed out after {timeout_secs}s; disk writeback was not confirmed"
+                );
+            }
+            anyhow::bail!("VMM exited uncleanly; disk writeback was not confirmed");
         }
         Ok(out)
     }
@@ -4294,6 +4303,63 @@ mod tests {
         assert_eq!(detail.remote_compressed_bytes, 3_000);
         assert_eq!(detail.local_cached_bytes, 0);
         assert_eq!(detail.cache_ratio, 0.0);
+    }
+
+    #[tokio::test]
+    async fn reaper_respects_reservation_and_stop_preserves_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = test_state(&tmp);
+        let cfg = dummy_vm_config(tmp.path(), "reaped", "demo");
+        st.dispatch_rpc("create_vm", json!({"config":cfg}))
+            .await
+            .unwrap();
+        let mut child = Command::new("/usr/bin/false").spawn().unwrap();
+        assert!(!child.wait().unwrap().success());
+        st.children.lock().insert("reaped".into(), child);
+        st.vms.lock().get_mut("reaped").unwrap().record.state = VmState::Running;
+        let op = st.reserve_vm("reaped").unwrap();
+        st.reap_exited_children();
+        assert!(st.children.lock().contains_key("reaped"));
+        drop(op);
+        st.reap_exited_children();
+        assert!(st
+            .dispatch_rpc("stop_vm", json!({"vm_id":"reaped"}))
+            .await
+            .is_err());
+        assert_eq!(st.vms.lock()["reaped"].record.state, VmState::Failed);
+    }
+
+    #[tokio::test]
+    async fn restart_without_child_cannot_confirm_stop_or_delete_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = test_state(&tmp);
+        let cfg = dummy_vm_config(tmp.path(), "lost", "demo");
+        st.dispatch_rpc("create_vm", json!({"config":cfg}))
+            .await
+            .unwrap();
+        let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
+        let dir = tmp.path().join("run/lost");
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let mut vms = st.vms.lock();
+            let rec = &mut vms.get_mut("lost").unwrap().record;
+            rec.state = VmState::Running;
+            rec.pid = Some(child.id());
+        }
+        st.persist_vms().unwrap();
+        drop(st);
+        let st = test_state(&tmp);
+        for op in ["stop_vm", "delete_vm"] {
+            assert!(st
+                .dispatch_rpc(op, json!({"vm_id":"lost","force":true}))
+                .await
+                .is_err());
+            assert_eq!(st.vms.lock()["lost"].record.state, VmState::Running);
+            assert!(dir.exists());
+        }
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     async fn mock_shutdown(
