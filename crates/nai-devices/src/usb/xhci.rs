@@ -972,6 +972,24 @@ impl XhciPciDevice {
         CC_SUCCESS
     }
 
+    /// A doorbell moves a Stopped endpoint back to Running (xHCI 1.x, Endpoint Context state
+    /// machine). macOS relies on this when an app reopens the camera: it queues new buffers and
+    /// rings the doorbell without sending Set TR Dequeue Pointer or Configure Endpoint first.
+    fn restart_stopped_ep_locked(&self, st: &mut XhciInner, slot_id: u8, dci: usize) {
+        let Some(ep) = st
+            .slots
+            .get_mut(slot_id as usize)
+            .filter(|slot| slot.enabled)
+            .and_then(|slot| slot.endpoints.get_mut(dci))
+        else {
+            return;
+        };
+        if ep.enabled && ep.state == EP_STATE_STOPPED {
+            ep.state = EP_STATE_RUNNING;
+            self.set_output_ep_state(st, slot_id, dci, EP_STATE_RUNNING);
+        }
+    }
+
     fn handle_set_tr_dequeue_locked(
         &self,
         st: &mut XhciInner,
@@ -1735,10 +1753,13 @@ impl MmioDevice for XhciPciDevice {
             let target = (value & 0xFF) as u8;
             if slot_id == 0 {
                 self.process_command_ring_locked(&mut st);
-            } else if target == 1 {
-                self.process_ep0_locked(&mut st, slot_id);
-            } else if target == UVC_BULK_IN_DCI {
-                self.process_bulk_in_locked(&mut st);
+            } else {
+                self.restart_stopped_ep_locked(&mut st, slot_id, target as usize);
+                if target == 1 {
+                    self.process_ep0_locked(&mut st, slot_id);
+                } else if target == UVC_BULK_IN_DCI {
+                    self.process_bulk_in_locked(&mut st);
+                }
             }
             return;
         }
@@ -1831,5 +1852,210 @@ fn write_interrupter(intr: &mut InterrupterState, off: u64, size: u8, value: u64
             intr.erdp = (intr.erdp & 0x0000_0000_FFFF_FFFF) | ((value & 0xFFFF_FFFF) << 32);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::NullIrqSink;
+
+    const DCBAA: u64 = 0x1000;
+    const OUT_CTX: u64 = 0x2000;
+    const INPUT_CTX: u64 = 0x3000;
+    const CMD_RING: u64 = 0x4000;
+    const EP0_RING: u64 = 0x5000;
+    const BULK_RING: u64 = 0x6000;
+    const CTRL_DATA: u64 = 0x7000;
+    const FRAME_BUF: u64 = 0x8000;
+    const FRAME_BUF_LEN: u32 = 0x2000;
+    const BULK_DCI: u32 = UVC_BULK_IN_DCI as u32;
+
+    struct TestMem(Mutex<Vec<u8>>);
+
+    impl GuestMemory for TestMem {
+        fn read_bytes(&self, gpa: u64, dst: &mut [u8]) -> Result<()> {
+            let start = gpa as usize;
+            dst.copy_from_slice(&self.0.lock()[start..start + dst.len()]);
+            Ok(())
+        }
+
+        fn write_bytes(&self, gpa: u64, src: &[u8]) -> Result<()> {
+            let start = gpa as usize;
+            self.0.lock()[start..start + src.len()].copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    /// Plays the guest driver: queues TRBs in guest memory and rings doorbells over MMIO.
+    struct Guest {
+        dev: XhciPciDevice,
+        mem: Arc<TestMem>,
+        cmd_next: u64,
+        ep0_next: u64,
+        bulk_next: u64,
+    }
+
+    impl Guest {
+        /// Boot the controller and enumerate the camera up to a configured Bulk IN endpoint.
+        fn with_configured_camera() -> Self {
+            let mem = Arc::new(TestMem(Mutex::new(vec![0; 0x1_0000])));
+            let dev = XhciPciDevice::new(
+                0,
+                0x5000_0000,
+                mem.clone(),
+                Arc::new(NullIrqSink),
+                0,
+                "test".to_string(),
+            );
+            // One frame fits in FRAME_BUF.
+            let spec = CameraSourceSpec::TestPattern {
+                width: 64,
+                height: 64,
+                fps: 120,
+            };
+            dev.attach_camera(spec, None).unwrap();
+
+            let mut g = Self {
+                dev,
+                mem,
+                cmd_next: CMD_RING,
+                ep0_next: EP0_RING,
+                bulk_next: BULK_RING,
+            };
+            g.mem.write_u64(DCBAA + 8, OUT_CTX).unwrap();
+            g.dev.write(OP_BASE + 0x30, 8, DCBAA);
+            g.dev.write(OP_BASE + 0x18, 8, CMD_RING | 1);
+            g.dev.write(OP_BASE, 4, USBCMD_RS as u64);
+
+            g.command(TRB_CMD_ENABLE_SLOT, 0, 0);
+            g.set_input_ep_dequeue(1, EP0_RING);
+            g.command(TRB_CMD_ADDRESS_DEVICE, 0, INPUT_CTX);
+            g.set_input_ep_dequeue(BULK_DCI, BULK_RING);
+            g.mem.write_u32(INPUT_CTX + 4, 1 << BULK_DCI).unwrap();
+            g.command(TRB_CMD_CONFIGURE_EP, 0, INPUT_CTX);
+            assert_eq!(g.bulk_ep_state(), EP_STATE_RUNNING);
+            g
+        }
+
+        fn set_input_ep_dequeue(&self, dci: u32, ring: u64) {
+            let ep_ctx = INPUT_CTX + (dci as u64 + 1) * 32;
+            self.mem.write_u64(ep_ctx + 8, ring | 1).unwrap();
+        }
+
+        fn doorbell(&self, slot: u64, target: u32) {
+            self.dev.write(DB_BASE + slot * 4, 4, target as u64);
+        }
+
+        fn command(&mut self, ty: u32, dci: u32, param: u64) {
+            let trb = Trb {
+                param,
+                status: 0,
+                control: (1 << 24) | (dci << 16) | (ty << 10) | 1,
+            };
+            trb.write_to(self.mem.as_ref(), self.cmd_next).unwrap();
+            self.cmd_next += 16;
+            self.doorbell(0, 0);
+        }
+
+        fn control_out(&mut self, req_type: u8, req: u8, value: u16, index: u16, data: &[u8]) {
+            let mut setup = [0u8; 8];
+            setup[0] = req_type;
+            setup[1] = req;
+            setup[2..4].copy_from_slice(&value.to_le_bytes());
+            setup[4..6].copy_from_slice(&index.to_le_bytes());
+            setup[6..8].copy_from_slice(&(data.len() as u16).to_le_bytes());
+            let mut trbs = vec![(u64::from_le_bytes(setup), 8, TRB_SETUP_STAGE)];
+            if !data.is_empty() {
+                self.mem.write_bytes(CTRL_DATA, data).unwrap();
+                trbs.push((CTRL_DATA, data.len() as u32, TRB_DATA_STAGE));
+            }
+            trbs.push((0, 0, TRB_STATUS_STAGE));
+            for (param, status, ty) in trbs {
+                let trb = Trb {
+                    param,
+                    status,
+                    control: (ty << 10) | 1,
+                };
+                trb.write_to(self.mem.as_ref(), self.ep0_next).unwrap();
+                self.ep0_next += 16;
+            }
+            self.doorbell(1, 1);
+        }
+
+        /// `VS_COMMIT_CONTROL(SET_CUR)`: the host starts the video stream.
+        fn commit_stream(&mut self) {
+            self.control_out(0x21, 0x01, 0x0200, 1, &[0; 26]);
+        }
+
+        /// `CLEAR_FEATURE(ENDPOINT_HALT)` on EP 1 IN: how macOS ends a bulk video stream.
+        fn clear_bulk_halt(&mut self) {
+            self.control_out(0x02, 0x01, 0, 0x81, &[]);
+        }
+
+        fn queue_bulk_buffer(&mut self) {
+            let trb = Trb {
+                param: FRAME_BUF,
+                status: FRAME_BUF_LEN,
+                control: (TRB_NORMAL << 10) | (1 << 5) | 1,
+            };
+            trb.write_to(self.mem.as_ref(), self.bulk_next).unwrap();
+            self.bulk_next += 16;
+        }
+
+        fn bulk_ep_state(&self) -> u32 {
+            let ep_ctx = OUT_CTX + BULK_DCI as u64 * 32;
+            self.mem.read_u32(ep_ctx).unwrap() & 0x7
+        }
+
+        fn frames_delivered(&self) -> u64 {
+            self.dev.inner.lock().camera.status().frames_delivered
+        }
+    }
+
+    /// The order macOS uses when an app closes the camera and another open follows: Stop Endpoint,
+    /// CLEAR_FEATURE, then a new commit, buffers and a doorbell without Set TR Dequeue Pointer.
+    #[test]
+    fn camera_streams_again_after_the_guest_reopens_it() {
+        let mut g = Guest::with_configured_camera();
+        for open in 1..=3 {
+            g.commit_stream();
+            g.queue_bulk_buffer();
+            g.doorbell(1, BULK_DCI);
+            assert_eq!(g.frames_delivered(), open, "no frame on open {open}");
+            assert_eq!(g.bulk_ep_state(), EP_STATE_RUNNING);
+
+            g.command(TRB_CMD_STOP_EP, BULK_DCI, 0);
+            g.clear_bulk_halt();
+            assert_eq!(g.bulk_ep_state(), EP_STATE_STOPPED);
+        }
+    }
+
+    #[test]
+    fn stopped_endpoint_sends_nothing_until_its_doorbell_rings() {
+        let mut g = Guest::with_configured_camera();
+        g.command(TRB_CMD_STOP_EP, BULK_DCI, 0);
+        g.commit_stream();
+        g.queue_bulk_buffer();
+        assert_eq!(g.dev.pump_frames(), 0);
+        assert_eq!(g.frames_delivered(), 0);
+
+        g.doorbell(1, BULK_DCI);
+        assert_eq!(g.frames_delivered(), 1);
+    }
+
+    #[test]
+    fn doorbell_does_not_start_a_dropped_endpoint() {
+        let mut g = Guest::with_configured_camera();
+        g.mem.write_u32(INPUT_CTX, 1 << BULK_DCI).unwrap();
+        g.mem.write_u32(INPUT_CTX + 4, 0).unwrap();
+        g.command(TRB_CMD_CONFIGURE_EP, 0, INPUT_CTX);
+        // macOS also sends Stop Endpoint after it has dropped the endpoint.
+        g.command(TRB_CMD_STOP_EP, BULK_DCI, 0);
+        g.commit_stream();
+        g.queue_bulk_buffer();
+        g.doorbell(1, BULK_DCI);
+        assert_eq!(g.frames_delivered(), 0);
+        assert_ne!(g.bulk_ep_state(), EP_STATE_RUNNING);
     }
 }
