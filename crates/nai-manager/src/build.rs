@@ -710,17 +710,52 @@ impl VmRuntimeProvider for ManagerVmProvider {
                     snapshot_id = %snap_id,
                     "skipping warm snapshot fork for build VM: snapshot carries un-chained disk delta outside base_layers; using clean cold boot"
                 );
-            } else if self.state.snapshots.load_manifest(snap_id).is_ok_and(|m| {
-                m.published
-                    && m.schema_version == nai_protocol::SNAPSHOT_SCHEMA_VERSION
-                    && m.machine_type == req.machine_type
-                    && m.devices == devices
-                    && m.cpus == cpus
-                    && m.memory_bytes == memory_mib.saturating_mul(1024 * 1024)
-                    && m.kernel_digest == req.kernel_digest
-                    && m.network_interfaces == nai_protocol::default_network_interfaces()
-                    && m.tools_digest == self.state.resolve_tools().map(|t| t.digest)
-            }) {
+            } else if self
+                .state
+                .warm_manifest(snap_id, true)
+                .ok()
+                .flatten()
+                .is_some_and(|m| {
+                    let source = self
+                        .state
+                        .images
+                        .lock()
+                        .values()
+                        .find(|image| {
+                            image.warm_snapshot_id.as_ref() == Some(snap_id)
+                                && image.effective_layer_refs() == req.base_layers
+                                && image.kernel_path == req.kernel_path
+                                && image.aux_path == req.aux_path
+                                && image.boot_args == req.boot_args
+                                && image.ecid == req.ecid
+                                && image.rootfs_fs == req.rootfs_fs
+                                && image.virtual_size == req.virtual_size
+                        })
+                        .cloned();
+                    source.is_some_and(|image| {
+                        let Some(version) = crate::state::warm_version(&image) else {
+                            return false;
+                        };
+                        let Ok(hardware) = crate::state::default_hardware(&image) else {
+                            return false;
+                        };
+                        crate::state::validate_warm_snapshot(
+                            &m,
+                            &image,
+                            &version,
+                            &hardware,
+                            &nai_protocol::current_host_abi(),
+                            self.state.resolve_tools().map(|t| t.digest).as_deref(),
+                        )
+                        .is_ok()
+                    }) && m.machine_type == req.machine_type
+                        && m.devices == devices
+                        && m.cpus == cpus
+                        && m.memory_bytes == memory_mib.saturating_mul(1024 * 1024)
+                        && m.kernel_digest == req.kernel_digest
+                        && m.network_interfaces == nai_protocol::default_network_interfaces()
+                })
+            {
                 let fork_res = self
                     .state
                     .dispatch_rpc(
@@ -797,11 +832,12 @@ impl VmRuntimeProvider for ManagerVmProvider {
             nai_protocol::max_mount_slots_for_devices(&devices, machine.aux_disk().is_some());
         let reserved_fs_slots = slot_budget.saturating_sub(mounts.len()).min(4) as u8;
         let config = LaunchConfig {
-            vm_id: vm_id.clone(),
-            name: format!("builder-{}", req.stage_name),
+            disk_parent: None,
             restore: false,
             image: None,
-            disk_parent: None,
+            vm_id: vm_id.clone(),
+            name: format!("builder-{}", req.stage_name),
+
             image_id: None,
             labels: BTreeMap::new(),
             vm: nai_protocol::VmConfig {
@@ -1678,9 +1714,44 @@ fn collect_protected_artifacts(
     let mut registered_vm_ids = HashSet::new();
     for (vm_id, vm) in state.vms.lock().iter() {
         registered_vm_ids.insert(vm_id.clone());
+        let cfg = &vm.config;
+        let mut paths = cfg
+            .vm
+            .storage
+            .root
+            .overlaybd_lower_layers
+            .iter()
+            .collect::<Vec<_>>();
+        paths.extend(cfg.vm.machine.aux_disk());
+        for disk in &cfg.vm.storage.data {
+            paths.push(&disk.source_path);
+            paths.extend(disk.overlaybd_lower_layers.iter());
+        }
+        if let Some(image) = &cfg.image {
+            paths.push(&image.root_path);
+            paths.extend(image.startup_manifest_path.as_ref());
+        }
+        for p in paths {
+            if p.starts_with(state.data_dir.join("blobs/sha256")) {
+                if let Some(hex) = p.file_name() {
+                    blobs.insert(format!("sha256:{}", hex.to_string_lossy()));
+                }
+            }
+        }
+        blobs.extend(cfg.vm.kernel_digest.clone());
         if let Some(ref sid) = vm.record.parent_snapshot {
             snaps.insert(sid.clone());
         }
+    }
+    // Builder GC may collect its own cache, but must retain the full dependency
+    // chain of ordinary snapshots even after their source container is removed.
+    if let Ok(published) = state.snapshots.list_published() {
+        snaps.extend(
+            published
+                .into_iter()
+                .map(|m| m.snapshot_id)
+                .filter(|id| !nai_build::cache::is_managed_cache_snapshot_id(id)),
+        );
     }
     nai_build::expand_protected_snapshot_closure(&state.data_dir, &mut snaps, &mut blobs);
     (blobs, snaps, registered_vm_ids)

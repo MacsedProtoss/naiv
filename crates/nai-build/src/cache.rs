@@ -948,7 +948,10 @@ pub fn expand_protected_snapshot_closure(
         }
         if let Some(disks) = val.get("data_disks").and_then(|v| v.as_array()) {
             for disk in disks {
-                if let Some(arr) = disk.get("base_lower_layers").and_then(|v| v.as_array()) {
+                if let Some(arr) = disk["disk_artifact"]
+                    .get("base_lower_layers")
+                    .and_then(|v| v.as_array())
+                {
                     for item in arr {
                         if let Some(s) = item.as_str() {
                             layer_paths.push(s);
@@ -958,6 +961,9 @@ pub fn expand_protected_snapshot_closure(
             }
         }
 
+        if let Some(d) = val["kernel_digest"].as_str() {
+            protected_blobs.insert(d.to_owned());
+        }
         for p in layer_paths {
             if let Some(idx) = p.find("blobs/sha256/") {
                 let tail = &p[idx + "blobs/sha256/".len()..];
@@ -1012,7 +1018,7 @@ pub fn prune_unregistered_build_runs(
     (removed, bytes)
 }
 
-fn is_managed_cache_snapshot_id(sid: &str) -> bool {
+pub fn is_managed_cache_snapshot_id(sid: &str) -> bool {
     sid.starts_with("builder-") || sid.starts_with("warm-")
 }
 

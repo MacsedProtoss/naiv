@@ -1198,14 +1198,16 @@ func parseCreateScheduleHint(r *http.Request, body []byte) model.ScheduleRequest
 		PreferNodeID  string            `json:"prefer_node_id"`
 		RequireLabels map[string]string `json:"require_labels"`
 		Config        *struct {
-			VmID             string   `json:"vm_id"`
-			ImageID          string   `json:"image_id"`
-			SnapshotParentID string   `json:"snapshot_parent_id"`
-			CPUs             int      `json:"cpus"`
-			Vcpus            int      `json:"vcpus"`
-			MemoryMiB        int      `json:"memory_mib"`
-			MemoryMB         int      `json:"memory_mb"`
-			Devices          []device `json:"devices"`
+			VmID    string `json:"vm_id"`
+			ImageID string `json:"image_id"`
+			Machine struct {
+				SnapshotID string `json:"snapshot_id"`
+			} `json:"machine"`
+			CPUs      int      `json:"cpus"`
+			Vcpus     int      `json:"vcpus"`
+			MemoryMiB int      `json:"memory_mib"`
+			MemoryMB  int      `json:"memory_mb"`
+			Devices   []device `json:"devices"`
 		} `json:"config"`
 	}
 	if len(body) > 0 {
@@ -1236,7 +1238,7 @@ func parseCreateScheduleHint(r *http.Request, body []byte) model.ScheduleRequest
 			image = payload.Config.ImageID
 		}
 		if snapID == "" {
-			snapID = payload.Config.SnapshotParentID
+			snapID = payload.Config.Machine.SnapshotID
 		}
 		if vcpus == 0 {
 			vcpus = payload.Config.CPUs

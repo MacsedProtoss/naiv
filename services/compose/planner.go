@@ -51,37 +51,35 @@ type BuildPlan struct {
 
 // ServicePlan is the normalized, deterministic execution plan for one Compose service.
 type ServicePlan struct {
-	ExplicitCPUs   bool              `json:"explicit_cpus,omitempty"`
-	ExplicitMemory bool              `json:"explicit_memory,omitempty"`
-	Name           string            `json:"name"`
-	VmID           string            `json:"vm_id"`
-	Image          string            `json:"image"`
-	Snapshot       string            `json:"snapshot,omitempty"`
-	PullLazy       bool              `json:"pull_lazy"`
-	Build          *BuildPlan        `json:"build,omitempty"`
-	DependsOn      []string          `json:"depends_on,omitempty"`
-	Cpus           uint32            `json:"cpus"`
-	MemoryMiB      uint64            `json:"memory_mib"`
-	Profile        string            `json:"profile"` // "macos-headless" | "macos-gui"
-	DisplayW       *uint32           `json:"display_width,omitempty"`
-	DisplayH       *uint32           `json:"display_height,omitempty"`
-	HiDPI          bool              `json:"display_hidpi,omitempty"`
-	DiskBackend    string            `json:"disk_backend"` // "overlay-bd" | "raw-apfs"
-	Firmware       string            `json:"firmware,omitempty"`
-	Kernel         string            `json:"kernel,omitempty"`
-	BootArgs       string            `json:"boot_args,omitempty"`
-	Camera         string            `json:"camera,omitempty"`
-	CameraLabel    string            `json:"camera_label,omitempty"`
-	MountSlots     uint8             `json:"mount_slots,omitempty"`
-	Mounts         []map[string]any  `json:"mounts,omitempty"`
-	Ports          []PortMappingWire `json:"ports,omitempty"`
-	Environment    map[string]string `json:"environment,omitempty"`
-	WorkingDir     string            `json:"working_dir,omitempty"`
-	User           string            `json:"user,omitempty"`
-	Entrypoint     []string          `json:"entrypoint,omitempty"`
-	Command        []string          `json:"command,omitempty"`
-	Labels         map[string]string `json:"labels"`
-	ConfigHash     string            `json:"config_hash"`
+	Name        string            `json:"name"`
+	VmID        string            `json:"vm_id"`
+	Image       string            `json:"image"`
+	Snapshot    string            `json:"snapshot,omitempty"`
+	PullLazy    bool              `json:"pull_lazy"`
+	Build       *BuildPlan        `json:"build,omitempty"`
+	DependsOn   []string          `json:"depends_on,omitempty"`
+	Cpus        *uint32           `json:"cpus,omitempty"`
+	MemoryMiB   *uint64           `json:"memory_mib,omitempty"`
+	Profile     string            `json:"profile"` // "macos-headless" | "macos-gui"
+	DisplayW    *uint32           `json:"display_width,omitempty"`
+	DisplayH    *uint32           `json:"display_height,omitempty"`
+	HiDPI       bool              `json:"display_hidpi,omitempty"`
+	DiskBackend string            `json:"disk_backend"` // "overlay-bd" | "raw-apfs"
+	Firmware    string            `json:"firmware,omitempty"`
+	Kernel      string            `json:"kernel,omitempty"`
+	BootArgs    string            `json:"boot_args,omitempty"`
+	Camera      string            `json:"camera,omitempty"`
+	CameraLabel string            `json:"camera_label,omitempty"`
+	MountSlots  uint8             `json:"mount_slots,omitempty"`
+	Mounts      []map[string]any  `json:"mounts,omitempty"`
+	Ports       []PortMappingWire `json:"ports,omitempty"`
+	Environment map[string]string `json:"environment,omitempty"`
+	WorkingDir  string            `json:"working_dir,omitempty"`
+	User        string            `json:"user,omitempty"`
+	Entrypoint  []string          `json:"entrypoint,omitempty"`
+	Command     []string          `json:"command,omitempty"`
+	Labels      map[string]string `json:"labels"`
+	ConfigHash  string            `json:"config_hash"`
 }
 
 // PortMappingWire matches `nai_protocol::PortMapping`.
@@ -260,36 +258,36 @@ func planOneService(
 		return ServicePlan{}, fmt.Errorf("service must specify `image`, `build`, or `x-nai.snapshot`")
 	}
 
-	// CPUs: honor `cpus` or `deploy.resources.limits.cpus`, default 4.
-	cpus := uint32(4)
+	// CPUs: honor `cpus` or `deploy.resources.limits.cpus`.
+	var cpus *uint32
 	if svc.CPUS > 0 {
 		c := uint32(svc.CPUS)
 		if c < 1 {
 			c = 1
 		}
-		cpus = c
+		cpus = &c
 	} else if svc.Deploy != nil && svc.Deploy.Resources.Limits != nil && svc.Deploy.Resources.Limits.NanoCPUs > 0 {
 		c := uint32(svc.Deploy.Resources.Limits.NanoCPUs)
 		if c < 1 {
 			c = 1
 		}
-		cpus = c
+		cpus = &c
 	}
 
-	// Memory: honor `mem_limit` or `deploy.resources.limits.memory`, default 4096 MiB.
-	memMiB := uint64(4096)
-	if svc.MemLimit > 0 {
-		memMiB = uint64(svc.MemLimit) / (1024 * 1024)
-		if memMiB < 256 {
-			memMiB = 256
-		}
-	} else if svc.Deploy != nil && svc.Deploy.Resources.Limits != nil && svc.Deploy.Resources.Limits.MemoryBytes > 0 {
-		memMiB = uint64(svc.Deploy.Resources.Limits.MemoryBytes) / (1024 * 1024)
-		if memMiB < 256 {
-			memMiB = 256
-		}
+	// Leave unspecified limits to the node for both build and run.
+	var memMiB *uint64
+	limit := svc.MemLimit
+	if limit == 0 && svc.Deploy != nil && svc.Deploy.Resources.Limits != nil {
+		limit = svc.Deploy.Resources.Limits.MemoryBytes
+	}
+	if limit > 0 {
+		mib := uint64(limit) / (1024 * 1024)
+		memMiB = &mib
 	}
 
+	if ext.Snapshot != "" && (ext.Kernel != "" || ext.Firmware != "" || ext.BootArgs != "") {
+		return ServicePlan{}, fmt.Errorf("snapshot boot configuration is frozen")
+	}
 	profile := ""
 	switch strings.ToLower(strings.TrimSpace(ext.Profile)) {
 	case "":
@@ -425,8 +423,6 @@ func planOneService(
 			}
 			secretsMap[id] = base64.StdEncoding.EncodeToString(secBytes)
 		}
-		cCopy := cpus
-		mCopy := memMiB
 		buildPlan = &BuildPlan{
 			ServiceName:      svcName,
 			Tag:              imageName,
@@ -438,8 +434,8 @@ func planOneService(
 			NoCache:          b.NoCache,
 			Pull:             b.Pull,
 			Secrets:          secretsMap,
-			Cpus:             &cCopy,
-			MemoryMiB:        &mCopy,
+			Cpus:             cpus,
+			MemoryMiB:        memMiB,
 		}
 	}
 
@@ -471,36 +467,34 @@ func planOneService(
 	labels[LabelComposeService] = svcName
 
 	sp := ServicePlan{
-		ExplicitCPUs:   svc.CPUS > 0 || (svc.Deploy != nil && svc.Deploy.Resources.Limits != nil && svc.Deploy.Resources.Limits.NanoCPUs > 0),
-		ExplicitMemory: svc.MemLimit > 0 || (svc.Deploy != nil && svc.Deploy.Resources.Limits != nil && svc.Deploy.Resources.Limits.MemoryBytes > 0),
-		Name:           svcName,
-		VmID:           vmID,
-		Image:          imageName,
-		Snapshot:       ext.Snapshot,
-		PullLazy:       pullLazy,
-		Build:          buildPlan,
-		DependsOn:      deps,
-		Cpus:           cpus,
-		MemoryMiB:      memMiB,
-		Profile:        profile,
-		DisplayW:       dispW,
-		DisplayH:       dispH,
-		HiDPI:          ext.HiDPI,
-		DiskBackend:    diskBackend,
-		Firmware:       ext.Firmware,
-		Kernel:         ext.Kernel,
-		BootArgs:       ext.BootArgs,
-		Camera:         ext.Camera,
-		CameraLabel:    ext.CameraLabel,
-		MountSlots:     ext.MountSlots,
-		Mounts:         mounts,
-		Ports:          ports,
-		Environment:    envMap,
-		WorkingDir:     svc.WorkingDir,
-		User:           svc.User,
-		Entrypoint:     []string(svc.Entrypoint),
-		Command:        []string(svc.Command),
-		Labels:         labels,
+		Name:        svcName,
+		VmID:        vmID,
+		Image:       imageName,
+		Snapshot:    ext.Snapshot,
+		PullLazy:    pullLazy,
+		Build:       buildPlan,
+		DependsOn:   deps,
+		Cpus:        cpus,
+		MemoryMiB:   memMiB,
+		Profile:     profile,
+		DisplayW:    dispW,
+		DisplayH:    dispH,
+		HiDPI:       ext.HiDPI,
+		DiskBackend: diskBackend,
+		Firmware:    ext.Firmware,
+		Kernel:      ext.Kernel,
+		BootArgs:    ext.BootArgs,
+		Camera:      ext.Camera,
+		CameraLabel: ext.CameraLabel,
+		MountSlots:  ext.MountSlots,
+		Mounts:      mounts,
+		Ports:       ports,
+		Environment: envMap,
+		WorkingDir:  svc.WorkingDir,
+		User:        svc.User,
+		Entrypoint:  []string(svc.Entrypoint),
+		Command:     []string(svc.Command),
+		Labels:      labels,
 	}
 	sp.ConfigHash = computeServiceConfigHash(sp)
 	sp.Labels[LabelComposeConfigHash] = sp.ConfigHash
@@ -701,7 +695,13 @@ func (sp ServicePlan) createRequest(dataDir string) map[string]any {
 	if sp.CameraLabel != "" {
 		cfg["camera_label"] = sp.CameraLabel
 	}
-	req := map[string]any{"config": cfg, "explicit_cpus": sp.ExplicitCPUs, "explicit_memory": sp.ExplicitMemory}
+	if sp.Cpus == nil {
+		delete(cfg, "cpus")
+	}
+	if sp.MemoryMiB == nil {
+		delete(cfg, "memory_mib")
+	}
+	req := map[string]any{"config": cfg}
 	sp.applyHardware(req)
 	return req
 }

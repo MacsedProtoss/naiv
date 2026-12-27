@@ -136,6 +136,17 @@ pub fn utc_rfc3339_now() -> String {
 /// Write `oci-spec`-validated `config.json` & `manifest.json`, local blob symlinks, and return
 /// the finalized [`ImageRecord`].
 pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
+    input
+        .image_kind
+        .validate_boot(
+            input.machine_type,
+            input.kernel_path.as_ref().is_some_and(|p| p.is_file()),
+            input.aux_path.is_some(),
+            input.ecid,
+            input.boot_args.as_deref(),
+            &input.devices,
+        )
+        .map_err(anyhow::Error::msg)?;
     let blob_store = BlobStore::new(&input.data_dir);
     let dir_name = safe_image_dir_name(&input.image_name);
     let image_dir = input.data_dir.join("images").join(&dir_name);

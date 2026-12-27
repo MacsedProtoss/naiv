@@ -110,14 +110,18 @@ services:
 		t.Fatalf("expected 2 active services, got %d: %v", len(plan.Services), plan.Services)
 	}
 	// Multi-file override applied: base.cpus overridden from 4 -> 6!
-	if plan.Services["base"].Cpus != 6 {
-		t.Fatalf("expected base.Cpus=6 from override, got %d", plan.Services["base"].Cpus)
+	if plan.Services["base"].Cpus == nil || *plan.Services["base"].Cpus != 6 {
+		t.Fatalf("expected base.Cpus=6 from override, got %v", plan.Services["base"].Cpus)
 	}
 	if plan.Services["base"].Image != "team/base:v2" {
 		t.Fatalf("expected .env interpolated image team/base:v2, got %q", plan.Services["base"].Image)
 	}
 	// x-nai extension decoded with .env interpolation!
 	app := plan.Services["app"]
+	cfg := app.createRequest(dir)["config"].(map[string]any)
+	if cfg["cpus"] != nil || cfg["memory_mib"] != nil || app.Build.Cpus != nil || app.Build.MemoryMiB != nil {
+		t.Fatal("omitted service resources must stay absent in build and run requests")
+	}
 	if app.Profile != "macos-gui" || !app.HiDPI || app.DisplayW == nil || *app.DisplayW != 1920 || *app.DisplayH != 1080 || app.MountSlots != 2 {
 		t.Fatalf("unexpected app x-nai fields: %+v", app)
 	}

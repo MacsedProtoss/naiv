@@ -70,6 +70,8 @@ impl VmStateBlob {
 pub struct SnapshotPublishState {
     pub mode: SnapshotCommitMode,
     pub published_at_unix: u64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    warm_files: std::collections::BTreeMap<String, (u64, Option<String>)>,
 }
 
 /// Manages snapshot directories under `<data_root>/snapshots/<snapshot_id>/`.
@@ -140,7 +142,30 @@ impl SnapshotStore {
             }
         }
 
+        let mut warm_files = std::collections::BTreeMap::new();
+        if manifest.warm_version.is_some() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("invalid artifact name"))?;
+                if !entry.file_type()?.is_file()
+                    || matches!(name.as_str(), "manifest.json" | "state.json" | "lease.lock")
+                {
+                    continue;
+                }
+                let digest =
+                    if matches!(name.as_str(), "vmstate.bin" | "regions.bin" | "ram.ranges") {
+                        Some(artifact_digest(&entry.path())?)
+                    } else {
+                        None
+                    };
+                warm_files.insert(name, (entry.metadata()?.len(), digest));
+            }
+        }
         let state = SnapshotPublishState {
+            warm_files,
             mode,
             published_at_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -162,6 +187,46 @@ impl SnapshotStore {
             }
         }
         Ok(dir)
+    }
+
+    /// A transient I/O error is not evidence of corruption. Only invalidate
+    /// missing or changed files. Never scan sparse RAM on the launch path.
+    pub fn warm_files_intact(
+        &self,
+        manifest: &SnapshotManifest,
+        verify_state: bool,
+    ) -> Result<bool> {
+        let id = &manifest.snapshot_id;
+        Self::validate_id(id)?;
+        let state = match self.load_publish_state(id) {
+            Ok(state) => state,
+            Err(e) if e.is::<serde_json::Error>() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if !["regions.bin", &manifest.vmstate_file, &manifest.ram_file]
+            .iter()
+            .all(|name| state.warm_files.contains_key(*name))
+        {
+            return Ok(false);
+        }
+        for (name, (len, digest)) in state.warm_files {
+            Self::validate_id(&name)?;
+            let path = self.snapshot_dir(id).join(name);
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() && meta.len() == len => {}
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e.into()),
+            }
+            if verify_state {
+                if let Some(expected) = digest {
+                    if artifact_digest(&path)? != expected {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Read manifest of a published snapshot (`state.json` must exist).
@@ -315,6 +380,12 @@ impl SnapshotStore {
             return Ok(manifest);
         }
 
+        if manifest.warm_version.is_some() {
+            ensure!(
+                self.warm_files_intact(&manifest, true)?,
+                "cannot promote a damaged warm snapshot"
+            );
+        }
         let mut digests = std::collections::BTreeMap::new();
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
@@ -533,6 +604,28 @@ mod tests {
             })
             .is_err());
         assert_eq!(fs::read(path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn warm_artifacts_detect_truncation_and_same_size_state_changes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = SnapshotStore::new(tmp.path())?;
+        let mut m = sample_manifest("warm", None);
+        m.warm_version = Some("v1".into());
+        let dir = store.snapshot_dir("warm");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("regions.bin"), b"regions")?;
+        fs::write(dir.join("vmstate.bin"), b"state")?;
+        fs::write(dir.join("ram.base"), b"ram")?;
+        store.publish_snapshot(&m, SnapshotCommitMode::Sealed)?;
+        assert!(store.warm_files_intact(&m, true)?);
+        fs::write(dir.join("vmstate.bin"), b"wrong")?;
+        assert!(store.warm_files_intact(&m, false)?);
+        assert!(!store.warm_files_intact(&m, true)?);
+        assert!(store.promote_snapshot("warm").is_err());
+        fs::write(dir.join("ram.base"), b"")?;
+        assert!(!store.warm_files_intact(&m, false)?);
+        Ok(())
     }
 
     fn sample_manifest(id: &str, parent_id: Option<&str>) -> SnapshotManifest {

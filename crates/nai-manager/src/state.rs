@@ -138,6 +138,24 @@ pub(crate) fn warm_version(rec: &ImageRecord) -> Option<String> {
     ))
 }
 
+pub(crate) fn default_hardware(img: &ImageRecord) -> Result<nai_protocol::Hardware> {
+    let (devices, cpus, memory_mib) = resolve_image_hardware(
+        img.machine_type,
+        &img.devices,
+        img.recommend.as_ref(),
+        None,
+        None,
+        &[],
+    )?;
+    Ok(nai_protocol::Hardware {
+        devices: devices.canonical(),
+        cpus,
+        memory_mib,
+        network_interfaces: nai_protocol::default_network_interfaces(),
+    })
+}
+
+/// Resolve cold boot, warm and build hardware before consulting any snapshot.
 pub(crate) fn resolve_image_hardware(
     machine: nai_protocol::MachineType,
     devices: &nai_protocol::Devices,
@@ -164,9 +182,12 @@ pub(crate) fn resolve_image_hardware(
                 u32::MAX
             })
     });
-    let memory = memory
-        .or_else(|| recommend.and_then(|r| r.memory_mb))
-        .unwrap_or(4096);
+    let memory = memory.unwrap_or_else(|| {
+        recommend
+            .and_then(|r| r.memory_mb)
+            .unwrap_or(4096)
+            .min(limits.max_memory_mib)
+    });
     check_node_limits(cpus, memory, &limits)?;
     Ok((devices, cpus, memory))
 }
@@ -441,6 +462,7 @@ pub(crate) struct ManagerState {
     /// Per-reference single-flight locks serializing concurrent on-demand OCI pulls on this node.
     pub(crate) pull_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Single-flight set of canonical image names currently undergoing background warm-snapshot refresh.
+    pub(crate) warm_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub(crate) rewarm_in_flight: Mutex<HashSet<String>>,
     pub(crate) vms: Mutex<HashMap<String, PersistedVm>>,
     pub(crate) volumes: Mutex<HashMap<String, VolumeRecord>>,
@@ -507,6 +529,7 @@ impl ManagerState {
             network_update_lock: tokio::sync::Mutex::new(()),
             images: Mutex::new(images),
             pull_locks: Mutex::new(HashMap::new()),
+            warm_locks: Mutex::new(HashMap::new()),
             rewarm_in_flight: Mutex::new(HashSet::new()),
             vms: Mutex::new(vms),
             volumes: Mutex::new(volumes),
@@ -1454,6 +1477,15 @@ impl ManagerState {
                     requested_slots <= reserved_fs_slots,
                     "not enough reserved virtio-fs slots"
                 );
+                let dax_mode: nai_protocol::DaxMode = params
+                    .get("dax_mode")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()?
+                    .unwrap_or_default();
+                anyhow::ensure!(
+                    manifest.dax.is_none() || dax_mode != nai_protocol::DaxMode::Disabled,
+                    "snapshot requires DAX"
+                );
                 let mut memory_reclaim: nai_protocol::MemoryReclaimConfig = params
                     .get("memory_reclaim")
                     .map(|v| serde_json::from_value(v.clone()))
@@ -1574,7 +1606,7 @@ impl ManagerState {
                         memory_reclaim,
                         tools_dir: None,
                         tools_digest: manifest.tools_digest.clone(),
-                        dax_mode: nai_protocol::DaxMode::Auto,
+                        dax_mode,
                         dax_file: manifest.dax.as_ref().map(|d| d.path.clone()),
                     },
                 };
@@ -2730,33 +2762,86 @@ impl ManagerState {
         true
     }
 
+    pub(crate) fn warm_manifest(
+        &self,
+        id: &str,
+        verify_state: bool,
+    ) -> Result<Option<SnapshotManifest>> {
+        let manifest = match self.snapshots.load_manifest(id) {
+            Ok(m) => Some(m),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() != std::io::ErrorKind::NotFound) =>
+            {
+                return Err(e)
+            }
+            Err(_) => None,
+        };
+        if let Some(m) = manifest {
+            if self.snapshots.warm_files_intact(&m, verify_state)? {
+                return Ok(Some(m));
+            }
+        }
+        // Detach aliases only. Existing children may still depend on the disk.
+        self.invalidate_warm(id);
+        Ok(None)
+    }
+
+    fn invalidate_warm(&self, id: &str) {
+        let mut images = self.images.lock();
+        let mut changed = false;
+        for image in images.values_mut() {
+            if image.warm_snapshot_id.as_deref() == Some(id) {
+                image.warm_snapshot_id = None;
+                changed = true;
+            }
+        }
+        drop(images);
+        if changed {
+            if let Err(e) = self.persist_images() {
+                tracing::error!(%e,"persist warm invalidation");
+            }
+        }
+    }
+
+    /// Attempt to start a VM via its image's local APFS Warm Snapshot (`Template = Warm Snapshot
+    /// COW Fork`). Returns `Some(VmRecord JSON)` on instant COW fork hit, or `None` (with a clear
+    /// structured log message) whenever cold boot should be used instead.
     pub(crate) async fn try_start_from_image_warm_snapshot(
         self: &Arc<Self>,
         config: &LaunchConfig,
         img: &ImageRecord,
     ) -> Option<Value> {
         let snap_id = img.warm_snapshot_id.as_deref()?;
-        let manifest = self.snapshots.load_manifest(snap_id).ok()?;
-        if manifest.warm_version.as_ref() != Some(&warm_version(img)?) {
+        let hardware = default_hardware(img).ok()?;
+        if hardware != config.vm.hardware()
+            || !config
+                .runtime
+                .memory_reclaim
+                .mode
+                .attaches_balloon_on_cold_boot()
+        {
             return None;
         }
-        let local_abi = nai_protocol::current_host_abi();
-        let mut cfg_for_check = config.clone();
-        if cfg_for_check.runtime.tools_digest.is_none() {
-            cfg_for_check.runtime.tools_digest = self.resolve_tools().map(|t| t.digest);
+        let version = warm_version(img)?;
+        let Some(manifest) = self.warm_manifest(snap_id, false).ok()? else {
+            self.spawn_background_rewarm(img.name.clone(), "damaged warm snapshot");
+            return None;
+        };
+        let tools = self.resolve_tools().map(|t| t.digest);
+        if let Err(reason) = validate_warm_snapshot(
+            &manifest,
+            img,
+            &version,
+            &hardware,
+            &nai_protocol::current_host_abi(),
+            tools.as_deref(),
+        ) {
+            self.spawn_background_rewarm(img.name.clone(), &reason);
+            return None;
         }
-        if let Err(reason) =
-            evaluate_warm_snapshot_eligibility(&manifest, img, &local_abi, &cfg_for_check)
-        {
-            tracing::info!(
-                image = %img.name,
-                snapshot_id = %snap_id,
-                reason = %reason,
-                "skipping image warm snapshot; falling back to cold boot"
-            );
-            if should_auto_rewarm(&reason) {
-                self.spawn_background_rewarm(img.name.clone(), &reason);
-            }
+        if let Err(reason) = matches_request(&manifest, img, config) {
+            tracing::info!(image = %img.name, %snap_id, %reason, "using cold boot for this request");
             return None;
         }
 
@@ -2773,6 +2858,7 @@ impl ManagerState {
             "camera_label": config.runtime.camera_label,
             "vcpu_scheduling": config.runtime.vcpu_scheduling,
             "memory_reclaim": config.runtime.memory_reclaim,
+            "dax_mode": config.runtime.dax_mode,
             "networks": config.runtime.networks,
             "network_policy": config.runtime.network_policy,
             "network_airgapped": config.runtime.network_airgapped,
@@ -2790,6 +2876,9 @@ impl ManagerState {
                 Some(val)
             }
             Err(e) => {
+                if matches!(self.warm_manifest(snap_id, true), Ok(None)) {
+                    self.spawn_background_rewarm(img.name.clone(), "damaged warm snapshot");
+                }
                 tracing::warn!(
                     vm_id = %config.vm_id,
                     image = %img.name,
@@ -3417,39 +3506,31 @@ fn strip_oci_scheme_for_match(raw: &str) -> &str {
         .unwrap_or(t)
 }
 
-/// Returns `true` when a warm snapshot eligibility rejection indicates the stored snapshot itself
-/// is stale relative to the current host/runtime (as opposed to per-VM user overrides such as
-/// `--cpus`, `--memory`, `--no-dax`, or custom `--boot-args`), so a background refresh is warranted.
-pub(crate) fn should_auto_rewarm(reason: &str) -> bool {
-    reason.starts_with("tools_digest mismatch")
-        || reason.starts_with("kernel_digest mismatch")
-        || reason.starts_with("host_abi mismatch")
-        || reason.starts_with("snapshot schema mismatch")
-}
-
-/// Pure compatibility gate checking whether `manifest` can safely satisfy `config` via COW fork.
-///
-/// Enforces:
-/// 1. Snapshot is published.
-/// 2. `host_abi` matches `local_host_abi` when recorded on the manifest (guarding against
-///    cross-Apple-Silicon-generation ISA differences and opaque `hv_gic_state` drift).
-/// 3. Resolved devices, CPUs and memory match the frozen snapshot geometry.
-/// 4. Storage backend and boot mode do not conflict with the snapshot's booted kernel/disk.
-/// 5. Direct (non-named-volume) mounts fit within the snapshot's frozen PCIe `mount_slots`.
-pub(crate) fn evaluate_warm_snapshot_eligibility(
+/// Only failures here make the image's default cache stale. Explicit forks
+/// validate the selected snapshot independently of today's image defaults.
+pub(crate) fn validate_warm_snapshot(
     manifest: &SnapshotManifest,
     img: &ImageRecord,
+    version: &str,
+    hardware: &nai_protocol::Hardware,
     local_host_abi: &str,
-    config: &LaunchConfig,
+    tools_digest: Option<&str>,
 ) -> std::result::Result<(), String> {
-    if manifest.hardware() != config.vm.hardware()
+    if manifest.warm_version.as_deref() != Some(version) {
+        return Err("warm version mismatch".into());
+    }
+    if manifest.machine_type != img.machine_type
+        || !manifest.balloon
+        || &manifest.hardware() != hardware
         || !manifest.memory_bytes.is_multiple_of(1024 * 1024)
     {
-        return Err(format!(
-            "hardware mismatch (requested={:?}, snapshot={:?})",
-            config.vm.hardware(),
-            manifest.hardware()
-        ));
+        return Err("default hardware mismatch".into());
+    }
+    if manifest.kernel_digest != img.lineage.kernel_digest {
+        return Err("kernel_digest mismatch".into());
+    }
+    if manifest.tools_digest.as_deref() != tools_digest {
+        return Err("tools_digest mismatch".into());
     }
     if manifest.schema_version != nai_protocol::SNAPSHOT_SCHEMA_VERSION {
         return Err(format!(
@@ -3468,6 +3549,18 @@ pub(crate) fn evaluate_warm_snapshot_eligibility(
             ));
         }
     }
+    Ok(())
+}
+
+/// Request-specific overrides must never invalidate a shared default.
+fn matches_request(
+    manifest: &SnapshotManifest,
+    img: &ImageRecord,
+    config: &LaunchConfig,
+) -> std::result::Result<(), String> {
+    if manifest.hardware() != config.vm.hardware() {
+        return Err("hardware mismatch".into());
+    }
     // Enforce kernel_digest consistency: swapping an image's detached `kernel` OCI layer or
     // passing an explicit `--kernel-override` invalidates any warm snapshot from a different kernel.
     if matches!(&config.vm.machine, MachineConfig::VmappleV1 { assets, .. } if assets.kernel_override.is_some() && assets.kernel_override != img.kernel_path)
@@ -3485,7 +3578,8 @@ pub(crate) fn evaluate_warm_snapshot_eligibility(
             manifest.kernel_digest, effective_kernel_digest
         ));
     }
-    if manifest.tools_digest.as_deref() != config.runtime.tools_digest.as_deref() {
+    if config.runtime.tools_digest.is_some() && manifest.tools_digest != config.runtime.tools_digest
+    {
         return Err(format!(
             "tools_digest mismatch (snapshot={:?}, current={:?})",
             manifest.tools_digest, config.runtime.tools_digest
@@ -4283,7 +4377,31 @@ exit 1
     }
 
     #[test]
-    fn evaluate_warm_snapshot_eligibility_checks_abi_geometry_boot_and_mounts() {
+    fn image_limits_bound_recommendations_only() {
+        let l = nai_build::BuildResourceLimits::host_default();
+        let rec = nai_protocol::ImageRecommendConfig {
+            cpus: Some(l.max_cpus + 1),
+            memory_mb: Some(l.max_memory_mib + 1),
+        };
+        let resolve = |c, m| {
+            resolve_image_hardware(
+                Default::default(),
+                &Devices::default(),
+                Some(&rec),
+                c,
+                m,
+                &[],
+            )
+        };
+        let (_, c, m) = resolve(None, None).unwrap();
+        assert_eq!((c, m), (l.max_cpus, l.max_memory_mib));
+        assert_eq!(resolve(Some(1), None).unwrap().1, 1);
+        assert!(resolve(Some(c + 1), None).is_err());
+        assert!(resolve(None, Some(m + 1)).is_err());
+    }
+
+    #[test]
+    fn matches_request_checks_abi_geometry_boot_and_mounts() {
         let local_abi = "macos-aarch64-cpu6f5129ac-25F71";
         let mut manifest = SnapshotManifest {
             image: None,
@@ -4294,7 +4412,7 @@ exit 1
                 ecid: None,
                 assets: Default::default(),
             },
-            warm_version: None,
+            warm_version: Some("current".into()),
             schema_version: nai_protocol::SNAPSHOT_SCHEMA_VERSION,
             network_interfaces: nai_protocol::default_network_interfaces(),
             snapshot_id: "warm-1".to_string(),
@@ -4390,10 +4508,10 @@ exit 1
         cfg.vm.memory_mib = 4096;
 
         cfg.vm.reserved_fs_slots = 2;
-        assert!(evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).is_err());
+        assert!(matches_request(&manifest, &img, &cfg).is_err());
         cfg.vm.reserved_fs_slots = 0;
         cfg.runtime.memory_reclaim.mode = nai_protocol::MemoryReclaimMode::None;
-        assert!(evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).is_err());
+        assert!(matches_request(&manifest, &img, &cfg).is_err());
         cfg.runtime.memory_reclaim.mode = nai_protocol::MemoryReclaimMode::Auto;
         assert!(image_machine(
             &img,
@@ -4405,7 +4523,7 @@ exit 1
         .is_err());
 
         // 1. Clean default match -> Ok
-        assert!(evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).is_ok());
+        assert!(matches_request(&manifest, &img, &cfg).is_ok());
 
         validate_snapshot_request(&manifest, &json!({"cpus":manifest.cpus})).unwrap();
         for request in [
@@ -4423,17 +4541,21 @@ exit 1
             );
         }
         manifest.network_interfaces.clear();
-        let mismatch =
-            evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        let mismatch = matches_request(&manifest, &img, &cfg).unwrap_err();
         assert!(mismatch.contains("hardware mismatch"));
-        assert!(!should_auto_rewarm(&mismatch));
         manifest.network_interfaces = cfg.vm.network_interfaces.clone();
 
+        let hardware = cfg.vm.hardware();
+        let validate = |m: &SnapshotManifest| {
+            validate_warm_snapshot(m, &img, "current", &hardware, local_abi, None)
+        };
+        validate(&manifest).unwrap();
         manifest.schema_version -= 1;
-        let stale =
-            evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
-        assert!(should_auto_rewarm(&stale));
+        assert!(validate(&manifest).is_err());
         manifest.schema_version = nai_protocol::SNAPSHOT_SCHEMA_VERSION;
+        manifest.warm_version = Some("old".into());
+        assert!(validate(&manifest).is_err());
+        manifest.warm_version = Some("current".into());
 
         // 1b. Custom firmware_path override -> Err
         cfg.vm.machine = MachineConfig::VmappleV1 {
@@ -4442,7 +4564,7 @@ exit 1
             ecid: None,
             assets: Default::default(),
         };
-        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        let err = matches_request(&manifest, &img, &cfg).unwrap_err();
         assert!(err.contains("firmware_path"), "got: {err}");
         cfg.vm.machine = MachineConfig::VmappleV1 {
             firmware_path: nai_protocol::default_firmware_path(),
@@ -4453,25 +4575,26 @@ exit 1
 
         // 2. Host ABI mismatch -> Err
         manifest.host_abi = Some("macos-aarch64-cpu1b588bb3-24A335".to_string());
-        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        let err = validate(&manifest).unwrap_err();
         assert!(err.contains("host_abi mismatch"), "got: {err}");
         manifest.host_abi = Some(local_abi.to_string());
 
         // Recommendations and defaults must be just as binding as explicit overrides.
         cfg.vm.cpus = 8;
-        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        validate(&manifest).unwrap();
+        let err = matches_request(&manifest, &img, &cfg).unwrap_err();
         assert!(err.contains("hardware mismatch"), "got: {err}");
         cfg.vm.cpus = 4;
 
         // 4. Explicit --memory mismatch -> Err
         cfg.vm.memory_mib = 8192;
-        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        let err = matches_request(&manifest, &img, &cfg).unwrap_err();
         assert!(err.contains("hardware mismatch"), "got: {err}");
         cfg.vm.memory_mib = 4096;
 
         // 5. Device mismatch -> Err
         cfg.vm.devices = Devices::desktop();
-        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        let err = matches_request(&manifest, &img, &cfg).unwrap_err();
         assert!(err.contains("hardware mismatch"), "got: {err}");
         cfg.vm.devices = Devices::default();
 
@@ -4493,25 +4616,27 @@ exit 1
         cfg.vm
             .storage
             .set_mounts(vec![mk_bind("m0", "/Volumes/m0")]);
-        assert!(evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).is_ok());
+        assert!(matches_request(&manifest, &img, &cfg).is_ok());
         cfg.vm.storage.set_mounts(vec![
             mk_bind("m0", "/Volumes/m0"),
             mk_bind("m1", "/Volumes/m1"),
         ]);
-        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        let err = matches_request(&manifest, &img, &cfg).unwrap_err();
         assert!(err.contains("mount_slots"), "got: {err}");
         cfg.vm.storage.set_mounts(vec![]);
 
         // 7. Kernel digest mismatch or custom `--kernel-override` invalidates warm snapshot!
         manifest.kernel_digest = Some("sha256:oldkernel".to_string());
-        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        assert!(validate(&manifest).is_err());
+        let err = matches_request(&manifest, &img, &cfg).unwrap_err();
         assert!(err.contains("kernel_digest mismatch"), "got: {err}");
         manifest.kernel_digest = None;
 
         // 7b. Tools digest mismatch (host upgraded nai-agent) invalidates warm snapshot!
         manifest.tools_digest = Some("sha256:oldtools".to_string());
         cfg.runtime.tools_digest = Some("sha256:newtools".to_string());
-        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        assert!(validate(&manifest).is_err());
+        let err = matches_request(&manifest, &img, &cfg).unwrap_err();
         assert!(err.contains("tools_digest mismatch"), "got: {err}");
         manifest.tools_digest = None;
         cfg.runtime.tools_digest = None;
@@ -4524,9 +4649,9 @@ exit 1
             dyld_uuid: None,
             os_build: Some("25F71".to_string()),
         });
-        assert!(evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).is_ok());
+        assert!(matches_request(&manifest, &img, &cfg).is_ok());
         cfg.runtime.dax_mode = nai_protocol::DaxMode::Disabled;
-        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        let err = matches_request(&manifest, &img, &cfg).unwrap_err();
         assert!(err.contains("--no-dax"), "got: {err}");
         cfg.runtime.dax_mode = nai_protocol::DaxMode::Auto;
         manifest.dax = None;
@@ -4535,7 +4660,7 @@ exit 1
             panic!()
         };
         assets.kernel_override = Some(PathBuf::from("/tmp/custom-xnu.im4p"));
-        let err = evaluate_warm_snapshot_eligibility(&manifest, &img, local_abi, &cfg).unwrap_err();
+        let err = matches_request(&manifest, &img, &cfg).unwrap_err();
         assert!(err.contains("kernel_override"), "got: {err}");
     }
 
@@ -4685,6 +4810,7 @@ exit 1
         };
         cfg.vm.cpus = 4;
         cfg.vm.memory_mib = 4096;
+        cfg.runtime.dax_mode = nai_protocol::DaxMode::Disabled;
         let forked = st
             .try_start_from_image_warm_snapshot(&cfg, &st.find_image_record("warm-img:v1").unwrap())
             .await
@@ -4707,7 +4833,52 @@ exit 1
         assert!(forked_cfg.restore);
         let saved = st.vms.lock()["vm-from-warm"].config.clone();
         assert!(!saved.restore);
+        assert_eq!(forked_cfg.runtime.dax_mode, cfg.runtime.dax_mode);
+        assert_eq!(saved.runtime.dax_mode, cfg.runtime.dax_mode);
         assert_eq!(saved.disk_parent.as_deref(), Some("snap-ok"));
+        let vm = json!({"vm_id": "vm-from-warm"});
+        st.dispatch_rpc("stop_vm", json!({"vm_id":"vm-from-warm","force":true}))
+            .await
+            .unwrap();
+        st.dispatch_rpc("start_vm", vm).await.unwrap();
+        let restarted: LaunchConfig = serde_json::from_slice(
+            &std::fs::read(tmp.path().join("run/vm-from-warm/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(!restarted.restore);
+        assert_eq!(restarted.runtime.dax_mode, cfg.runtime.dax_mode);
+
+        // A damaged cache must be detached from all aliases, without deleting
+        // the disk still owned by the previously launched VM.
+        st.dispatch_rpc(
+            "tag_image",
+            json!({"source":"warm-img:v1","target":"alias:v1"}),
+        )
+        .await
+        .unwrap();
+        st.rewarm_in_flight.lock().insert("warm-img:v1".into());
+        let img = st.find_image_record("warm-img:v1").unwrap();
+        std::fs::write(
+            st.snapshots.snapshot_dir("snap-ok").join("vmstate.bin"),
+            b"bad",
+        )
+        .unwrap();
+        assert!(st
+            .try_start_from_image_warm_snapshot(&cfg, &img)
+            .await
+            .is_none());
+        for name in ["warm-img:v1", "alias:v1"] {
+            assert!(st
+                .find_image_record(name)
+                .unwrap()
+                .warm_snapshot_id
+                .is_none());
+        }
+        assert!(st
+            .snapshots
+            .snapshot_dir("snap-ok")
+            .join("disk.obd")
+            .exists());
         // Regression check (Finding #1): `warm_image` fails fast when the VMM exits early
         // The mock exits immediately after the startup handshake.
         let t0 = std::time::Instant::now();
@@ -4782,24 +4953,7 @@ exit 1
     }
 
     #[tokio::test]
-    async fn auto_rewarm_triggers_only_on_stale_snapshot_and_deduplicates() {
-        assert!(should_auto_rewarm(
-            "tools_digest mismatch (snapshot=a, current=b)"
-        ));
-        assert!(should_auto_rewarm(
-            "kernel_digest mismatch (snapshot=a, effective=b)"
-        ));
-        assert!(should_auto_rewarm(
-            "host_abi mismatch (snapshot=a, local=b)"
-        ));
-        assert!(!should_auto_rewarm(
-            "cpus mismatch (requested=8, snapshot=4)"
-        ));
-        assert!(!should_auto_rewarm("custom kernel_override requested"));
-        assert!(!should_auto_rewarm(
-            "warm snapshot requires Split-Mapping DAX, but --no-dax was requested"
-        ));
-
+    async fn auto_rewarm_deduplicates() {
         let tmp = tempfile::tempdir().unwrap();
         let st = test_state(&tmp);
         // Simulate an already in-flight refresh for the image: second call must deduplicate.
@@ -4878,7 +5032,7 @@ exit 1
             other => panic!("expected Ambrosia, got {other:?}"),
         }
 
-        // Also verify empty firmware_path passes `evaluate_warm_snapshot_eligibility`.
+        // Also verify empty firmware_path passes `matches_request`.
         let mut cfg_empty_fw = dummy_launch_config(tmp.path(), "vm-empty-fw", "img:v1");
         cfg_empty_fw.vm.machine = MachineConfig::VmappleV1 {
             firmware_path: PathBuf::new(),
@@ -4962,7 +5116,7 @@ exit 1
             dax: None,
             machine_type: Default::default(),
         };
-        evaluate_warm_snapshot_eligibility(&manifest, &img, "test-abi", &cfg_empty_fw).unwrap();
+        matches_request(&manifest, &img, &cfg_empty_fw).unwrap();
     }
 
     #[test]
