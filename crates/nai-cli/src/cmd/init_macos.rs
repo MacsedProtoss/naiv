@@ -603,6 +603,10 @@ async fn run_in_builder_vm(
     .await
 }
 
+fn is_terminal_vm_state(state: &str) -> bool {
+    matches!(state, "stopped" | "error" | "failed")
+}
+
 async fn wait_vm_agent_ready(
     client: &NaiClient,
     vm_id: &str,
@@ -624,7 +628,7 @@ async fn wait_vm_agent_ready(
             .await
         {
             let state = info.get("state").and_then(|v| v.as_str()).unwrap_or("");
-            if state == "stopped" || state == "error" {
+            if is_terminal_vm_state(state) {
                 bail!("temporary VM '{vm_id}' exited prematurely (state={state})");
             }
         }
@@ -653,9 +657,11 @@ async fn wait_vm_agent_ready(
     }
 }
 
-/// Boot Stock `root.raw` once in headless mode so `firstboot.sh` creates the default user and
-/// disables Spotlight/Updates, extracts `dyld_shared_cache_arm64e` UUID if not yet known, then
-/// cleanly `quiesce_fs` + `poweroff` before OverlayBD sealing.
+/// Boot Stock `root.raw` once with desktop devices (matching the unmodified SSV where
+/// `WindowServer` is enabled, preventing `WindowServer` crash-loops during convergence) so
+/// `firstboot.sh` creates the default user and disables Spotlight/Updates, extracts
+/// `dyld_shared_cache_arm64e` UUID if not yet known, then cleanly `quiesce_fs` + `poweroff`
+/// before OverlayBD sealing.
 async fn converge_stock_firstboot(
     client: &NaiClient,
     root_raw: &Path,
@@ -675,7 +681,7 @@ async fn converge_stock_firstboot(
 
         labels: Default::default(),
         vm: nai_protocol::VmConfig {
-            devices: Devices::default(),
+            devices: Devices::desktop(),
             machine: MachineConfig::VmappleV1 {
                 firmware_path: nai_protocol::default_firmware_path(),
                 boot_args: Some("serial=3".to_string()),
@@ -723,7 +729,7 @@ async fn converge_stock_firstboot(
         },
     };
 
-    eprintln!("[init] running Stock headless first-boot convergence ({vm_id})...");
+    eprintln!("[init] running Stock first-boot convergence ({vm_id})...");
     let started: VmRecord = client
         .post_typed(
             "/v1/vms",
@@ -1737,5 +1743,15 @@ mod tests {
         // Mismatched build is rejected with exact diagnostic
         let err = resolve_kernel_spec(tmp.path(), "naios", "26B123").unwrap_err();
         assert!(err.to_string().contains("25F71") && err.to_string().contains("26B123"));
+    }
+
+    #[test]
+    fn is_terminal_vm_state_includes_failed_stopped_and_error() {
+        assert!(is_terminal_vm_state("failed"));
+        assert!(is_terminal_vm_state("stopped"));
+        assert!(is_terminal_vm_state("error"));
+        assert!(!is_terminal_vm_state("running"));
+        assert!(!is_terminal_vm_state("starting"));
+        assert!(!is_terminal_vm_state(""));
     }
 }
