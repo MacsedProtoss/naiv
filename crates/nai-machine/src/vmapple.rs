@@ -93,6 +93,7 @@ impl Machine for Vmapple {
                 apple.aes0.restore_state(aes);
                 pvg.as_ref()
             }
+            _ => anyhow::bail!("wrong Vmapple snapshot"),
         };
         if config.devices.has(nai_protocol::Device::Gpu) {
             let bus = &mut *ctx.bus;

@@ -256,6 +256,7 @@ impl PciSlot {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MachineState {
+    NaiVirtArm64V1,
     VmappleV1 {
         rtc: i64,
         aes: crate::aes::AesState,

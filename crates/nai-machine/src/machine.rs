@@ -65,3 +65,47 @@ pub trait Machine: Sized + Send + Sync + 'static {
     ) -> Result<machine::Console>;
     fn boot(vm: &VmMachine<Self>) -> Result<BootHandover>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nai_devices::GuestMemory;
+
+    #[test]
+    fn arm64_layouts_keep_mmio_outside_dram() {
+        let native = NaiVirt::LAYOUT;
+        let apple = Vmapple::LAYOUT;
+        assert_eq!(native.ram_base, 0x8000_0000);
+        assert_eq!(apple.ram_base, 0x1_0000_0000);
+        assert_eq!(
+            (native.pci_mmio, native.pci_mmio_size),
+            (0x2800_0000, 0x1700_0000)
+        );
+        assert_eq!(
+            (apple.pci_mmio, apple.pci_mmio_size),
+            (0x5000_0000, 0xb000_0000)
+        );
+        for l in [native, apple] {
+            assert!(l.pci_mmio + l.pci_mmio_size <= l.ram_base);
+            assert!(l.ecam + l.ecam_size <= l.ram_base);
+            assert!(l.ecam + l.ecam_size <= l.pci_mmio || l.pci_mmio + l.pci_mmio_size <= l.ecam);
+        }
+    }
+
+    #[test]
+    fn firmware_and_panic_ram_are_machine_local() -> Result<()> {
+        fn memory<M: Machine>() -> Result<MachineMemory> {
+            let ram = CanonicalMemory::allocate(M::LAYOUT.ram_base, 0x4000)?;
+            MachineMemory::new_with_options(ram, None, M::LAYOUT.dax, M::REGIONS)
+        }
+        let native = memory::<NaiVirt>()?;
+        let apple = memory::<Vmapple>()?;
+        for base in [vmapple::FIRMWARE_BASE, vmapple::CONFIG_BLOCK_BASE] {
+            assert!(native.write_bytes(base, &[1]).is_err());
+            apple.write_bytes(base, &[1])?;
+        }
+        native.write_bytes(0x4700_0000, &[1])?;
+        assert!(apple.write_bytes(0x4700_0000, &[1]).is_err());
+        Ok(())
+    }
+}

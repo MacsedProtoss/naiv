@@ -1308,8 +1308,11 @@ fn parse_import_op(
                         "vmapple-v1" | "vmapple-direct" | "vmapple" | "ambrosia" => {
                             MachineType::VmappleV1
                         }
+                        "nai-virt-arm64-v1" | "direct-kernel" | "direct" => {
+                            MachineType::NaiVirtArm64V1
+                        }
                         other => bail!(
-                            "Dockerfile line {line_no}: invalid IMPORT machine '{other}' (expected vmapple-v1 or vphone600ap-v1)"
+                            "Dockerfile line {line_no}: invalid IMPORT machine '{other}' (expected vmapple-v1, vphone600ap-v1 or nai-virt-arm64-v1)"
                         ),
                     });
                 }

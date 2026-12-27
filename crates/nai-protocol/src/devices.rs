@@ -248,6 +248,11 @@ impl Devices {
                     .into(),
             );
         }
+        if machine == crate::MachineType::NaiVirtArm64V1
+            && (self.display() || self.has(Device::Gpu))
+        {
+            return Err("nai-virt-arm64-v1 requires a headless configuration".into());
+        }
         if self.virtio_gpu_2d() {
             return Err(format!(
                 "{machine:?} does not support VirtIO GPU 2D scanout"

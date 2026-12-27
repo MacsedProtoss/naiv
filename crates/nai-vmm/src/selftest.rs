@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
 use nai_devices::GuestMemory;
-use nai_machine::{Machine, MachineAttachments, VmMachine, Vmapple};
+use nai_machine::{Machine, MachineAttachments, NaiVirt, VmMachine};
 use nai_net::VmUserspaceNat;
 use nai_protocol::{DiskBackendKind, LaunchConfig, MachineConfig, NetworkMode, SnapshotCommitMode};
 use nai_snapshot::{CanonicalMemory, SnapshotStore, PAGE_SIZE};
@@ -19,8 +19,8 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
     let mut code: Vec<u32> = Vec::new();
     // MOVZ/MOVK load the board UART and the DRAM marker address into x10/x11.
     for (reg, addr) in [
-        (10, Vmapple::LAYOUT.uart),
-        (11, Vmapple::LAYOUT.ram_base + 0x10000),
+        (10, NaiVirt::LAYOUT.uart),
+        (11, NaiVirt::LAYOUT.ram_base + 0x10000),
     ] {
         code.push(0xd2a0_0000 | (((addr >> 16) as u32 & 0xffff) << 5) | reg);
         code.push(0xf2c0_0000 | (((addr >> 32) as u32 & 0xffff) << 5) | reg);
@@ -54,11 +54,12 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         labels: std::collections::BTreeMap::new(),
         vm: nai_protocol::VmConfig {
             devices: nai_protocol::Devices::default(),
-            machine: MachineConfig::VmappleV1 {
-                firmware_path: kernel_path.clone(),
-                assets: Default::default(),
+            machine: MachineConfig::NaiVirtArm64V1 {
+                kernel_path: kernel_path.clone(),
+                dtb_path: None,
+                initrd_path: None,
                 boot_args: None,
-                ecid: None,
+                root_uuid: None,
             },
             cpus: 1,
             memory_mib: ram_size / (1024 * 1024),
@@ -103,7 +104,7 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
 
     let t0 = std::time::Instant::now();
     {
-        let base_ram = CanonicalMemory::allocate(Vmapple::LAYOUT.ram_base, ram_size)?;
+        let base_ram = CanonicalMemory::allocate(NaiVirt::LAYOUT.ram_base, ram_size)?;
         let base_disk: Arc<dyn BlockBackend> = Arc::new(OverlayBdBackend::create_and_open(
             &tmp.join("base-upper"),
             &[],
@@ -116,7 +117,7 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         base_disk.flush()?;
 
         let nat = VmUserspaceNat::new(tmp.join("base.dial.sock"));
-        let vm = VmMachine::<Vmapple>::build(
+        let vm = VmMachine::<NaiVirt>::build(
             make_cfg("vm-base", None),
             base_ram,
             base_disk,
@@ -127,10 +128,8 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
             MachineAttachments::default(),
         )?;
         anyhow::ensure!(vm.net_backend.is_none(), "unexpected NIC on bare machine");
-        vm.memory
-            .ram
-            .write_bytes(Vmapple::LAYOUT.ram_base, &code_bytes)?;
-        let _state = vm.run_vcpu0_until_stop(Vmapple::LAYOUT.ram_base, None, 1000)?;
+        NaiVirt::boot(&vm)?;
+        let _state = vm.run_vcpu0_until_stop(NaiVirt::LAYOUT.ram_base, None, 1000)?;
         let out = String::from_utf8_lossy(&vm.uart.captured_output()).to_string();
         if out != "BOOT:" {
             bail!("unexpected base UART output: {out:?}");
@@ -138,12 +137,12 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         let mut marker = [0u8; 4];
         vm.memory
             .ram
-            .read_bytes(Vmapple::LAYOUT.ram_base + 0x10000, &mut marker)?;
+            .read_bytes(NaiVirt::LAYOUT.ram_base + 0x10000, &mut marker)?;
         if u32::from_le_bytes(marker) != 0x1122_3344 {
             bail!("unexpected base RAM marker: {marker:x?}");
         }
         vm.memory
-            .write_bytes(Vmapple::REGIONS[1].0 + 16, b"REGION")?;
+            .write_bytes(NaiVirt::REGIONS[0].0 + 16, b"REGION")?;
         vm.save_snapshot(&store, "snap-base", None, SnapshotCommitMode::Committed)?;
     }
     let boot_snap_ms = t0.elapsed().as_millis();
@@ -152,7 +151,7 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
     let delta_bytes_a;
     {
         let (chain, _leases) = store.acquire_chain_leases("snap-base")?;
-        let ram = store.compose_memory(Vmapple::LAYOUT.ram_base, &chain)?;
+        let ram = store.compose_memory(NaiVirt::LAYOUT.ram_base, &chain)?;
         let base_obd = store.snapshot_dir("snap-base").join("disk.obd");
         let disk: Arc<dyn BlockBackend> = Arc::new(OverlayBdBackend::create_and_open(
             &tmp.join("fork-a-upper"),
@@ -166,7 +165,7 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         let blob = nai_snapshot::VmStateBlob::read_from_file(
             &store.snapshot_dir("snap-base").join("vmstate.bin"),
         )?;
-        let vm = VmMachine::<Vmapple>::build(
+        let vm = VmMachine::<NaiVirt>::build(
             make_cfg("fork-a", Some("snap-base".into())),
             ram,
             disk.clone(),
@@ -191,8 +190,8 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         vm.restore_regions(&store.snapshot_dir("snap-base"))?;
         let mut region = [0; 6];
         vm.memory
-            .read_bytes(Vmapple::REGIONS[1].0 + 16, &mut region)?;
-        anyhow::ensure!(&region == b"REGION", "lost config block marker");
+            .read_bytes(NaiVirt::REGIONS[0].0 + 16, &mut region)?;
+        anyhow::ensure!(&region == b"REGION", "lost panic log marker");
         vm.restore_devices_from_blob(&blob)?;
         let mut vcpu0 = blob.vcpus[0].clone();
         vcpu0.gprs[1] = b'A' as u64;
@@ -206,7 +205,7 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         let mut m = [0u8; 8];
         vm.memory
             .ram
-            .read_bytes(Vmapple::LAYOUT.ram_base + 0x10000, &mut m)?;
+            .read_bytes(NaiVirt::LAYOUT.ram_base + 0x10000, &mut m)?;
         if u64::from_le_bytes(m) != 0xaaaa_aaaa_aaaa_aaaa {
             bail!("fork-a RAM write mismatch");
         }
@@ -232,7 +231,7 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
     let t_fork_b = std::time::Instant::now();
     {
         let (chain, _leases) = store.acquire_chain_leases("snap-base")?;
-        let ram = store.compose_memory(Vmapple::LAYOUT.ram_base, &chain)?;
+        let ram = store.compose_memory(NaiVirt::LAYOUT.ram_base, &chain)?;
         let base_obd = store.snapshot_dir("snap-base").join("disk.obd");
         let disk: Arc<dyn BlockBackend> = Arc::new(OverlayBdBackend::create_and_open(
             &tmp.join("fork-b-upper"),
@@ -244,7 +243,7 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         )?);
 
         let mut orig_ram = [0u8; 4];
-        ram.read_bytes(Vmapple::LAYOUT.ram_base + 0x10000, &mut orig_ram)?;
+        ram.read_bytes(NaiVirt::LAYOUT.ram_base + 0x10000, &mut orig_ram)?;
         if u32::from_le_bytes(orig_ram) != 0x1122_3344 {
             bail!("COW RAM isolation broken: fork-b saw {orig_ram:x?}");
         }
@@ -263,7 +262,7 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         let blob = nai_snapshot::VmStateBlob::read_from_file(
             &store.snapshot_dir("snap-base").join("vmstate.bin"),
         )?;
-        let vm = VmMachine::<Vmapple>::build(
+        let vm = VmMachine::<NaiVirt>::build(
             make_cfg("fork-b", Some("snap-base".into())),
             ram,
             disk,
@@ -276,8 +275,8 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
         vm.restore_regions(&store.snapshot_dir("snap-base"))?;
         let mut region = [0; 6];
         vm.memory
-            .read_bytes(Vmapple::REGIONS[1].0 + 16, &mut region)?;
-        anyhow::ensure!(&region == b"REGION", "lost config block marker");
+            .read_bytes(NaiVirt::REGIONS[0].0 + 16, &mut region)?;
+        anyhow::ensure!(&region == b"REGION", "lost panic log marker");
         vm.restore_devices_from_blob(&blob)?;
         let mut vcpu0 = blob.vcpus[0].clone();
         vcpu0.gprs[1] = b'B' as u64;
@@ -292,15 +291,14 @@ pub(crate) async fn run_real_hvf_cow_fork_selftest() -> Result<()> {
 
     {
         let region = std::fs::read(store.snapshot_dir("snap-fork-a").join("regions.bin"))?;
-        let offset = Vmapple::REGIONS[0].1 as usize + 16;
         anyhow::ensure!(
-            &region[offset..offset + 6] == b"REGION",
-            "lost inherited config block marker"
+            &region[16..22] == b"REGION",
+            "lost inherited panic log marker"
         );
         let chain = store.resolve_ancestor_chain("snap-fork-a")?;
-        let ram2 = store.compose_memory(Vmapple::LAYOUT.ram_base, &chain)?;
+        let ram2 = store.compose_memory(NaiVirt::LAYOUT.ram_base, &chain)?;
         let mut val = [0u8; 8];
-        ram2.read_bytes(Vmapple::LAYOUT.ram_base + 0x10000, &mut val)?;
+        ram2.read_bytes(NaiVirt::LAYOUT.ram_base + 0x10000, &mut val)?;
         if u64::from_le_bytes(val) != 0xaaaa_aaaa_aaaa_aaaa {
             bail!("2-level COW memory chain did not preserve fork-a delta!");
         }

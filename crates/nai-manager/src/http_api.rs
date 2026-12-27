@@ -945,6 +945,11 @@ async fn vms_create(State(state): State<Arc<ManagerState>>, body: Bytes) -> ApiR
                     *boot_args = img.boot_args.clone();
                 }
             }
+            nai_protocol::MachineConfig::NaiVirtArm64V1 { boot_args, .. } => {
+                if boot_args.is_none() {
+                    *boot_args = img.boot_args.clone();
+                }
+            }
         }
         if start_after && prefer_warm && !cold && default_boot {
             if let Some(forked) = state.try_start_from_image_warm_snapshot(&cfg, img).await {
@@ -958,7 +963,8 @@ async fn vms_create(State(state): State<Arc<ManagerState>>, body: Bytes) -> ApiR
     if serial_boot_log {
         let boot_args = match &mut cfg.vm.machine {
             nai_protocol::MachineConfig::VmappleV1 { boot_args, .. }
-            | nai_protocol::MachineConfig::Vphone600apV1 { boot_args, .. } => boot_args,
+            | nai_protocol::MachineConfig::Vphone600apV1 { boot_args, .. }
+            | nai_protocol::MachineConfig::NaiVirtArm64V1 { boot_args, .. } => boot_args,
         };
         let base = boot_args.as_deref().unwrap_or("").trim();
         if !base.split_whitespace().any(|t| t.starts_with("serial=")) {

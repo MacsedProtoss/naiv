@@ -150,6 +150,20 @@ pub enum MachineConfig {
         #[serde(flatten)]
         assets: VmappleAssets,
     },
+    /// Direct arm64 XNU / Darwin (or raw test binary) kernel boot without full firmware stack.
+    #[serde(rename = "nai-virt-arm64-v1")]
+    NaiVirtArm64V1 {
+        kernel_path: PathBuf,
+        #[serde(default)]
+        dtb_path: Option<PathBuf>,
+        #[serde(default)]
+        initrd_path: Option<PathBuf>,
+        #[serde(default)]
+        boot_args: Option<String>,
+        /// Optional root partition UUID exposed in ADT `/chosen/boot-uuid`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_uuid: Option<String>,
+    },
     /// `vresearch1` / `vphone600ap` IMG4 + SPTM/TXM + OpenSEP dual-VM boot (`nai-vmm-vphone`).
     #[serde(rename = "vphone600ap-v1")]
     Vphone600apV1 {
@@ -173,11 +187,13 @@ impl MachineConfig {
         match self {
             Self::VmappleV1 { assets, .. } => assets.aux_disk.as_ref(),
             Self::Vphone600apV1 { aux_disk, .. } => aux_disk.as_ref(),
+            Self::NaiVirtArm64V1 { .. } => None,
         }
     }
 
     pub fn machine_type(&self) -> MachineType {
         match self {
+            Self::NaiVirtArm64V1 { .. } => MachineType::NaiVirtArm64V1,
             Self::Vphone600apV1 { .. } => MachineType::Vphone600apV1,
 
             Self::VmappleV1 { .. } => MachineType::VmappleV1,
@@ -897,7 +913,7 @@ pub struct SnapshotManifest {
     /// Split-Mapping DAX window active when this snapshot was captured (`None` if DAX was inactive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dax: Option<DaxSnapshotInfo>,
-    /// Guest boot contract active when this snapshot was captured,
+    /// Guest boot contract active when this snapshot was captured (`VmappleDirect` vs `DirectKernel`),
     /// preserved across COW forks so PCIe MMIO windows and VirtIO device IDs match verbatim.
     pub machine_type: MachineType,
 }
@@ -1032,6 +1048,8 @@ pub enum MachineType {
     #[default]
     #[serde(rename = "vmapple-v1")]
     VmappleV1,
+    #[serde(rename = "nai-virt-arm64-v1")]
+    NaiVirtArm64V1,
     #[serde(rename = "vphone600ap-v1")]
     Vphone600apV1,
 }
@@ -1040,7 +1058,7 @@ impl MachineType {
     pub fn os(self) -> &'static str {
         match self {
             Self::Vphone600apV1 => "ios",
-            Self::VmappleV1 => "darwin",
+            Self::VmappleV1 | Self::NaiVirtArm64V1 => "darwin",
         }
     }
 }
@@ -1366,6 +1384,11 @@ impl ImageKind {
             {
                 Err("data-disk cannot declare boot assets or devices".into())
             }
+            Self::System
+                if machine == MachineType::NaiVirtArm64V1 && (!kernel || aux || ecid.is_some()) =>
+            {
+                Err("nai-virt-arm64-v1 requires a kernel and rejects aux/ECID".into())
+            }
             _ => Ok(()),
         }
     }
@@ -1529,8 +1552,14 @@ mod tests {
             .configure_display(Some((1280, 800)), false)
             .unwrap();
         assert_eq!(explicit.canonical(), Devices::desktop().canonical());
-        let native = MachineType::VmappleV1;
+        let native = MachineType::NaiVirtArm64V1;
         let empty = Devices::default();
+        assert!(ImageKind::System
+            .validate_boot(native, false, false, None, None, &empty)
+            .is_err());
+        assert!(ImageKind::System
+            .validate_boot(native, true, true, None, None, &empty)
+            .is_err());
         assert!(ImageKind::DataDisk
             .validate_boot(native, true, false, None, None, &empty)
             .is_err());
@@ -1554,7 +1583,7 @@ mod tests {
     fn storage_separates_shares_from_disks_on_the_wire_roundtrip() {
         let request = serde_json::json!({
             "vm_id":"test", "name":"test", "cpus":1, "memory_mib":1024,
-            "machine":{"kind":"vmapple-v1","firmware_path":"/kernel"},
+            "machine":{"kind":"nai-virt-arm64-v1","kernel_path":"/kernel"},
             "root_disk":"/root", "mounts":[
                 {"type":"bind","tag":"dir","host_path":"/host","guest_path":"/guest"},
                 {"type":"disk","id":"data","source_path":"/disk"}
@@ -1574,7 +1603,7 @@ mod tests {
     fn launch_config_preserves_flat_wire_format_and_separates_host_state() {
         let mut request = serde_json::json!({
             "vm_id": "pd", "name": "pd", "cpus": 2, "memory_mib": 1024,
-            "machine": {"kind": "vmapple-v1", "firmware_path": "/kernel"},
+            "machine": {"kind": "nai-virt-arm64-v1", "kernel_path": "/kernel"},
             "control_sock": "/run/ctrl", "inherited_lease_fds": [12],
             "network_airgapped": true
         });

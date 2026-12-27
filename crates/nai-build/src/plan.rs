@@ -220,6 +220,7 @@ impl ImportOp {
             let bs = match boot {
                 MachineType::Vphone600apV1 => "vphone600ap-v1",
                 MachineType::VmappleV1 => "vmapple-v1",
+                MachineType::NaiVirtArm64V1 => "nai-virt-arm64-v1",
             };
             parts.push(format!("machine={bs}"));
         }

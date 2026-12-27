@@ -2628,6 +2628,96 @@ async fn build_resource_directives_do_not_bust_cache_while_network_directive_doe
     assert_eq!(out3.cached_steps, 0);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn from_scratch_direct_kernel_ext4_imports_from_context_without_macos_or_aux_leak() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let ctx_dir = tempfile::tempdir().unwrap();
+
+    // Synthesize a 2 MiB raw disk whose GPT p1 carries BASIC_DATA GUID (as an ext4 rootfs might).
+    // DirectKernel + Ext4 sealing MUST NOT rewrite p1 GUID to Apple_APFS_ISC!
+    let mut raw_disk = vec![0u8; 2 * 1024 * 1024];
+    const GPT_GUID_BASIC_DATA: [u8; 16] = [
+        0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99,
+        0xc7,
+    ];
+    raw_disk[512..520].copy_from_slice(b"EFI PART");
+    raw_disk[1024..1040].copy_from_slice(&GPT_GUID_BASIC_DATA);
+    std::fs::write(ctx_dir.path().join("puredarwin-minimal.raw"), &raw_disk).unwrap();
+    std::fs::write(
+        ctx_dir.path().join("kc-arm64.macho"),
+        b"\xcf\xfa\xed\xfefake-puredarwin-kc",
+    )
+    .unwrap();
+
+    let (exec, exec_state) = MockBuildExecutor::new();
+    let orch = BuildOrchestrator::new(
+        Arc::new(MockResolver {
+            base: hybrid_base_image(),
+        }),
+        Arc::new(exec),
+    );
+
+    let df = r#"# syntax=ghcr.io/nai-vm/syntax:1
+FROM scratch AS puredarwin-base
+IMPORT machine=nai-virt-arm64-v1 fs=ext4 disk=puredarwin-minimal.raw kernel=kc-arm64.macho
+LABEL org.naios.boot_args="serial=3 -nogzalloc_mode no_interrupt_masked_debug=1"
+"#;
+
+    let out = orch
+        .execute(
+            BuildJob {
+                build_id: "pd-scratch-0".to_string(),
+                node_id: "local".to_string(),
+                data_dir: data_dir.path().to_path_buf(),
+                request: BuildRequest {
+                    dockerfile_inline: Some(df.to_string()),
+                    tags: vec!["puredarwin:minimal".to_string()],
+                    ..Default::default()
+                },
+                context_dir: Some(ctx_dir.path().to_path_buf()),
+                secret_values: BTreeMap::new(),
+            },
+            CollectingObserver::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(exec_state.sessions_started.load(Ordering::SeqCst), 0); // Zero macOS VMs!
+    assert_eq!(
+        out.primary_image.machine_type,
+        nai_protocol::MachineType::NaiVirtArm64V1
+    );
+    assert_eq!(
+        out.primary_image.rootfs_fs,
+        nai_protocol::RootfsFsKind::Ext4
+    );
+    assert!(out.primary_image.aux_path.is_none());
+    assert!(out.primary_image.ecid.is_none());
+    assert!(out.primary_image.kernel_path.is_some());
+    assert_eq!(out.primary_image.layer_refs.len(), 1);
+    assert_eq!(
+        out.primary_image.boot_args.as_deref(),
+        Some("serial=3 -nogzalloc_mode no_interrupt_masked_debug=1")
+    );
+
+    // Verify GPT partition 1 GUID inside the sealed OverlayBD layer was NOT mutated to Apple_APFS_ISC.
+    let layer_path = match &out.primary_image.layer_refs[0] {
+        LayerRef::Local { path, .. } => path.clone(),
+        other => panic!("expected local layer, got {other:?}"),
+    };
+    let obd =
+        nai_storage::OverlayBdBackend::open_read_only(std::slice::from_ref(&layer_path), 512, None)
+            .unwrap();
+    let mut sector2 = [0u8; 512];
+    nai_storage::BlockBackend::read_at(&obd, 1024, &mut sector2).unwrap();
+    assert_eq!(
+        &sector2[0..16],
+        &GPT_GUID_BASIC_DATA,
+        "DirectKernel+Ext4 sealing MUST preserve GPT p1 GUID verbatim"
+    );
+}
+
 #[tokio::test]
 async fn stage_cannot_boot_data_or_use_replaced_assets_in_place() {
     for (kind, steps, expected) in [

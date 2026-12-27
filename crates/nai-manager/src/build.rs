@@ -814,6 +814,21 @@ impl VmRuntimeProvider for ManagerVmProvider {
         // Reserve up to 4 empty `virtio-fs` slots on build VMs so Warm Snapshots captured at
         // build completion can immediately accept `-v host:guest` bind mounts on `nai run` COW forks!
         let machine = match req.machine_type {
+            nai_protocol::MachineType::NaiVirtArm64V1 => {
+                let kernel_path = req.kernel_path.clone().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "DirectKernel build stage '{}' requires a kernel artifact in base image",
+                        req.stage_name
+                    )
+                })?;
+                MachineConfig::NaiVirtArm64V1 {
+                    kernel_path,
+                    dtb_path: None,
+                    initrd_path: None,
+                    boot_args: req.boot_args.clone(),
+                    root_uuid: None,
+                }
+            }
             nai_protocol::MachineType::Vphone600apV1 => {
                 anyhow::bail!("vphone does not support Dockerfile RUN")
             }
