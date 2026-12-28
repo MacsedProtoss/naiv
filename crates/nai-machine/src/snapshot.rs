@@ -403,12 +403,7 @@ impl<M: crate::Machine> VmMachine<M> {
         }
         if let Some(port) = blob.nat_next_ephemeral_port {
             if let Some(net) = &self.net_backend {
-                // Advance past any TIME_WAIT/in-flight guest TCP 4-tuples captured at snapshot time
-                // so the very first post-fork `nai exec` never collides on a stale ephemeral port.
-                const EPHEMERAL_BASE: u16 = 49152;
-                const EPHEMERAL_SPAN: u16 = 65535 - EPHEMERAL_BASE;
-                let offset = port.saturating_sub(EPHEMERAL_BASE).wrapping_add(64) % EPHEMERAL_SPAN;
-                net.channel().set_next_ephemeral_port(EPHEMERAL_BASE + offset);
+                net.channel().restore_ephemeral_port(port);
             }
         }
         if let Some(ref pl011) = blob.devices.pl011 {

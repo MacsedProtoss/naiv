@@ -229,9 +229,9 @@ impl Device for SmolNic {
     }
 }
 
-/// Default `TcpNatEngine` implementation backed by `smoltcp 0.14.0`.
 pub(crate) const EPHEMERAL_PORT_MIN: u16 = 40000;
 pub(crate) const EPHEMERAL_PORT_MAX: u16 = 60000;
+const RESTORE_PORT_GAP: u16 = 64;
 
 pub(crate) fn normalize_ephemeral_port(port: u16) -> u16 {
     if (EPHEMERAL_PORT_MIN..=EPHEMERAL_PORT_MAX).contains(&port) {
@@ -241,6 +241,25 @@ pub(crate) fn normalize_ephemeral_port(port: u16) -> u16 {
     }
 }
 
+fn next_ephemeral_port(port: u16) -> u16 {
+    if port >= EPHEMERAL_PORT_MAX {
+        EPHEMERAL_PORT_MIN
+    } else {
+        port + 1
+    }
+}
+
+/// Leave a gap after the saved cursor to reduce reuse of TCP tuples still in
+/// TIME_WAIT in the guest. Use exactly the same wraparound as an inbound dial.
+pub(crate) fn restored_ephemeral_port(saved: u16) -> u16 {
+    let mut port = normalize_ephemeral_port(saved);
+    for _ in 0..RESTORE_PORT_GAP {
+        port = next_ephemeral_port(port);
+    }
+    port
+}
+
+/// Default `TcpNatEngine` implementation backed by `smoltcp 0.14.0`.
 pub struct SmoltcpEngine {
     gw_mac: EthernetAddress,
     nic: SmolNic,
@@ -460,12 +479,8 @@ impl TcpNatEngine for SmoltcpEngine {
     fn connect_inbound(&mut self, guest_port: u16, notify: Arc<Notify>) -> Option<BridgeIo> {
         let mut sock = self.make_socket();
         let local_port = normalize_ephemeral_port(self.next_ephemeral_port.load(Ordering::Relaxed));
-        let next = if local_port >= EPHEMERAL_PORT_MAX {
-            EPHEMERAL_PORT_MIN
-        } else {
-            local_port + 1
-        };
-        self.next_ephemeral_port.store(next, Ordering::Relaxed);
+        self.next_ephemeral_port
+            .store(next_ephemeral_port(local_port), Ordering::Relaxed);
         sock.connect(
             self.iface.context(),
             (Ipv4Address::new(10, 0, 2, 15), guest_port),
@@ -637,6 +652,51 @@ mod tests {
     use crate::l3_nat::complete_virtio_tx_checksum;
     use nai_devices::{VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4};
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn restored_cursor_advances_64_ports_in_the_inclusive_nat_range() {
+        let span = u32::from(EPHEMERAL_PORT_MAX - EPHEMERAL_PORT_MIN) + 1;
+        for port in EPHEMERAL_PORT_MIN..=EPHEMERAL_PORT_MAX {
+            let offset = (u32::from(port - EPHEMERAL_PORT_MIN) + 64) % span;
+            assert_eq!(
+                restored_ephemeral_port(port),
+                EPHEMERAL_PORT_MIN + offset as u16,
+                "saved port {port}"
+            );
+        }
+        for invalid in [0, EPHEMERAL_PORT_MIN - 1, EPHEMERAL_PORT_MAX + 1, u16::MAX] {
+            assert_eq!(restored_ephemeral_port(invalid), EPHEMERAL_PORT_MIN + 64);
+        }
+    }
+
+    #[tokio::test]
+    async fn first_inbound_dials_after_restore_wrap_and_advance() {
+        let saved = EPHEMERAL_PORT_MAX - 64;
+        let cursor = Arc::new(AtomicU16::new(restored_ephemeral_port(saved)));
+        let mut engine = SmoltcpEngine::with_ephemeral_port_cursor(
+            EthernetAddress([0x52, 0x54, 0, 0, 2, 2]),
+            Arc::new(|_, _| {}),
+            FramePool::new(),
+            1500,
+            256 * 1024,
+            Arc::clone(&cursor),
+        );
+        let _first = engine
+            .connect_inbound(8080, Arc::new(Notify::new()))
+            .unwrap();
+        let _second = engine
+            .connect_inbound(8080, Arc::new(Notify::new()))
+            .unwrap();
+        for (bridge, expected) in engine
+            .bridges
+            .iter()
+            .zip([EPHEMERAL_PORT_MAX, EPHEMERAL_PORT_MIN])
+        {
+            let socket = engine.sockets.get::<smol_tcp::Socket>(bridge.handle);
+            assert_eq!(socket.local_endpoint().unwrap().port, expected);
+        }
+        assert_eq!(cursor.load(Ordering::Relaxed), EPHEMERAL_PORT_MIN + 1);
+    }
 
     struct LoopbackGuestNic {
         rx: VecDeque<Vec<u8>>,

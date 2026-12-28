@@ -14,8 +14,8 @@ use crate::egress_proxy::{
     serve_http_domain_proxy, InspectSniResult, MAX_PREFACE_BYTES, PREFACE_TIMEOUT,
 };
 use crate::engine::{
-    normalize_ephemeral_port, EngineTelemetry, FramePool, GuestOffloadSink, SmoltcpEngine,
-    TcpNatEngine, EPHEMERAL_PORT_MIN,
+    normalize_ephemeral_port, restored_ephemeral_port, EngineTelemetry, FramePool,
+    GuestOffloadSink, SmoltcpEngine, TcpNatEngine, EPHEMERAL_PORT_MIN,
 };
 use crate::fragment::Ipv4FragmentReassembler;
 use crate::icmp::{spawn_external_icmp_echo, spawn_external_icmpv6_echo};
@@ -1088,9 +1088,9 @@ impl NetFrameChannel for VmUserspaceNat {
         ))
     }
 
-    fn set_next_ephemeral_port(&self, port: u16) {
+    fn restore_ephemeral_port(&self, saved: u16) {
         self.next_ephemeral_port
-            .store(normalize_ephemeral_port(port), Ordering::Relaxed);
+            .store(restored_ephemeral_port(saved), Ordering::Relaxed);
     }
 }
 
