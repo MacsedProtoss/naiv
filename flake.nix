@@ -199,6 +199,7 @@
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = {
+              "oci-client-0.20.0" = "sha256-Xx4tN7szOC5BvsMB1elyaXIyhP8Y4D5MnfmGWEH0zfk=";
               "object-store-operator-0.1.0" = "sha256-CbXYtYwcJidFF+wB0WNMTu2PTfxGxuosyDQixGXLDIU=";
             };
           };

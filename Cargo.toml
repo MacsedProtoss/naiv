@@ -76,6 +76,7 @@ ipnetwork = { version = "0.21", features = ["serde"] }
 libc = "0.2"
 lru = "0.16"
 nix = { version = "0.30", default-features = false, features = ["term", "user", "process", "ioctl", "fs", "signal"] }
+oci-client = { git = "https://github.com/nai-virt/rust-oci-client.git", rev = "843984bbb37ce576e8288c846c76ba5188ccf924", default-features = false, features = ["rustls-tls"] }
 oci-spec = "0.10"
 parking_lot = "0.12"
 parse-dockerfile = { version = "0.1", default-features = false }

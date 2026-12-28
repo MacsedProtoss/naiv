@@ -97,7 +97,7 @@ async fn registry(blob: Vec<u8>, replies: Vec<Reply>) -> Registry {
     )
     .unwrap();
     Registry {
-        client: OciClient::new(image, None, "pull").unwrap(),
+        client: OciClient::new(&image, None).await.unwrap(),
         offsets,
     }
 }
@@ -105,7 +105,6 @@ async fn registry(blob: Vec<u8>, replies: Vec<Reply>) -> Registry {
 impl Registry {
     async fn pull(&self, store: &BlobStore, digest: &str, size: usize) -> Result<PathBuf> {
         self.client
-            .fork()
             .download_blob_to_store(store, digest, size as u64, "layer", 0, None)
             .await
     }
@@ -280,6 +279,7 @@ async fn invalid_content_range_restarts_without_appending() {
         "bytes 1-255/256",
         "bytes 128-255/257",
         "bytes 128-256/256",
+        "bytes 128-191/256", // Content-Length still describes 128 bytes
         "bytes 128-garbage",
     ] {
         let (_dir, store) = test_store();

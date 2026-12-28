@@ -9,11 +9,9 @@ use nai_protocol::{
     DiskBackendKind, ImageKind, ImageLineage, ImageRecord, ImageRuntimeConfig, LayerRef,
     MachineType, RootfsFsKind,
 };
-use reqwest::header::{
-    HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    LOCATION, WWW_AUTHENTICATE,
-};
-use reqwest::{Client, Method, StatusCode};
+use registry::OciClient;
+use reqwest::header::WWW_AUTHENTICATE;
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -29,6 +27,7 @@ pub use nai_protocol::{NAI_LAYER_MEDIA_TYPE, NAI_LZ4_LAYER_MEDIA_TYPE, NAI_RAW_L
 pub mod blob_store;
 mod download;
 mod encoding;
+mod registry;
 pub use encoding::{image_compression, LayerEncoding};
 pub const NAI_AUX_DISK_MEDIA_TYPE: &str = "application/vnd.nai.aux-disk.v1+raw";
 pub const NAI_KERNEL_MEDIA_TYPE: &str = "application/vnd.nai.kernel.kc.v1+raw";
@@ -43,8 +42,6 @@ pub const NAI_ANNOTATION_DYLD_UUID: &str = "org.naios.dyld.uuid";
 pub const NAI_ANNOTATION_VARIANT: &str = "org.naios.variant";
 pub const NAI_ANNOTATION_KERNEL_TYPE: &str = "org.naios.kernel.type";
 pub const NAI_ANNOTATION_KERNEL_DIGEST: &str = "org.naios.kernel.digest";
-
-const UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (resilient over office Wi-Fi/VPN)
 
 /// Maximum number of layers downloaded in parallel during a pull.
 const PULL_CONCURRENCY: usize = 4;
@@ -242,96 +239,56 @@ pub struct LogoutResult {
     pub config_path: PathBuf,
 }
 
-/// Verify credentials against `<scheme>://<host>/v2/` (supports Anonymous 200, Basic, and Bearer).
+/// Login has no repository scope. oci-client's repository auth flow caches
+/// Basic credentials without testing them, so verify the registry ping here.
 pub async fn verify_registry_auth(scheme: &str, host: &str, auth: &RegistryAuth) -> Result<()> {
     let http = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
-        .build()
-        .context("build reqwest client")?;
-    let ping_url = format!("{scheme}://{host}/v2/");
-
-    let resp = http
-        .get(&ping_url)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let ping = format!("{scheme}://{host}/v2/");
+    let response = http
+        .get(&ping)
         .send()
         .await
-        .with_context(|| format!("connect to registry {ping_url}"))?;
-
-    if resp.status().is_success() {
+        .with_context(|| format!("connect to registry {host}"))?;
+    if response.status().is_success() {
         return Ok(());
     }
-
-    if resp.status() != StatusCode::UNAUTHORIZED {
-        let st = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        bail!("registry {host} rejected login probe ({st}): {body}");
+    if response.status() != StatusCode::UNAUTHORIZED {
+        bail!(
+            "registry {host} rejected login probe ({})",
+            response.status()
+        );
     }
-
-    let www = resp
+    let challenge = response
         .headers()
         .get(WWW_AUTHENTICATE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-
-    if let Some(ref hdr) = www {
-        if let Some(params) = parse_bearer_challenge(hdr) {
-            let realm = params
-                .get("realm")
-                .ok_or_else(|| anyhow!("missing realm in WWW-Authenticate"))?;
-            let mut query = Vec::new();
-            if let Some(svc) = params.get("service") {
-                query.push(("service", svc.clone()));
-            }
-            if let Some(scope) = params.get("scope") {
-                query.push(("scope", scope.clone()));
-            }
-            let tok_resp = http
-                .get(realm)
-                .query(&query)
-                .header(AUTHORIZATION, auth.basic_header())
-                .send()
-                .await
-                .with_context(|| format!("request OCI bearer token from {realm}"))?;
-            if !tok_resp.status().is_success() {
-                let st = tok_resp.status();
-                let body = tok_resp.text().await.unwrap_or_default();
-                bail!("authentication failed for {host} ({st}): {body}");
-            }
-            let val: Value = tok_resp
-                .json()
-                .await
-                .context("parse OCI token JSON response")?;
-            let tok = val
-                .get("token")
-                .or_else(|| val.get("access_token"))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("OCI token response missing 'token' field"))?;
-            let retry = http
-                .get(&ping_url)
-                .header(AUTHORIZATION, format!("Bearer {tok}"))
-                .send()
-                .await
-                .with_context(|| format!("verify bearer token at {ping_url}"))?;
-            if !retry.status().is_success() {
-                let st = retry.status();
-                let body = retry.text().await.unwrap_or_default();
-                bail!("registry {host} rejected bearer token ({st}): {body}");
-            }
-            return Ok(());
-        }
-    }
-
-    // Fallback: HTTP Basic auth directly on /v2/
-    let retry = http
-        .get(&ping_url)
-        .header(AUTHORIZATION, auth.basic_header())
-        .send()
-        .await
-        .with_context(|| format!("verify basic credentials at {ping_url}"))?;
-    if !retry.status().is_success() {
-        let st = retry.status();
-        let body = retry.text().await.unwrap_or_default();
-        bail!("authentication failed for {host} ({st}): {body}");
+        .and_then(|header| header.to_str().ok())
+        .and_then(parse_bearer_challenge);
+    let retry = http.get(&ping);
+    let retry = if let Some(params) = challenge {
+        let query: Vec<_> = ["service", "scope"]
+            .into_iter()
+            .filter_map(|key| params.get(key).map(|value| (key, value)))
+            .collect();
+        let token: oci_client::token_cache::RegistryToken = http
+            .get(registry::client_config(scheme).token_realm(host, &params["realm"])?)
+            .query(&query)
+            .basic_auth(&auth.username, Some(&auth.password))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        retry.bearer_auth(token.token())
+    } else {
+        retry.basic_auth(&auth.username, Some(&auth.password))
+    };
+    let response = retry.send().await?;
+    if !response.status().is_success() {
+        bail!("authentication failed for {host} ({})", response.status());
     }
     Ok(())
 }
@@ -559,6 +516,27 @@ impl ImageRef {
         Self::parse_with_config(raw, &NaiRegistryConfig::default())
     }
 
+    fn same_registry(&self, other: &Self) -> bool {
+        self.scheme == other.scheme && self.host.eq_ignore_ascii_case(&other.host)
+    }
+
+    fn source_auth(
+        &self,
+        target: &Self,
+        target_auth: Option<&RegistryAuth>,
+        cfg: &NaiRegistryConfig,
+    ) -> Option<RegistryAuth> {
+        if self.same_registry(target) {
+            return target_auth.cloned();
+        }
+        // Stored credentials are keyed by host, so changing scheme on
+        // the same host must not silently reuse the target credentials.
+        if self.host.eq_ignore_ascii_case(&target.host) {
+            return None;
+        }
+        stored_auth(&self.host, cfg)
+    }
+
     pub fn base_url(&self) -> String {
         format!("{}://{}", self.scheme, self.host)
     }
@@ -591,16 +569,6 @@ impl ImageRef {
 pub struct RegistryAuth {
     pub username: String,
     pub password: String,
-}
-
-impl RegistryAuth {
-    fn basic_header(&self) -> String {
-        let raw = format!("{}:{}", self.username, self.password);
-        format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
-        )
-    }
 }
 
 fn split_scheme_host(reg: &str) -> (String, String) {
@@ -643,13 +611,11 @@ pub fn resolve_auth(
             });
         }
     }
-    if let Some(auth) = lookup_auth_map(&nai_cfg.auths, host) {
-        return Some(auth);
-    }
-    if let Some(auth) = load_docker_config_auth(host) {
-        return Some(auth);
-    }
-    None
+    stored_auth(host, nai_cfg)
+}
+
+fn stored_auth(host: &str, cfg: &NaiRegistryConfig) -> Option<RegistryAuth> {
+    lookup_auth_map(&cfg.auths, host).or_else(|| load_docker_config_auth(host))
 }
 
 fn lookup_auth_map(auths: &BTreeMap<String, AuthEntry>, host: &str) -> Option<RegistryAuth> {
@@ -713,50 +679,15 @@ fn load_docker_config_auth(host: &str) -> Option<RegistryAuth> {
 
 /// Parse `Bearer realm="...",service="...",scope="..."` from a `WWW-Authenticate` header.
 pub fn parse_bearer_challenge(header: &str) -> Option<BTreeMap<String, String>> {
-    let rest = header.trim().strip_prefix("Bearer ")?;
-    let mut params = BTreeMap::new();
-    let mut chars = rest.chars().peekable();
-    while chars.peek().is_some() {
-        while matches!(chars.peek(), Some(' ' | ',')) {
-            chars.next();
-        }
-        let mut key = String::new();
-        while let Some(&c) = chars.peek() {
-            if c == '=' {
-                chars.next();
-                break;
-            }
-            key.push(c);
-            chars.next();
-        }
-        if key.is_empty() {
-            break;
-        }
-        let mut val = String::new();
-        if chars.peek() == Some(&'"') {
-            chars.next();
-            for c in chars.by_ref() {
-                if c == '"' {
-                    break;
-                }
-                val.push(c);
-            }
-        } else {
-            while let Some(&c) = chars.peek() {
-                if c == ',' {
-                    break;
-                }
-                val.push(c);
-                chars.next();
-            }
-        }
-        params.insert(key.trim().to_ascii_lowercase(), val);
-    }
-    if params.contains_key("realm") {
-        Some(params)
-    } else {
-        None
-    }
+    let challenge = http_auth::parser::ChallengeParser::new(header)
+        .flatten()
+        .find(|c| c.scheme.eq_ignore_ascii_case("Bearer"))?;
+    let params: BTreeMap<_, _> = challenge
+        .params
+        .into_iter()
+        .map(|(key, value)| (key.to_ascii_lowercase(), value.to_unescaped()))
+        .collect();
+    params.contains_key("realm").then_some(params)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -779,444 +710,6 @@ pub struct OciManifest {
     pub layers: Vec<OciDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<BTreeMap<String, String>>,
-}
-
-pub struct OciClient {
-    http: Client,
-    image: ImageRef,
-    auth: Option<RegistryAuth>,
-    bearer: Option<String>,
-    scope_actions: String,
-}
-
-impl OciClient {
-    pub fn new(image: ImageRef, auth: Option<RegistryAuth>, scope_actions: &str) -> Result<Self> {
-        let http = Client::builder()
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(120))
-            .tcp_keepalive(Duration::from_secs(30))
-            .pool_idle_timeout(Duration::from_secs(30))
-            .build()
-            .context("build reqwest client")?;
-        Ok(Self {
-            http,
-            image,
-            auth,
-            bearer: None,
-            scope_actions: scope_actions.to_string(),
-        })
-    }
-
-    fn url(&self, path: &str) -> String {
-        if path.starts_with("http://") || path.starts_with("https://") {
-            path.to_string()
-        } else {
-            format!("{}{}", self.image.base_url(), path)
-        }
-    }
-
-    /// Independent client handle sharing the same HTTP pool, credentials, and bearer token.
-    /// Used to run several layer transfers concurrently (each with its own `&mut self`).
-    fn fork(&self) -> Self {
-        Self {
-            http: self.http.clone(),
-            image: self.image.clone(),
-            auth: self.auth.clone(),
-            bearer: self.bearer.clone(),
-            scope_actions: self.scope_actions.clone(),
-        }
-    }
-
-    async fn exchange_bearer_token(&mut self, www_auth: &str) -> Result<()> {
-        let params = parse_bearer_challenge(www_auth)
-            .ok_or_else(|| anyhow!("unsupported WWW-Authenticate challenge: {www_auth}"))?;
-        let realm = params
-            .get("realm")
-            .ok_or_else(|| anyhow!("missing realm in WWW-Authenticate"))?;
-        let mut query = Vec::new();
-        if let Some(svc) = params.get("service") {
-            query.push(("service", svc.clone()));
-        }
-        let scope = params
-            .get("scope")
-            .cloned()
-            .unwrap_or_else(|| format!("repository:{}:{}", self.image.repo, self.scope_actions));
-        query.push(("scope", scope));
-
-        let mut req = self.http.get(realm).query(&query);
-        if let Some(ref auth) = self.auth {
-            req = req.header(AUTHORIZATION, auth.basic_header());
-        }
-        let resp = req.send().await.context("request OCI bearer token")?;
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            bail!("OCI token exchange failed ({st}): {body}");
-        }
-        let val: Value = resp.json().await.context("parse OCI token JSON")?;
-        let tok = val
-            .get("token")
-            .or_else(|| val.get("access_token"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("OCI token response missing 'token' field"))?;
-        self.bearer = Some(tok.to_string());
-        Ok(())
-    }
-
-    async fn send_bytes(
-        &mut self,
-        method: Method,
-        path: &str,
-        extra_headers: HeaderMap,
-        body: Option<Vec<u8>>,
-    ) -> Result<reqwest::Response> {
-        let full_url = self.url(path);
-        for attempt in 0..2 {
-            let mut req = self
-                .http
-                .request(method.clone(), &full_url)
-                .headers(extra_headers.clone());
-            if let Some(ref tok) = self.bearer {
-                req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
-            }
-            if let Some(ref b) = body {
-                req = req.body(b.clone());
-            }
-            let resp = req
-                .send()
-                .await
-                .with_context(|| format!("{method} {full_url}"))?;
-            if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
-                let www = resp
-                    .headers()
-                    .get(WWW_AUTHENTICATE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_string());
-                if let Some(www) = www {
-                    self.exchange_bearer_token(&www).await?;
-                    continue;
-                }
-            }
-            return Ok(resp);
-        }
-        bail!("OCI request failed after token refresh: {method} {full_url}")
-    }
-
-    async fn blob_exists(&mut self, digest: &str) -> Result<bool> {
-        let path = format!("/v2/{}/blobs/{}", self.image.repo, digest);
-        let resp = self
-            .send_bytes(Method::HEAD, &path, HeaderMap::new(), None)
-            .await?;
-        Ok(resp.status() == StatusCode::OK)
-    }
-
-    async fn upload_small_blob(&mut self, data: &[u8], label: &str) -> Result<(String, u64)> {
-        let digest = sha256_bytes(data);
-        if self.blob_exists(&digest).await? {
-            return Ok((digest, data.len() as u64));
-        }
-        let init_path = format!("/v2/{}/blobs/uploads/", self.image.repo);
-        let resp = self
-            .send_bytes(Method::POST, &init_path, HeaderMap::new(), None)
-            .await?;
-        if !matches!(resp.status(), StatusCode::CREATED | StatusCode::ACCEPTED) {
-            let st = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            bail!("init upload failed for {label} ({st}): {body}");
-        }
-        let loc = resp
-            .headers()
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| anyhow!("registry did not return Location header for {label}"))?
-            .to_string();
-        let sep = if loc.contains('?') { '&' } else { '?' };
-        let put_url = format!("{loc}{sep}digest={digest}");
-        let mut hdrs = HeaderMap::new();
-        hdrs.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/octet-stream"),
-        );
-        let resp = self
-            .send_bytes(Method::PUT, &put_url, hdrs, Some(data.to_vec()))
-            .await?;
-        if !matches!(resp.status(), StatusCode::OK | StatusCode::CREATED) {
-            let st = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            bail!("PUT blob failed for {label} ({st}): {body}");
-        }
-        Ok((digest, data.len() as u64))
-    }
-
-    async fn upload_file_chunked(
-        &mut self,
-        path: &Path,
-        label: &str,
-        index: usize,
-        progress: Option<&ProgressSink>,
-    ) -> Result<(String, u64)> {
-        let emit = |phase: LayerPhase, done: u64, total: u64| {
-            if let Some(sink) = progress {
-                sink(LayerProgress {
-                    index,
-                    label: label.to_string(),
-                    digest: None,
-                    phase,
-                    bytes_done: done,
-                    bytes_total: total,
-                });
-            }
-        };
-        let t0 = Instant::now();
-        let file_size = tokio::fs::metadata(path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-        emit(LayerPhase::Hashing, 0, file_size);
-        if progress.is_none() {
-            eprintln!("[push] hashing {} ({}) ...", label, path.display());
-        }
-        let (digest, total) = sha256_file(path).await?;
-        emit(LayerPhase::Hashing, total, total);
-        if self.blob_exists(&digest).await? {
-            emit(LayerPhase::Cached, total, total);
-            if progress.is_none() {
-                eprintln!(
-                    "[push] {label}: already exists in registry ({:.1} MiB, {}, skipped)",
-                    total as f64 / 1048576.0,
-                    &digest[..digest.len().min(19)]
-                );
-            }
-            return Ok((digest, total));
-        }
-
-        emit(LayerPhase::Uploading, 0, total);
-        let init_path = format!("/v2/{}/blobs/uploads/", self.image.repo);
-        let resp = self
-            .send_bytes(Method::POST, &init_path, HeaderMap::new(), None)
-            .await?;
-        if !matches!(resp.status(), StatusCode::CREATED | StatusCode::ACCEPTED) {
-            let st = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            bail!("init chunked upload failed for {label} ({st}): {body}");
-        }
-        let mut loc = resp
-            .headers()
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| anyhow!("missing Location header for {label}"))?
-            .to_string();
-
-        let mut file = tokio::fs::File::open(path)
-            .await
-            .with_context(|| format!("open {}", path.display()))?;
-        let mut offset: u64 = 0;
-        let mut buf = vec![0u8; UPLOAD_CHUNK_BYTES];
-        while offset < total {
-            let mut filled = 0usize;
-            while filled < buf.len() && (offset + filled as u64) < total {
-                let n = file.read(&mut buf[filled..]).await?;
-                if n == 0 {
-                    break;
-                }
-                filled += n;
-            }
-            if filled == 0 {
-                break;
-            }
-            let chunk = buf[..filled].to_vec();
-            let end = offset + filled as u64 - 1;
-            let mut hdrs = HeaderMap::new();
-            hdrs.insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            );
-            hdrs.insert(
-                CONTENT_RANGE,
-                HeaderValue::from_str(&format!("{offset}-{end}"))?,
-            );
-            hdrs.insert(CONTENT_LENGTH, HeaderValue::from_str(&filled.to_string())?);
-
-            let mut resp_ok = None;
-            for retry in 0..4 {
-                match self
-                    .send_bytes(Method::PATCH, &loc, hdrs.clone(), Some(chunk.clone()))
-                    .await
-                {
-                    Ok(resp)
-                        if matches!(
-                            resp.status(),
-                            StatusCode::CREATED | StatusCode::ACCEPTED | StatusCode::NO_CONTENT
-                        ) =>
-                    {
-                        resp_ok = Some(resp);
-                        break;
-                    }
-                    Ok(resp) => {
-                        let st = resp.status();
-                        let body = resp.text().await.unwrap_or_default();
-                        if retry == 3 {
-                            bail!(
-                                "PATCH chunk failed for {label} at offset {offset} ({st}): {body}"
-                            );
-                        }
-                        eprintln!(
-                            "[push] {label}: retry {}/3 after HTTP {st} at offset {offset}",
-                            retry + 1
-                        );
-                    }
-                    Err(err) => {
-                        if retry == 3 {
-                            return Err(err).with_context(|| {
-                                format!(
-                                    "PATCH chunk transport error for {label} at offset {offset}"
-                                )
-                            });
-                        }
-                        eprintln!(
-                            "[push] {label}: retry {}/3 after transport error at offset {offset}: {err}",
-                            retry + 1
-                        );
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(2 * (retry as u64 + 1))).await;
-            }
-            let resp = resp_ok.unwrap();
-            if let Some(next_loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
-                loc = next_loc.to_string();
-            }
-            offset += filled as u64;
-            emit(LayerPhase::Uploading, offset, total);
-            if progress.is_none() {
-                let elapsed = t0.elapsed().as_secs_f64().max(0.01);
-                eprintln!(
-                    "[push] {label}: {:.1}/{:.1} MiB ({:.1}%, {:.1} MiB/s)",
-                    offset as f64 / 1048576.0,
-                    total as f64 / 1048576.0,
-                    100.0 * offset as f64 / total.max(1) as f64,
-                    (offset as f64 / 1048576.0) / elapsed
-                );
-            }
-        }
-
-        let sep = if loc.contains('?') { '&' } else { '?' };
-        let put_url = format!("{loc}{sep}digest={digest}");
-        let mut hdrs = HeaderMap::new();
-        hdrs.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/octet-stream"),
-        );
-        hdrs.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
-        let resp = self
-            .send_bytes(Method::PUT, &put_url, hdrs, Some(Vec::new()))
-            .await?;
-        if !matches!(resp.status(), StatusCode::OK | StatusCode::CREATED) {
-            let st = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            bail!("final PUT failed for {label} ({st}): {body}");
-        }
-        emit(LayerPhase::Done, total, total);
-        if progress.is_none() {
-            eprintln!(
-                "[push] {label}: uploaded ({:.1} MiB in {:.1}s, {})",
-                total as f64 / 1048576.0,
-                t0.elapsed().as_secs_f64(),
-                &digest[..digest.len().min(19)]
-            );
-        }
-        Ok((digest, total))
-    }
-
-    /// Attempt an OCI Distribution cross-repository blob mount (`201 Created` = zero-copy mounted).
-    async fn mount_blob(&mut self, digest: &str, from_repo: &str) -> Result<bool> {
-        let path = format!(
-            "/v2/{}/blobs/uploads/?mount={}&from={}",
-            self.image.repo, digest, from_repo
-        );
-        let resp = self
-            .send_bytes(Method::POST, &path, HeaderMap::new(), None)
-            .await?;
-        Ok(resp.status() == StatusCode::CREATED)
-    }
-
-    async fn put_manifest(&mut self, tag: &str, manifest_bytes: &[u8]) -> Result<String> {
-        let path = format!("/v2/{}/manifests/{}", self.image.repo, tag);
-        let mut hdrs = HeaderMap::new();
-        hdrs.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static(OCI_MANIFEST_MEDIA_TYPE),
-        );
-        let resp = self
-            .send_bytes(Method::PUT, &path, hdrs, Some(manifest_bytes.to_vec()))
-            .await?;
-        if !matches!(resp.status(), StatusCode::OK | StatusCode::CREATED) {
-            let st = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            bail!("PUT manifest {tag} failed ({st}): {body}");
-        }
-        let digest = resp
-            .headers()
-            .get("docker-content-digest")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| sha256_bytes(manifest_bytes));
-        Ok(digest)
-    }
-
-    async fn get_manifest_optional(&mut self) -> Result<Option<(OciManifest, Vec<u8>, String)>> {
-        let path = format!("/v2/{}/manifests/{}", self.image.repo, self.image.reference);
-        let mut hdrs = HeaderMap::new();
-        hdrs.insert(
-            ACCEPT,
-            HeaderValue::from_str(&format!(
-                "{OCI_MANIFEST_MEDIA_TYPE}, {DOCKER_MANIFEST_MEDIA_TYPE}"
-            ))?,
-        );
-        let resp = self.send_bytes(Method::GET, &path, hdrs, None).await?;
-        if resp.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            bail!(
-                "GET manifest {} failed ({st}): {body}",
-                self.image.reference
-            );
-        }
-        let hdr_digest = resp
-            .headers()
-            .get("docker-content-digest")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let bytes = resp.bytes().await?.to_vec();
-        let digest = hdr_digest.unwrap_or_else(|| sha256_bytes(&bytes));
-        let manifest: OciManifest =
-            serde_json::from_slice(&bytes).context("parse OCI manifest JSON")?;
-        Ok(Some((manifest, bytes, digest)))
-    }
-
-    async fn get_manifest(&mut self) -> Result<(OciManifest, Vec<u8>, String)> {
-        self.get_manifest_optional().await?.ok_or_else(|| {
-            anyhow!(
-                "GET manifest {} failed (404 Not Found)",
-                self.image.reference
-            )
-        })
-    }
-
-    async fn get_blob_bytes(&mut self, digest: &str) -> Result<Vec<u8>> {
-        let path = format!("/v2/{}/blobs/{}", self.image.repo, digest);
-        let resp = self
-            .send_bytes(Method::GET, &path, HeaderMap::new(), None)
-            .await?;
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            bail!("GET blob {digest} failed ({st}): {body}");
-        }
-        Ok(resp.bytes().await?.to_vec())
-    }
 }
 
 pub struct PushArgs {
@@ -1263,7 +756,7 @@ pub async fn fetch_manifest(
     let nai_cfg = load_nai_config(data_dir);
     let img = ImageRef::parse_with_config(reference, &nai_cfg)?;
     let auth = resolve_auth(&img.host, &nai_cfg, username, password);
-    let mut client = OciClient::new(img, auth, "pull")?;
+    let client = OciClient::new(&img, auth).await?;
     client.get_manifest_optional().await
 }
 
@@ -1280,7 +773,7 @@ pub async fn download_layer_blob(
     let nai_cfg = load_nai_config(data_dir);
     let img = ImageRef::parse_with_config(reference, &nai_cfg)?;
     let auth = resolve_auth(&img.host, &nai_cfg, username, password);
-    let mut client = OciClient::new(img, auth, "pull")?;
+    let client = OciClient::new(&img, auth).await?;
     let store = BlobStore::new(data_dir);
     client
         .download_blob_to_store(&store, digest, expected_size, label, 0, None)
@@ -1295,12 +788,6 @@ pub fn parse_ecid(raw: &str) -> Result<u64> {
         s.parse::<u64>()
             .with_context(|| format!("invalid decimal ecid '{raw}'"))
     }
-}
-
-fn strip_oci_scheme(raw: &str) -> &str {
-    raw.strip_prefix("oci://")
-        .or_else(|| raw.strip_prefix("oci+http://"))
-        .unwrap_or(raw)
 }
 
 pub async fn push_oci_image(data_dir: &Path, args: PushArgs) -> Result<Value> {
@@ -1339,13 +826,8 @@ pub async fn push_oci_image_with_progress(
     }
     let nai_cfg = load_nai_config(data_dir);
     let img = ImageRef::parse_with_config(&args.reference, &nai_cfg)?;
-    let auth = resolve_auth(
-        &img.host,
-        &nai_cfg,
-        args.username.clone(),
-        args.password.clone(),
-    );
-    let mut client = OciClient::new(img.clone(), auth, "pull,push")?;
+    let auth = resolve_auth(&img.host, &nai_cfg, args.username, args.password);
+    let client = OciClient::new(&img, auth.clone()).await?;
 
     let store = BlobStore::new(data_dir);
     let mut layer_descs =
@@ -1374,13 +856,12 @@ pub async fn push_oci_image_with_progress(
     // `docker push`; descriptors are reassembled in manifest order afterwards.
     let jobs: Vec<(usize, LayerRef)> = effective_refs.iter().cloned().enumerate().collect();
     let uploads = futures_util::stream::iter(jobs.into_iter().map(|(idx, layer_ref)| {
-        let mut layer_client = client.fork();
+        let layer_client = &client;
         let data_dir = data_dir.to_path_buf();
-        let nai_cfg = nai_cfg.clone();
-        let img = img.clone();
+        let nai_cfg = &nai_cfg;
+        let img = &img;
         let store = &store;
-        let username = args.username.clone();
-        let password = args.password.clone();
+        let target_auth = auth.as_ref();
         let progress = progress.clone();
         let wants_startup_remap = args.startup_manifest_path.is_some();
         async move {
@@ -1395,7 +876,7 @@ pub async fn push_oci_image_with_progress(
                     let codec = LayerEncoding::detect(upload_path)?;
                     let label = format!("layer-{idx}.{}.obd", codec.name());
                     let (digest, size) = layer_client
-                        .upload_file_chunked(upload_path, &label, idx, progress.as_ref())
+                        .upload_file(upload_path, None, &label, idx, progress.as_ref())
                         .await?;
                     let short = digest
                         .trim_start_matches("sha256:")
@@ -1461,26 +942,9 @@ pub async fn push_oci_image_with_progress(
                         }
                         (digest.clone(), size_bytes)
                     } else {
-                        let src_raw = strip_oci_scheme(&oci_ref);
-                        let src_img = ImageRef::parse_with_config(src_raw, &nai_cfg)?;
-                        let mounted = if src_img.host == img.host && src_img.repo != img.repo {
-                            match layer_client.mount_blob(&digest, &src_img.repo).await {
-                                Ok(true) => {
-                                    if progress.is_none() {
-                                        eprintln!(
-                                            "[push] {label}: cross-repo mounted from {} ({:.1} MiB, {}, zero-copy)",
-                                            src_img.repo,
-                                            size_bytes as f64 / 1048576.0,
-                                            &digest[..digest.len().min(19)]
-                                        );
-                                    }
-                                    true
-                                }
-                                Ok(false) | Err(_) => false,
-                            }
-                        } else {
-                            false
-                        };
+                        let src_img = ImageRef::parse_with_config(&oci_ref, nai_cfg)?;
+                        let mounted = src_img.same_registry(img) && src_img.repo != img.repo
+                            && layer_client.mount_blob(&digest, &src_img).await;
                         if mounted {
                             emit_layer(
                                 progress.as_ref(),
@@ -1499,13 +963,8 @@ pub async fn push_oci_image_with_progress(
                                     src_img.host, img.host
                                 );
                             }
-                            let src_auth = resolve_auth(
-                                &src_img.host,
-                                &nai_cfg,
-                                username.clone(),
-                                password.clone(),
-                            );
-                            let mut src_client = OciClient::new(src_img, src_auth, "pull")?;
+                            let src_auth = src_img.source_auth(img, target_auth, nai_cfg);
+                            let src_client = OciClient::new(&src_img, src_auth).await?;
                             let local_blob = src_client
                                 .download_blob_to_store(
                                     store,
@@ -1517,7 +976,7 @@ pub async fn push_oci_image_with_progress(
                                 )
                                 .await?;
                             layer_client
-                                .upload_file_chunked(&local_blob, &label, idx, progress.as_ref())
+                                .upload_file(&local_blob, Some((&digest, size_bytes)), &label, idx, progress.as_ref())
                                 .await?
                         }
                     };
@@ -1559,7 +1018,7 @@ pub async fn push_oci_image_with_progress(
     if let Some(ref aux_path) = args.aux_disk {
         let aux_idx = effective_refs.len();
         let (digest, size) = client
-            .upload_file_chunked(aux_path, "aux.img", aux_idx, progress.as_ref())
+            .upload_file(aux_path, None, "aux.img", aux_idx, progress.as_ref())
             .await?;
         let mut ann = BTreeMap::new();
         ann.insert(
@@ -1579,8 +1038,9 @@ pub async fn push_oci_image_with_progress(
     if let Some(ref kernel_path) = args.kernel_path {
         let kernel_idx = effective_refs.len() + usize::from(args.aux_disk.is_some());
         let (digest, size) = client
-            .upload_file_chunked(
+            .upload_file(
                 kernel_path,
+                None,
                 "kernelcache.im4p",
                 kernel_idx,
                 progress.as_ref(),
@@ -1643,7 +1103,7 @@ pub async fn push_oci_image_with_progress(
         }
     }
     let cfg_bytes = serde_json::to_vec_pretty(&cfg)?;
-    let (cfg_digest, cfg_size) = client.upload_small_blob(&cfg_bytes, "config").await?;
+    let (cfg_digest, cfg_size) = client.upload_small_blob(cfg_bytes, "config").await?;
 
     let mut manifest_annotations: BTreeMap<String, String> = BTreeMap::new();
     if let Some(bs) = args.block_size_hint {
@@ -1657,21 +1117,9 @@ pub async fn push_oci_image_with_progress(
             .await
             .with_context(|| format!("read startup manifest `{}`", sm_path.display()))?;
         let sm_bytes = encoding::remap_startup_digests(sm_bytes, &rewritten)?;
-        let sm_digest = sha256_bytes(&sm_bytes);
-        let sm_size = sm_bytes.len() as u64;
-        if client.blob_exists(&sm_digest).await? {
-            if progress.is_none() {
-                eprintln!(
-                    "[push] startup-manifest.json: already exists in registry ({:.1} KiB, {}, skipped)",
-                    sm_size as f64 / 1024.0,
-                    &sm_digest[..sm_digest.len().min(19)]
-                );
-            }
-        } else {
-            let (_d, _s) = client
-                .upload_small_blob(&sm_bytes, "startup-manifest.json")
-                .await?;
-        }
+        let (sm_digest, sm_size) = client
+            .upload_small_blob(sm_bytes, "startup-manifest.json")
+            .await?;
         let mut ann = BTreeMap::new();
         ann.insert(
             "org.opencontainers.image.title".to_string(),
@@ -1789,9 +1237,12 @@ pub async fn pull_oci_image_with_progress(
     let nai_cfg = load_nai_config(data_dir);
     let img = ImageRef::parse_with_config(&args.reference, &nai_cfg)?;
     let auth = resolve_auth(&img.host, &nai_cfg, args.username, args.password);
-    let mut client = OciClient::new(img.clone(), auth, "pull")?;
+    let client = OciClient::new(&img, auth).await?;
 
-    let (manifest, manifest_bytes, manifest_digest) = client.get_manifest().await?;
+    let (manifest, manifest_bytes, manifest_digest) = client
+        .get_manifest_optional()
+        .await?
+        .ok_or_else(|| anyhow!("GET manifest {} failed (404 Not Found)", img.reference))?;
     if manifest.layers.is_empty() {
         bail!("OCI manifest has no layers");
     }
@@ -2054,7 +1505,7 @@ pub async fn pull_oci_image_with_progress(
     let mut blobs: HashMap<usize, PathBuf> = HashMap::with_capacity(plans.len());
     let mut first_err: Option<anyhow::Error> = None;
     let downloads = futures_util::stream::iter(plans.iter().cloned().map(|plan| {
-        let mut worker = client.fork();
+        let worker = &client;
         let store = &store;
         let progress = progress.clone();
         async move {
@@ -2322,6 +1773,64 @@ mod tests {
     }
 
     #[test]
+    fn external_layers_use_only_their_own_registry_credentials() {
+        let target = ImageRef::parse("https://registry.example/app:v1").unwrap();
+        let auth = Some(RegistryAuth {
+            username: "push".into(),
+            password: "pw".into(),
+        });
+        let mut cfg = NaiRegistryConfig::default();
+        for (host, user) in [
+            ("registry.example", "saved"),
+            ("registry.example:8443", "source"),
+        ] {
+            cfg.auths.insert(
+                host.into(),
+                AuthEntry {
+                    username: Some(user.into()),
+                    password: Some("pw".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let user = |source| {
+            ImageRef::parse(source)
+                .unwrap()
+                .source_auth(&target, auth.as_ref(), &cfg)
+                .map(|a| a.username)
+        };
+        assert_eq!(
+            user("https://registry.example/base:v1").as_deref(),
+            Some("push")
+        );
+        assert_eq!(
+            user("https://registry.example:8443/base:v1").as_deref(),
+            Some("source")
+        );
+        assert_eq!(user("http://registry.example/base:v1"), None);
+        assert_eq!(user("https://unconfigured.invalid/base:v1"), None);
+    }
+
+    #[tokio::test]
+    async fn external_layer_must_match_before_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cached-layer");
+        std::fs::write(&path, b"bad").unwrap();
+        let img = ImageRef::parse("http://127.0.0.1:1/app:v1").unwrap();
+        let client = OciClient::new(&img, None).await.unwrap();
+        for (digest, size) in [(sha256_bytes(b"abc"), 3), (sha256_bytes(b"bad"), 4)] {
+            let err = client
+                .upload_file(&path, Some((&digest, size)), "base", 0, None)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("external layer mismatch"),
+                "{err:#}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_bearer_challenge_parses_headers() {
         let h = r#"Bearer realm="http://auth.example.com/v1/registry/token/",service="docker""#;
         let p = parse_bearer_challenge(h).unwrap();
@@ -2333,7 +1842,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_and_logout_persist_and_verify_basic_and_bearer() {
+    async fn manifest_requests_share_bearer_token_and_only_treat_404_as_missing() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for step in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                let request = lines.next_line().await.unwrap().unwrap();
+                let mut auth = None;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            auth = Some(value.trim().to_owned());
+                        }
+                    }
+                }
+                let (status, body) = match step {
+                    0 => {
+                        assert!(request.starts_with("GET /v2/org/app/manifests/v1 "));
+                        assert!(auth.is_none());
+                        (format!("401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{addr}/token\",service=\"test\""), "")
+                    }
+                    1 => {
+                        assert!(request.starts_with("GET /token?"));
+                        assert!(request.contains("scope=repository%3Aorg%2Fapp%3Apull"));
+                        assert_eq!(auth.as_deref(), Some("Basic dTpw"));
+                        ("200 OK".into(), r#"{"access_token":"opaque"}"#)
+                    }
+                    _ => {
+                        assert_eq!(auth.as_deref(), Some("Bearer opaque"));
+                        if step == 2 {
+                            (
+                                "404 Not Found".into(),
+                                r#"{"errors":[{"code":"MANIFEST_UNKNOWN"}]}"#,
+                            )
+                        } else {
+                            ("503 Service Unavailable".into(), "")
+                        }
+                    }
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let image = ImageRef::parse(&format!("oci+http://{addr}/org/app:v1")).unwrap();
+        let credentials = RegistryAuth {
+            username: "u".into(),
+            password: "p".into(),
+        };
+        let client = OciClient::new(&image, Some(credentials)).await.unwrap();
+        assert!(client.get_manifest_optional().await.unwrap().is_none());
+        let err = client.get_manifest_optional().await.unwrap_err();
+        assert!(err.to_string().contains("503"), "{err:#}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn login_and_logout_persist_and_verify_basic() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -2431,6 +2006,7 @@ mod tests {
         let manifests: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
         let mount_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_first_patch = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2448,6 +2024,7 @@ mod tests {
                 let uploads = Arc::clone(&uploads_srv);
                 let manifests = Arc::clone(&manifests_srv);
                 let mount_hits = Arc::clone(&mount_hits_srv);
+                let fail_first_patch = fail_first_patch.clone();
                 tokio::spawn(async move {
                     let mut req_buf = Vec::new();
                     let mut tmp = [0u8; 4096];
@@ -2531,6 +2108,10 @@ mod tests {
                         } else {
                             format!("HTTP/1.1 202 Accepted\r\nConnection: close\r\nLocation: /v2/{repo}/blobs/uploads/u1\r\nContent-Length: 0\r\n\r\n").into_bytes()
                         }
+                    } else if method == "PATCH"
+                        && fail_first_patch.swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()
                     } else if method == "PATCH" && path.contains("/blobs/uploads/") {
                         uploads
                             .lock()
@@ -2557,6 +2138,7 @@ mod tests {
                             .unwrap_or_default();
                         let mut full = uploads.lock().unwrap().remove(path).unwrap_or_default();
                         full.extend_from_slice(&body);
+                        // Exercise registries that commit successfully but omit Location.
                         blobs.lock().unwrap().insert(format!("{repo}:{dig}"), full);
                         format!("HTTP/1.1 201 Created\r\nConnection: close\r\nDocker-Content-Digest: {dig}\r\nContent-Length: 0\r\n\r\n").into_bytes()
                     } else if method == "PUT" && path.contains("/manifests/") {
