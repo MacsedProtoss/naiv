@@ -62,6 +62,8 @@ fn build_status_json(state: &RuntimeState) -> Value {
         "screen_height": fi.height,
         "screen_scale": state.screen_scale,
         "screen_ppi": state.screen_ppi,
+        "boot_mode": if state.snapshot_ctx.as_ref().is_some_and(|c| c.restored_from_snapshot) { "warm" } else { "cold" },
+        "parent_snapshot": state.snapshot_ctx.as_ref().and_then(|c| c.parent_snapshot_id.clone()),
         "iosurface_id": fi.iosurface_id,
         "frame_seq": fi.frame_seq,
         "vmm_init_ms": state.vmm_init_ms,
@@ -240,7 +242,34 @@ async fn handle_nai_rpc(state: &Arc<RuntimeState>, req: RpcRequest) -> RpcRespon
                 RpcResponse::err(req.id, -32000, "balloon_set_target failed")
             }
         }
-        "snapshot" => RpcResponse::err(req.id, -32000, "vphone snapshot is not supported yet"),
+        "snapshot" => {
+            let Some(ref ctx) = state.snapshot_ctx else {
+                return RpcResponse::err(
+                    req.id,
+                    -32000,
+                    "snapshot context is not initialized on this VMM instance",
+                );
+            };
+            let Ok(permit) = Arc::clone(&ctx.save_permits).try_acquire_owned() else {
+                return RpcResponse::err(req.id, -32000, "snapshot save already in progress");
+            };
+            let st = Arc::clone(state);
+            let params = req.params.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let ctx = st.snapshot_ctx.as_ref().expect("snapshot_ctx present");
+                crate::snapshot::save_vphone_snapshot_guarded(&st, ctx, &params)
+            })
+            .await;
+            match res {
+                Ok(Ok(manifest)) => RpcResponse::ok(
+                    req.id,
+                    serde_json::to_value(manifest).unwrap_or(Value::Null),
+                ),
+                Ok(Err(e)) => RpcResponse::err(req.id, -32000, format!("snapshot failed: {e:#}")),
+                Err(e) => RpcResponse::err(req.id, -32000, format!("snapshot join failed: {e}")),
+            }
+        }
         "input_mouse_button" => {
             let (nx, ny) = resolve_norm_coords(state, &req.params);
             let p = match req

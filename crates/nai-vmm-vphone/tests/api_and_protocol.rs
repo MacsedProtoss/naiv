@@ -379,6 +379,7 @@ async fn aligned_control_sock_status_screenshot_display_and_input() {
         machine_type: MachineType::Vphone600apV1,
         session: Mutex::new(None),
         nbd_disk: Mutex::new(None),
+        snapshot_ctx: None,
         memory_mib: 6144,
         storaged_sock: None,
         run_dir: deep_run_dir.clone(),
@@ -545,4 +546,392 @@ fn cli_args_accept_storage_block_size() {
     ])
     .expect("default args should parse");
     assert_eq!(default_args.storage_block_size, None);
+}
+
+#[test]
+fn snapshot_ram_export_and_restore_config_resolution() {
+    use nai_protocol::{
+        default_network_interfaces, Devices, DiskBackendKind, DiskSnapshotArtifact, LaunchConfig,
+        MachineConfig, MachineType, RootDrive, RuntimeConfig, SnapshotCommitMode, SnapshotManifest,
+        Storage, VmConfig, APPLE_SILICON_PAGE_SIZE, SNAPSHOT_SCHEMA_VERSION,
+    };
+    use nai_snapshot::{RamRangeTable, SnapshotStore};
+    use nai_vmm_vphone::snapshot::export_ram_artifact;
+    use std::collections::BTreeMap;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let snaps_dir = tmp.path().join("snapshots");
+    let store = SnapshotStore::new(&snaps_dir).unwrap();
+
+    // Prepare mock unpacked template + base disk layer
+    let tpl_dir = tmp.path().join("tpl");
+    std::fs::create_dir_all(tpl_dir.join("hv-fw")).unwrap();
+    std::fs::write(tpl_dir.join("OpenSEP.bin"), b"sep").unwrap();
+    let base_layer = tmp.path().join("base.obd");
+    std::fs::write(&base_layer, b"base-obd").unwrap();
+
+    // 1. Export root snapshot (`ram.base` + `ram.ranges`)
+    let page = APPLE_SILICON_PAGE_SIZE as usize;
+    let ram_bytes = (4 * page) as u64;
+    let snap0_dir = store.snapshot_dir("snap-root");
+    std::fs::create_dir_all(snap0_dir.join("platform")).unwrap();
+    std::fs::write(snap0_dir.join("platform/ap.bin"), b"VPSNP011").unwrap();
+    std::fs::write(snap0_dir.join("disk.obd"), b"delta-0").unwrap();
+
+    let mut base_ram = vec![0u8; ram_bytes as usize];
+    base_ram[0..8].copy_from_slice(b"PAGE0AAA");
+    base_ram[2 * page..2 * page + 8].copy_from_slice(b"PAGE2CCC");
+    std::fs::write(snap0_dir.join("platform/ram.base"), &base_ram).unwrap();
+
+    let (ram_file0, depth0) = export_ram_artifact(
+        &store,
+        &snap0_dir.join("platform/ram.base"),
+        &snap0_dir,
+        ram_bytes,
+        None,
+    )
+    .unwrap();
+    assert_eq!(ram_file0, "ram.base");
+    assert_eq!(depth0, 0);
+    assert!(!snap0_dir.join("platform/ram.base").exists());
+
+    let devices = Devices::vphone().resolve(&[]).unwrap();
+    let machine = MachineConfig::Vphone600apV1 {
+        aux_disk: None,
+        template_dir: Some(tpl_dir.clone()),
+        ecid: None,
+        boot_args: None,
+        screen_ppi: None,
+        screen_scale: None,
+    };
+    let m0 = SnapshotManifest {
+        machine: machine.clone(),
+        balloon: true,
+        image: None,
+        warm_version: None,
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        network_interfaces: default_network_interfaces(),
+        snapshot_id: "snap-root".to_string(),
+        name: "snap-root".to_string(),
+        parent_id: None,
+        layer_depth: 0,
+        commit_state: SnapshotCommitMode::Sealed,
+        published: true,
+        durable: false,
+        boot_session_uuid: "b0".to_string(),
+        created_at_unix_ms: 1,
+        devices: devices.clone(),
+        cpus: 3,
+        memory_bytes: ram_bytes,
+        page_size: APPLE_SILICON_PAGE_SIZE,
+        ram_file: ram_file0,
+        ranges_file: Some("ram.ranges".to_string()),
+        aux_file: None,
+        vmstate_file: "platform/ap.bin".to_string(),
+        disk_artifact: DiskSnapshotArtifact {
+            backend: DiskBackendKind::OverlayBd,
+            relative_path: "disk.obd".to_string(),
+            virtual_size: 4096,
+            logical_block_size: 4096,
+            sha256: None,
+            base_lower_layers: vec![base_layer.clone()],
+        },
+        sha256_digests: BTreeMap::new(),
+        data_disks: vec![],
+        mount_slots: vec![],
+        host_abi: None,
+        kernel_digest: None,
+        tools_digest: None,
+        dax: None,
+        machine_type: MachineType::Vphone600apV1,
+    };
+    store
+        .publish_snapshot(&m0, SnapshotCommitMode::Sealed)
+        .unwrap();
+
+    // 2. Export depth-1 incremental delta (`ram.delta` + `ram.ranges`) modifying only page 1 & 2
+    let snap1_dir = store.snapshot_dir("snap-child");
+    std::fs::create_dir_all(snap1_dir.join("platform")).unwrap();
+    std::fs::write(snap1_dir.join("platform/ap.bin"), b"VPSNP011").unwrap();
+    std::fs::write(snap1_dir.join("disk.obd"), b"delta-1").unwrap();
+    let mut child_ram = base_ram.clone();
+    child_ram[page..page + 8].copy_from_slice(b"PAGE1BBB");
+    child_ram[2 * page..2 * page + 8].copy_from_slice(b"PAGE2DDD");
+    std::fs::write(snap1_dir.join("platform/ram.base"), &child_ram).unwrap();
+
+    let (ram_file1, depth1) = export_ram_artifact(
+        &store,
+        &snap1_dir.join("platform/ram.base"),
+        &snap1_dir,
+        ram_bytes,
+        Some("snap-root"),
+    )
+    .unwrap();
+    assert_eq!(ram_file1, "ram.delta");
+    assert_eq!(depth1, 1);
+    let rt1 = RamRangeTable::read_from_file(&snap1_dir.join("ram.ranges")).unwrap();
+    assert_eq!(rt1.total_delta_bytes(), (2 * page) as u64);
+
+    let mut m1 = m0.clone();
+    m1.snapshot_id = "snap-child".to_string();
+    m1.name = "snap-child".to_string();
+    m1.parent_id = Some("snap-root".to_string());
+    m1.layer_depth = depth1;
+    m1.ram_file = ram_file1;
+    store
+        .publish_snapshot(&m1, SnapshotCommitMode::Sealed)
+        .unwrap();
+
+    // Verify `SnapshotStore::compose_memory` reconstructs the exact 2-layer guest RAM!
+    let chain = store.resolve_ancestor_chain("snap-child").unwrap();
+    let composed = store.compose_memory(0, &chain).unwrap();
+    let composed_slice =
+        unsafe { std::slice::from_raw_parts(composed.hva_ptr(), composed.size() as usize) };
+    assert_eq!(composed_slice, child_ram.as_slice());
+
+    // 3. Verify `ResolvedRuntimeConfig::from_cli` stacks base + snap-root + snap-child disk layers
+    let run_dir = tmp.path().join("run-fork");
+    let cfg_path = tmp.path().join("fork-cfg.json");
+    let fork_cfg = LaunchConfig {
+        image: None,
+        disk_parent: Some("snap-child".to_string()),
+        restore: true,
+        vm_id: "vp-fork-1".to_string(),
+        name: "vp-fork-1".to_string(),
+        image_id: None,
+        labels: Default::default(),
+        vm: VmConfig {
+            devices,
+            network_interfaces: default_network_interfaces(),
+            machine,
+            cpus: 3,
+            memory_mib: 512,
+            storage: Storage::new(
+                RootDrive {
+                    disk_backend: DiskBackendKind::OverlayBd,
+                    root_disk: run_dir.join("root.raw"),
+                    overlaybd_lower_layers: vec![],
+                    overlaybd_upper_dir: Some(run_dir.join("root-upper")),
+                },
+                vec![],
+            ),
+            reserved_fs_slots: 0,
+            kernel_digest: None,
+        },
+        runtime: RuntimeConfig {
+            control_sock: run_dir.join("ctrl.sock"),
+            dial_sock: run_dir.join("dial.sock"),
+            dax_mode: nai_protocol::DaxMode::Disabled,
+            ..Default::default()
+        },
+    };
+    let mut m0_512 = m0.clone();
+    m0_512.memory_bytes = 512 * 1024 * 1024;
+    let mut m1_512 = m1.clone();
+    m1_512.memory_bytes = 512 * 1024 * 1024;
+    std::fs::write(
+        snap0_dir.join("manifest.json"),
+        serde_json::to_vec(&m0_512).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        snap1_dir.join("manifest.json"),
+        serde_json::to_vec(&m1_512).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&cfg_path, serde_json::to_vec(&fork_cfg).unwrap()).unwrap();
+    let cli = CliArgs::parse_from([
+        "nai-vmm-vphone",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--snapshots-dir",
+        snaps_dir.to_str().unwrap(),
+        "--run-dir",
+        run_dir.to_str().unwrap(),
+    ]);
+    // Open an unrelated non-CLOEXEC FD before `seal_inherited_fds_cloexec` + `resolve_with_store`
+    // and verify BOTH that the unrelated FD is sealed with `FD_CLOEXEC` AND that full ancestor-chain
+    // shared snapshot leases (`snap-root` + `snap-child`) are still acquired!
+    let mut pipe_fds = [0 as libc::c_int; 2];
+    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    unsafe {
+        let flags = libc::fcntl(pipe_fds[0], libc::F_GETFD);
+        assert_eq!(
+            libc::fcntl(pipe_fds[0], libc::F_SETFD, flags & !libc::FD_CLOEXEC),
+            0
+        );
+    }
+    let sealed_count = nai_snapshot::seal_inherited_fds_cloexec();
+    assert!(sealed_count >= 1);
+    let post_flags = unsafe { libc::fcntl(pipe_fds[0], libc::F_GETFD) };
+    assert_ne!(
+        post_flags & libc::FD_CLOEXEC,
+        0,
+        "unrelated FD must gain FD_CLOEXEC"
+    );
+    unsafe {
+        libc::close(pipe_fds[0]);
+        libc::close(pipe_fds[1]);
+    }
+
+    let (resolved, store_out, held_leases) =
+        ResolvedRuntimeConfig::resolve_with_store(cli).unwrap();
+    assert!(
+        held_leases.is_some(),
+        "must acquire chain leases even after sealing unrelated FDs"
+    );
+    assert!(store_out.is_leased("snap-root").unwrap());
+    assert!(store_out.is_leased("snap-child").unwrap());
+    assert_eq!(resolved.restore_snapshot_id.as_deref(), Some("snap-child"));
+    assert_eq!(resolved.cpus, 3);
+    assert_eq!(resolved.base_lower_layers, vec![base_layer.clone()]);
+    assert_eq!(
+        resolved.layers,
+        vec![
+            base_layer.display().to_string(),
+            snap0_dir.join("disk.obd").display().to_string(),
+            snap1_dir.join("disk.obd").display().to_string(),
+        ]
+    );
+    drop(held_leases);
+    assert!(!store_out.is_leased("snap-root").unwrap());
+    assert!(!store_out.is_leased("snap-child").unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_sock_snapshot_rpc_rejects_concurrent_save_and_releases_guard() {
+    use nai_protocol::default_network_interfaces;
+    use nai_snapshot::SnapshotStore;
+    use nai_storage::OverlayBdBackend;
+    use nai_vmm_vphone::state::SnapshotRuntimeContext;
+    use std::collections::BTreeMap;
+    use tokio::sync::Semaphore;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let short_dir = PathBuf::from(format!("/tmp/nai-vp-snaprpc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&short_dir);
+    std::fs::create_dir_all(&short_dir).unwrap();
+
+    let (ctrl_uds, actual_ctrl_sock) = bind_unix_listener_safe(
+        &tmp.path().join("control.sock"),
+        &short_dir,
+        "control.sock",
+        0o600,
+    )
+    .unwrap();
+
+    let store = Arc::new(SnapshotStore::new(tmp.path().join("snapshots")).unwrap());
+    let root_disk = Arc::new(
+        OverlayBdBackend::create_and_open(
+            &tmp.path().join("upper"),
+            &[],
+            1 << 20,
+            4096,
+            "zstd",
+            None,
+        )
+        .unwrap(),
+    );
+    let save_permits = Arc::new(Semaphore::new(1));
+    let state = Arc::new(RuntimeState {
+        vm_id: "vm-snap-rpc".to_string(),
+        machine_type: MachineType::Vphone600apV1,
+        session: Mutex::new(None),
+        nbd_disk: Mutex::new(None),
+        snapshot_ctx: Some(SnapshotRuntimeContext {
+            store,
+            root_disk,
+            parent_snapshot_id: None,
+            restored_from_snapshot: false,
+            base_lower_layers: Vec::new(),
+            aux_source: None,
+            machine: MachineConfig::Vphone600apV1 {
+                aux_disk: None,
+                template_dir: None,
+                ecid: None,
+                boot_args: None,
+                screen_ppi: None,
+                screen_scale: None,
+            },
+            devices: nai_protocol::Devices::vphone().resolve(&[]).unwrap(),
+            network_interfaces: default_network_interfaces(),
+            image: None,
+            labels: BTreeMap::new(),
+            balloon_enabled: true,
+            composed_ram: None,
+            held_leases: None,
+            save_permits: Arc::clone(&save_permits),
+        }),
+        memory_mib: 1,
+        storaged_sock: None,
+        run_dir: tmp.path().to_path_buf(),
+        vsock_sock: short_dir.join("vsock.sock"),
+        control_sock: actual_ctrl_sock.clone(),
+        disk_path: short_dir.join("disk.obd"),
+        cpus: 2,
+        screen_width: 360,
+        screen_height: 640,
+        screen_scale: 2,
+        screen_ppi: 326,
+        vmm_init_ms: 1.0,
+        started_at: Instant::now(),
+        mouse_dragging: AtomicBool::new(false),
+        mock_surface_id: AtomicU32::new(0),
+        mock_frame_seq: AtomicU64::new(0),
+        nat: VmUserspaceNat::new(short_dir.join("dial.sock")),
+    });
+
+    tokio::spawn(serve_nai_control_sock(ctrl_uds, Arc::clone(&state)));
+
+    let held = Arc::clone(&save_permits)
+        .try_acquire_owned()
+        .expect("initial permit must succeed");
+    assert!(Arc::clone(&save_permits).try_acquire_owned().is_err());
+
+    let c = UnixStream::connect(&actual_ctrl_sock).await.unwrap();
+    let (rd, mut wr) = c.into_split();
+    let mut lines = BufReader::new(rd).lines();
+
+    // 1. While `held` is active, a competing `snapshot` RPC must be rejected immediately!
+    let req_busy = RpcRequest {
+        id: 1,
+        method: "snapshot".to_string(),
+        params: json!({ "snapshot_id": "s-busy" }),
+    };
+    wr.write_all(format!("{}\n", serde_json::to_string(&req_busy).unwrap()).as_bytes())
+        .await
+        .unwrap();
+    let resp_busy: RpcResponse =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let busy_msg = resp_busy.error.expect("expected busy error").message;
+    assert!(
+        busy_msg.contains("already in progress"),
+        "unexpected error: {busy_msg}"
+    );
+
+    // 2. After dropping `held`, `snapshot` runs via `spawn_blocking`, fails cleanly without an
+    // active session, and releases the permit so subsequent attempts are not wedged!
+    drop(held);
+    let req_after = RpcRequest {
+        id: 2,
+        method: "snapshot".to_string(),
+        params: json!({ "snapshot_id": "s-after" }),
+    };
+    wr.write_all(format!("{}\n", serde_json::to_string(&req_after).unwrap()).as_bytes())
+        .await
+        .unwrap();
+    let resp_after: RpcResponse =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(resp_after
+        .error
+        .expect("expected inactive session error")
+        .message
+        .contains("VMM session is not active"));
+    assert_eq!(
+        save_permits.available_permits(),
+        1,
+        "save permit must be released on error"
+    );
+
+    let _ = std::fs::remove_dir_all(&short_dir);
 }

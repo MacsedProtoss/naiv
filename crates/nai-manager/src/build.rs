@@ -2167,8 +2167,11 @@ mod tests {
             "snapshot whose disk.obd is already in base_layers is safe to fork"
         );
 
-        // Empty disk.obd is also safe.
+        // Empty disk.obd is also safe (re-publish so the artifact inventory matches).
         std::fs::write(&disk_path, b"").unwrap();
+        store
+            .publish_snapshot(&manifest, nai_protocol::SnapshotCommitMode::Sealed)
+            .unwrap();
         assert!(!snapshot_has_unchained_disk_delta(
             &store, snap_id, &base_only
         ));

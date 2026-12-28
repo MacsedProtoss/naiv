@@ -2406,6 +2406,7 @@ dependencies = [
  "nai-nbd",
  "nai-net",
  "nai-protocol",
+ "nai-snapshot",
  "nai-storage",
  "parking_lot",
  "plist",

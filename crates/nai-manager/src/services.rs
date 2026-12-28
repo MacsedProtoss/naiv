@@ -899,14 +899,6 @@ impl ManagerState {
 
     pub(crate) async fn create_vm_snapshot(&self, vm_id: &str, params: Value) -> Result<Value> {
         let _operation = self.reserve_vm(vm_id)?;
-        if self.vms.lock().get(vm_id).is_some_and(|entry| {
-            matches!(
-                entry.config.vm.machine,
-                nai_protocol::MachineConfig::Vphone600apV1 { .. }
-            )
-        }) {
-            bail!("vphone snapshots are unsupported");
-        }
         let mut p = if params.is_object() {
             params
         } else {
@@ -953,9 +945,7 @@ impl ManagerState {
             .get("force")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if rec.kind != nai_protocol::ImageKind::System
-            || rec.machine_type == nai_protocol::MachineType::Vphone600apV1
-        {
+        if rec.kind != nai_protocol::ImageKind::System {
             bail!("only Darwin system images support warm snapshots");
         }
         if params.as_object().is_some_and(|o| {
@@ -985,15 +975,23 @@ impl ManagerState {
         let nai_protocol::Hardware {
             cpus, memory_mib, ..
         } = hardware.clone();
-        let profile = current.devices.resolve(&[]).map_err(anyhow::Error::msg)?;
+        let profile = current
+            .devices
+            .resolve_for_machine(current.machine_type, &[])
+            .map_err(anyhow::Error::msg)?;
         let timeout_secs = params
             .get("timeout_secs")
             .and_then(|v| v.as_u64())
             .unwrap_or(180)
             .clamp(5, 900);
-        let slot_budget =
-            nai_protocol::max_mount_slots_for_devices(&profile, rec.aux_path.is_some());
-        let reserved_fs_slots = slot_budget.min(4) as u8;
+        let reserved_fs_slots = if current.machine_type == nai_protocol::MachineType::Vphone600apV1
+        {
+            0
+        } else {
+            let slot_budget =
+                nai_protocol::max_mount_slots_for_devices(&profile, rec.aux_path.is_some());
+            slot_budget.min(4) as u8
+        };
         if !force {
             if let Some(ref existing_snap) = current.warm_snapshot_id {
                 if let Some(m) = self.warm_manifest(existing_snap, true)? {
@@ -1139,6 +1137,30 @@ impl ManagerState {
                     if tokio::time::Instant::now() >= deadline {
                         bail!(
                             "warm-up VM '{warm_vm_id}' for image '{canonical_name}' did not emit ready_log marker '{marker}' within {timeout_secs}s"
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            } else if current.machine_type == nai_protocol::MachineType::Vphone600apV1 {
+                loop {
+                    let frame_ready = self
+                        .proxy_vmm_rpc(&warm_vm_id, "status", json!({}))
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("frame_seq").and_then(Value::as_u64))
+                        .is_some_and(|seq| seq > 0);
+                    if frame_ready {
+                        break;
+                    }
+                    if !self.is_child_alive(&warm_vm_id) {
+                        bail!(
+                            "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited before display frame became ready{}",
+                            serial_log_tail_hint(&run_dir)
+                        );
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        bail!(
+                            "warm-up VM '{warm_vm_id}' for image '{canonical_name}' did not render a display frame within {timeout_secs}s"
                         );
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;

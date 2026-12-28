@@ -22,6 +22,7 @@ nai-devices.workspace = true
 nai-nbd.workspace = true
 nai-net.workspace = true
 nai-protocol.workspace = true
+nai-snapshot.workspace = true
 nai-storage.workspace = true
 parking_lot.workspace = true
 plist = "1"

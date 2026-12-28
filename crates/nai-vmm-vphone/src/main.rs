@@ -14,7 +14,7 @@ use nai_vmm_vphone::ffi::{
     nai_vphone_sep_worker_entry, run_main_runloop, stop_main_runloop, HvSession, NaiVphoneHvParams,
 };
 use nai_vmm_vphone::net_bridge::{create_dgram_socketpair_4mb, spawn_dgram_nat_bridge};
-use nai_vmm_vphone::state::RuntimeState;
+use nai_vmm_vphone::state::{RuntimeState, SnapshotRuntimeContext};
 use parking_lot::Mutex;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int};
@@ -135,8 +135,12 @@ fn main() -> Result<()> {
         )
         .init();
 
+    let _ = nai_snapshot::seal_inherited_fds_cloexec();
+    if std::env::var_os("VPHONE_HV_VCPU_QOS").is_none() {
+        std::env::set_var("VPHONE_HV_VCPU_QOS", "default");
+    }
     let cli = CliArgs::parse();
-    let cfg = ResolvedRuntimeConfig::from_cli(cli)?;
+    let (cfg, snapshot_store, held_leases) = ResolvedRuntimeConfig::resolve_with_store(cli)?;
 
     let memory_bytes = cfg.memory_mb * 1024 * 1024;
     ensure!(
@@ -150,6 +154,28 @@ fn main() -> Result<()> {
         "no OverlayBD layers found in LaunchConfig or template Disk.obd"
     );
 
+    let parent_platform_dir = cfg
+        .disk_parent_id
+        .as_deref()
+        .map(|id| snapshot_store.snapshot_dir(id).join("platform"));
+    let (composed_ram, snapshot_platform_dir) = if let Some(ref snap_id) = cfg.restore_snapshot_id {
+        let ram = snapshot_store.compose_memory(0, &cfg.restore_chain)?;
+        ensure!(
+            ram.size() == memory_bytes,
+            "snapshot '{snap_id}' composed RAM {} != expected {memory_bytes}",
+            ram.size()
+        );
+        let plat_dir = snapshot_store.snapshot_dir(snap_id).join("platform");
+        ensure!(
+            plat_dir.join("ap.bin").is_file(),
+            "missing platform snapshot state at {}",
+            plat_dir.display()
+        );
+        (Some(ram), Some(plat_dir))
+    } else {
+        (None, None)
+    };
+
     // Stage per-instance firmware, isolated NVRAM & SEPStorage, and writable obd_upper
     let fw_dir = cfg.template_dir.join("hv-fw");
     let sep_rom = cfg.template_dir.join("OpenSEP.bin");
@@ -162,7 +188,15 @@ fn main() -> Result<()> {
 
     let nvram_dst = cfg.run_dir.join("nvram.bin");
     let sep_storage_dst = cfg.run_dir.join("SEPStorage");
-    nai_vmm_vphone::config::initialize_private_state(&cfg.template_dir, &cfg.run_dir)?;
+    // On warm restore (`snapshot_platform_dir.is_some()`), `libvphone_hv` transactionally stages
+    // and swaps `nvram.base` / `sep_storage.base` into `run_dir`, so skip duplicate pre-cloning.
+    if snapshot_platform_dir.is_none() {
+        nai_vmm_vphone::config::initialize_private_state_with_snapshot(
+            &cfg.template_dir,
+            parent_platform_dir.as_deref(),
+            &cfg.run_dir,
+        )?;
+    }
     std::fs::create_dir_all(&cfg.obd_upper_dir)?;
 
     // Short runtime fallback dir `/tmp/nai-vp-<pid>` so macOS 104-byte `SUN_LEN` never overflows!
@@ -198,10 +232,11 @@ fn main() -> Result<()> {
             .context("build tokio runtime")?,
     );
     let rt_handle = tokio_rt.handle().clone();
-    let backend = open_overlaybd_backend(&cfg, &rt_handle)?;
+    let root_disk = Arc::new(open_overlaybd_backend(&cfg, &rt_handle)?);
     let nbd_session = {
         let _enter = rt_handle.enter();
-        NbdServer::bind(&short_dir.join("nbd.sock"), "disk", Arc::new(backend))?
+        let nbd_backend: Arc<dyn nai_nbd::NbdBackend> = Arc::clone(&root_disk) as _;
+        NbdServer::bind(&short_dir.join("nbd.sock"), "disk", nbd_backend)?
     };
     if nbd_link.is_symlink() {
         std::fs::remove_file(&nbd_link)?;
@@ -212,6 +247,16 @@ fn main() -> Result<()> {
     // Bring up the policy and network bridge before the guest can send packets.
     let (host_net_fd, vmm_net_fd) = create_dgram_socketpair_4mb()?;
     let nat = VmUserspaceNat::with_snapshot(dial_sock, cfg.network)?;
+    if let Some(ref snap_id) = cfg.restore_snapshot_id {
+        if let Ok(raw) =
+            std::fs::read_to_string(snapshot_store.snapshot_dir(snap_id).join("nat_port"))
+        {
+            if let Ok(port) = raw.trim().parse::<u16>() {
+                use nai_devices::NetFrameChannel;
+                nat.set_next_ephemeral_port(port);
+            }
+        }
+    }
     let (ctrl_listener, actual_ctrl_sock, _port_fwds) = tokio_rt.block_on(async {
         let _nat_task = nat.spawn()?;
         std::fs::set_permissions(nat.dial_sock_path(), std::fs::Permissions::from_mode(0o600))?;
@@ -235,6 +280,15 @@ fn main() -> Result<()> {
     let c_vsock = CString::new(vsock_sock.as_os_str().as_bytes())?;
     let c_mac = CString::new(cfg.mac_address.as_str())?;
     let c_boot_args = cfg.boot_args.as_deref().map(CString::new).transpose()?;
+    let c_snap_load = snapshot_platform_dir
+        .as_ref()
+        .map(|p| CString::new(p.as_os_str().as_bytes()))
+        .transpose()?;
+    let (ext_ram_ptr, ext_ram_size, ext_ram_prepopulated) = match composed_ram {
+        Some(ref ram) => (ram.hva_ptr() as *mut c_void, ram.size(), true),
+        None => (std::ptr::null_mut(), 0, false),
+    };
+    let disable_balloon = !cfg.reclaim.mode.attaches_balloon_on_cold_boot();
 
     let raw_vmm_fd = vmm_net_fd.as_raw_fd();
     let t_vmm = Instant::now();
@@ -249,6 +303,9 @@ fn main() -> Result<()> {
         boot_args: c_boot_args
             .as_ref()
             .map_or(std::ptr::null(), |c| c.as_ptr()),
+        snapshot_load_dir: c_snap_load
+            .as_ref()
+            .map_or(std::ptr::null(), |c| c.as_ptr()),
         ecid: cfg.ecid,
         cpu_count: cfg.cpus,
         min_memory_bytes: cfg
@@ -256,7 +313,7 @@ fn main() -> Result<()> {
             .min_memory_mib
             .map(|m| m * 1024 * 1024)
             .unwrap_or(memory_bytes / 2),
-        disable_balloon: !cfg.reclaim.mode.attaches_balloon_on_cold_boot(),
+        disable_balloon,
         memory_bytes,
         screen_width: cfg.width,
         screen_height: cfg.height,
@@ -264,6 +321,10 @@ fn main() -> Result<()> {
         screen_scale: cfg.scale,
         net_fd: raw_vmm_fd,
         headless: cfg.headless,
+        external_ram_ptr: ext_ram_ptr,
+        external_ram_size: ext_ram_size,
+        external_ram_prepopulated: ext_ram_prepopulated,
+        external_disk_snapshot: true,
         on_exit: Some(on_vmm_exit),
         on_exit_ctx: std::ptr::null_mut(),
     };
@@ -273,7 +334,6 @@ fn main() -> Result<()> {
         Ok(s) => s,
         Err(e) => {
             nbd_session.close_clean(&rt_handle);
-
             return Err(e);
         }
     };
@@ -289,6 +349,23 @@ fn main() -> Result<()> {
         machine_type: cfg.machine_type,
         session: Mutex::new(Some(hv_session)),
         nbd_disk: Mutex::new(Some(nbd_session)),
+        snapshot_ctx: Some(SnapshotRuntimeContext {
+            store: snapshot_store,
+            root_disk,
+            parent_snapshot_id: cfg.disk_parent_id.clone(),
+            restored_from_snapshot: cfg.restore_snapshot_id.is_some(),
+            base_lower_layers: cfg.base_lower_layers.clone(),
+            aux_source: cfg.aux_source.clone(),
+            machine: cfg.machine,
+            devices: cfg.devices,
+            network_interfaces: cfg.network_interfaces,
+            image: cfg.image,
+            labels: cfg.labels,
+            balloon_enabled: !disable_balloon,
+            composed_ram,
+            held_leases,
+            save_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+        }),
         memory_mib: cfg.memory_mb,
         storaged_sock: cfg.storaged_sock.clone(),
         run_dir: cfg.run_dir.clone(),
@@ -313,11 +390,17 @@ fn main() -> Result<()> {
         use std::io::Write;
         socket.write_all(b"STARTED")?;
     }
-    tracing::info!(vm_id=%state.vm_id, control_sock=%state.control_sock.display(), "vPhone control ready");
+    tracing::info!(
+        vm_id = %state.vm_id,
+        boot_mode = if cfg.restore_snapshot_id.is_some() { "warm" } else { "cold" },
+        control_sock = %state.control_sock.display(),
+        "vPhone control ready"
+    );
 
     // Run macOS CFRunLoop on Thread 0 (required by ParavirtualizedGraphics PGDisplay)
     run_main_runloop();
 
+    // Stop and destroy HvSession BEFORE dropping `composed_ram` / `nbd_disk`!
     let s_opt = state.session.lock().take();
     drop(s_opt);
     if let Some(nbd) = state.nbd_disk.lock().take() {

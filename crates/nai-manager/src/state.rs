@@ -123,9 +123,6 @@ fn firmware_digest(path: &std::path::Path) -> Option<String> {
 
 /// Host dependencies are independent of the image and shared across its aliases.
 pub(crate) fn warm_version(rec: &ImageRecord) -> Option<String> {
-    if rec.machine_type == nai_protocol::MachineType::Vphone600apV1 {
-        return None;
-    }
     let version = rec.content_version.as_ref()?;
     let firmware = if rec.machine_type == nai_protocol::MachineType::VmappleV1 {
         firmware_digest(&nai_protocol::default_firmware_path())?
@@ -235,10 +232,6 @@ pub(crate) fn display_size(params: &Value) -> Result<Option<(u32, u32)>> {
 }
 
 fn validate_snapshot_request(manifest: &SnapshotManifest, params: &Value) -> Result<()> {
-    anyhow::ensure!(
-        manifest.machine_type != nai_protocol::MachineType::Vphone600apV1,
-        "vphone snapshots are unsupported"
-    );
     if [
         "machine",
         "firmware",
@@ -1513,7 +1506,12 @@ impl ManagerState {
                     .unwrap_or_default();
                 if !manifest.balloon && memory_reclaim.mode == nai_protocol::MemoryReclaimMode::Auto
                 {
-                    memory_reclaim.mode = nai_protocol::MemoryReclaimMode::Hvc;
+                    memory_reclaim.mode =
+                        if manifest.machine_type == nai_protocol::MachineType::Vphone600apV1 {
+                            nai_protocol::MemoryReclaimMode::None
+                        } else {
+                            nai_protocol::MemoryReclaimMode::Hvc
+                        };
                 }
                 anyhow::ensure!(
                     manifest.balloon == memory_reclaim.mode.attaches_balloon_on_cold_boot(),
@@ -1560,11 +1558,29 @@ impl ManagerState {
                     fork_machine.machine_type() == manifest.machine_type,
                     "snapshot machine mismatch"
                 );
-                if let MachineConfig::VmappleV1 { assets, .. } = &mut fork_machine {
-                    assets.aux_disk = manifest
-                        .aux_file
-                        .as_ref()
-                        .map(|f| self.snapshots.snapshot_dir(snapshot_id).join(f));
+                match &mut fork_machine {
+                    MachineConfig::VmappleV1 { assets, .. } => {
+                        assets.aux_disk = manifest
+                            .aux_file
+                            .as_ref()
+                            .map(|f| self.snapshots.snapshot_dir(snapshot_id).join(f));
+                    }
+                    MachineConfig::Vphone600apV1 {
+                        aux_disk,
+                        template_dir,
+                        ..
+                    } => {
+                        if let Some(ref f) = manifest.aux_file {
+                            *aux_disk = Some(self.snapshots.snapshot_dir(snapshot_id).join(f));
+                            *template_dir = None;
+                        } else if aux_disk.is_none() && template_dir.is_none() {
+                            *aux_disk = image_id
+                                .as_deref()
+                                .and_then(|id| self.find_image_record(id))
+                                .and_then(|rec| rec.aux_path);
+                        }
+                    }
+                    MachineConfig::NaiVirtArm64V1 { .. } => {}
                 }
                 let cfg = LaunchConfig {
                     disk_parent: Some(snapshot_id.to_owned()),
@@ -3557,7 +3573,10 @@ pub(crate) fn validate_warm_snapshot(
     if manifest.kernel_digest != img.lineage.kernel_digest {
         return Err("kernel_digest mismatch".into());
     }
-    if manifest.tools_digest.as_deref() != tools_digest {
+    let expected_tools = (img.machine_type != nai_protocol::MachineType::Vphone600apV1)
+        .then_some(tools_digest)
+        .flatten();
+    if manifest.tools_digest.as_deref() != expected_tools {
         return Err("tools_digest mismatch".into());
     }
     if manifest.schema_version != nai_protocol::SNAPSHOT_SCHEMA_VERSION {
@@ -3676,8 +3695,20 @@ fn matches_request(
                 }
             }
         }
-        MachineConfig::Vphone600apV1 { .. } => {
-            return Err("vphone snapshots are unsupported".into())
+        MachineConfig::Vphone600apV1 {
+            template_dir,
+            boot_args,
+            ecid,
+            ..
+        } => {
+            if template_dir.is_some() || (ecid.is_some() && *ecid != img.ecid) {
+                return Err("custom vphone boot assets requested".into());
+            }
+            if let Some(ref ba) = boot_args {
+                if img.boot_args.as_deref() != Some(ba.as_str()) {
+                    return Err("custom boot_args override requested".to_string());
+                }
+            }
         }
     }
     // Check direct mounts immediately; named/anonymous volume specs (`volume_name.is_some()`)
@@ -5473,6 +5504,102 @@ exit 1
         assert_eq!(record.pid, None);
         assert_eq!(std::fs::read(sep).unwrap(), b"dirty");
         assert!(!st.children.lock().contains_key("vp-fail"));
+    }
+
+    #[test]
+    fn vphone_warm_snapshot_version_and_validation() {
+        let local_abi = nai_protocol::current_host_abi();
+        let img = ImageRecord {
+            content_version: Some("vphone-content-v1".into()),
+            name: "ios-vphone:v1".into(),
+            backend: DiskBackendKind::OverlayBd,
+            root_path: PathBuf::from("/tmp/root.obd"),
+            layers: vec![PathBuf::from("/tmp/root.obd")],
+            layer_refs: vec![],
+            aux_path: Some(PathBuf::from("/tmp/aux.img")),
+            aux_digest: Some("sha256:aaaa".into()),
+            storage_block_size: None,
+            storage_prefetch: None,
+            startup_manifest_path: None,
+            startup_manifest_digest: None,
+            ecid: Some(0x11223344),
+            kernel_path: None,
+            lineage: Default::default(),
+            boot_args: Some("serial=3".into()),
+            oci_reference: None,
+            oci_digest: Some("sha256:bbbb".into()),
+            devices: nai_protocol::Devices::vphone(),
+            kind: nai_protocol::ImageKind::System,
+            rootfs_fs: nai_protocol::RootfsFsKind::Apfs,
+            machine_type: nai_protocol::MachineType::Vphone600apV1,
+            runtime_config: Default::default(),
+            recommend: None,
+            warm_snapshot_id: None,
+            build_provenance: None,
+            virtual_size: 4096,
+            created_at_unix_ms: 1,
+        };
+        let ver = warm_version(&img).expect("vphone image with content_version has warm_version");
+        let hw = default_hardware(&img).unwrap();
+        let manifest = SnapshotManifest {
+            machine: MachineConfig::Vphone600apV1 {
+                aux_disk: None,
+                template_dir: None,
+                ecid: img.ecid,
+                boot_args: img.boot_args.clone(),
+                screen_ppi: None,
+                screen_scale: None,
+            },
+            balloon: true,
+            image: None,
+            warm_version: Some(ver.clone()),
+            schema_version: nai_protocol::SNAPSHOT_SCHEMA_VERSION,
+            network_interfaces: hw.network_interfaces.clone(),
+            snapshot_id: "snap-vp-1".into(),
+            name: "snap-vp-1".into(),
+            parent_id: None,
+            layer_depth: 0,
+            commit_state: SnapshotCommitMode::Sealed,
+            published: true,
+            durable: false,
+            boot_session_uuid: "b0".into(),
+            created_at_unix_ms: 1,
+            devices: hw.devices.clone(),
+            cpus: hw.cpus,
+            memory_bytes: hw.memory_mib * 1024 * 1024,
+            page_size: nai_protocol::APPLE_SILICON_PAGE_SIZE,
+            ram_file: "ram.base".into(),
+            ranges_file: Some("ram.ranges".into()),
+            aux_file: Some("aux.img".into()),
+            vmstate_file: "platform/ap.bin".into(),
+            disk_artifact: DiskSnapshotArtifact {
+                backend: DiskBackendKind::OverlayBd,
+                relative_path: "disk.obd".into(),
+                virtual_size: 4096,
+                logical_block_size: 4096,
+                sha256: None,
+                base_lower_layers: vec![],
+            },
+            sha256_digests: BTreeMap::new(),
+            data_disks: vec![],
+            mount_slots: vec![],
+            host_abi: Some(local_abi.clone()),
+            kernel_digest: None,
+            tools_digest: None,
+            dax: None,
+            machine_type: nai_protocol::MachineType::Vphone600apV1,
+        };
+        // Host tools_digest is ignored for Vphone600apV1 (no virtio-fs tools share).
+        validate_warm_snapshot(
+            &manifest,
+            &img,
+            &ver,
+            &hw,
+            &local_abi,
+            Some("sha256:hosttools"),
+        )
+        .expect("vphone warm snapshot should validate even when host has nai-tools");
+        validate_snapshot_request(&manifest, &json!({})).unwrap();
     }
 
     #[tokio::test]

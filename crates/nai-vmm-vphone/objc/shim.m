@@ -26,6 +26,7 @@ typedef struct nai_vphone_hv_params {
     const char *vsock_control_sock;
     const char *mac_address;
     const char *boot_args;
+    const char *snapshot_load_dir;
     uint64_t ecid;
     uint32_t cpu_count;
     uint64_t memory_bytes;
@@ -37,6 +38,10 @@ typedef struct nai_vphone_hv_params {
     uint32_t screen_scale;
     int net_fd;
     bool headless;
+    void *external_ram_ptr;
+    uint64_t external_ram_size;
+    bool external_ram_prepopulated;
+    bool external_disk_snapshot;
     vphone_hv_exit_cb on_exit;
     void *on_exit_ctx;
 } nai_vphone_hv_params_t;
@@ -106,6 +111,7 @@ nai_vphone_hv_wrap_t *nai_vphone_hv_create(
     cfg.vsock_control_sock = p->vsock_control_sock;
     cfg.mac_address = p->mac_address;
     cfg.boot_args = p->boot_args;
+    cfg.snapshot_load_dir = p->snapshot_load_dir;
     cfg.ecid = p->ecid;
     cfg.cpu_count = p->cpu_count;
     cfg.memory_bytes = p->memory_bytes;
@@ -120,6 +126,10 @@ nai_vphone_hv_wrap_t *nai_vphone_hv_create(
     cfg.headless = p->headless;
     cfg.enable_stdin_rx = false;
     cfg.ac_power_only = true;
+    cfg.external_ram_ptr = p->external_ram_ptr;
+    cfg.external_ram_size = p->external_ram_size;
+    cfg.external_ram_prepopulated = p->external_ram_prepopulated;
+    cfg.external_disk_snapshot = p->external_disk_snapshot;
     const char *nbd_conns_env = getenv("NAI_VPHONE_NBD_CONNECTIONS");
     uint32_t nbd_conns = 4;
     if (nbd_conns_env && nbd_conns_env[0] != '\0') {
@@ -175,6 +185,22 @@ bool nai_vphone_hv_is_running(nai_vphone_hv_wrap_t *w) {
 }
 bool nai_vphone_hv_is_paused(nai_vphone_hv_wrap_t *w) {
     return w ? vphone_hv_session_is_paused(w->inner) : false;
+}
+int nai_vphone_hv_snapshot_save(
+    nai_vphone_hv_wrap_t *w,
+    const char *snap_dir,
+    bool overwrite,
+    bool keep_paused,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!w || !w->inner) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "session is null");
+        return -1;
+    }
+    return vphone_hv_session_snapshot_save_ex(
+        w->inner, snap_dir, overwrite, keep_paused, false, err_buf, err_cap
+    );
 }
 void nai_vphone_hv_get_display_size(nai_vphone_hv_wrap_t *w, uint32_t *out_w, uint32_t *out_h) {
     if (w && w->inner) vphone_hv_session_get_display_size(w->inner, out_w, out_h);

@@ -9,4 +9,5 @@ pub mod control_sock;
 pub mod ffi;
 pub mod input;
 pub mod net_bridge;
+pub mod snapshot;
 pub mod state;

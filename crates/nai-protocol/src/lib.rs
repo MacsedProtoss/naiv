@@ -690,8 +690,11 @@ impl LaunchConfig {
             {
                 return Err("vphone600ap-v1 requires 1..=8 CPUs and at least 512 MiB".into());
             }
-            if self.restore || self.disk_parent.is_some() || self.vm.kernel_digest.is_some() {
-                return Err("vphone600ap-v1 does not support restore or detached kernels".into());
+            if self.restore && self.disk_parent.is_none() {
+                return Err("vphone600ap-v1 restore requires disk_parent".into());
+            }
+            if self.vm.kernel_digest.is_some() {
+                return Err("vphone600ap-v1 does not support detached kernels".into());
             }
             if self.image.is_some() && template_dir.is_some() {
                 return Err("vPhone image requires its own aux template".into());

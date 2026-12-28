@@ -11,6 +11,7 @@
 use anyhow::{Context, Result};
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub const LEASE_FILENAME: &str = "lease.lock";
@@ -31,12 +32,28 @@ impl SnapshotLeaseSet {
                 .write(true)
                 .create(true)
                 .truncate(false)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&lock_path)
                 .with_context(|| format!("open lease lock {}", lock_path.display()))?;
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
             if rc != 0 {
                 return Err(std::io::Error::last_os_error())
                     .with_context(|| format!("flock(LOCK_SH) failed on {}", lock_path.display()));
+            }
+            {
+                use std::os::unix::fs::MetadataExt;
+                let fd_meta = file
+                    .metadata()
+                    .with_context(|| format!("fstat lease lock {}", lock_path.display()))?;
+                let path_meta = std::fs::symlink_metadata(&lock_path)
+                    .with_context(|| format!("lease lock vanished {}", lock_path.display()))?;
+                anyhow::ensure!(
+                    path_meta.file_type().is_file()
+                        && fd_meta.dev() == path_meta.dev()
+                        && fd_meta.ino() == path_meta.ino(),
+                    "lease lock {} was unlinked or replaced concurrently",
+                    lock_path.display()
+                );
             }
             files.push((lock_path, file));
         }
@@ -86,6 +103,7 @@ impl GcExclusiveLock {
             .write(true)
             .create(true)
             .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&lock_path)
             .with_context(|| format!("open lease lock {}", lock_path.display()))?;
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -102,4 +120,34 @@ impl GcExclusiveLock {
             }
         }
     }
+}
+
+/// Set `FD_CLOEXEC` on any open file descriptors (`>= 3`) inherited across `exec` without
+/// `FD_CLOEXEC` (such as shared `lease.lock` FDs passed by `nai-manager`), keeping them open in
+/// this VMM process while preventing helper children (e.g. `--sep-worker`) from inheriting them.
+pub fn seal_inherited_fds_cloexec() -> usize {
+    let Ok(entries) = std::fs::read_dir("/dev/fd") else {
+        return 0;
+    };
+    let mut sealed = 0usize;
+    for entry in entries.flatten() {
+        let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<libc::c_int>().ok())
+        else {
+            continue;
+        };
+        if fd < 3 {
+            continue;
+        }
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                sealed += 1;
+            }
+        }
+    }
+    sealed
 }

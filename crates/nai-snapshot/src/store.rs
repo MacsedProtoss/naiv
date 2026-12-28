@@ -1,7 +1,7 @@
 //! Snapshot artifact layout, `vmstate.bin` serialization, `Sealed`/`Committed` dual-publish
 //! durability state machine, and crash-safe GC.
 
-use crate::lease::{GcExclusiveLock, SnapshotLeaseSet};
+use crate::lease::{GcExclusiveLock, SnapshotLeaseSet, LEASE_FILENAME};
 use crate::mach_mem::{CanonicalMemory, GuestFreeBitmap, MemoryLayerSpec};
 use anyhow::{bail, ensure, Context, Result};
 use nai_devices::DeviceStates;
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub const VMSTATE_MAGIC: &[u8; 8] = b"NAIVMS01";
@@ -70,8 +71,13 @@ impl VmStateBlob {
 pub struct SnapshotPublishState {
     pub mode: SnapshotCommitMode,
     pub published_at_unix: u64,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    warm_files: std::collections::BTreeMap<String, (u64, Option<String>)>,
+    // Keep the on-disk key for compatibility. Older non-warm snapshots have no inventory.
+    #[serde(
+        rename = "warm_files",
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    files: std::collections::BTreeMap<String, (u64, Option<String>)>,
 }
 
 /// Manages snapshot directories under `<data_root>/snapshots/<snapshot_id>/`.
@@ -102,6 +108,20 @@ impl SnapshotStore {
         Ok(())
     }
 
+    fn validate_artifact_rel_path(rel: &str) -> Result<()> {
+        let mut count = 0usize;
+        for seg in rel.split('/') {
+            count += 1;
+            ensure!(
+                count <= 2,
+                "snapshot artifact path {rel:?} exceeds max nesting depth"
+            );
+            Self::validate_id(seg).with_context(|| format!("invalid artifact path {rel:?}"))?;
+        }
+        ensure!(count >= 1, "empty artifact path");
+        Ok(())
+    }
+
     /// Only the writer that successfully created the directory may clean it up.
     pub fn write_new<T>(&self, id: &str, write: impl FnOnce() -> Result<T>) -> Result<T> {
         Self::validate_id(id)?;
@@ -115,76 +135,138 @@ impl SnapshotStore {
         result
     }
 
+    /// Atomically reserve `<root>/<id>`, hold a shared `lease.lock` across the entire capture,
+    /// `Sealed` publication, and optional `Committed` promotion lifecycle, and remove the
+    /// directory only if `Sealed` publication has not yet succeeded.
+    pub fn create_snapshot(
+        &self,
+        id: &str,
+        mode: SnapshotCommitMode,
+        capture: impl FnOnce(&Path) -> Result<SnapshotManifest>,
+    ) -> Result<SnapshotManifest> {
+        Self::validate_id(id)?;
+        let dir = self.snapshot_dir(id);
+        fs::create_dir(&dir).with_context(|| format!("reserve snapshot {id}"))?;
+        let lease = match SnapshotLeaseSet::acquire_shared(std::slice::from_ref(&dir)) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+        };
+
+        let sealed = (|| -> Result<SnapshotManifest> {
+            let mut manifest = capture(&dir)?;
+            ensure!(manifest.snapshot_id == id, "snapshot id mismatch");
+            manifest.commit_state = SnapshotCommitMode::Sealed;
+            manifest.durable = false;
+            manifest.published = true;
+            self.publish_snapshot_inner(&manifest, SnapshotCommitMode::Sealed, false)?;
+            Ok(manifest)
+        })();
+
+        let sealed_manifest = match sealed {
+            Ok(m) => m,
+            Err(e) => {
+                drop(lease);
+                let _ = fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+        };
+
+        if mode == SnapshotCommitMode::Committed {
+            let promoted = self.promote_snapshot_under_lease(id);
+            drop(lease);
+            return promoted;
+        }
+        drop(lease);
+        Ok(sealed_manifest)
+    }
+
     /// Write `manifest.json` and atomically publish `state.json` (`Sealed` or `Committed`).
-    /// For `Committed`, issues `F_FULLFSYNC` on all artifact files and the directory.
+    /// For `Committed`, issues `F_FULLFSYNC` on all artifact files and directories and propagates
+    /// any sync I/O failure.
     pub fn publish_snapshot(
         &self,
         manifest: &SnapshotManifest,
         mode: SnapshotCommitMode,
     ) -> Result<PathBuf> {
+        self.publish_snapshot_inner(manifest, mode, true)
+    }
+
+    fn publish_snapshot_inner(
+        &self,
+        manifest: &SnapshotManifest,
+        mode: SnapshotCommitMode,
+        allow_create_dir: bool,
+    ) -> Result<PathBuf> {
         Self::validate_id(&manifest.snapshot_id)?;
         let dir = self.snapshot_dir(&manifest.snapshot_id);
-        fs::create_dir_all(&dir)?;
+        if allow_create_dir && !dir.exists() {
+            fs::create_dir_all(&dir)?;
+        }
+        ensure_real_dir(&dir)?;
 
-        let manifest_tmp = dir.join("manifest.json.tmp");
-        let manifest_path = dir.join("manifest.json");
-        fs::write(&manifest_tmp, serde_json::to_vec_pretty(manifest)?)?;
-        fs::rename(&manifest_tmp, &manifest_path)?;
+        let tree = enumerate_snapshot_artifacts(&dir)?;
+        if !allow_create_dir || mode == SnapshotCommitMode::Committed {
+            validate_manifest_artifacts(manifest, &tree)?;
+        } else {
+            manifest_snapshot_relative_paths(manifest)?;
+        }
 
         if mode == SnapshotCommitMode::Committed {
-            for entry in fs::read_dir(&dir)? {
-                let entry = entry?;
-                if entry.file_type()?.is_file() {
-                    if let Ok(f) = File::open(entry.path()) {
-                        let _ = full_fsync_file(&f);
-                    }
-                }
+            for (_, path, _) in &tree.files {
+                let f = File::open(path)
+                    .with_context(|| format!("open snapshot artifact {}", path.display()))?;
+                full_fsync_file(&f)
+                    .with_context(|| format!("sync snapshot artifact {}", path.display()))?;
+            }
+            for subdir in &tree.subdirs {
+                sync_dir(subdir)?;
             }
         }
 
-        let mut warm_files = std::collections::BTreeMap::new();
-        if manifest.warm_version.is_some() {
-            for entry in fs::read_dir(&dir)? {
-                let entry = entry?;
-                let name = entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| anyhow::anyhow!("invalid artifact name"))?;
-                if !entry.file_type()?.is_file()
-                    || matches!(name.as_str(), "manifest.json" | "state.json" | "lease.lock")
-                {
-                    continue;
-                }
-                let digest =
-                    if matches!(name.as_str(), "vmstate.bin" | "regions.bin" | "ram.ranges") {
-                        Some(artifact_digest(&entry.path())?)
-                    } else {
-                        None
-                    };
-                warm_files.insert(name, (entry.metadata()?.len(), digest));
-            }
+        // Record every captured file, including device state not named by the manifest.
+        let mut files = std::collections::BTreeMap::new();
+        for (rel, path, meta) in &tree.files {
+            let digest = if manifest.warm_version.is_some()
+                && should_digest_warm_artifact(manifest, rel, meta.len())
+            {
+                Some(artifact_digest(path)?)
+            } else {
+                None
+            };
+            files.insert(rel.clone(), (meta.len(), digest));
         }
         let state = SnapshotPublishState {
-            warm_files,
+            files,
             mode,
             published_at_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
         };
+
+        let manifest_tmp = dir.join("manifest.json.tmp");
+        let manifest_path = dir.join("manifest.json");
+        write_and_sync_file(
+            &manifest_tmp,
+            &serde_json::to_vec_pretty(manifest)?,
+            mode == SnapshotCommitMode::Committed,
+        )?;
+
         let state_tmp = dir.join("state.json.tmp");
         let state_path = dir.join("state.json");
-        fs::write(&state_tmp, serde_json::to_vec_pretty(&state)?)?;
-        if mode == SnapshotCommitMode::Committed {
-            if let Ok(f) = File::open(&state_tmp) {
-                let _ = full_fsync_file(&f);
-            }
-        }
+        write_and_sync_file(
+            &state_tmp,
+            &serde_json::to_vec_pretty(&state)?,
+            mode == SnapshotCommitMode::Committed,
+        )?;
+
+        fs::rename(&manifest_tmp, &manifest_path)?;
         fs::rename(&state_tmp, &state_path)?;
         if mode == SnapshotCommitMode::Committed {
-            if let Ok(d) = File::open(&dir) {
-                let _ = full_fsync_file(&d);
-            }
+            sync_dir(&dir)?;
         }
         Ok(dir)
     }
@@ -198,25 +280,32 @@ impl SnapshotStore {
     ) -> Result<bool> {
         let id = &manifest.snapshot_id;
         Self::validate_id(id)?;
+        let snap_dir = self.snapshot_dir(id);
+        match fs::symlink_metadata(&snap_dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
         let state = match self.load_publish_state(id) {
             Ok(state) => state,
             Err(e) if e.is::<serde_json::Error>() => return Ok(false),
             Err(e) => return Err(e),
         };
-        if !["regions.bin", &manifest.vmstate_file, &manifest.ram_file]
-            .iter()
-            .all(|name| state.warm_files.contains_key(*name))
-        {
+        for required in manifest_snapshot_relative_paths(manifest)? {
+            if !state.files.contains_key(required) {
+                return Ok(false);
+            }
+        }
+        if manifest.vmstate_file == "vmstate.bin" && !state.files.contains_key("regions.bin") {
             return Ok(false);
         }
-        for (name, (len, digest)) in state.warm_files {
-            Self::validate_id(&name)?;
-            let path = self.snapshot_dir(id).join(name);
-            match fs::metadata(&path) {
-                Ok(meta) if meta.is_file() && meta.len() == len => {}
-                Ok(_) => return Ok(false),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(e) => return Err(e.into()),
+        for (name, (len, digest)) in state.files {
+            let Some((path, meta)) = stat_verified_artifact(&snap_dir, &name)? else {
+                return Ok(false);
+            };
+            if meta.len() != len {
+                return Ok(false);
             }
             if verify_state {
                 if let Some(expected) = digest {
@@ -231,16 +320,25 @@ impl SnapshotStore {
 
     /// Read manifest of a published snapshot (`state.json` must exist).
     pub fn load_manifest(&self, id: &str) -> Result<SnapshotManifest> {
+        let (manifest, _, _) = self.load_snapshot(id)?;
+        manifest_snapshot_relative_paths(&manifest)?;
+        Ok(manifest)
+    }
+
+    fn load_snapshot(
+        &self,
+        id: &str,
+    ) -> Result<(SnapshotManifest, SnapshotPublishState, SnapshotArtifactTree)> {
         Self::validate_id(id)?;
         let dir = self.snapshot_dir(id);
-        ensure!(
-            dir.join("state.json").try_exists()?,
-            "snapshot {id} is incomplete (missing state.json)"
-        );
+        ensure_real_dir(&dir)?;
+        let tree = enumerate_snapshot_artifacts(&dir)?;
+        let state = self.load_publish_state(id)?;
+        tree.check_inventory(&state)?;
         let bytes = fs::read(dir.join("manifest.json"))?;
         let manifest: SnapshotManifest = serde_json::from_slice(&bytes)?;
         ensure!(manifest.snapshot_id == id, "snapshot id mismatch");
-        Ok(manifest)
+        Ok((manifest, state, tree))
     }
 
     /// List all published snapshots.
@@ -364,6 +462,7 @@ impl SnapshotStore {
 
     /// Read `state.json` publish metadata for snapshot `id`.
     pub fn load_publish_state(&self, id: &str) -> Result<SnapshotPublishState> {
+        Self::validate_id(id)?;
         let dir = self.snapshot_dir(id);
         let bytes = fs::read(dir.join("state.json"))
             .with_context(|| format!("read state.json for snapshot '{id}'"))?;
@@ -371,12 +470,27 @@ impl SnapshotStore {
     }
 
     /// Upgrade a `Sealed` snapshot to durable `Committed` state:
-    /// computes SHA-256 digests for all artifact files, marks `commit_state = Committed`
-    /// and `durable = true`, and atomically re-publishes with `F_FULLFSYNC`.
+    /// holds a shared `lease.lock` across the entire promotion so concurrent GC cannot reclaim
+    /// the snapshot while SHA-256 digests and `F_FULLFSYNC` run, verifies both `manifest.json`
+    /// and `state.json`, and atomically re-publishes without recreating deleted directories.
     pub fn promote_snapshot(&self, id: &str) -> Result<SnapshotManifest> {
-        let mut manifest = self.load_manifest(id)?;
+        Self::validate_id(id)?;
         let dir = self.snapshot_dir(id);
-        if manifest.commit_state == SnapshotCommitMode::Committed && manifest.durable {
+        ensure_real_dir(&dir)?;
+        let _lease = SnapshotLeaseSet::acquire_shared(std::slice::from_ref(&dir))?;
+        self.promote_snapshot_under_lease(id)
+    }
+
+    fn promote_snapshot_under_lease(&self, id: &str) -> Result<SnapshotManifest> {
+        let dir = self.snapshot_dir(id);
+        let _promote_lock = acquire_promote_lock(&dir)?;
+        let (mut manifest, state, tree) = self.load_snapshot(id)?;
+        validate_manifest_artifacts(&manifest, &tree)?;
+        if manifest.commit_state == SnapshotCommitMode::Committed
+            && manifest.durable
+            && state.mode == SnapshotCommitMode::Committed
+        {
+            sync_dir(&dir)?;
             return Ok(manifest);
         }
 
@@ -387,37 +501,22 @@ impl SnapshotStore {
             );
         }
         let mut digests = std::collections::BTreeMap::new();
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let fname = entry.file_name().to_string_lossy().to_string();
-            if matches!(
-                fname.as_str(),
-                "manifest.json"
-                    | "manifest.json.tmp"
-                    | "state.json"
-                    | "state.json.tmp"
-                    | "lease.lock"
-            ) {
-                continue;
-            }
-            let hex = artifact_digest(&entry.path())?;
-            if let Some(prev) = manifest.sha256_digests.get(&fname) {
+        for (rel, path, _) in tree.files {
+            let hex = artifact_digest(&path)?;
+            if let Some(prev) = manifest.sha256_digests.get(&rel) {
                 ensure!(
                     prev == &hex,
-                    "snapshot '{id}' artifact '{fname}' failed SHA-256 verification (expected {prev}, got {hex})"
+                    "snapshot '{id}' artifact '{rel}' failed SHA-256 verification (expected {prev}, got {hex})"
                 );
             }
-            digests.insert(fname, hex);
+            digests.insert(rel, hex);
         }
 
         manifest.sha256_digests = digests;
         manifest.commit_state = SnapshotCommitMode::Committed;
         manifest.durable = true;
         manifest.published = true;
-        self.publish_snapshot(&manifest, SnapshotCommitMode::Committed)?;
+        self.publish_snapshot_inner(&manifest, SnapshotCommitMode::Committed, false)?;
         Ok(manifest)
     }
 
@@ -536,6 +635,202 @@ impl SnapshotStore {
     }
 }
 
+const WARM_STATE_DIGEST_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+struct SnapshotArtifactTree {
+    files: Vec<(String, PathBuf, fs::Metadata)>,
+    subdirs: Vec<PathBuf>,
+}
+
+impl SnapshotArtifactTree {
+    fn metadata(&self, rel: &str) -> Option<&fs::Metadata> {
+        // enumerate_snapshot_artifacts sorts by relative path.
+        self.files
+            .binary_search_by(|(name, _, _)| name.as_str().cmp(rel))
+            .ok()
+            .map(|i| &self.files[i].2)
+    }
+
+    fn check_inventory(&self, state: &SnapshotPublishState) -> Result<()> {
+        // Older snapshots may have no inventory or only a subset of the files.
+        for (rel, (len, _)) in &state.files {
+            let meta = self
+                .metadata(rel)
+                .with_context(|| format!("missing snapshot artifact '{rel}'"))?;
+            ensure!(meta.len() == *len, "snapshot artifact '{rel}' changed size");
+        }
+        Ok(())
+    }
+}
+
+const PROMOTE_LOCK_FILENAME: &str = "promote.lock";
+
+fn is_snapshot_metadata_file(name: &str) -> bool {
+    matches!(
+        name,
+        "manifest.json"
+            | "manifest.json.tmp"
+            | "state.json"
+            | "state.json.tmp"
+            | LEASE_FILENAME
+            | PROMOTE_LOCK_FILENAME
+    )
+}
+
+fn acquire_promote_lock(dir: &Path) -> Result<File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let lock_path = dir.join(PROMOTE_LOCK_FILENAME);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .with_context(|| format!("open promote lock {}", lock_path.display()))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("flock(LOCK_EX) failed on {}", lock_path.display()));
+    }
+    let fd_meta = file
+        .metadata()
+        .with_context(|| format!("fstat promote lock {}", lock_path.display()))?;
+    let path_meta = fs::symlink_metadata(&lock_path)
+        .with_context(|| format!("promote lock vanished {}", lock_path.display()))?;
+    ensure!(
+        path_meta.file_type().is_file()
+            && fd_meta.dev() == path_meta.dev()
+            && fd_meta.ino() == path_meta.ino(),
+        "promote lock {} was unlinked or replaced concurrently",
+        lock_path.display()
+    );
+    Ok(file)
+}
+
+/// External OverlayBD blobs are dependencies, not files owned by the snapshot.
+fn manifest_snapshot_relative_paths(manifest: &SnapshotManifest) -> Result<Vec<&str>> {
+    let mut paths = vec![manifest.vmstate_file.as_str(), manifest.ram_file.as_str()];
+    paths.extend(manifest.ranges_file.as_deref());
+    paths.extend(manifest.aux_file.as_deref());
+    for disk in std::iter::once(&manifest.disk_artifact)
+        .chain(manifest.data_disks.iter().map(|d| &d.disk_artifact))
+    {
+        let path = Path::new(&disk.relative_path);
+        if path.is_absolute() {
+            ensure!(
+                disk.backend == nai_protocol::DiskBackendKind::OverlayBd,
+                "only OverlayBD blobs may be external"
+            );
+            let meta = fs::symlink_metadata(path)
+                .with_context(|| format!("inspect external disk blob {}", path.display()))?;
+            ensure!(
+                meta.is_file(),
+                "invalid external disk blob {}",
+                path.display()
+            );
+        } else {
+            paths.push(disk.relative_path.as_str());
+        }
+    }
+    for rel in &paths {
+        SnapshotStore::validate_artifact_rel_path(rel)?;
+        ensure!(
+            !is_snapshot_metadata_file(rel),
+            "reserved artifact name {rel:?}"
+        );
+    }
+    Ok(paths)
+}
+
+fn validate_manifest_artifacts(
+    manifest: &SnapshotManifest,
+    tree: &SnapshotArtifactTree,
+) -> Result<()> {
+    for rel in manifest_snapshot_relative_paths(manifest)? {
+        ensure!(
+            tree.metadata(rel).is_some(),
+            "snapshot '{}' is missing required artifact '{}'",
+            manifest.snapshot_id,
+            rel
+        );
+    }
+    Ok(())
+}
+
+/// Compute SHA-256 digests during warm publish for bounded state/metadata artifacts while
+/// skipping bulk memory/disk/aux images referenced by `manifest` (verified in O(1) by byte size,
+/// and hashed in full only upon `Committed` promotion).
+fn should_digest_warm_artifact(manifest: &SnapshotManifest, rel: &str, len: u64) -> bool {
+    if len > WARM_STATE_DIGEST_MAX_BYTES {
+        return false;
+    }
+    if rel == manifest.ram_file
+        || rel == manifest.disk_artifact.relative_path
+        || manifest.aux_file.as_deref() == Some(rel)
+        || manifest
+            .data_disks
+            .iter()
+            .any(|d| d.disk_artifact.relative_path == rel)
+    {
+        return false;
+    }
+    true
+}
+
+/// Bounded (<= 2 levels) directory traversal rejecting symlinks, special files, and path escapes.
+fn enumerate_snapshot_artifacts(dir: &Path) -> Result<SnapshotArtifactTree> {
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        ensure!(
+            !ft.is_symlink(),
+            "symlink is not allowed in snapshot directory: {}",
+            entry.path().display()
+        );
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid snapshot artifact name"))?;
+        if is_snapshot_metadata_file(&name) {
+            ensure!(ft.is_file(), "invalid snapshot metadata file {name:?}");
+            continue;
+        }
+        SnapshotStore::validate_id(&name)?;
+        let path = entry.path();
+        if ft.is_file() {
+            files.push((name, path, entry.metadata()?));
+        } else if ft.is_dir() {
+            for sub in fs::read_dir(&path)? {
+                let sub = sub?;
+                let sub_ft = sub.file_type()?;
+                ensure!(
+                    !sub_ft.is_symlink() && sub_ft.is_file(),
+                    "non-regular entry is not allowed in snapshot subdirectory: {}",
+                    sub.path().display()
+                );
+                let sub_name = sub
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("invalid snapshot artifact name"))?;
+                SnapshotStore::validate_id(&sub_name)?;
+                files.push((format!("{name}/{sub_name}"), sub.path(), sub.metadata()?));
+            }
+            subdirs.push(path);
+        } else {
+            bail!(
+                "unsupported special file in snapshot directory: {}",
+                path.display()
+            );
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    subdirs.sort();
+    Ok(SnapshotArtifactTree { files, subdirs })
+}
+
 fn artifact_digest(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -559,14 +854,93 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
+fn ensure_real_dir(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)
+        .with_context(|| format!("inspect snapshot directory {}", dir.display()))?;
+    ensure!(
+        meta.file_type().is_dir(),
+        "snapshot directory is not a real directory: {}",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// Resolve and stat a snapshot artifact relative path (1..=2 segments), rejecting symlinks on
+/// every intermediate directory and the final file. Returns `Ok(None)` if missing or
+/// non-regular/symlink, and `Err` only on transient I/O errors.
+fn stat_verified_artifact(snap_dir: &Path, rel: &str) -> Result<Option<(PathBuf, fs::Metadata)>> {
+    if SnapshotStore::validate_artifact_rel_path(rel).is_err() {
+        return Ok(None);
+    }
+    let mut cur = snap_dir.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(seg) = parts.next() {
+        cur.push(seg);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if parts.peek().is_some() {
+            if !meta.file_type().is_dir() {
+                return Ok(None);
+            }
+        } else if meta.file_type().is_file() {
+            return Ok(Some((cur, meta)));
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
+fn write_and_sync_file(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("write {}", path.display()))?;
+    if durable {
+        full_fsync_file(&f).with_context(|| format!("sync {}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn full_fsync_file(file: &File) -> Result<()> {
-    file.sync_all()?;
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
+            return Err(err).context("fcntl(F_FULLFSYNC) failed");
+        }
     }
+    file.sync_all()?;
     Ok(())
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    let d = File::open(dir).with_context(|| format!("open directory {}", dir.display()))?;
+    match full_fsync_file(&d) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let code = e
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error);
+            if matches!(code, Some(libc::ENOTSUP | libc::EINVAL | libc::EBADF)) {
+                Ok(())
+            } else {
+                Err(e).with_context(|| format!("sync directory {}", dir.display()))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -607,6 +981,96 @@ mod tests {
     }
 
     #[test]
+    fn non_warm_inventory_survives_promotion_and_rejects_lost_device_state() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = SnapshotStore::new(tmp.path())?;
+        let mut m = sample_manifest("live", None);
+        m.vmstate_file = "devices/cpu.bin".into();
+        store.create_snapshot("live", SnapshotCommitMode::Sealed, |dir| {
+            fs::create_dir(dir.join("devices"))?;
+            for name in ["devices/cpu.bin", "devices/pci.bin", "ram.base", "disk.obd"] {
+                fs::write(dir.join(name), b"state")?;
+            }
+            Ok(m)
+        })?;
+        let dir = store.snapshot_dir("live");
+        let pci = dir.join("devices/pci.bin");
+        let state = store.load_publish_state("live")?;
+        assert_eq!(state.files["devices/pci.bin"], (5, None));
+        fs::remove_file(&pci)?;
+        assert!(store.promote_snapshot("live").is_err());
+        assert!(store.resolve_ancestor_chain("live").is_err());
+        fs::write(&pci, b"cut")?;
+        assert!(store.promote_snapshot("live").is_err());
+        assert_eq!(
+            store.load_publish_state("live")?.mode,
+            SnapshotCommitMode::Sealed
+        );
+        fs::write(&pci, b"state")?;
+        let promoted = store.promote_snapshot("live")?;
+        assert!(promoted.sha256_digests.contains_key("devices/pci.bin"));
+        fs::remove_file(&pci)?;
+        assert!(store.promote_snapshot("live").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_checks_manifest_paths_and_external_blob_dependencies() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = SnapshotStore::new(tmp.path().join("snapshots"))?;
+        let mut m = sample_manifest("paths", None);
+        let blob = tmp.path().join("layer.obd");
+        m.disk_artifact.relative_path = blob.display().to_string();
+        assert!(store
+            .publish_snapshot(&m, SnapshotCommitMode::Sealed)
+            .is_err());
+        fs::write(&blob, b"external")?;
+        let dir = store.snapshot_dir("paths");
+        fs::write(dir.join("ram.base"), b"ram")?;
+        fs::write(dir.join("vmstate.bin"), b"state")?;
+        store.publish_snapshot(&m, SnapshotCommitMode::Sealed)?;
+        let committed = store.promote_snapshot("paths")?;
+        assert!(!committed
+            .sha256_digests
+            .contains_key(&m.disk_artifact.relative_path));
+        store.resolve_ancestor_chain("paths")?;
+        fs::remove_file(&blob)?;
+        assert!(store.load_manifest("paths").is_err());
+        fs::write(&blob, b"external")?;
+        for bad in ["", "../layer.obd", "nested/../disk", "lease.lock"] {
+            m.disk_artifact.relative_path = bad.into();
+            fs::write(dir.join("manifest.json"), serde_json::to_vec(&m)?)?;
+            assert!(store.resolve_ancestor_chain("paths").is_err(), "{bad}");
+        }
+        m.disk_artifact.relative_path = blob.display().to_string();
+        m.disk_artifact.backend = DiskBackendKind::RawApfs;
+        assert!(store
+            .publish_snapshot(&m, SnapshotCommitMode::Sealed)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_non_warm_state_without_inventory_can_be_promoted() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = SnapshotStore::new(tmp.path())?;
+        let manifest = sample_manifest("legacy", None);
+        let dir = store.snapshot_dir("legacy");
+        fs::create_dir(&dir)?;
+        for name in ["vmstate.bin", "ram.base", "disk.obd"] {
+            fs::write(dir.join(name), b"data")?;
+        }
+        fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
+        fs::write(
+            dir.join("state.json"),
+            br#"{"mode":"sealed","published_at_unix":1}"#,
+        )?;
+        store.promote_snapshot("legacy")?;
+        assert_eq!(store.load_publish_state("legacy")?.files.len(), 3);
+        Ok(())
+    }
+
+    #[test]
     fn warm_artifacts_detect_truncation_and_same_size_state_changes() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let store = SnapshotStore::new(tmp.path())?;
@@ -617,6 +1081,7 @@ mod tests {
         fs::write(dir.join("regions.bin"), b"regions")?;
         fs::write(dir.join("vmstate.bin"), b"state")?;
         fs::write(dir.join("ram.base"), b"ram")?;
+        fs::write(dir.join("disk.obd"), b"disk")?;
         store.publish_snapshot(&m, SnapshotCommitMode::Sealed)?;
         assert!(store.warm_files_intact(&m, true)?);
         fs::write(dir.join("vmstate.bin"), b"wrong")?;
@@ -625,6 +1090,180 @@ mod tests {
         assert!(store.promote_snapshot("warm").is_err());
         fs::write(dir.join("ram.base"), b"")?;
         assert!(!store.warm_files_intact(&m, false)?);
+        Ok(())
+    }
+
+    #[test]
+    fn vphone_platform_artifacts_validate_digests_and_reject_symlinks_or_escapes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = SnapshotStore::new(tmp.path())?;
+        let mut m = sample_manifest("vp-warm", None);
+        m.warm_version = Some("v1".into());
+        m.machine = nai_protocol::MachineConfig::Vphone600apV1 {
+            aux_disk: None,
+            template_dir: None,
+            ecid: None,
+            boot_args: None,
+            screen_ppi: None,
+            screen_scale: None,
+        };
+        m.machine_type = nai_protocol::MachineType::Vphone600apV1;
+        m.vmstate_file = "platform/ap.bin".into();
+        m.ranges_file = Some("ram.ranges".into());
+
+        let dir = store.snapshot_dir("vp-warm");
+        fs::create_dir_all(dir.join("platform"))?;
+        fs::write(dir.join("platform/ap.bin"), b"ap-state")?;
+        fs::write(dir.join("platform/pci.bin"), b"pci-state-bytes")?;
+        fs::write(dir.join("platform/sep.bin"), b"sep-state")?;
+        fs::write(dir.join("platform/nvram.base"), b"nvram-bytes")?;
+        fs::write(dir.join("ram.base"), b"ram-bytes")?;
+        fs::write(dir.join("ram.ranges"), b"ranges-bytes")?;
+        fs::write(dir.join("disk.obd"), b"disk-bytes")?;
+
+        store.publish_snapshot(&m, SnapshotCommitMode::Sealed)?;
+        assert!(store.warm_files_intact(&m, false)?);
+        assert!(store.warm_files_intact(&m, true)?);
+
+        // Promoting records SHA-256 digests for `platform/*` artifacts too!
+        let promoted = store.promote_snapshot("vp-warm")?;
+        assert_eq!(promoted.commit_state, SnapshotCommitMode::Committed);
+        assert!(promoted.durable);
+        assert!(promoted.sha256_digests.contains_key("platform/ap.bin"));
+        assert!(promoted.sha256_digests.contains_key("platform/pci.bin"));
+        assert!(promoted.sha256_digests.contains_key("platform/nvram.base"));
+        assert_eq!(
+            store.load_publish_state("vp-warm")?.mode,
+            SnapshotCommitMode::Committed
+        );
+
+        // Same-size byte flip in `platform/pci.bin` passes O(1) size check, fails verified check!
+        fs::write(dir.join("platform/pci.bin"), b"PCI-state-bytes")?;
+        assert!(store.warm_files_intact(&m, false)?);
+        assert!(!store.warm_files_intact(&m, true)?);
+
+        // Truncating `platform/pci.bin` fails both O(1) and verified warm checks!
+        fs::write(dir.join("platform/pci.bin"), b"tr")?;
+        assert!(!store.warm_files_intact(&m, false)?);
+        assert!(!store.warm_files_intact(&m, true)?);
+
+        // Symlink inside `platform/` is rejected during publish/enumeration AND warm validation!
+        fs::remove_file(dir.join("platform/pci.bin"))?;
+        let outside = tmp.path().join("outside.bin");
+        fs::write(&outside, b"pci-state-bytes")?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, dir.join("platform/pci.bin"))?;
+            assert!(!store.warm_files_intact(&m, false)?);
+            assert!(store
+                .publish_snapshot(&m, SnapshotCommitMode::Sealed)
+                .is_err());
+        }
+
+        // Replacing the `platform` parent directory itself with a symlink must also invalidate
+        // both `warm_files_intact` AND `load_manifest`!
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(dir.join("platform"))?;
+            let ext_platform = tmp.path().join("ext-platform");
+            fs::create_dir_all(&ext_platform)?;
+            fs::write(ext_platform.join("ap.bin"), b"ap-state")?;
+            fs::write(ext_platform.join("pci.bin"), b"pci-state-bytes")?;
+            fs::write(ext_platform.join("sep.bin"), b"sep-state")?;
+            fs::write(ext_platform.join("nvram.base"), b"nvram-bytes")?;
+            std::os::unix::fs::symlink(&ext_platform, dir.join("platform"))?;
+            assert!(!store.warm_files_intact(&m, false)?);
+            assert!(!store.warm_files_intact(&m, true)?);
+            assert!(store.load_manifest("vp-warm").is_err());
+        }
+
+        // Escape paths in `validate_artifact_rel_path` are rejected!
+        assert!(SnapshotStore::validate_artifact_rel_path("custom/state.bin").is_ok());
+        for bad in [
+            "",
+            "../escape",
+            "platform/../escape",
+            "platform/sub/file",
+            "/abs/path",
+        ] {
+            assert!(
+                SnapshotStore::validate_artifact_rel_path(bad).is_err(),
+                "{bad}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn promote_snapshot_holds_lease_against_gc_and_recovers_interrupted_state() -> Result<()> {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir()?;
+        let store = Arc::new(SnapshotStore::new(tmp.path())?);
+
+        // 1. `create_snapshot(..., Committed)` holds `lease.lock` through promotion so GC cannot
+        // delete the snapshot between Sealed publication and Committed promotion!
+        let store_w = Arc::clone(&store);
+        let b_in = Arc::new(Barrier::new(2));
+        let b_go = Arc::new(Barrier::new(2));
+        let b_in_w = Arc::clone(&b_in);
+        let b_go_w = Arc::clone(&b_go);
+        let handle = std::thread::spawn(move || {
+            store_w.create_snapshot("snap-gc-race", SnapshotCommitMode::Committed, |dir| {
+                fs::write(dir.join("ram.base"), vec![0xABu8; 64 * 1024])?;
+                fs::write(dir.join("vmstate.bin"), b"state")?;
+                fs::write(dir.join("disk.obd"), b"disk")?;
+                b_in_w.wait();
+                b_go_w.wait();
+                Ok(sample_manifest("snap-gc-race", None))
+            })
+        });
+        b_in.wait();
+        let gc_mid = store.run_gc(&HashSet::new())?;
+        assert!(gc_mid.live_leased.contains(&"snap-gc-race".to_string()));
+        assert!(!gc_mid.reclaimed.contains(&"snap-gc-race".to_string()));
+        b_go.wait();
+        let committed = handle.join().unwrap()?;
+        assert_eq!(committed.commit_state, SnapshotCommitMode::Committed);
+        assert!(store
+            .snapshot_dir("snap-gc-race")
+            .join("ram.base")
+            .is_file());
+        assert_eq!(
+            store.load_publish_state("snap-gc-race")?.mode,
+            SnapshotCommitMode::Committed
+        );
+
+        // 2. Simulate an interrupted promotion where `manifest.json` reached `Committed + durable`
+        // while `state.json` stayed `Sealed`: retrying `promote_snapshot` must repair `state.json`
+        // instead of early-returning!
+        let dir2 = store.snapshot_dir("snap-retry");
+        fs::create_dir_all(&dir2)?;
+        fs::write(dir2.join("ram.base"), b"ram-payload")?;
+        fs::write(dir2.join("vmstate.bin"), b"vmstate-payload")?;
+        fs::write(dir2.join("disk.obd"), b"disk-payload")?;
+        let mut m2 = sample_manifest("snap-retry", None);
+        store.publish_snapshot(&m2, SnapshotCommitMode::Sealed)?;
+        m2.commit_state = SnapshotCommitMode::Committed;
+        m2.durable = true;
+        fs::write(dir2.join("manifest.json"), serde_json::to_vec_pretty(&m2)?)?;
+        assert_eq!(
+            store.load_publish_state("snap-retry")?.mode,
+            SnapshotCommitMode::Sealed
+        );
+
+        let repaired = store.promote_snapshot("snap-retry")?;
+        assert_eq!(repaired.commit_state, SnapshotCommitMode::Committed);
+        assert!(repaired.durable);
+        assert!(repaired.sha256_digests.contains_key("ram.base"));
+        assert_eq!(
+            store.load_publish_state("snap-retry")?.mode,
+            SnapshotCommitMode::Committed
+        );
+
+        // 3. Promoting a deleted/missing snapshot must fail cleanly without recreating the dir!
+        assert!(store.promote_snapshot("snap-deleted").is_err());
+        assert!(!store.snapshot_dir("snap-deleted").exists());
         Ok(())
     }
 
@@ -766,6 +1405,7 @@ mod tests {
             .unwrap();
         fs::write(dir.join("ram.base"), b"fake-ram-payload").unwrap();
         fs::write(dir.join("vmstate.bin"), b"fake-vmstate").unwrap();
+        fs::write(dir.join("disk.obd"), b"fake-disk-layer").unwrap();
 
         let promoted = store.promote_snapshot("snap-promote").unwrap();
         assert_eq!(promoted.commit_state, SnapshotCommitMode::Committed);
@@ -779,5 +1419,72 @@ mod tests {
         // Idempotent second call
         let promoted2 = store.promote_snapshot("snap-promote").unwrap();
         assert_eq!(promoted2, promoted);
+    }
+
+    #[test]
+    fn promote_and_create_reject_missing_declared_artifacts_and_serialize_concurrency() -> Result<()>
+    {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir()?;
+        let store = Arc::new(SnapshotStore::new(tmp.path())?);
+
+        // 1. Non-warm snapshot missing declared `disk.obd` must fail `create_snapshot` and `promote_snapshot`.
+        assert!(store
+            .create_snapshot("missing-disk-create", SnapshotCommitMode::Sealed, |dir| {
+                fs::write(dir.join("ram.base"), b"ram")?;
+                fs::write(dir.join("vmstate.bin"), b"vmstate")?;
+                Ok(sample_manifest("missing-disk-create", None))
+            })
+            .is_err());
+        assert!(!store.snapshot_dir("missing-disk-create").exists());
+
+        let m_missing = sample_manifest("missing-disk-promote", None);
+        let dir_missing = store.publish_snapshot(&m_missing, SnapshotCommitMode::Sealed)?;
+        fs::write(dir_missing.join("ram.base"), b"ram")?;
+        fs::write(dir_missing.join("vmstate.bin"), b"vmstate")?;
+        let err = store.promote_snapshot("missing-disk-promote").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("disk.obd"),
+            "unexpected error: {err:#}"
+        );
+
+        // 2. 8 concurrent `promote_snapshot` callers on the same warm-enabled snapshot all succeed
+        // cleanly without racing on `manifest.json.tmp` / `state.json.tmp` (`ENOENT`), and
+        // `promote.lock` is excluded from both `sha256_digests` and `warm_files`!
+        let mut m_conc = sample_manifest("snap-conc-8", None);
+        m_conc.warm_version = Some("warm-v1".into());
+        let dir_conc = store.snapshot_dir("snap-conc-8");
+        fs::create_dir_all(&dir_conc)?;
+        fs::write(dir_conc.join("regions.bin"), b"regions")?;
+        fs::write(dir_conc.join("vmstate.bin"), b"vmstate")?;
+        fs::write(dir_conc.join("ram.base"), vec![0x5Au8; 32 * 1024])?;
+        fs::write(dir_conc.join("disk.obd"), b"disk-layer")?;
+        store.publish_snapshot(&m_conc, SnapshotCommitMode::Sealed)?;
+
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let st = Arc::clone(&store);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                st.promote_snapshot("snap-conc-8")
+            }));
+        }
+        for h in handles {
+            let promoted = h.join().unwrap()?;
+            assert_eq!(promoted.commit_state, SnapshotCommitMode::Committed);
+            assert!(promoted.durable);
+            assert!(!promoted.sha256_digests.contains_key("promote.lock"));
+            assert!(!promoted.sha256_digests.contains_key("lease.lock"));
+            assert!(promoted.sha256_digests.contains_key("disk.obd"));
+        }
+        let pub_state = store.load_publish_state("snap-conc-8")?;
+        assert_eq!(pub_state.mode, SnapshotCommitMode::Committed);
+        assert!(!pub_state.files.contains_key("promote.lock"));
+        assert!(!pub_state.files.contains_key("lease.lock"));
+        assert!(store.warm_files_intact(&m_conc, true)?);
+        Ok(())
     }
 }

@@ -1073,27 +1073,7 @@ async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<()> 
 }
 
 fn set_cloexec_on_inherited_fds() {
-    let Ok(entries) = std::fs::read_dir("/dev/fd") else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Some(fd) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<libc::c_int>().ok())
-        else {
-            continue;
-        };
-        if fd < 3 {
-            continue;
-        }
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
-                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
-        }
-    }
+    let _ = nai_snapshot::seal_inherited_fds_cloexec();
 }
 
 #[allow(clippy::too_many_arguments)]

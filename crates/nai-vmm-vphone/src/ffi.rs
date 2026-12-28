@@ -3,6 +3,7 @@
 use anyhow::{bail, Result};
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 #[repr(C)]
@@ -23,6 +24,7 @@ pub struct NaiVphoneHvParams {
     pub vsock_control_sock: *const c_char,
     pub mac_address: *const c_char,
     pub boot_args: *const c_char,
+    pub snapshot_load_dir: *const c_char,
     pub ecid: u64,
     pub cpu_count: u32,
     pub memory_bytes: u64,
@@ -34,6 +36,10 @@ pub struct NaiVphoneHvParams {
     pub screen_scale: u32,
     pub net_fd: c_int,
     pub headless: bool,
+    pub external_ram_ptr: *mut c_void,
+    pub external_ram_size: u64,
+    pub external_ram_prepopulated: bool,
+    pub external_disk_snapshot: bool,
     pub on_exit: VphoneExitCb,
     pub on_exit_ctx: *mut c_void,
 }
@@ -65,6 +71,14 @@ extern "C" {
     pub fn nai_vphone_hv_pause(s: *mut VphoneHvWrapOpaque) -> c_int;
     pub fn nai_vphone_hv_resume(s: *mut VphoneHvWrapOpaque) -> c_int;
     pub fn nai_vphone_hv_is_paused(s: *mut VphoneHvWrapOpaque) -> bool;
+    pub fn nai_vphone_hv_snapshot_save(
+        s: *mut VphoneHvWrapOpaque,
+        snap_dir: *const c_char,
+        overwrite: bool,
+        keep_paused: bool,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
     pub fn nai_vphone_hv_export_frame(
         s: *mut VphoneHvWrapOpaque,
         out: *mut ExportedFrameInfo,
@@ -177,6 +191,30 @@ impl HvSession {
 
     pub fn is_paused(&self) -> bool {
         unsafe { nai_vphone_hv_is_paused(self.ptr) }
+    }
+
+    pub fn snapshot_save_platform(&self, platform_dir: &Path, keep_paused: bool) -> Result<()> {
+        let c_dir = CString::new(platform_dir.as_os_str().as_bytes())?;
+        let mut err_buf = vec![0 as c_char; 512];
+        let rc = unsafe {
+            nai_vphone_hv_snapshot_save(
+                self.ptr,
+                c_dir.as_ptr(),
+                true,
+                keep_paused,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            let msg = unsafe {
+                CStr::from_ptr(err_buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            bail!("nai_vphone_hv_snapshot_save failed: {msg}");
+        }
+        Ok(())
     }
 
     pub fn export_frame(&self) -> Option<ExportedFrameInfo> {

@@ -4,10 +4,16 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::Parser;
-use nai_protocol::{LaunchConfig, MachineConfig, MachineType, PortMapping};
+use nai_protocol::{
+    Devices, LaunchConfig, MachineConfig, MachineType, NetworkInterface, PortMapping,
+    ResolvedImage, SnapshotManifest,
+};
+use nai_snapshot::{SnapshotLeaseSet, SnapshotStore};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::net::UnixListener;
 
 /// Maximum safe `sockaddr_un.sun_path` byte length on macOS (`SUN_LEN` is 104 including NUL).
@@ -73,11 +79,21 @@ pub struct TemplateDefaults {
 pub struct ResolvedRuntimeConfig {
     pub vm_id: String,
     pub machine_type: MachineType,
+    pub machine: MachineConfig,
+    pub devices: Devices,
+    pub network_interfaces: Vec<NetworkInterface>,
+    pub image: Option<ResolvedImage>,
+    pub labels: BTreeMap<String, String>,
     pub network: nai_protocol::VmNetworkRoutingSnapshot,
     pub reclaim: nai_protocol::MemoryReclaimConfig,
     pub template_dir: PathBuf,
+    pub aux_source: Option<PathBuf>,
     pub run_dir: PathBuf,
     pub layers: Vec<String>,
+    pub base_lower_layers: Vec<PathBuf>,
+    pub disk_parent_id: Option<String>,
+    pub restore_snapshot_id: Option<String>,
+    pub restore_chain: Vec<SnapshotManifest>,
     pub obd_upper_dir: PathBuf,
     pub vsock_sock_requested: PathBuf,
     pub control_sock_requested: PathBuf,
@@ -244,11 +260,36 @@ pub fn ensure_unpacked_aux_bundle(
 
 impl ResolvedRuntimeConfig {
     pub fn from_cli(args: CliArgs) -> Result<Self> {
+        let (cfg, _store, _leases) = Self::resolve_with_store(args)?;
+        Ok(cfg)
+    }
+
+    pub fn resolve_with_store(
+        args: CliArgs,
+    ) -> Result<(Self, Arc<SnapshotStore>, Option<SnapshotLeaseSet>)> {
         std::fs::create_dir_all(&args.run_dir)?;
+        let snapshots_dir = args
+            .snapshots_dir
+            .clone()
+            .unwrap_or_else(|| args.run_dir.join("snapshots"));
+        let snapshot_store = Arc::new(SnapshotStore::new(&snapshots_dir)?);
+
         let raw_cfg = std::fs::read(&args.config)
             .with_context(|| format!("read --config {}", args.config.display()))?;
         let mut vm_cfg: LaunchConfig = serde_json::from_slice(&raw_cfg)
             .with_context(|| format!("parse LaunchConfig JSON {}", args.config.display()))?;
+
+        let disk_parent_id = vm_cfg.disk_parent.clone().filter(|s| !s.trim().is_empty());
+        // Always acquire our own shared ancestor-chain leases regardless of what open FDs
+        // were inherited across `exec` (inherited manager leases only bridge the spawn window).
+        let (disk_chain, held_leases) = if let Some(ref snap_id) = disk_parent_id {
+            let (chain, leases) = snapshot_store.acquire_chain_leases(snap_id)?;
+            (chain, Some(leases))
+        } else {
+            (Vec::new(), None)
+        };
+        let parent_manifest = disk_chain.last();
+
         let MachineConfig::Vphone600apV1 {
             aux_disk,
             template_dir,
@@ -267,10 +308,46 @@ impl ResolvedRuntimeConfig {
             );
             *aux_disk = Some(aux);
         }
+        if aux_disk.is_none() && template_dir.is_none() {
+            for m in disk_chain.iter().rev() {
+                if let Some(ref rel) = m.aux_file {
+                    let cand = snapshot_store.snapshot_dir(&m.snapshot_id).join(rel);
+                    if cand.exists() {
+                        *aux_disk = Some(cand);
+                        break;
+                    }
+                }
+            }
+        }
         let (boot_ecid, boot_args_cfg, boot_ppi, boot_scale) =
             (*ecid, boot_args.clone(), *screen_ppi, *screen_scale);
+        let aux_source = aux_disk.clone();
         let template = template_dir.clone();
         vm_cfg.validate_bindings().map_err(anyhow::Error::msg)?;
+        if let Some(m) = parent_manifest {
+            ensure!(
+                m.machine_type == MachineType::Vphone600apV1,
+                "snapshot '{}' machine_type {:?} != vphone600ap-v1",
+                m.snapshot_id,
+                m.machine_type
+            );
+            if vm_cfg.restore {
+                ensure!(
+                    m.cpus == vm_cfg.vm.cpus
+                        && m.memory_bytes == vm_cfg.vm.memory_mib * 1024 * 1024,
+                    "snapshot CPU or memory size differs from launch configuration"
+                );
+                ensure!(
+                    m.devices == vm_cfg.vm.devices,
+                    "snapshot devices differ from launch configuration"
+                );
+                ensure!(
+                    m.network_interfaces == vm_cfg.vm.network_interfaces,
+                    "snapshot NIC differs from launch configuration"
+                );
+            }
+        }
+
         let network = vm_cfg.initial_network_snapshot();
         let template_dir = match template {
             Some(path) => path,
@@ -295,6 +372,13 @@ impl ResolvedRuntimeConfig {
             .collect();
 
         if layers.is_empty() {
+            if let Some(root_m) = disk_chain.first() {
+                for p in &root_m.disk_artifact.base_lower_layers {
+                    layers.push(p.display().to_string());
+                }
+            }
+        }
+        if layers.is_empty() {
             let tpl_disk_obd = template_dir.join("Disk.obd");
             let base_obd = template_dir.join("base.obd");
             if vm_cfg.image.is_none() && tpl_disk_obd.is_file() {
@@ -303,12 +387,28 @@ impl ResolvedRuntimeConfig {
                 layers = vec![base_obd.display().to_string()];
             } else if let Some(ref rd) = args
                 .root_disk
+                .or_else(|| vm_cfg.image.as_ref().map(|i| i.root_path.clone()))
                 .or_else(|| Some(vm_cfg.vm.storage.root.root_disk.clone()))
             {
                 let s = rd.display().to_string();
                 if s.contains("://") || rd.is_file() {
                     layers = vec![s];
                 }
+            }
+        }
+        let base_lower_layers: Vec<PathBuf> = layers.iter().map(PathBuf::from).collect();
+        for m in &disk_chain {
+            let delta = snapshot_store
+                .snapshot_dir(&m.snapshot_id)
+                .join(&m.disk_artifact.relative_path);
+            ensure!(
+                delta.is_file(),
+                "missing snapshot disk layer {}",
+                delta.display()
+            );
+            let s = delta.display().to_string();
+            if !layers.contains(&s) {
+                layers.push(s);
             }
         }
 
@@ -329,13 +429,29 @@ impl ResolvedRuntimeConfig {
         let dial_sock_requested = vm_cfg.runtime.dial_sock.clone();
 
         let storaged_sock = args.storage_sock.filter(|p| !p.as_os_str().is_empty());
-        if let Some(storage_block_size) = args.storage_block_size {
+        let storage_block_size = args.storage_block_size.or_else(|| {
+            vm_cfg
+                .image
+                .as_ref()
+                .and_then(|i| i.storage_block_size)
+                .and_then(|b| u32::try_from(b).ok())
+        });
+        if let Some(bs) = storage_block_size {
             ensure!(
-                storage_block_size >= 512 && storage_block_size.is_power_of_two(),
-                "invalid --storage-block-size {storage_block_size}: must be a power of two >= 512"
+                bs >= 512 && bs.is_power_of_two(),
+                "invalid --storage-block-size {bs}: must be a power of two >= 512"
             );
         }
-        let startup_manifest = args.startup_manifest.filter(|p| !p.as_os_str().is_empty());
+        let startup_manifest = args
+            .startup_manifest
+            .or_else(|| {
+                vm_cfg
+                    .image
+                    .as_ref()
+                    .and_then(|i| i.startup_manifest_path.clone())
+                    .filter(|p| p.is_file())
+            })
+            .filter(|p| !p.as_os_str().is_empty());
 
         let cpus = vm_cfg.vm.cpus;
         let memory_mb = vm_cfg.vm.memory_mib;
@@ -351,7 +467,6 @@ impl ResolvedRuntimeConfig {
         let ppi = boot_ppi.or(tpl_defaults.ppi).unwrap_or(460);
         let scale = display
             .and_then(|d| d.scale)
-            .map(u32::from)
             .or(boot_scale)
             .or(tpl_defaults.scale)
             .unwrap_or(3);
@@ -370,47 +485,92 @@ impl ResolvedRuntimeConfig {
             );
         }
         let ecid = boot_ecid.or(tpl_defaults.ecid).unwrap_or(0);
+        let restore_snapshot_id = vm_cfg.restore_from().cloned();
+        let restore_chain = if restore_snapshot_id.is_some() {
+            disk_chain
+        } else {
+            Vec::new()
+        };
 
-        Ok(Self {
-            vm_id: vm_cfg.vm_id,
-            machine_type: MachineType::Vphone600apV1,
-            network,
-            reclaim: vm_cfg.runtime.memory_reclaim,
-            template_dir,
-            run_dir: args.run_dir,
-            layers,
-            obd_upper_dir,
-            vsock_sock_requested,
-            control_sock_requested,
-            dial_sock_requested,
-            storaged_sock,
-            storage_block_size: args.storage_block_size,
-            startup_manifest,
-            ports: vm_cfg.runtime.ports,
-            cpus,
-            memory_mb,
-            width,
-            height,
-            ppi,
-            scale,
-            mac_address,
-            boot_args: boot_args_cfg,
-            ecid,
-            headless: !args.window,
-        })
+        Ok((
+            Self {
+                vm_id: vm_cfg.vm_id,
+                machine_type: MachineType::Vphone600apV1,
+                machine: vm_cfg.vm.machine,
+                devices: vm_cfg.vm.devices,
+                network_interfaces: vm_cfg.vm.network_interfaces,
+                image: vm_cfg.image,
+                labels: vm_cfg.labels,
+                network,
+                reclaim: vm_cfg.runtime.memory_reclaim,
+                template_dir,
+                aux_source,
+                run_dir: args.run_dir,
+                layers,
+                base_lower_layers,
+                disk_parent_id,
+                restore_snapshot_id,
+                restore_chain,
+                obd_upper_dir,
+                vsock_sock_requested,
+                control_sock_requested,
+                dial_sock_requested,
+                storaged_sock,
+                storage_block_size,
+                startup_manifest,
+                ports: vm_cfg.runtime.ports,
+                cpus,
+                memory_mb,
+                width,
+                height,
+                ppi,
+                scale,
+                mac_address,
+                boot_args: boot_args_cfg,
+                ecid,
+                headless: !args.window,
+            },
+            snapshot_store,
+            held_leases,
+        ))
     }
 }
 
 /// Initialize each writable file once. A failed clone must not publish a
 /// partially copied file, and a restart must not replace guest writes.
 pub fn initialize_private_state(template: &Path, run_dir: &Path) -> Result<()> {
-    for name in ["nvram.bin", "SEPStorage"] {
-        let source = template.join(name);
-        let dest = run_dir.join(name);
-        if dest.try_exists()? || !source.try_exists()? {
+    initialize_private_state_with_snapshot(template, None, run_dir)
+}
+
+/// Initialize each writable file once, preferring `snapshot_platform_dir` (`nvram.base` /
+/// `sep_storage.base`) when seeding a snapshot fork.
+pub fn initialize_private_state_with_snapshot(
+    template: &Path,
+    snapshot_platform_dir: Option<&Path>,
+    run_dir: &Path,
+) -> Result<()> {
+    for (dest_name, snap_name) in [
+        ("nvram.bin", "nvram.base"),
+        ("SEPStorage", "sep_storage.base"),
+    ] {
+        let dest = run_dir.join(dest_name);
+        if dest.try_exists()? {
             continue;
         }
-        let staged = run_dir.join(format!(".{name}.{}", uuid::Uuid::new_v4()));
+        let snap_candidate = snapshot_platform_dir.map(|p| p.join(snap_name));
+        let source = if let Some(ref s) = snap_candidate {
+            if s.try_exists()? {
+                s.clone()
+            } else {
+                template.join(dest_name)
+            }
+        } else {
+            template.join(dest_name)
+        };
+        if !source.try_exists()? {
+            continue;
+        }
+        let staged = run_dir.join(format!(".{dest_name}.{}", uuid::Uuid::new_v4()));
         let result = (|| -> Result<()> {
             nai_storage::apfs_clonefile(&source.canonicalize()?, &staged)?;
             std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
@@ -441,10 +601,6 @@ pub fn parse_disk_obd_pointer(path: &Path) -> Result<Vec<String>> {
 }
 
 /// Resolves a requested Unix Domain Socket path so it never exceeds macOS `sockaddr_un.sun_path` (`104` bytes).
-///
-/// - When `requested` is `< 98` bytes, removes any stale file and returns `requested` directly.
-/// - When `requested` is `>= 98` bytes, binds inside `short_dir/<short_name>` and creates a symlink
-///   at `requested -> short_dir/<short_name>`, returning the connectable short path.
 pub fn prepare_sun_safe_path(
     requested: &Path,
     short_dir: &Path,

@@ -7,7 +7,7 @@ pub mod mach_mem;
 pub mod ranges;
 pub mod store;
 
-pub use lease::{GcExclusiveLock, SnapshotLeaseSet, LEASE_FILENAME};
+pub use lease::{seal_inherited_fds_cloexec, GcExclusiveLock, SnapshotLeaseSet, LEASE_FILENAME};
 pub use mach_mem::{
     CanonicalMemory, DiscardFastOutcome, GuestFreeBitmap, MemoryLayerSpec, COW_CHUNK_BYTES,
 };
@@ -197,6 +197,11 @@ mod tests {
             machine_type: Default::default(),
         };
 
+        let base_dir = store.snapshot_dir("snap-base");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        std::fs::write(base_dir.join("ram.base"), b"ram").unwrap();
+        std::fs::write(base_dir.join("vmstate.bin"), b"vmstate").unwrap();
+        std::fs::write(base_dir.join("disk.obd"), b"disk").unwrap();
         store
             .publish_snapshot(&mk("snap-base", None), SnapshotCommitMode::Committed)
             .unwrap();

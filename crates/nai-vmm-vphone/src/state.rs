@@ -3,18 +3,41 @@
 use crate::ffi::{ExportedFrameInfo, HvSession};
 use nai_nbd::NbdServer;
 use nai_net::VmUserspaceNat;
-use nai_protocol::MachineType;
+use nai_protocol::{Devices, MachineConfig, MachineType, NetworkInterface, ResolvedImage};
+use nai_snapshot::{CanonicalMemory, SnapshotLeaseSet, SnapshotStore};
+use nai_storage::OverlayBdBackend;
 use parking_lot::Mutex;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::Semaphore;
+
+pub struct SnapshotRuntimeContext {
+    pub store: Arc<SnapshotStore>,
+    pub root_disk: Arc<OverlayBdBackend>,
+    pub parent_snapshot_id: Option<String>,
+    pub restored_from_snapshot: bool,
+    pub base_lower_layers: Vec<PathBuf>,
+    pub aux_source: Option<PathBuf>,
+    pub machine: MachineConfig,
+    pub devices: Devices,
+    pub network_interfaces: Vec<NetworkInterface>,
+    pub image: Option<ResolvedImage>,
+    pub labels: BTreeMap<String, String>,
+    pub balloon_enabled: bool,
+    pub composed_ram: Option<CanonicalMemory>,
+    pub held_leases: Option<SnapshotLeaseSet>,
+    pub save_permits: Arc<Semaphore>,
+}
 
 pub struct RuntimeState {
     pub vm_id: String,
     pub machine_type: MachineType,
     pub session: Mutex<Option<HvSession>>,
     pub nbd_disk: Mutex<Option<NbdServer>>,
+    pub snapshot_ctx: Option<SnapshotRuntimeContext>,
     pub memory_mib: u64,
     pub storaged_sock: Option<PathBuf>,
     pub run_dir: PathBuf,
