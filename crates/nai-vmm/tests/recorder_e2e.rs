@@ -3,13 +3,13 @@
 //! Spawns real `nai-vmm` child processes that import global BGRA `IOSurface`s across
 //! process boundaries via `IOSurfaceLookup` (zero CPU copies), convert BGRA->NV12 on GPU
 //! via `VTPixelTransferSession`, encode via Apple Silicon VideoToolbox, and write
-//! fragmented MP4 files verified by `AVAssetReader` (`probe_video_file`).
+//! fragmented and faststart MP4 files verified by `AVAssetReader` (`probe_video_file`).
 
-use nai_gpu::recorder::{probe_video_file, RecorderStats, TestSurfaceRing};
+use nai_gpu::recorder::{clock_uptime_ns, probe_video_file, RecorderStats, TestSurfaceRing};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,57 @@ fn temp_out_dir(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp out dir");
     dir
+}
+
+// Cold encoder startup can take longer than the recorder's stale-frame threshold.
+// Timestamp the remaining frames only once the writer has opened the output.
+fn wait_for_writer(path: &Path) {
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "writer did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// Skip payloads by box size: compressed video can itself contain "moov" or "moof".
+fn assert_faststart(path: &Path) {
+    let bytes = std::fs::read(path).unwrap();
+    let mut data = bytes.as_slice();
+    let mut boxes = Vec::new();
+    while !data.is_empty() {
+        assert!(data.len() >= 8, "truncated MP4 box header");
+        let size = u32::from_be_bytes(data[..4].try_into().unwrap());
+        boxes.push(std::str::from_utf8(&data[4..8]).unwrap());
+        let len = match size {
+            0 => data.len(),
+            1 => {
+                assert!(data.len() >= 16, "truncated extended box size");
+                let n = u64::from_be_bytes(data[8..16].try_into().unwrap());
+                assert!(n >= 16);
+                usize::try_from(n).unwrap()
+            }
+            n => n as usize,
+        };
+        assert!(
+            (8..=data.len()).contains(&len),
+            "invalid MP4 box size {len}"
+        );
+        data = &data[len..];
+    }
+    assert_eq!(
+        boxes.iter().filter(|&&b| b == "moov").count(),
+        1,
+        "{boxes:?}"
+    );
+    let moov = boxes.iter().position(|b| *b == "moov").unwrap();
+    let mdat = boxes
+        .iter()
+        .position(|b| *b == "mdat")
+        .expect("missing mdat");
+    assert!(moov < mdat && !boxes.contains(&"moof"), "{boxes:?}");
 }
 
 #[test]
@@ -82,9 +133,7 @@ fn test_out_of_process_recorder_sigterm_flushes_hevc_mp4() {
     // Stream frame 0 (red) and wait for VideoToolbox + AVAssetWriter initialization
     // to create the MP4 on disk so cold-start latency under parallel test load never
     // races with SIGTERM.
-    let base_pts_ns = 1_000_000_000u64;
-    let step_ns = 33_333_333u64;
-    let f0 = ring.frame_info(1, 1, 0, base_pts_ns);
+    let f0 = ring.frame_info(1, 1, 0, clock_uptime_ns());
     writeln!(
         stream,
         "{}",
@@ -93,10 +142,9 @@ fn test_out_of_process_recorder_sigterm_flushes_hevc_mp4() {
     .expect("write frame 0");
     stream.flush().expect("flush frame 0");
 
-    let wait_init = Instant::now();
-    while !mp4_path.exists() && wait_init.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_writer(&mp4_path);
+    let base_pts_ns = clock_uptime_ns();
+    let step_ns = 33_333_333u64;
 
     // Stream remaining 14 frames at 30fps: middle frames green, final frames blue.
     for i in 1..15u64 {
@@ -165,8 +213,17 @@ fn test_out_of_process_recorder_sigterm_flushes_hevc_mp4() {
 
 #[test]
 fn test_out_of_process_recorder_eof_flushes_scaled_h264_mp4() {
-    let sock_path = short_sock("eof-h264");
-    let out_dir = temp_out_dir("eof-h264");
+    record_scaled_h264("eof-h264", false);
+}
+
+#[test]
+fn faststart_writes_one_moov_before_media_without_fragments() {
+    record_scaled_h264("faststart", true);
+}
+
+fn record_scaled_h264(tag: &str, faststart: bool) {
+    let sock_path = short_sock(tag);
+    let out_dir = temp_out_dir(tag);
     let mp4_path = out_dir.join("scaled.mp4");
     let stats_path = out_dir.join("stats.json");
 
@@ -177,7 +234,11 @@ fn test_out_of_process_recorder_eof_flushes_scaled_h264_mp4() {
 
     let listener = UnixListener::bind(&sock_path).expect("bind mock ctrl.sock");
 
-    let child = Command::new(bin_path())
+    let mut cmd = Command::new(bin_path());
+    if faststart {
+        cmd.arg("--record-faststart");
+    }
+    let child = cmd
         .arg("--recorder-for")
         .arg(&sock_path)
         .arg("--record")
@@ -210,7 +271,7 @@ fn test_out_of_process_recorder_eof_flushes_scaled_h264_mp4() {
     )
     .expect("write ack");
 
-    let base_pts_ns = 5_000_000_000u64;
+    let mut base_pts_ns = clock_uptime_ns();
     let step_ns = 33_333_333u64;
     for i in 0..12u64 {
         let slot = (i % 3) as u32;
@@ -221,6 +282,10 @@ fn test_out_of_process_recorder_eof_flushes_scaled_h264_mp4() {
             serde_json::json!({ "event": "frame", "frame": frame })
         )
         .expect("write frame");
+        if i == 0 {
+            wait_for_writer(&mp4_path);
+            base_pts_ns = clock_uptime_ns();
+        }
     }
     stream.flush().expect("flush");
     // Abruptly close socket (simulates `nai-manager stop_vm` SIGKILLing `nai-vmm`).
@@ -245,6 +310,9 @@ fn test_out_of_process_recorder_eof_flushes_scaled_h264_mp4() {
     assert!(stats.hardware_accelerated);
     assert!(stats.frames_encoded >= 10);
 
+    if faststart {
+        assert_faststart(&mp4_path);
+    }
     let probe = probe_video_file(&mp4_path).expect("probe scaled H.264 MP4");
     assert_eq!(probe.codec_fourcc, "avc1");
     assert_eq!(probe.width, 320);
@@ -310,7 +378,7 @@ fn test_concurrent_four_vm_hardware_recorders() {
                 )
                 .expect("write ack");
 
-                let base_pts_ns = 10_000_000_000u64 + (idx as u64) * 1_000_000_000;
+                let mut base_pts_ns = clock_uptime_ns();
                 let step_ns = 33_333_333u64;
                 for f in 0..20u64 {
                     let frame =
@@ -321,6 +389,10 @@ fn test_concurrent_four_vm_hardware_recorders() {
                         serde_json::json!({ "event": "frame", "frame": frame })
                     )
                     .expect("write frame");
+                    if f == 0 {
+                        wait_for_writer(&mp4_path);
+                        base_pts_ns = clock_uptime_ns();
+                    }
                 }
                 stream.flush().expect("flush");
                 drop(reader);

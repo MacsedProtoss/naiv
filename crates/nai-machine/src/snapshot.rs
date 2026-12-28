@@ -403,7 +403,7 @@ impl<M: crate::Machine> VmMachine<M> {
         }
         if let Some(port) = blob.nat_next_ephemeral_port {
             if let Some(net) = &self.net_backend {
-                net.channel().set_next_ephemeral_port(port);
+                net.channel().restore_ephemeral_port(port);
             }
         }
         if let Some(ref pl011) = blob.devices.pl011 {
