@@ -2634,7 +2634,7 @@ dependencies = [
 [[package]]
 name = "oci-client"
 version = "0.20.0"
-source = "git+https://github.com/nai-virt/rust-oci-client.git?rev=843984bbb37ce576e8288c846c76ba5188ccf924#843984bbb37ce576e8288c846c76ba5188ccf924"
+source = "git+https://github.com/nai-virt/rust-oci-client.git?rev=7f45fabf7d9f7d35278917d743bfec8b4cee9d34#7f45fabf7d9f7d35278917d743bfec8b4cee9d34"
 dependencies = [
  "base64 0.23.1",
  "bytes",
