@@ -837,7 +837,7 @@ async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<()> 
                         let streaming = cam_machine
                             .xhci
                             .as_ref()
-                            .map(|x| x.camera_status().streaming)
+                            .map(|x| x.is_any_streaming())
                             .unwrap_or(false);
                         if streaming {
                             std::thread::sleep(Duration::from_millis(2));

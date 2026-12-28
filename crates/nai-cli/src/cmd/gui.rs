@@ -79,6 +79,9 @@ pub enum GuiCmd {
     Camera {
         /// Target VM ID.
         vm_id: String,
+        /// Virtual UVC camera port index (`0..=7` on the single 8-port USB 3.0 xHCI Root Hub).
+        #[arg(long, value_parser=clap::value_parser!(u8).range(0..8))]
+        index: Option<u8>,
         #[arg(long, hide = true)]
         ctrl_sock: Option<PathBuf>,
         #[command(subcommand)]
@@ -859,10 +862,14 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
         }
         GuiCmd::Camera {
             vm_id,
+            index,
             ctrl_sock: _,
             action,
         } => {
-            let url = format!("/v1/vms/{}/camera", percent_encode(&vm_id));
+            let mut url = format!("/v1/vms/{}/camera", percent_encode(&vm_id));
+            if let Some(index) = index {
+                url.push_str(&format!("/{index}"));
+            }
             let val = match action {
                 CameraCmd::Status => client.get_json(&url).await?,
                 CameraCmd::Attach { source, label } => {
