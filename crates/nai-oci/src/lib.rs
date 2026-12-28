@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use url::Url;
 
 pub const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const DOCKER_MANIFEST_MEDIA_TYPE: &str = "application/vnd.docker.distribution.manifest.v2+json";
@@ -155,7 +156,7 @@ pub struct NaiRegistryConfig {
     /// Extra trusted Bearer token origins per registry host, e.g.
     /// `{ "registry.corp.example": ["https://auth.corp.example"] }`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub trusted_token_origins: BTreeMap<String, Vec<String>>,
+    pub trusted_token_origins: BTreeMap<String, Vec<Url>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_cluster: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -202,12 +203,14 @@ impl AuthEntry {
 }
 
 /// Load `<data_dir>/config.json` if present (missing file returns defaults).
-pub fn load_nai_config(data_dir: &Path) -> NaiRegistryConfig {
+pub fn load_nai_config(data_dir: &Path) -> Result<NaiRegistryConfig> {
     let path = data_dir.join("config.json");
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return NaiRegistryConfig::default();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
 }
 
 /// Atomically persist `<data_dir>/config.json` with `0600` permissions on Unix.
@@ -245,7 +248,15 @@ pub struct LogoutResult {
 
 /// Login has no repository scope. oci-client's repository auth flow caches
 /// Basic credentials without testing them, so verify the registry ping here.
-pub async fn verify_registry_auth(scheme: &str, host: &str, auth: &RegistryAuth) -> Result<()> {
+pub async fn verify_registry_auth(
+    scheme: &str,
+    host: &str,
+    auth: &RegistryAuth,
+    cfg: &NaiRegistryConfig,
+) -> Result<()> {
+    // Login has no repository, but must resolve the same registry endpoint as pull and push.
+    let reference = oci_client::Reference::with_tag(host.to_owned(), String::new(), String::new());
+    let host = reference.resolve_registry();
     let http = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
@@ -278,7 +289,7 @@ pub async fn verify_registry_auth(scheme: &str, host: &str, auth: &RegistryAuth)
             .filter_map(|key| params.get(key).map(|value| (key, value)))
             .collect();
         let token: oci_client::token_cache::RegistryToken = http
-            .get(registry::client_config(scheme).token_realm(host, &params["realm"])?)
+            .get(registry::client_config(scheme, host, cfg).token_realm(host, &params["realm"])?)
             .query(&query)
             .basic_auth(&auth.username, Some(&auth.password))
             .send()
@@ -311,7 +322,7 @@ pub async fn login(
     if password.is_empty() {
         bail!("password must not be empty");
     }
-    let mut cfg = load_nai_config(data_dir);
+    let mut cfg = load_nai_config(data_dir)?;
     let raw_reg = registry
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -328,7 +339,7 @@ pub async fn login(
         password: password.to_string(),
     };
     if verify {
-        verify_registry_auth(&scheme, &host, &auth).await?;
+        verify_registry_auth(&scheme, &host, &auth, &cfg).await?;
     }
 
     let encoded = base64::engine::general_purpose::STANDARD
@@ -352,7 +363,7 @@ pub async fn login(
 
 /// Remove saved credentials for a registry from `<data_dir>/config.json`.
 pub fn logout(data_dir: &Path, registry: Option<&str>) -> Result<LogoutResult> {
-    let mut cfg = load_nai_config(data_dir);
+    let mut cfg = load_nai_config(data_dir)?;
     let raw_reg = registry
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -757,10 +768,10 @@ pub async fn fetch_manifest(
     username: Option<String>,
     password: Option<String>,
 ) -> Result<Option<(OciManifest, Vec<u8>, String)>> {
-    let nai_cfg = load_nai_config(data_dir);
+    let nai_cfg = load_nai_config(data_dir)?;
     let img = ImageRef::parse_with_config(reference, &nai_cfg)?;
     let auth = resolve_auth(&img.host, &nai_cfg, username, password);
-    let client = OciClient::new(&img, auth).await?;
+    let client = OciClient::new(&img, auth, &nai_cfg).await?;
     client.get_manifest_optional().await
 }
 
@@ -774,10 +785,10 @@ pub async fn download_layer_blob(
     username: Option<String>,
     password: Option<String>,
 ) -> Result<PathBuf> {
-    let nai_cfg = load_nai_config(data_dir);
+    let nai_cfg = load_nai_config(data_dir)?;
     let img = ImageRef::parse_with_config(reference, &nai_cfg)?;
     let auth = resolve_auth(&img.host, &nai_cfg, username, password);
-    let client = OciClient::new(&img, auth).await?;
+    let client = OciClient::new(&img, auth, &nai_cfg).await?;
     let store = BlobStore::new(data_dir);
     client
         .download_blob_to_store(&store, digest, expected_size, label, 0, None)
@@ -828,10 +839,10 @@ pub async fn push_oci_image_with_progress(
     if effective_refs.is_empty() {
         bail!("at least one --layer <path> is required");
     }
-    let nai_cfg = load_nai_config(data_dir);
+    let nai_cfg = load_nai_config(data_dir)?;
     let img = ImageRef::parse_with_config(&args.reference, &nai_cfg)?;
     let auth = resolve_auth(&img.host, &nai_cfg, args.username, args.password);
-    let client = OciClient::new(&img, auth.clone()).await?;
+    let client = OciClient::new(&img, auth.clone(), &nai_cfg).await?;
 
     let store = BlobStore::new(data_dir);
     let mut layer_descs =
@@ -968,7 +979,7 @@ pub async fn push_oci_image_with_progress(
                                 );
                             }
                             let src_auth = src_img.source_auth(img, target_auth, nai_cfg);
-                            let src_client = OciClient::new(&src_img, src_auth).await?;
+                            let src_client = OciClient::new(&src_img, src_auth, nai_cfg).await?;
                             let local_blob = src_client
                                 .download_blob_to_store(
                                     store,
@@ -1238,10 +1249,10 @@ pub async fn pull_oci_image_with_progress(
     args: PullArgs,
     progress: Option<ProgressSink>,
 ) -> Result<ImageRecord> {
-    let nai_cfg = load_nai_config(data_dir);
+    let nai_cfg = load_nai_config(data_dir)?;
     let img = ImageRef::parse_with_config(&args.reference, &nai_cfg)?;
     let auth = resolve_auth(&img.host, &nai_cfg, args.username, args.password);
-    let client = OciClient::new(&img, auth).await?;
+    let client = OciClient::new(&img, auth, &nai_cfg).await?;
 
     let (manifest, manifest_bytes, manifest_digest) = client
         .get_manifest_optional()
@@ -1821,7 +1832,9 @@ mod tests {
         let path = dir.path().join("cached-layer");
         std::fs::write(&path, b"bad").unwrap();
         let img = ImageRef::parse("http://127.0.0.1:1/app:v1").unwrap();
-        let client = OciClient::new(&img, None).await.unwrap();
+        let client = OciClient::new(&img, None, &NaiRegistryConfig::default())
+            .await
+            .unwrap();
         for (digest, size) in [(sha256_bytes(b"abc"), 3), (sha256_bytes(b"bad"), 4)] {
             let err = client
                 .upload_file(&path, Some((&digest, size)), "base", 0, None)
@@ -1904,11 +1917,26 @@ mod tests {
             username: "u".into(),
             password: "p".into(),
         };
-        let client = OciClient::new(&image, Some(credentials)).await.unwrap();
+        let client = OciClient::new(&image, Some(credentials), &NaiRegistryConfig::default())
+            .await
+            .unwrap();
         assert!(client.get_manifest_optional().await.unwrap().is_none());
         let err = client.get_manifest_optional().await.unwrap_err();
         assert!(err.to_string().contains("503"), "{err:#}");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn login_preserves_malformed_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let invalid = r#"{"auths":{},"trusted_token_origins":{"r.example":["invalid"]}}"#;
+        std::fs::write(&path, invalid).unwrap();
+        let err = login(dir.path(), Some("r.example"), "u", "p", false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("config.json"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), invalid);
     }
 
     #[tokio::test]
@@ -1974,7 +2002,7 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        let cfg = load_nai_config(tmp.path());
+        let cfg = load_nai_config(tmp.path()).unwrap();
         let resolved = resolve_auth(&addr.to_string(), &cfg, None, None).unwrap();
         assert_eq!(resolved.username, "alice");
         assert_eq!(resolved.password, "s3cr3t");
@@ -1982,7 +2010,7 @@ mod tests {
         // Logout clears entry
         let out = logout(tmp.path(), Some(&reg_url)).unwrap();
         assert!(out.removed);
-        let cfg2 = load_nai_config(tmp.path());
+        let cfg2 = load_nai_config(tmp.path()).unwrap();
         assert!(lookup_auth_map(&cfg2.auths, &addr.to_string()).is_none());
     }
 

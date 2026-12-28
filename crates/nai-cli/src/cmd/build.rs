@@ -311,7 +311,8 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
     // forwarding client-saved registry credentials if present for the target tag's registry host.
     let remote_push = args.push && client.is_remote();
     let (push_username, push_password) = if remote_push {
-        resolve_client_push_auth(client.data_dir(), &args.tags)
+        let cfg = nai_oci::load_nai_config(client.data_dir())?;
+        resolve_client_push_auth(&cfg, &args.tags)
     } else {
         (None, None)
     };
@@ -493,15 +494,17 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
     Ok(())
 }
 
-fn resolve_client_push_auth(data_dir: &Path, tags: &[String]) -> (Option<String>, Option<String>) {
+fn resolve_client_push_auth(
+    cfg: &nai_oci::NaiRegistryConfig,
+    tags: &[String],
+) -> (Option<String>, Option<String>) {
     let Some(first_tag) = tags.first() else {
         return (None, None);
     };
-    let cfg = nai_oci::load_nai_config(data_dir);
-    let Ok(parsed) = nai_oci::ImageRef::parse_with_config(first_tag, &cfg) else {
+    let Ok(parsed) = nai_oci::ImageRef::parse_with_config(first_tag, cfg) else {
         return (None, None);
     };
-    match nai_oci::resolve_auth(&parsed.host, &cfg, None, None) {
+    match nai_oci::resolve_auth(&parsed.host, cfg, None, None) {
         Some(auth) => (Some(auth.username), Some(auth.password)),
         None => (None, None),
     }
