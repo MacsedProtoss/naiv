@@ -512,9 +512,8 @@ impl TcpNatEngine for SmoltcpEngine {
             let did_poll = poll_res != PollResult::None;
             let mut did_io = false;
 
-            let old_bridges = std::mem::take(&mut self.bridges);
-            let mut keep = Vec::with_capacity(old_bridges.len());
-            for mut b in old_bridges {
+            // Keep the allocation across polls, even when the reactor is idle.
+            self.bridges.retain_mut(|b| {
                 let sock = self.sockets.get_mut::<smol_tcp::Socket>(b.handle);
                 let mut abort_now = false;
 
@@ -599,16 +598,14 @@ impl TcpNatEngine for SmoltcpEngine {
                 let keep_bridge = !abort_now
                     && (has_unread_rx
                         || (sock.is_open() && sock.state() != smol_tcp::State::Closed));
-                if keep_bridge {
-                    keep.push(b);
-                } else {
+                if !keep_bridge {
                     if let Some(flow) = b.outbound_flow {
                         self.active_outbound.remove(&flow);
                     }
                     self.sockets.remove(b.handle);
                 }
-            }
-            self.bridges = keep;
+                keep_bridge
+            });
 
             if !did_poll && !did_io && self.nic.rx_for_smol.is_empty() {
                 break;
