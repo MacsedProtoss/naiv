@@ -80,8 +80,8 @@ pub enum GuiCmd {
         /// Target VM ID.
         vm_id: String,
         /// Virtual UVC camera port index (`0..=7` on the single 8-port USB 3.0 xHCI Root Hub).
-        #[arg(long, default_value_t = 0)]
-        index: u64,
+        #[arg(long, value_parser=clap::value_parser!(u8).range(0..8))]
+        index: Option<u8>,
         #[arg(long, hide = true)]
         ctrl_sock: Option<PathBuf>,
         #[command(subcommand)]
@@ -866,25 +866,19 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
             ctrl_sock: _,
             action,
         } => {
-            let url = if index == 0 {
-                format!("/v1/vms/{}/camera", percent_encode(&vm_id))
-            } else {
-                format!("/v1/vms/{}/camera?index={index}", percent_encode(&vm_id))
-            };
+            let mut url = format!("/v1/vms/{}/camera", percent_encode(&vm_id));
+            if let Some(index) = index {
+                url.push_str(&format!("/{index}"));
+            }
             let val = match action {
                 CameraCmd::Status => client.get_json(&url).await?,
                 CameraCmd::Attach { source, label } => {
                     client
-                        .put_json(
-                            &url,
-                            &json!({ "index": index, "source": source, "label": label }),
-                        )
+                        .put_json(&url, &json!({ "source": source, "label": label }))
                         .await?
                 }
                 CameraCmd::SetLabel { label } => {
-                    client
-                        .put_json(&url, &json!({ "index": index, "label": label }))
-                        .await?
+                    client.put_json(&url, &json!({ "label": label })).await?
                 }
                 CameraCmd::Detach => client.delete_json(&url).await?,
             };

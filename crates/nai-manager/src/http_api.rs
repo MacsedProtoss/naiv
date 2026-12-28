@@ -154,7 +154,7 @@ pub(crate) fn bind_api_socket(sock_path: &Path) -> Result<UnixListener> {
 /// until `state.shutdown` fires.
 pub(crate) async fn serve_http_listener(listener: UnixListener, state: Arc<ManagerState>) {
     let shutdown = Arc::clone(&state.shutdown);
-    let app = build_router(state);
+    let app = build_router(state).layer(axum::Extension(LocalSocket));
     if let Err(e) = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown.notified().await;
@@ -353,9 +353,11 @@ fn build_router(state: Arc<ManagerState>) -> Router {
         )
         .route(
             "/v1/vms/{id}/camera",
-            get(vm_camera_status)
-                .put(vm_camera_update)
-                .delete(vm_camera_detach),
+            get(vm_camera).put(vm_camera).delete(vm_camera),
+        )
+        .route(
+            "/v1/vms/{id}/camera/{index}",
+            get(vm_camera).put(vm_camera).delete(vm_camera),
         )
         // VMs: WebSocket Interactive Streams & `/cp/stat`
         .route("/v1/vms/{id}/exec", any(vm_ws_exec))
@@ -858,7 +860,11 @@ async fn vms_list(State(state): State<Arc<ManagerState>>) -> ApiResult<Json<Valu
     Ok(Json(state.dispatch_rpc("list_vms", json!({})).await?))
 }
 
-async fn vms_create(State(state): State<Arc<ManagerState>>, body: Bytes) -> ApiResult<Response> {
+async fn vms_create(
+    State(state): State<Arc<ManagerState>>,
+    local: Option<axum::Extension<LocalSocket>>,
+    body: Bytes,
+) -> ApiResult<Response> {
     let val = parse_optional_json(&body)?;
     let start_after = val.get("start").and_then(|v| v.as_bool()).unwrap_or(false);
     let cold = val.get("cold").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -877,6 +883,8 @@ async fn vms_create(State(state): State<Arc<ManagerState>>, body: Bytes) -> ApiR
     let lazy_pull = val.get("lazy").and_then(|v| v.as_bool()).unwrap_or(true);
     let mut overrides = crate::state::device_overrides(&val)?;
     let mut config_val = val.get("config").cloned().unwrap_or(val);
+    check_camera_source(local.is_some(), &config_val["camera"])?;
+    check_camera_source(local.is_some(), &config_val["runtime"]["camera"])?;
 
     // Select the machine on the owning node before decoding the concrete launch contract.
     let default_boot = config_val
@@ -1082,9 +1090,11 @@ async fn vm_resume(
 async fn vm_fork(
     State(state): State<Arc<ManagerState>>,
     AxumPath(id): AxumPath<String>,
+    local: Option<axum::Extension<LocalSocket>>,
     body: Bytes,
 ) -> ApiResult<Response> {
     let val = parse_optional_json(&body)?;
+    check_camera_source(local.is_some(), &val["camera"])?;
     let res = state.fork_running_vm(&id, val).await?;
     Ok(json_status(StatusCode::CREATED, &res))
 }
@@ -1501,55 +1511,63 @@ async fn vm_recording_stop(
     ))
 }
 
-#[derive(Deserialize, Default)]
-struct CameraIndexQuery {
-    index: Option<u64>,
+#[derive(Clone, Copy)]
+struct LocalSocket;
+
+fn device_error(msg: &str) -> ApiErr {
+    ApiErr::new(StatusCode::BAD_REQUEST, "bad_request", msg)
 }
 
-async fn vm_camera_status(
-    State(state): State<Arc<ManagerState>>,
-    AxumPath(id): AxumPath<String>,
-    Query(q): Query<CameraIndexQuery>,
-) -> ApiResult<Json<Value>> {
-    let params = match q.index {
-        Some(idx) => json!({ "index": idx }),
-        None => json!({}),
-    };
-    Ok(Json(
-        state.proxy_vmm_rpc(&id, "camera_status", params).await?,
-    ))
+fn check_camera_source(local: bool, value: &Value) -> ApiResult<()> {
+    if !local
+        && !value.is_null()
+        && !value
+            .as_str()
+            .is_some_and(|s| s.trim() == "test-pattern" || s.trim().starts_with("test-pattern:"))
+    {
+        return Err(device_error("remote cameras require a test-pattern source"));
+    }
+    Ok(())
 }
 
-async fn vm_camera_update(
+#[derive(Deserialize)]
+struct CameraPath {
+    id: String,
+    index: Option<u8>,
+}
+
+async fn vm_camera(
     State(state): State<Arc<ManagerState>>,
-    AxumPath(id): AxumPath<String>,
-    Query(q): Query<CameraIndexQuery>,
+    AxumPath(path): AxumPath<CameraPath>,
+    local: Option<axum::Extension<LocalSocket>>,
+    method: Method,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    let mut val = parse_optional_json(&body)?;
-    if let (Some(idx), Some(obj)) = (q.index, val.as_object_mut()) {
-        obj.entry("index").or_insert_with(|| json!(idx));
+    let mut params = parse_optional_json(&body)?;
+    if !params.is_object() || query.contains_key("index") || params.get("index").is_some() {
+        return Err(device_error("specify camera index only in the URL path"));
     }
-    let rpc_method = if val.get("source").is_some() {
-        "camera_attach"
+    let action = match method {
+        Method::GET | Method::HEAD => "status",
+        Method::DELETE => "detach",
+        _ if params.get("source").is_some() => {
+            check_camera_source(local.is_some(), &params["source"])?;
+            "attach"
+        }
+        _ if params.get("label").is_some() => "set_label",
+        _ => return Err(device_error("expected source or label")),
+    };
+    let rpc = if let Some(index) = path.index {
+        if index >= 8 {
+            return Err(device_error("camera index must be 0..=7"));
+        }
+        params["index"] = json!(index);
+        format!("camera_{action}_at")
     } else {
-        "camera_set_label"
+        format!("camera_{action}")
     };
-    Ok(Json(state.proxy_vmm_rpc(&id, rpc_method, val).await?))
-}
-
-async fn vm_camera_detach(
-    State(state): State<Arc<ManagerState>>,
-    AxumPath(id): AxumPath<String>,
-    Query(q): Query<CameraIndexQuery>,
-) -> ApiResult<Json<Value>> {
-    let params = match q.index {
-        Some(idx) => json!({ "index": idx }),
-        None => json!({}),
-    };
-    Ok(Json(
-        state.proxy_vmm_rpc(&id, "camera_detach", params).await?,
-    ))
+    Ok(Json(state.proxy_vmm_rpc(&path.id, &rpc, params).await?))
 }
 
 // =============================================================================
@@ -2296,9 +2314,11 @@ async fn snapshot_promote(
 async fn snapshot_fork(
     State(state): State<Arc<ManagerState>>,
     AxumPath(id): AxumPath<String>,
+    local: Option<axum::Extension<LocalSocket>>,
     body: Bytes,
 ) -> ApiResult<Response> {
     let val = parse_optional_json(&body)?;
+    check_camera_source(local.is_some(), &val["camera"])?;
     let res = state.fork_from_snapshot(&id, val).await?;
     Ok(json_status(StatusCode::CREATED, &res))
 }
@@ -2815,6 +2835,35 @@ mod tests {
                 });
             }
         })
+    }
+
+    #[tokio::test]
+    async fn camera_paths_reject_ambiguous_indices_and_remote_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(&tmp);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(serve_tcp_listener(listener, state));
+        for (path, body, bad) in [
+            ("?index=1", r#"{"label":"x"}"#, true),
+            ("/2", r#"{"index":2,"label":"x"}"#, true),
+            ("/8", r#"{"source":"test-pattern"}"#, true),
+            ("/1", r#"{"source":"shm:/tmp/cam"}"#, true),
+            ("", r#"{"source":"/tmp/cam"}"#, true),
+            ("/7", r#"{"source":"test-pattern"}"#, false),
+            ("", r#"{"source":"test-pattern"}"#, false),
+        ] {
+            let mut sock = TcpStream::connect(addr).await.unwrap();
+            let req=format!("PUT /v1/vms/missing/camera{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+            sock.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            sock.read_to_string(&mut resp).await.unwrap();
+            assert!(
+                resp.starts_with(if bad { "HTTP/1.1 400" } else { "HTTP/1.1 404" }),
+                "{path} {resp}"
+            );
+        }
+        srv.abort();
     }
 
     #[tokio::test]

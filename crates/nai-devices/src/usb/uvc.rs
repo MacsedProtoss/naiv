@@ -135,12 +135,12 @@ impl CameraSourceSpec {
                 .parse::<u32>()
                 .map_err(|e| anyhow::anyhow!("invalid height '{h_s}': {e}"))?;
             anyhow::ensure!(
-                width >= 16
-                    && height >= 16
+                (16..=4096).contains(&width)
+                    && (16..=4096).contains(&height)
                     && width % 2 == 0
                     && height % 2 == 0
                     && (1..=120).contains(&fps),
-                "invalid test-pattern geometry {}x{}@{} (must be even >=16, fps 1..=120)",
+                "invalid test-pattern geometry {}x{}@{} (must be even 16..=4096, fps 1..=120)",
                 width,
                 height,
                 fps

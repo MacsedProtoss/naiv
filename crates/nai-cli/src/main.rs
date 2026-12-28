@@ -209,6 +209,11 @@ enum Cmd {
     },
 
     // --- GUI & Virtual Hardware ---
+    /// List VM hardware and control live devices.
+    Device {
+        #[command(subcommand)]
+        sub: cmd::device::DeviceCmd,
+    },
     /// GUI display, screenshot, video recording, HID input, and virtual UVC camera controls.
     Gui {
         #[command(subcommand)]
@@ -483,6 +488,7 @@ async fn async_dispatch(client: &NaiClient, cmd: Cmd, out: OutputCtx) -> Result<
         Cmd::Volume { sub } => cmd::volume::handle(client, sub, out).await,
         Cmd::Network { sub } => cmd::network::handle(client, sub, out).await,
         Cmd::Mount { sub } => cmd::mount::handle(client, sub, out).await,
+        Cmd::Device { sub } => cmd::device::handle(client, sub, out).await,
         Cmd::Gui { sub } => cmd::gui::handle(client, sub, out).await,
         Cmd::Node { sub } => cmd::node::handle(client, sub, out).await,
         Cmd::System { sub } => cmd::system::handle(client, sub, out).await,
@@ -693,6 +699,26 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(bp.cmd, Cmd::Builder { .. }));
+    }
+
+    #[test]
+    fn device_and_legacy_camera_commands() {
+        for cmd in [
+            "device ls dev",
+            "device display status dev",
+            "device display resize dev --width 1440 --height 900",
+            "device camera attach dev --index 7 --source test-pattern",
+            "device camera set-label dev --index 1 Front",
+            "device camera detach dev",
+            "gui camera dev attach test-pattern",
+            "gui camera dev --index 2 status",
+        ] {
+            Cli::try_parse_from(std::iter::once("nai").chain(cmd.split_whitespace())).unwrap();
+        }
+        assert!(
+            Cli::try_parse_from(["nai", "device", "camera", "status", "dev", "--index", "8"])
+                .is_err()
+        );
     }
 
     #[test]
