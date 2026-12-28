@@ -5,6 +5,7 @@
 mod cp;
 mod exec;
 mod mounts;
+mod sys;
 
 use anyhow::Result;
 use clap::Parser;
@@ -23,7 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 #[derive(Parser, Debug)]
 #[command(
     name = "nai-agent",
-    about = "Lightweight guest agent for nai macOS VMs"
+    about = "Lightweight guest agent for nai macOS, iOS, and Linux VMs"
 )]
 struct Args {
     /// TCP listen address inside the guest (reached via `nai-manager` DIAL / dynamic proxy).
@@ -61,26 +62,20 @@ enum AgentReq {
         cmd: String,
         args: Vec<String>,
     },
-    /// Upgrade connection into a full-duplex binary-framed stream (pipe or PTY).
     ExecStream {
         #[serde(flatten)]
         params: AgentExecStreamParams,
     },
-    /// Stat a path inside the guest (for `nai cp` destination resolution).
     StatPath {
         path: String,
         #[serde(default)]
         follow_link: bool,
     },
-    /// Upgrade connection to stream a tar archive of `path` to host.
     CpDownload {
         path: String,
         #[serde(default)]
         follow_link: bool,
-        #[serde(default)]
-        user: Option<String>,
     },
-    /// Upgrade connection to receive a tar archive from host and extract into `dest_dir`.
     CpUpload {
         dest_dir: String,
         #[serde(default)]
@@ -88,15 +83,11 @@ enum AgentReq {
         #[serde(default)]
         user: Option<String>,
     },
-    /// Stream a single regular file directly from guest disk without tar/pipe overhead.
     CpGetFile {
         path: String,
         #[serde(default)]
         follow_link: bool,
-        #[serde(default)]
-        user: Option<String>,
     },
-    /// Stream a single regular file directly onto guest disk without tar/pipe overhead.
     CpPutFile {
         path: String,
         #[serde(default)]
@@ -108,27 +99,19 @@ enum AgentReq {
         #[serde(default)]
         user: Option<String>,
     },
-    /// Trigger graceful OS shutdown (`shutdown -h now` -> `PSCI_SYSTEM_OFF`).
     Poweroff {
         #[serde(default)]
         timeout_secs: Option<u64>,
     },
-    /// Flush guest filesystem page cache (`sync()` + best-effort `F_FULLFSYNC`) before live layer
-    /// sealing.
     QuiesceFs {
         #[serde(flatten)]
         params: AgentQuiesceFsParams,
     },
-    /// Copy files/directories (or unpack an archive) directly from a mounted path (e.g.,
-    /// `virtio-fs` build context or multi-stage root) into guest rootfs.
     CopyFromPath {
         #[serde(flatten)]
         params: AgentCopyFromPathParams,
     },
-    /// Query 64-bit guest memory statistics and XNU memorystatus pressure level.
     MemStats,
-    /// Upgrade this TCP connection into a raw bidirectional stream to `host:port` inside the guest
-    /// (defaults to `127.0.0.1:<port>` so loopback-only services like Electron CDP are reachable).
     Tunnel {
         #[serde(default = "default_tunnel_host")]
         host: String,
@@ -205,6 +188,8 @@ pub(crate) async fn send_json_line(stream: &mut TcpStream, resp: &AgentResp) -> 
 }
 
 fn main() -> Result<()> {
+    sys::platform_daemon_init();
+
     if std::env::args_os()
         .nth(1)
         .and_then(|a| a.into_string().ok())
@@ -223,136 +208,9 @@ async fn async_main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
     let listener = TcpListener::bind(args.listen).await?;
-    // Configure dual-stack guest IPv4/IPv6 routes asynchronously so TCP `:9900` readiness suffers
-    // 0.0 ms latency. On fast cold boots (`nai-netinit --exec-agent`), `configd` IPMonitor can
-    // finish initializing ~200–500 ms after `en0` comes up and flush the initial static default
-    // route; re-checking twice in the background (zero subprocesses when already intact) ensures
-    // outbound routing survives `configd` startup with zero boot-latency cost.
-    std::thread::spawn(|| {
-        ensure_guest_dual_stack_network();
-        for delay_ms in [500u64, 1500] {
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            ensure_guest_dual_stack_network();
-        }
-    });
+    std::thread::spawn(sys::ensure_guest_dual_stack_network);
     tracing::info!(listen = %args.listen, "nai-agent listening");
     serve_listener(listener).await
-}
-
-/// Idempotently configure fixed dual-stack IPv6 (`fd00:10:0:2::15/64`, gw `fd00:10:0:2::2`) and
-/// `/private/var/run/resolv.conf` inside macOS guests when running as root on a VM interface
-/// (`en0 = 10.0.2.15`).
-///
-/// Uses pure in-process `getifaddrs()` + in-kernel UDPv6 FIB lookup (`connect()`) so the common
-/// Warm COW-fork `ApplyResume` path executes in < 0.1 ms with ZERO external subprocess spawns,
-/// while still repairing any missing address, missing default IPv6 route, or missing `resolv.conf`.
-fn ensure_guest_dual_stack_network() {
-    #[cfg(target_os = "macos")]
-    {
-        if unsafe { libc::geteuid() } != 0 {
-            return;
-        }
-        let (has_vm_v4, has_vm_v6) = inspect_en0_guest_ips();
-        if !has_vm_v4 {
-            return;
-        }
-        let has_v4_default_route = has_kernel_ipv4_route();
-        let has_v6_default_route = has_kernel_ipv6_route();
-        let resolv_path = std::path::Path::new("/private/var/run/resolv.conf");
-        let has_resolv = resolv_path.exists();
-        if has_v4_default_route && has_vm_v6 && has_v6_default_route && has_resolv {
-            return;
-        }
-        if !has_v4_default_route {
-            let _ = Command::new("/sbin/route")
-                .args(["-n", "add", "default", "10.0.2.2"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-        if !has_vm_v6 {
-            let _ = Command::new("/sbin/ifconfig")
-                .args([
-                    "en0",
-                    "inet6",
-                    "fd00:10:0:2::15",
-                    "prefixlen",
-                    "64",
-                    "alias",
-                ])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-        if !has_v6_default_route {
-            let _ = Command::new("/sbin/route")
-                .args(["-n", "add", "-inet6", "default", "fd00:10:0:2::2"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-        if !has_resolv {
-            let _ = std::fs::write(resolv_path, "nameserver 10.0.2.3\n");
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn inspect_en0_guest_ips() -> (bool, bool) {
-    use std::ffi::CStr;
-    use std::net::{Ipv4Addr, Ipv6Addr};
-    const GUEST_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
-    const GUEST_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 0x0015);
-    let mut has_v4 = false;
-    let mut has_v6 = false;
-    unsafe {
-        let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut addrs) != 0 || addrs.is_null() {
-            return (false, false);
-        }
-        let mut cur = addrs;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            if !ifa.ifa_name.is_null()
-                && !ifa.ifa_addr.is_null()
-                && CStr::from_ptr(ifa.ifa_name).to_bytes() == b"en0"
-            {
-                let family = (*ifa.ifa_addr).sa_family as i32;
-                if family == libc::AF_INET {
-                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                    if Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)) == GUEST_V4 {
-                        has_v4 = true;
-                    }
-                } else if family == libc::AF_INET6 {
-                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                    if Ipv6Addr::from(sin6.sin6_addr.s6_addr) == GUEST_V6 {
-                        has_v6 = true;
-                    }
-                }
-            }
-            cur = ifa.ifa_next;
-        }
-        libc::freeifaddrs(addrs);
-    }
-    (has_v4, has_v6)
-}
-
-/// Low-cost heuristic in-kernel FIB probe via `UdpSocket::connect` (emits zero packets, spawns
-/// zero subprocesses): verifies the guest kernel has a routable path to an external IPv6 address.
-/// Pure in-process kernel FIB lookup via connected UDPv4 socket (no packet sent on the wire,
-/// zero subprocesses): verifies the guest kernel has a routable path to an external IPv4 address.
-#[cfg(target_os = "macos")]
-fn has_kernel_ipv4_route() -> bool {
-    std::net::UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| s.connect("8.8.8.8:53"))
-        .is_ok()
-}
-
-#[cfg(target_os = "macos")]
-fn has_kernel_ipv6_route() -> bool {
-    std::net::UdpSocket::bind("[::]:0")
-        .and_then(|s| s.connect("[2001:4860:4860::8888]:53"))
-        .is_ok()
 }
 
 async fn serve_listener(listener: TcpListener) -> Result<()> {
@@ -413,12 +271,8 @@ async fn handle_connection(stream: TcpStream) {
         AgentReq::ExecStream { params } => {
             exec::handle_exec_stream(client, buffered, params).await;
         }
-        AgentReq::CpDownload {
-            path,
-            follow_link,
-            user,
-        } => {
-            cp::handle_cp_download(client, &path, follow_link, user.as_deref()).await;
+        AgentReq::CpDownload { path, follow_link } => {
+            cp::handle_cp_download(client, &path, follow_link).await;
         }
         AgentReq::CpUpload {
             dest_dir,
@@ -427,12 +281,8 @@ async fn handle_connection(stream: TcpStream) {
         } => {
             cp::handle_cp_upload(client, buffered, &dest_dir, archive, user.as_deref()).await;
         }
-        AgentReq::CpGetFile {
-            path,
-            follow_link,
-            user,
-        } => {
-            cp::handle_cp_get_file(client, &path, follow_link, user.as_deref()).await;
+        AgentReq::CpGetFile { path, follow_link } => {
+            cp::handle_cp_get_file(client, &path, follow_link).await;
         }
         AgentReq::CpPutFile {
             path,
@@ -462,7 +312,6 @@ async fn handle_connection(stream: TcpStream) {
             )
             .await;
             tokio::spawn(async move {
-                // Brief grace yield so the TCP ack flushes before shutting down.
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 trigger_poweroff();
             });
@@ -492,7 +341,7 @@ fn handle_sync_req(req: AgentReq) -> AgentResp {
             ]);
             resp
         }
-        AgentReq::MemStats => match query_guest_mem_stats() {
+        AgentReq::MemStats => match sys::query_guest_mem_stats() {
             Ok(stats) => {
                 let mut resp = AgentResp::ok_empty();
                 resp.mem_stats = Some(stats);
@@ -501,7 +350,7 @@ fn handle_sync_req(req: AgentReq) -> AgentResp {
             Err(e) => AgentResp::err(format!("mem_stats failed: {e:#}")),
         },
         AgentReq::ApplyResume { ctx } => {
-            ensure_guest_dual_stack_network();
+            sys::ensure_guest_dual_stack_network();
             apply_resume_context(&ctx)
         }
         AgentReq::ApplyMounts {
@@ -526,7 +375,10 @@ fn handle_sync_req(req: AgentReq) -> AgentResp {
 }
 
 fn quiesce_fs(params: &AgentQuiesceFsParams) -> AgentResp {
-    if params.clean_caches && std::env::var_os("NAI_AGENT_SKIP_CLEAN_CACHES").is_none() {
+    if params.clean_caches
+        && sys::should_clean_macos_caches()
+        && std::env::var_os("NAI_AGENT_SKIP_CLEAN_CACHES").is_none()
+    {
         for dir in ["/tmp", "/Library/Caches"] {
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
@@ -549,8 +401,9 @@ fn quiesce_fs(params: &AgentQuiesceFsParams) -> AgentResp {
         nix::libc::sync();
     }
     let mut fsynced = 0usize;
-    let mut targets: Vec<&str> = Vec::with_capacity(params.paths.len() + 1);
+    let mut targets: Vec<&str> = Vec::with_capacity(params.paths.len() + 3);
     targets.push("/");
+    targets.extend_from_slice(sys::extra_quiesce_paths());
     for p in &params.paths {
         if !p.is_empty() && p != "/" {
             targets.push(p.as_str());
@@ -559,24 +412,13 @@ fn quiesce_fs(params: &AgentQuiesceFsParams) -> AgentResp {
     for path in targets {
         if let Ok(file) = std::fs::File::open(path) {
             use std::os::fd::AsRawFd;
-            let fd = file.as_raw_fd();
-            #[cfg(target_os = "macos")]
-            unsafe {
-                if nix::libc::fcntl(fd, nix::libc::F_FULLFSYNC) == 0 || nix::libc::fsync(fd) == 0 {
-                    fsynced += 1;
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            unsafe {
-                if nix::libc::fsync(fd) == 0 {
-                    fsynced += 1;
-                }
+            if sys::fsync_full(file.as_raw_fd()) {
+                fsynced += 1;
             }
         }
     }
     let mut trimmed_ubc = false;
     if params.trim_ubc {
-        // Custom nai-vm/xnu exposes `vm.naios_reclaim_now`; Stock macOS falls back to `/usr/sbin/purge`.
         trimmed_ubc = Command::new("/usr/sbin/sysctl")
             .args(["-w", "vm.naios_reclaim_now=1"])
             .output()
@@ -592,105 +434,6 @@ fn quiesce_fs(params: &AgentQuiesceFsParams) -> AgentResp {
     ))
 }
 
-#[cfg(target_os = "macos")]
-fn sysctl_u64(name: &str) -> Option<u64> {
-    let cname = std::ffi::CString::new(name).ok()?;
-    let mut val64: u64 = 0;
-    let mut len = std::mem::size_of::<u64>();
-    let rc = unsafe {
-        libc::sysctlbyname(
-            cname.as_ptr(),
-            &mut val64 as *mut u64 as *mut libc::c_void,
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc == 0 {
-        if len == 4 {
-            return Some(val64 & 0xffff_ffff);
-        }
-        return Some(val64);
-    }
-    None
-}
-
-#[cfg(target_os = "macos")]
-fn query_guest_mem_stats() -> Result<AgentMemStats> {
-    #[repr(C)]
-    #[derive(Default)]
-    struct VmStatistics64 {
-        free_count: u32,
-        active_count: u32,
-        inactive_count: u32,
-        wire_count: u32,
-        zero_fill_count: u64,
-        reactivations: u64,
-        pageins: u64,
-        pageouts: u64,
-        faults: u64,
-        cow_faults: u64,
-        lookups: u64,
-        hits: u64,
-        purges: u64,
-        purgeable_count: u32,
-        speculative_count: u32,
-        decompressions: u64,
-        compressions: u64,
-        swapins: u64,
-        swapouts: u64,
-        total_uncompressed_pages_in_compressor: u32,
-        compressor_page_count: u32,
-        throttled_count: u32,
-        external_page_count: u32,
-        internal_page_count: u32,
-    }
-    extern "C" {
-        fn mach_host_self() -> u32;
-        fn host_statistics64(
-            host_priv: u32,
-            flavor: i32,
-            host_info_out: *mut i32,
-            host_info_out_cnt: *mut u32,
-        ) -> i32;
-    }
-    const HOST_VM_INFO64: i32 = 4;
-    let mut stat = VmStatistics64::default();
-    let mut count = (std::mem::size_of::<VmStatistics64>() / std::mem::size_of::<i32>()) as u32;
-    let kr = unsafe {
-        host_statistics64(
-            mach_host_self(),
-            HOST_VM_INFO64,
-            &mut stat as *mut VmStatistics64 as *mut i32,
-            &mut count,
-        )
-    };
-    if kr != 0 {
-        anyhow::bail!("host_statistics64(HOST_VM_INFO64) failed: kr={kr}");
-    }
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-    let total_bytes = sysctl_u64("hw.memsize").unwrap_or(0);
-    let memorystatus_level = sysctl_u64("kern.memorystatus_level").unwrap_or(0).min(100) as u32;
-    let vm_pressure_level = sysctl_u64("kern.memorystatus_vm_pressure_level").unwrap_or(1) as u32;
-    Ok(AgentMemStats {
-        total_bytes,
-        free_bytes: (stat.free_count as u64).saturating_mul(page_size),
-        external_bytes: (stat.external_page_count as u64).saturating_mul(page_size),
-        inactive_bytes: (stat.inactive_count as u64).saturating_mul(page_size),
-        active_bytes: (stat.active_count as u64).saturating_mul(page_size),
-        wire_bytes: (stat.wire_count as u64).saturating_mul(page_size),
-        compressor_bytes: (stat.compressor_page_count as u64).saturating_mul(page_size),
-        swapouts: stat.swapouts,
-        memorystatus_level,
-        vm_pressure_level,
-    })
-}
-
-#[cfg(not(target_os = "macos"))]
-fn query_guest_mem_stats() -> Result<AgentMemStats> {
-    Ok(AgentMemStats::default())
-}
-
 pub(crate) fn host_time_ns_to_timeval(host_time_ns: u64) -> Option<nix::libc::timeval> {
     if host_time_ns == 0 {
         return None;
@@ -704,7 +447,6 @@ pub(crate) fn host_time_ns_to_timeval(host_time_ns: u64) -> Option<nix::libc::ti
 }
 
 fn trigger_poweroff() {
-    // Test hook so unit/E2E tests can verify clean poweroff without shutting down the host Mac!
     if let Ok(marker) = std::env::var("NAI_AGENT_TEST_POWEROFF_MARKER") {
         if !marker.is_empty() {
             let _ = std::fs::write(&marker, b"poweroff\n");
@@ -716,8 +458,6 @@ fn trigger_poweroff() {
     }
 
     tracing::info!("unmounting non-root cache volumes and flushing guest page cache before halt");
-    // Best-effort unmount of any attached build cache volumes so their APFS superblocks are clean
-    // before kernel shutdown.
     if let Ok(entries) = std::fs::read_dir("/Volumes") {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -730,16 +470,9 @@ fn trigger_poweroff() {
         nix::libc::sync();
         nix::libc::sync();
     }
-    // Prefer `/sbin/halt` (WITHOUT `-q`) with a bounded 3s wait before falling back to
-    // XNU `reboot(RB_HALT = 0x08)` directly:
-    // - On Stock macOS, `/sbin/halt` flushes APFS and halts within ~0.5-2s.
-    // - On Minimal headless macOS (where `powerd` / `opendirectoryd` are stripped or degraded),
-    //   `/sbin/halt` can either exit 1 immediately OR block >30s waiting on launchd.
-    // - Bounding `/sbin/halt` to 3s ensures we promptly invoke XNU `reboot(RB_HALT)` (without
-    //   `RB_NOSYNC`), which cleanly flushes & unmounts all APFS volumes (`vfs_unmountall`) and
-    //   triggers `PSCI_SYSTEM_OFF` in <0.5s!
     let mut halted_ok = false;
-    if let Ok(mut child) = Command::new("/sbin/halt").spawn() {
+    let halt_cmd = sys::resolve_guest_program("/sbin/halt");
+    if let Ok(mut child) = Command::new(halt_cmd).spawn() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             match child.try_wait() {
@@ -759,15 +492,9 @@ fn trigger_poweroff() {
         }
     }
     if !halted_ok {
-        #[cfg(target_os = "macos")]
-        unsafe {
-            extern "C" {
-                fn reboot(howto: nix::libc::c_int) -> nix::libc::c_int;
-            }
-            const RB_HALT: nix::libc::c_int = 0x08;
-            let _ = reboot(RB_HALT);
-        }
-        let _ = Command::new("/sbin/shutdown").args(["-h", "now"]).status();
+        sys::halt_kernel();
+        let shutdown_cmd = sys::resolve_guest_program("/sbin/shutdown");
+        let _ = Command::new(shutdown_cmd).args(["-h", "now"]).status();
     }
 }
 
@@ -844,7 +571,13 @@ fn apply_mounts_request(
 }
 
 fn run_exec(cmd: &str, args: &[String]) -> AgentResp {
-    match Command::new(cmd).args(args).output() {
+    let resolved_prog = sys::resolve_guest_program(cmd);
+    let mut command = Command::new(&resolved_prog);
+    command.args(args);
+    if let Some(path) = sys::default_exec_path() {
+        command.env("PATH", path);
+    }
+    match command.output() {
         Ok(out) => {
             let combined = format!(
                 "{}{}",
@@ -877,7 +610,6 @@ mod tests {
         decode_agent_frame_header, decode_exit_payload, encode_agent_frame_header,
         encode_resize_payload, posix_exit_code, AgentStreamTag, AGENT_FRAME_HEADER_LEN,
     };
-    use std::process::Stdio;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn spawn_test_agent() -> SocketAddr {
@@ -914,7 +646,6 @@ mod tests {
         let resp = read_resp_line(&mut br).await;
         assert!(resp.ok, "unexpected err: {:?}", resp.error);
 
-        // Send stdin + EOF
         let data = b"hello-nai\n";
         br.get_mut()
             .write_all(&encode_agent_frame_header(
@@ -980,7 +711,6 @@ mod tests {
         let resp = read_resp_line(&mut br).await;
         assert!(resp.ok, "pty err: {:?}", resp.error);
 
-        // Send an extra resize frame to verify handling doesn't break the stream
         let rz = encode_resize_payload(120, 40);
         let _ = br
             .get_mut()
@@ -1031,14 +761,15 @@ mod tests {
         std::fs::create_dir_all(&dl_dir).unwrap();
         std::fs::write(src_dir.join("hello.txt"), b"nai-cp-roundtrip").unwrap();
 
-        // Build tar archive of hello.txt
-        let tar_bytes = std::process::Command::new("/usr/bin/tar")
-            .args(["-C", src_dir.to_str().unwrap(), "-cf", "-", "hello.txt"])
-            .output()
-            .unwrap()
-            .stdout;
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            builder
+                .append_path_with_name(src_dir.join("hello.txt"), "hello.txt")
+                .unwrap();
+            builder.finish().unwrap();
+        }
 
-        // Upload into guest_dir
         let stream = TcpStream::connect(addr).await.unwrap();
         let mut br = BufReader::new(stream);
         let req = serde_json::json!({
@@ -1061,7 +792,6 @@ mod tests {
             b"nai-cp-roundtrip"
         );
 
-        // Stat uploaded file
         let stream = TcpStream::connect(addr).await.unwrap();
         let mut br = BufReader::new(stream);
         let req = serde_json::json!({
@@ -1079,7 +809,6 @@ mod tests {
         assert_eq!(stat.parent_exists, Some(true));
         assert_eq!(stat.parent_is_dir, Some(true));
 
-        // Zero-tar single-file fast path (`cp_put_file` + `cp_get_file`)
         let raw_payload = vec![0x42u8; 512 * 1024 + 13];
         let raw_target = guest_dir.join("fast.bin");
         let stream = TcpStream::connect(addr).await.unwrap();
@@ -1120,7 +849,6 @@ mod tests {
         br.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, raw_payload);
 
-        // Download uploaded file
         let stream = TcpStream::connect(addr).await.unwrap();
         let mut br = BufReader::new(stream);
         let req = serde_json::json!({
@@ -1135,14 +863,9 @@ mod tests {
         assert!(hdr.ok);
         let mut dl_tar = Vec::new();
         br.read_to_end(&mut dl_tar).await.unwrap();
-        let mut child = std::process::Command::new("/usr/bin/tar")
-            .args(["-C", dl_dir.to_str().unwrap(), "-xf", "-"])
-            .stdin(Stdio::piped())
-            .spawn()
+        tar::Archive::new(std::io::Cursor::new(dl_tar))
+            .unpack(&dl_dir)
             .unwrap();
-        use std::io::Write;
-        child.stdin.take().unwrap().write_all(&dl_tar).unwrap();
-        assert!(child.wait().unwrap().success());
         assert_eq!(
             std::fs::read(dl_dir.join("hello.txt")).unwrap(),
             b"nai-cp-roundtrip"
@@ -1198,14 +921,14 @@ mod tests {
         std::fs::write(ctx_dir.join("sub/app.sh"), b"#!/bin/sh\necho hi\n").unwrap();
         symlink("app.sh", ctx_dir.join("sub/link.sh")).unwrap();
 
-        // 1. Copy directory preserving symlink + chmod 0755
         let stream = TcpStream::connect(addr).await.unwrap();
         let mut br = BufReader::new(stream);
         let req = serde_json::json!({
             "op": "copy_from_path",
             "src": ctx_dir.join("sub"),
             "dst": dst_root.join("opt/app"),
-            "chmod": "0755"
+            "chmod": "0755",
+            "strip_quarantine": true
         });
         br.get_mut()
             .write_all(format!("{req}\n").as_bytes())
@@ -1226,19 +949,15 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o755);
 
-        // 2. Unpack tar.gz archive via unpack_archive: true
         let archive = tmp.path().join("bundle.tar.gz");
-        let st = std::process::Command::new("/usr/bin/tar")
-            .args([
-                "-C",
-                ctx_dir.to_str().unwrap(),
-                "-czf",
-                archive.to_str().unwrap(),
-                "sub",
-            ])
-            .status()
-            .unwrap();
-        assert!(st.success());
+        {
+            let f = std::fs::File::create(&archive).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            builder.follow_symlinks(false);
+            builder.append_dir_all("sub", ctx_dir.join("sub")).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
 
         let stream = TcpStream::connect(addr).await.unwrap();
         let mut br = BufReader::new(stream);
@@ -1246,6 +965,7 @@ mod tests {
             "op": "copy_from_path",
             "src": archive,
             "dst": dst_root.join("unpacked"),
+            "chmod": "0644",
             "unpack_archive": true
         });
         br.get_mut()
@@ -1258,13 +978,181 @@ mod tests {
             std::fs::read(dst_root.join("unpacked/sub/app.sh")).unwrap(),
             b"#!/bin/sh\necho hi\n"
         );
+        assert_eq!(
+            std::fs::metadata(dst_root.join("unpacked/sub"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_unpack_confines_absolute_paths_and_rejects_traversal_or_symlink_escape() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let addr = spawn_test_agent().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_file = tmp.path().join("outside.txt");
+        std::fs::write(&outside_file, b"untouched").unwrap();
+        std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 1. Archive with a raw absolute header path equal to `outside_file`: must unpack INSIDE
+        // `dst` and chmod ONLY `dst/<stripped>`, leaving `outside_file` mode 0600!
+        let abs_tar = tmp.path().join("abs.tar");
+        {
+            let mut raw = Vec::new();
+            let payload = b"inside-dst
+";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o600);
+            hdr.set_entry_type(tar::EntryType::Regular);
+            let outside_str = outside_file.to_str().unwrap().as_bytes();
+            assert!(outside_str.len() < 100);
+            hdr.as_mut_bytes()[..outside_str.len()].copy_from_slice(outside_str);
+            hdr.set_cksum();
+            raw.extend_from_slice(hdr.as_bytes());
+            raw.extend_from_slice(payload);
+            raw.resize(raw.len().div_ceil(512) * 512 + 1024, 0);
+            std::fs::write(&abs_tar, raw).unwrap();
+        }
+        let dst_abs = tmp.path().join("dst-abs");
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut br = BufReader::new(stream);
+        let req = serde_json::json!({
+            "op": "copy_from_path",
+            "src": abs_tar,
+            "dst": dst_abs,
+            "chmod": "0755",
+            "unpack_archive": true
+        });
+        br.get_mut()
+            .write_all(
+                format!(
+                    "{req}
+"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let resp = read_resp_line(&mut br).await;
+        assert!(resp.ok, "abs unpack err: {:?}", resp.error);
+        assert_eq!(
+            std::fs::metadata(&outside_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "outside file permissions must not be modified"
+        );
+        let expected_inside = dst_abs.join(outside_file.strip_prefix("/").unwrap());
+        assert_eq!(
+            std::fs::read(&expected_inside).unwrap(),
+            b"inside-dst
+"
+        );
+        assert_eq!(
+            std::fs::metadata(&expected_inside)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        // 2. Archive containing `../escape.txt` must be rejected.
+        let trav_tar = tmp.path().join("trav.tar");
+        {
+            let mut raw = Vec::new();
+            let payload = b"bad";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_entry_type(tar::EntryType::Regular);
+            let p = b"a/../../escape.txt";
+            hdr.as_mut_bytes()[..p.len()].copy_from_slice(p);
+            hdr.set_cksum();
+            raw.extend_from_slice(hdr.as_bytes());
+            raw.extend_from_slice(payload);
+            raw.resize(raw.len().div_ceil(512) * 512 + 1024, 0);
+            std::fs::write(&trav_tar, raw).unwrap();
+        }
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut br = BufReader::new(stream);
+        let req = serde_json::json!({
+            "op": "copy_from_path",
+            "src": trav_tar,
+            "dst": tmp.path().join("dst-trav"),
+            "unpack_archive": true
+        });
+        br.get_mut()
+            .write_all(
+                format!(
+                    "{req}
+"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let resp = read_resp_line(&mut br).await;
+        assert!(!resp.ok, "parent traversal archive must fail");
+
+        // 3. Archive creating symlink `escape -> <outside_dir>` followed by `escape/pwn.txt` must fail.
+        let outside_dir = tmp.path().join("outside-dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let sym_tar = tmp.path().join("sym.tar");
+        {
+            let f = std::fs::File::create(&sym_tar).unwrap();
+            let mut b = tar::Builder::new(f);
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Symlink);
+            link_hdr.set_size(0);
+            link_hdr.set_mode(0o777);
+            b.append_link(&mut link_hdr, "escape", &outside_dir)
+                .unwrap();
+
+            let payload = b"escaped";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_entry_type(tar::EntryType::Regular);
+            file_hdr.set_size(payload.len() as u64);
+            file_hdr.set_mode(0o644);
+            file_hdr.set_cksum();
+            b.append_data(&mut file_hdr, "escape/pwn.txt", &payload[..])
+                .unwrap();
+            b.finish().unwrap();
+        }
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut br = BufReader::new(stream);
+        let req = serde_json::json!({
+            "op": "copy_from_path",
+            "src": sym_tar,
+            "dst": tmp.path().join("dst-sym"),
+            "unpack_archive": true
+        });
+        br.get_mut()
+            .write_all(
+                format!(
+                    "{req}
+"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let resp = read_resp_line(&mut br).await;
+        assert!(!resp.ok, "symlink ancestor escape must fail");
+        assert!(!outside_dir.join("pwn.txt").exists());
     }
 
     #[tokio::test]
     async fn exec_stream_timeout_disconnect_pgrp_kill_and_isolation_guard() {
         let addr = spawn_test_agent().await;
 
-        // 1. Reject unsupported isolation value
         let stream = TcpStream::connect(addr).await.unwrap();
         let mut br = BufReader::new(stream);
         let req = serde_json::json!({
@@ -1280,12 +1168,13 @@ mod tests {
         let resp = read_resp_line(&mut br).await;
         assert!(!resp.ok);
 
-        // 2. Timeout terminates entire process group (shell + background sleep grandchild)
         let tmp = tempfile::tempdir().unwrap();
         let pid_file = tmp.path().join("child.pid");
         let stream = TcpStream::connect(addr).await.unwrap();
         let mut br = BufReader::new(stream);
-        let script = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        // Bare wait can return zero when the group signal reaches sleep first.
+        // Wait for that PID so the shell propagates the terminated child's status.
+        let script = format!("sleep 30 & echo $! > {}; wait $!", pid_file.display());
         let req = serde_json::json!({
             "op": "exec_stream",
             "cmd": "/bin/sh",
@@ -1299,7 +1188,6 @@ mod tests {
         let resp = read_resp_line(&mut br).await;
         assert!(resp.ok);
 
-        // Drain until Exit frame
         let mut exit_code = None;
         loop {
             let mut hdr = [0u8; AGENT_FRAME_HEADER_LEN];
@@ -1318,7 +1206,6 @@ mod tests {
             }
         }
         assert_ne!(exit_code, Some(0));
-        // Grandchild sleep process must also be gone!
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
             if let Ok(gpid) = pid_str.trim().parse::<i32>() {
@@ -1327,7 +1214,6 @@ mod tests {
             }
         }
 
-        // 3. Client disconnect with cancel_on_disconnect: true terminates process group
         let pid_file2 = tmp.path().join("child2.pid");
         let stream = TcpStream::connect(addr).await.unwrap();
         let mut br = BufReader::new(stream);
@@ -1347,7 +1233,6 @@ mod tests {
             .unwrap();
         let resp = read_resp_line(&mut br).await;
         assert!(resp.ok);
-        // Wait for READY stdout frame, then drop TCP connection abruptly!
         let mut hdr = [0u8; AGENT_FRAME_HEADER_LEN];
         br.read_exact(&mut hdr).await.unwrap();
         let (_tag, len) = decode_agent_frame_header(hdr).unwrap();
@@ -1355,7 +1240,6 @@ mod tests {
         br.read_exact(&mut payload).await.unwrap();
         drop(br);
 
-        // Give agent brief time to send SIGTERM to -pgid and reap
         for _ in 0..30 {
             if let Ok(pid_str) = std::fs::read_to_string(&pid_file2) {
                 if let Ok(gpid) = pid_str.trim().parse::<i32>() {

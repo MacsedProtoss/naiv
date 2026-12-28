@@ -561,6 +561,15 @@ impl TcpNatEngine for SmoltcpEngine {
                             | smol_tcp::State::TimeWait
                             | smol_tcp::State::Closed
                     );
+                    // An inbound host may half-close its write side and still read a reply.
+                    // Only reset when guest bytes have no reader. Keep the socket for one
+                    // more poll so smoltcp can transmit the RST before we remove it.
+                    if host_rx_closed && b.outbound_flow.is_none() {
+                        b.to_host_tx = None;
+                        sock.abort();
+                        did_io = true;
+                        return true;
+                    }
                     if host_rx_closed || (remote_fin && sock.recv_queue() == 0) {
                         b.to_host_tx = None;
                     }
@@ -748,30 +757,25 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn set_offload_caps_rebuilds_smoltcp_interface_and_emits_real_tso4_super_frames() {
+    type FrameQueue = Arc<Mutex<VecDeque<([u8; 12], Vec<u8>)>>>;
+
+    fn loopback_pair() -> (
+        SmoltcpEngine,
+        FrameQueue,
+        LoopbackGuestNic,
+        Interface,
+        SocketSet<'static>,
+        SocketHandle,
+    ) {
         let gw_mac = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x02, 0x02]);
         let guest_mac = EthernetAddress(nai_protocol::GUEST_FIXED_MAC);
-        type FrameQueue = Arc<Mutex<VecDeque<([u8; 12], Vec<u8>)>>>;
         let to_guest: FrameQueue = Arc::new(Mutex::new(VecDeque::new()));
         let tg = Arc::clone(&to_guest);
         let sink: GuestOffloadSink = Arc::new(move |hdr, frame| {
             tg.lock().push_back((hdr, frame));
         });
 
-        // Start with default 1500 MTU, then negotiate MTU=1500 + CSUM + GUEST_TSO4 (classic TSO4:
-        // guest advertises MSS=1460 while smoltcp coalesces into up to 16 KiB TSO4 super-frames!).
-        let mut engine = SmoltcpEngine::new(gw_mac, sink, FramePool::new(), 1500, 256 * 1024);
-        assert_eq!(engine.telemetry().engine_mtu.load(Ordering::Relaxed), 1500);
-
-        engine.set_offload_caps(NetOffloadCaps {
-            csum: true,
-            guest_csum: true,
-            mtu: 1500,
-            guest_tso4: true,
-            host_tso4: true,
-        });
-
+        let engine = SmoltcpEngine::new(gw_mac, sink, FramePool::new(), 1500, 256 * 1024);
         // Build a guest smoltcp stack listening on 10.0.2.15:8080 (MTU 1500 -> advertises MSS 1460).
         let mut gnic = LoopbackGuestNic {
             rx: VecDeque::new(),
@@ -796,6 +800,68 @@ mod tests {
         );
         gsock.listen(8080).unwrap();
         let gh = gsockets.add(gsock);
+
+        (engine, to_guest, gnic, giface, gsockets, gh)
+    }
+
+    #[tokio::test]
+    async fn inbound_download_resets_only_after_reader_drops() {
+        use tokio::io::AsyncReadExt;
+        let (mut engine, to_guest, mut nic, mut iface, mut sockets, handle) = loopback_pair();
+        let mut host = engine
+            .connect_inbound(8080, Arc::new(Notify::new()))
+            .unwrap();
+        host.shutdown().await.unwrap();
+        let mut tmp = vec![0u8; 65536];
+        let mut pump = |sockets: &mut SocketSet<'_>| {
+            for _ in 0..12 {
+                engine.poll_and_pump(&mut tmp);
+                while let Some((_, frame)) = to_guest.lock().pop_front() {
+                    nic.rx.push_back(frame);
+                }
+                iface.poll(Instant::now(), &mut nic, sockets);
+                while let Some(frame) = nic.tx.pop_front() {
+                    engine.push_guest_frame(frame);
+                }
+            }
+        };
+        pump(&mut sockets);
+        let guest = sockets.get_mut::<smol_tcp::Socket>(handle);
+        assert_eq!(guest.state(), smol_tcp::State::CloseWait);
+        guest.set_nagle_enabled(false);
+        guest.send_slice(b"a").unwrap();
+        pump(&mut sockets);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), host.read_u8())
+                .await
+                .unwrap()
+                .unwrap(),
+            b'a'
+        );
+        drop(host);
+        sockets
+            .get_mut::<smol_tcp::Socket>(handle)
+            .send_slice(b"b")
+            .unwrap();
+        pump(&mut sockets);
+        assert_eq!(
+            sockets.get::<smol_tcp::Socket>(handle).state(),
+            smol_tcp::State::Closed
+        );
+    }
+
+    #[tokio::test]
+    async fn set_offload_caps_rebuilds_smoltcp_interface_and_emits_real_tso4_super_frames() {
+        let (mut engine, to_guest, mut gnic, mut giface, mut gsockets, gh) = loopback_pair();
+        assert_eq!(engine.telemetry().engine_mtu.load(Ordering::Relaxed), 1500);
+
+        engine.set_offload_caps(NetOffloadCaps {
+            csum: true,
+            guest_csum: true,
+            mtu: 1500,
+            guest_tso4: true,
+            host_tso4: true,
+        });
 
         // Initiate host->guest connection and push 64 KiB through BridgeIo.
         let notify = Arc::new(Notify::new());

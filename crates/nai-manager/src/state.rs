@@ -2420,7 +2420,7 @@ impl ManagerState {
         // track `vm_starting_count` for cluster boot-storm throttling, and notify `nai-storaged`
         // when the guest agent comes up (or after the boot-settle timeout fallback for images
         // without `nai-agent`) so QoS background prefetch resumes cleanly.
-        if vphone || !has_nic {
+        if !has_nic {
             if let Some(sock) = effective_storaged_sock {
                 let id = vm_id.to_owned();
                 tokio::spawn(async move {
@@ -2432,12 +2432,15 @@ impl ManagerState {
             let vm_id_owned = vm_id.to_string();
             let storaged = effective_storaged_sock.clone();
             let starting_guard = StartingVmGuard::enter(&self.vm_starting_count);
+            let retry_budget = if vphone {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(20)
+            };
             tokio::spawn(async move {
                 let _guard = starting_guard;
                 let payload = json!({ "op": "apply_resume", "ctx": ctx });
-                if let Err(e) =
-                    push_agent_with_retry(&dial_sock, payload, Duration::from_secs(20)).await
-                {
+                if let Err(e) = push_agent_with_retry(&dial_sock, payload, retry_budget).await {
                     tracing::warn!(
                         vm_id = %vm_id_owned,
                         error = %e,
@@ -2453,6 +2456,13 @@ impl ManagerState {
                     crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
                 }
             });
+        } else if vphone {
+            if let Some(sock) = effective_storaged_sock {
+                let id = vm_id.to_owned();
+                tokio::spawn(async move {
+                    crate::cluster::notify_storaged_vm_ready(&sock, &id).await;
+                });
+            }
         } else if !persisted.config.vm.storage.mounts().is_empty() {
             let dial_sock = out.dial_sock.clone();
             let vm_id_owned = vm_id.to_string();
@@ -3415,14 +3425,13 @@ impl ManagerState {
     }
 
     async fn stop_vm(&self, vm_id: &str, timeout_secs: u64, force: bool) -> Result<VmRecord> {
-        let (state, machine, dial_sock, control_sock) = {
+        let (state, dial_sock, control_sock) = {
             let vms = self.vms.lock();
             let entry = vms
                 .get(vm_id)
                 .with_context(|| format!("unknown vm_id {vm_id}"))?;
             (
                 entry.record.state,
-                entry.config.vm.machine.machine_type(),
                 entry.record.dial_sock.clone(),
                 entry.record.control_sock.clone(),
             )
@@ -3437,10 +3446,7 @@ impl ManagerState {
             // only means shutdown was requested, not that disks are closed.
             let graceful = async {
                 let mut requested = false;
-                if machine != nai_protocol::MachineType::Vphone600apV1
-                    && state == VmState::Running
-                    && dial_sock.exists()
-                {
+                if state == VmState::Running && dial_sock.exists() {
                     // Bound the agent probe so an unavailable guest leaves time for the VMM.
                     let response = tokio::time::timeout(
                         Duration::from_millis(1500),

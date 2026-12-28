@@ -253,10 +253,11 @@ fn main() -> Result<()> {
         {
             if let Ok(port) = raw.trim().parse::<u16>() {
                 use nai_devices::NetFrameChannel;
-                nat.set_next_ephemeral_port(port);
+                nat.restore_ephemeral_port(port);
             }
         }
     }
+    nat.register_unix_http_localhost_override(1339, vsock_sock.clone());
     let (ctrl_listener, actual_ctrl_sock, _port_fwds) = tokio_rt.block_on(async {
         let _nat_task = nat.spawn()?;
         std::fs::set_permissions(nat.dial_sock_path(), std::fs::Permissions::from_mode(0o600))?;

@@ -125,6 +125,7 @@ type DialActivityHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 enum LocalTarget {
     Tcp(SocketAddr),
     Unix(PathBuf),
+    UnixHttpLocalhost(PathBuf),
 }
 
 /// Per-VM dual-stack userspace NAT engine exposing `NetFrameChannel` to `VirtioNet`, hosting
@@ -232,6 +233,15 @@ impl VmUserspaceNat {
         self.loopback_override
             .lock()
             .insert(guest_port, LocalTarget::Unix(target));
+    }
+
+    /// Redirect `DIAL tcp <guest_port>` directly to a host Unix socket (such as `vphoned`'s
+    /// `vsock.sock`). HTTP/1.1 requests rewrite `Host: localhost` and strip `Origin`; non-HTTP
+    /// streams tunnel raw bytes directly.
+    pub fn register_unix_http_localhost_override(&self, guest_port: u16, target: PathBuf) {
+        self.loopback_override
+            .lock()
+            .insert(guest_port, LocalTarget::UnixHttpLocalhost(target));
     }
 
     pub fn sync_routing(&self, next: VmNetworkRoutingSnapshot) -> Result<()> {
@@ -1596,6 +1606,125 @@ fn handle_guest_udp6(
     }
 }
 
+fn starts_with_http_method(buf: &[u8]) -> bool {
+    const METHODS: &[&[u8]] = &[
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"HEAD ",
+        b"OPTIONS ",
+        b"PATCH ",
+    ];
+    METHODS.iter().any(|m| {
+        let n = buf.len().min(m.len());
+        n > 0 && buf[..n] == m[..n]
+    })
+}
+
+async fn serve_unix_http_localhost_override(
+    mut client: UnixStream,
+    mut initial: Vec<u8>,
+    first_vsock: UnixStream,
+    sock_path: PathBuf,
+) -> Result<()> {
+    use http::header::{HeaderValue, CONNECTION, HOST, ORIGIN, UPGRADE};
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+
+    if initial.len() < 4 {
+        let mut peek = [0u8; 8];
+        let n = client.read(&mut peek).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        initial.extend_from_slice(&peek[..n]);
+    }
+
+    if !starts_with_http_method(&initial) {
+        let mut upstream = first_vsock;
+        upstream.write_all(&initial).await?;
+        let _ = tokio::io::copy_bidirectional_with_sizes(
+            &mut client,
+            &mut upstream,
+            256 * 1024,
+            256 * 1024,
+        )
+        .await;
+        return Ok(());
+    }
+
+    let first_slot = Arc::new(Mutex::new(Some(first_vsock)));
+    let sock_arc = Arc::new(sock_path);
+    let svc = service_fn(move |mut req: http::Request<Incoming>| {
+        let slot = Arc::clone(&first_slot);
+        let sock = Arc::clone(&sock_arc);
+        async move {
+            let taken = slot.lock().take();
+            let vsock = match taken {
+                Some(s) => s,
+                None => UnixStream::connect(sock.as_path())
+                    .await
+                    .with_context(|| format!("connect unix override {}", sock.display()))?,
+            };
+            let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+                .preserve_header_case(true)
+                .handshake(TokioIo::new(vsock))
+                .await
+                .context("unix override HTTP/1.1 handshake")?;
+            tokio::spawn(async move {
+                let _ = conn.with_upgrades().await;
+            });
+
+            let wants_upgrade = req.headers().contains_key(UPGRADE);
+            let client_up = wants_upgrade.then(|| hyper::upgrade::on(&mut req));
+            req.headers_mut()
+                .insert(HOST, HeaderValue::from_static("localhost"));
+            req.headers_mut().remove(ORIGIN);
+            if !wants_upgrade {
+                req.headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("close"));
+            }
+
+            let mut resp = sender.send_request(req).await?;
+            if !wants_upgrade {
+                resp.headers_mut().remove(CONNECTION);
+            }
+            if let Some(c_up) = client_up {
+                if resp.status() == http::StatusCode::SWITCHING_PROTOCOLS {
+                    let u_up = hyper::upgrade::on(&mut resp);
+                    tokio::spawn(async move {
+                        if let (Ok(c), Ok(u)) = tokio::join!(c_up, u_up) {
+                            let mut cio = TokioIo::new(c);
+                            let mut uio = TokioIo::new(u);
+                            let _ = tokio::io::copy_bidirectional_with_sizes(
+                                &mut cio,
+                                &mut uio,
+                                256 * 1024,
+                                256 * 1024,
+                            )
+                            .await;
+                        }
+                    });
+                }
+            }
+            Ok::<_, anyhow::Error>(resp)
+        }
+    });
+
+    let combined = tokio_util::io::InspectReader::new(client, |_| {});
+    let (rd, wr) = tokio::io::split(combined);
+    let chained_rd = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(initial), rd);
+    let io = TokioIo::new(tokio::io::join(chained_rd, wr));
+    hyper::server::conn::http1::Builder::new()
+        .preserve_header_case(true)
+        .serve_connection(io, svc)
+        .with_upgrades()
+        .await
+        .context("unix http override connection")
+}
+
 async fn handle_dial_client(
     stream: UnixStream,
     dial_tx: &mpsc::Sender<InboundDialReq>,
@@ -1638,6 +1767,20 @@ async fn handle_dial_client(
         // parse or rewrite HTTP headers (including Host and Origin).
         tokio::io::copy_bidirectional_with_sizes(&mut reader, &mut upstream, 16 * 1024, 64 * 1024)
             .await?;
+        return Ok(());
+    }
+    if let Some(LocalTarget::UnixHttpLocalhost(path)) = target {
+        let first_vsock = match UnixStream::connect(&path).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = reader.write_all(b"ERR guest service unavailable\n").await;
+                return Err(error.into());
+            }
+        };
+        let buffered = reader.buffer().to_vec();
+        let mut s = reader.into_inner();
+        s.write_all(b"OK\n").await?;
+        let _ = serve_unix_http_localhost_override(s, buffered, first_vsock, path).await;
         return Ok(());
     }
 

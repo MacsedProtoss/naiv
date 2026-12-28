@@ -1,44 +1,32 @@
-//! Bidirectional streaming file/directory transfer (`stat_path`, `cp_download`, `cp_upload`)
-//! for `nai-agent`, backed by streaming `/usr/bin/tar`.
+//! Bidirectional streaming file/directory transfer (`stat_path`, `cp_download`, `cp_upload`,
+//! `cp_get_file`, `cp_put_file`, `copy_from_path`) for `nai-agent`.
+//!
+//! Implemented in-process in pure Rust across
+//! Linux, macOS, and iOS — zero platform `#[cfg]` macros and zero external CLI forks.
 
 use crate::exec::resolve_user_spec;
-use crate::{send_json_line, AgentResp};
+use crate::{send_json_line, sys, AgentResp};
 use anyhow::{bail, Context, Result};
 use nai_protocol::{AgentCopyFromPathParams, AgentPathStat};
-use std::io::{Read as StdRead, Write as StdWrite};
+use std::io::{BufReader, Read as StdRead, Write as StdWrite};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const CP_IO_BUF_BYTES: usize = 256 * 1024;
 const CP_PIPELINE_SLOTS: usize = 8;
 
-/// Copy bytes between an `AsyncRead` and `AsyncWrite` using a 256 KiB buffer (32× larger than
-/// `tokio::io::copy`'s hardcoded 8 KiB buffer).
-async fn copy_large_buf<R, W>(reader: &mut R, writer: &mut W) -> std::io::Result<u64>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; CP_IO_BUF_BYTES];
-    let mut total = 0u64;
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        writer.write_all(&buf[..n]).await?;
-        total += n as u64;
-    }
-    Ok(total)
+#[derive(Clone, Copy, Default)]
+struct EntryAttrs {
+    owner: Option<(u32, u32)>,
+    chmod: Option<(u32, u32)>,
+    strip_quarantine: bool,
 }
 
 /// Inspect a path inside the guest without failing when it does not exist.
-/// Also reports parent directory existence and `raw_file_cp: true` so `nai cp` avoids a second
-/// `stat_path` roundtrip and can select the zero-tar raw single-file fast path.
 pub(crate) fn stat_guest_path(path: &str, follow_link: bool) -> AgentPathStat {
     let p = Path::new(path);
     let meta = if follow_link {
@@ -83,13 +71,8 @@ pub(crate) fn stat_guest_path(path: &str, follow_link: bool) -> AgentPathStat {
 }
 
 /// Fast-path single-file download (`op: "cp_get_file"`): streams raw bytes directly from guest disk
-/// over a pipelined 256 KiB channel into `TcpStream` (zero `tar`, zero `pipe`, zero `fork+exec`).
-pub(crate) async fn handle_cp_get_file(
-    mut client: TcpStream,
-    path: &str,
-    follow_link: bool,
-    user: Option<&str>,
-) {
+/// over a pipelined 256 KiB channel into `TcpStream`.
+pub(crate) async fn handle_cp_get_file(mut client: TcpStream, path: &str, follow_link: bool) {
     let _ = client.set_nodelay(true);
     let stat = stat_guest_path(path, follow_link);
     if !stat.exists {
@@ -107,12 +90,6 @@ pub(crate) async fn handle_cp_get_file(
         )
         .await;
         return;
-    }
-    if let Some(spec) = user {
-        if let Err(e) = resolve_user_spec(spec) {
-            let _ = send_json_line(&mut client, &AgentResp::err(e.to_string())).await;
-            return;
-        }
     }
 
     let file = match std::fs::File::open(path) {
@@ -160,12 +137,13 @@ pub(crate) async fn handle_cp_get_file(
             Err(_) => break,
         }
     }
+    drop(rx);
     let _ = client.shutdown().await;
     let _ = reader_task.await;
 }
 
 /// Fast-path single-file upload (`op: "cp_put_file"`): streams raw bytes directly from `TcpStream`
-/// through a pipelined 256 KiB channel onto guest disk (zero `tar`, zero `pipe`, zero `fork+exec`).
+/// through a pipelined 256 KiB channel onto guest disk.
 pub(crate) async fn handle_cp_put_file(
     mut client: TcpStream,
     initial_buf: Vec<u8>,
@@ -336,12 +314,7 @@ pub(crate) async fn handle_cp_put_file(
 }
 
 /// Stream a tar archive of `path` to the client after sending a JSON header line with `stat`.
-pub(crate) async fn handle_cp_download(
-    mut client: TcpStream,
-    path: &str,
-    follow_link: bool,
-    user: Option<&str>,
-) {
+pub(crate) async fn handle_cp_download(mut client: TcpStream, path: &str, follow_link: bool) {
     let _ = client.set_nodelay(true);
     let stat = stat_guest_path(path, follow_link);
     if !stat.exists {
@@ -353,73 +326,89 @@ pub(crate) async fn handle_cp_download(
         return;
     }
 
-    let resolved_user = match user {
-        Some(spec) => match resolve_user_spec(spec) {
-            Ok(u) => Some(u),
-            Err(e) => {
-                let _ = send_json_line(&mut client, &AgentResp::err(e.to_string())).await;
-                return;
-            }
-        },
-        None => None,
-    };
-
     let p = Path::new(path);
-    let (parent_dir, entry_name): (&Path, String) = if p == Path::new("/") {
-        (Path::new("/"), ".".to_string())
+    let (parent_dir, entry_name): (PathBuf, String) = if p == Path::new("/") {
+        (PathBuf::from("/"), ".".to_string())
     } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
         let parent = p
             .parent()
             .filter(|par| !par.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        (parent, name.to_string())
+        (parent.to_path_buf(), name.to_string())
     } else {
-        (p, ".".to_string())
-    };
-
-    let mut cmd = tokio::process::Command::new("/usr/bin/tar");
-    cmd.arg("-C").arg(parent_dir);
-    if follow_link {
-        cmd.arg("-h");
-    }
-    cmd.arg("-cf")
-        .arg("-")
-        .arg("--")
-        .arg(&entry_name)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(ref u) = resolved_user {
-        cmd.uid(u.uid).gid(u.gid);
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = send_json_line(
-                &mut client,
-                &AgentResp::err(format!("spawn tar failed: {e}")),
-            )
-            .await;
-            return;
-        }
+        (p.to_path_buf(), ".".to_string())
     };
 
     let mut ok = AgentResp::ok_empty();
     ok.stat = Some(stat);
     if send_json_line(&mut client, &ok).await.is_err() {
-        let _ = child.kill().await;
         return;
     }
 
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = copy_large_buf(&mut stdout, &mut client).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(CP_PIPELINE_SLOTS);
+    struct ChanWriter {
+        tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        buf: Vec<u8>,
     }
+    impl StdWrite for ChanWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            while self.buf.len() >= CP_IO_BUF_BYTES {
+                let chunk: Vec<u8> = self.buf.drain(..CP_IO_BUF_BYTES).collect();
+                self.tx
+                    .blocking_send(chunk)
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if !self.buf.is_empty() {
+                let chunk = std::mem::take(&mut self.buf);
+                self.tx
+                    .blocking_send(chunk)
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+            }
+            Ok(())
+        }
+    }
+
+    let pack_task = tokio::task::spawn_blocking(move || -> Result<()> {
+        let cw = ChanWriter {
+            tx,
+            buf: Vec::with_capacity(CP_IO_BUF_BYTES),
+        };
+        let mut builder = tar::Builder::new(cw);
+        builder.follow_symlinks(follow_link);
+        let src_target = parent_dir.join(&entry_name);
+        let md = if follow_link {
+            std::fs::metadata(&src_target)?
+        } else {
+            std::fs::symlink_metadata(&src_target)?
+        };
+        if entry_name == "." {
+            builder.append_dir_all(".", &parent_dir)?;
+        } else if md.is_dir() {
+            builder.append_dir_all(&entry_name, &src_target)?;
+        } else {
+            builder.append_path_with_name(&src_target, &entry_name)?;
+        }
+        let mut cw = builder.into_inner()?;
+        cw.flush()?;
+        Ok(())
+    });
+
+    while let Some(chunk) = rx.recv().await {
+        if client.write_all(&chunk).await.is_err() {
+            break;
+        }
+    }
+    // On disconnect a full channel can strand the producer in blocking_send.
+    drop(rx);
+    let _ = pack_task.await;
     let _ = client.shutdown().await;
-    let _ = child.wait().await;
 }
 
-/// Receive a raw tar archive from the client (until client closes write half), extract into `dest_dir`,
+/// Receive a tar/tar.gz/tar.zst stream from the client, extract into `dest_dir`,
 /// and send a final JSON `AgentResp` status line.
 pub(crate) async fn handle_cp_upload(
     mut client: TcpStream,
@@ -431,15 +420,17 @@ pub(crate) async fn handle_cp_upload(
     let _ = client.set_nodelay(true);
     let dest = Path::new(dest_dir);
     if !dest.is_dir() {
-        let _ = send_json_line(
-            &mut client,
-            &AgentResp::err(format!(
-                "destination directory does not exist: {}",
-                dest.display()
-            )),
-        )
-        .await;
-        return;
+        if let Err(e) = std::fs::create_dir_all(dest) {
+            let _ = send_json_line(
+                &mut client,
+                &AgentResp::err(format!(
+                    "create destination directory '{}' failed: {e}",
+                    dest.display()
+                )),
+            )
+            .await;
+            return;
+        }
     }
 
     let resolved_user = match user {
@@ -453,78 +444,78 @@ pub(crate) async fn handle_cp_upload(
         None => None,
     };
 
-    let mut cmd = tokio::process::Command::new("/usr/bin/tar");
-    cmd.arg("-C").arg(dest);
-    if archive {
-        cmd.arg("-xp");
-    } else {
-        // Preserve file mode bits (`-p`) while NOT restoring host uid/gid (`--no-same-owner`),
-        // matching Docker COPY semantics (files belong to root:wheel / active user by default).
-        cmd.arg("-xp").arg("--no-same-owner");
-    }
-    cmd.arg("-f")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    if let Some(ref u) = resolved_user {
-        cmd.uid(u.uid).gid(u.gid);
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = send_json_line(
-                &mut client,
-                &AgentResp::err(format!("spawn tar extract failed: {e}")),
-            )
-            .await;
-            return;
-        }
-    };
-
-    // Signal client it may begin streaming tar bytes.
     if send_json_line(&mut client, &AgentResp::ok_empty())
         .await
         .is_err()
     {
-        let _ = child.kill().await;
         return;
     }
 
     let (sock_r, mut sock_w) = client.into_split();
-    let mut tar_in = child.stdin.take().expect("piped tar stdin");
-    let mut tar_err = child.stderr.take().expect("piped tar stderr");
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(CP_PIPELINE_SLOTS);
+    struct ChanReader {
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        cur: Vec<u8>,
+        pos: usize,
+    }
+    impl StdRead for ChanReader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            while self.pos >= self.cur.len() {
+                match self.rx.recv() {
+                    Ok(next) if !next.is_empty() => {
+                        self.cur = next;
+                        self.pos = 0;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = out.len().min(self.cur.len() - self.pos);
+            out[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
 
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = tar_err.read_to_end(&mut buf).await;
-        String::from_utf8_lossy(&buf).trim().to_string()
+    let dest_owned = dest.to_path_buf();
+    let attrs = EntryAttrs {
+        owner: resolved_user.map(|u| (u.uid, u.gid)),
+        ..EntryAttrs::default()
+    };
+    let unpack_task = tokio::task::spawn_blocking(move || -> Result<()> {
+        let reader = BufReader::new(ChanReader {
+            rx,
+            cur: Vec::new(),
+            pos: 0,
+        });
+        unpack_tar_auto(reader, &dest_owned, archive, attrs)
     });
 
     let mut input = AsyncReadExt::chain(std::io::Cursor::new(initial_buf), sock_r);
-    let copy_res = copy_large_buf(&mut input, &mut tar_in).await;
-    drop(tar_in);
-
-    let status = child.wait().await;
-    let stderr_text = err_task.await.unwrap_or_default();
-
-    let final_resp = match (copy_res, status) {
-        (Ok(_), Ok(st)) if st.success() => AgentResp::ok_empty(),
-        // BSD `tar -x` exits 0 immediately on reading end-of-archive zero blocks without draining
-        // trailing 10 KiB blocking-factor padding, which produces a benign BrokenPipe.
-        (Err(ref e), Ok(st)) if e.kind() == std::io::ErrorKind::BrokenPipe && st.success() => {
-            AgentResp::ok_empty()
+    let mut buf = vec![0u8; CP_IO_BUF_BYTES];
+    let mut stream_err: Option<std::io::Error> = None;
+    loop {
+        match input.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                stream_err = Some(e);
+                break;
+            }
         }
-        (_, Ok(st)) => AgentResp::err(if stderr_text.is_empty() {
-            format!("tar extract failed with status {st}")
-        } else {
-            format!("tar extract failed: {stderr_text}")
-        }),
-        (Err(e), _) => AgentResp::err(format!("stream upload error: {e}")),
-        (_, Err(e)) => AgentResp::err(format!("tar wait error: {e}")),
-    };
+    }
+    drop(tx);
 
+    let final_resp = match (stream_err, unpack_task.await) {
+        (None, Ok(Ok(()))) => AgentResp::ok_empty(),
+        (Some(e), _) => AgentResp::err(format!("stream upload error: {e}")),
+        (None, Ok(Err(e))) => AgentResp::err(format!("tar extract failed: {e:#}")),
+        (None, Err(e)) => AgentResp::err(format!("tar unpack panicked: {e}")),
+    };
     if let Ok(mut out) = serde_json::to_vec(&final_resp) {
         out.push(b'\n');
         let _ = sock_w.write_all(&out).await;
@@ -532,177 +523,254 @@ pub(crate) async fn handle_cp_upload(
     }
 }
 
-/// Walk a source tree and return destination paths of every entry that will be copied into `dst`
-/// (`files`, `dirs`, `all`), excluding `dst` itself so pre-existing sibling files inside `dst`
-/// are NEVER modified by `--chown` / `--chmod` / quarantine stripping.
-fn collect_copied_dest_paths(
-    src_root: &Path,
-    dst_root: &Path,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> {
-    let mut files = Vec::new();
-    let mut dirs = Vec::new();
-    let mut all = Vec::new();
-    fn walk(
-        src_dir: &Path,
-        dst_dir: &Path,
-        files: &mut Vec<PathBuf>,
-        dirs: &mut Vec<PathBuf>,
-        all: &mut Vec<PathBuf>,
-    ) -> Result<()> {
-        for entry in std::fs::read_dir(src_dir)
-            .with_context(|| format!("read source dir '{}'", src_dir.display()))?
+fn lchown_path(path: &Path, uid: u32, gid: u32) -> Result<()> {
+    let c_p = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let rc = unsafe { libc::lchown(c_p.as_ptr(), uid, gid) };
+    if rc != 0 {
+        bail!(
+            "lchown '{}' {uid}:{gid} failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+/// Parse an octal mode string (e.g. `0644` or `755`) and return `(file_mode, dir_mode)` where
+/// `dir_mode` adds search (`+X`) bits for any class that has read permission.
+fn parse_chmod_modes(mode: &str) -> Result<(u32, u32)> {
+    let trimmed = mode.trim();
+    let file_bits = u32::from_str_radix(trimmed, 8)
+        .with_context(|| format!("expected octal chmod mode, got '{mode}'"))?;
+    let exec_from_read = (file_bits & 0o444) >> 2;
+    Ok((file_bits & 0o7777, (file_bits | exec_from_read) & 0o7777))
+}
+
+fn apply_entry_attrs(path: &Path, ft: std::fs::FileType, attrs: EntryAttrs) -> Result<()> {
+    if let Some((uid, gid)) = attrs.owner {
+        lchown_path(path, uid, gid)?;
+    }
+    if !ft.is_symlink() {
+        if let Some((file_bits, dir_bits)) = attrs.chmod {
+            let bits = if ft.is_dir() { dir_bits } else { file_bits };
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits))
+                .with_context(|| format!("chmod {:04o} '{}'", bits, path.display()))?;
+        }
+    }
+    if attrs.strip_quarantine {
+        sys::strip_quarantine(path);
+    }
+    Ok(())
+}
+
+fn copy_entry_in_process(src: &Path, dst: &Path, attrs: EntryAttrs) -> Result<()> {
+    let meta =
+        std::fs::symlink_metadata(src).with_context(|| format!("stat '{}'", src.display()))?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target =
+            std::fs::read_link(src).with_context(|| format!("readlink '{}'", src.display()))?;
+        if let Ok(m) = std::fs::symlink_metadata(dst) {
+            if !m.is_dir() {
+                let _ = std::fs::remove_file(dst);
+            }
+        }
+        std::os::unix::fs::symlink(&target, dst)
+            .with_context(|| format!("symlink '{}' -> '{}'", dst.display(), target.display()))?;
+    } else if ft.is_dir() {
+        std::fs::create_dir_all(dst).with_context(|| format!("mkdir '{}'", dst.display()))?;
+        let _ = std::fs::set_permissions(dst, meta.permissions());
+        for entry in
+            std::fs::read_dir(src).with_context(|| format!("readdir '{}'", src.display()))?
         {
             let entry = entry?;
-            let src_p = entry.path();
-            let dst_p = dst_dir.join(entry.file_name());
-            let meta = std::fs::symlink_metadata(&src_p)
-                .with_context(|| format!("stat '{}'", src_p.display()))?;
-            let ft = meta.file_type();
-            all.push(dst_p.clone());
-            if ft.is_symlink() {
-                // Symlinks get chown -h / xattr, never chmod (chmod follows symlinks on macOS).
-            } else if ft.is_dir() {
-                dirs.push(dst_p.clone());
-                walk(&src_p, &dst_p, files, dirs, all)?;
-            } else {
-                files.push(dst_p);
+            copy_entry_in_process(&entry.path(), &dst.join(entry.file_name()), attrs)?;
+        }
+    } else {
+        if let Ok(m) = std::fs::symlink_metadata(dst) {
+            if !m.is_dir() {
+                let _ = std::fs::remove_file(dst);
             }
         }
-        Ok(())
+        std::fs::copy(src, dst)
+            .with_context(|| format!("copy '{}' -> '{}'", src.display(), dst.display()))?;
+        let _ = std::fs::set_permissions(dst, meta.permissions());
     }
-    walk(src_root, dst_root, &mut files, &mut dirs, &mut all)?;
-    Ok((files, dirs, all))
+    apply_entry_attrs(dst, ft, attrs)
 }
 
-/// If `mode` is an octal numeric mode (e.g. `0644` or `600`) lacking execute bits for any class
-/// that has read permission, return a traversable directory mode (`r -> r+x`), mirroring `chmod a+X`.
-fn effective_dir_mode(mode: &str) -> String {
-    let trimmed = mode.trim();
-    if !trimmed.is_empty() && trimmed.bytes().all(|b| matches!(b, b'0'..=b'7')) {
-        if let Ok(val) = u32::from_str_radix(trimmed, 8) {
-            let exec_from_read = (val & 0o444) >> 2;
-            return format!("{:04o}", val | exec_from_read);
+/// Normalize and validate an archive entry path so extraction and post-unpack attribute updates
+/// share one path rule: leading `/` and `.` components are stripped, `..` / prefix components
+/// are rejected, and an empty normalized path (`"."` / `"/"`) returns `Ok(None)`.
+fn validated_archive_rel_path(raw: &Path) -> Result<Option<PathBuf>> {
+    use std::path::Component;
+
+    let mut clean = PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            Component::CurDir | Component::RootDir => {}
+            Component::Normal(seg) if !seg.is_empty() => clean.push(seg),
+            Component::Normal(_) => {}
+            Component::ParentDir | Component::Prefix(_) => {
+                bail!("unsafe archive entry path '{}'", raw.display());
+            }
         }
     }
-    trimmed.to_string()
+    if clean.as_os_str().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(clean))
+    }
 }
 
-/// List archive member paths cleanly via `tar -tf` (rejecting absolute or `..` traversal paths).
-fn list_archive_dest_paths(
-    archive: &Path,
-    dst_root: &Path,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> {
-    let out = Command::new("/usr/bin/tar")
-        .arg("-tf")
-        .arg(archive)
-        .output()
-        .with_context(|| format!("list archive '{}'", archive.display()))?;
-    if !out.status.success() {
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
+/// Ensure every intermediate directory component under `dst` on the way to `rel` is a real
+/// directory (not a symlink) before creating parents or unpacking an archive entry.
+fn ensure_real_parent_dirs(dst: &Path, rel: &Path) -> Result<PathBuf> {
+    let mut cur = dst.to_path_buf();
+    if let Some(parent_rel) = rel.parent() {
+        for comp in parent_rel.components() {
+            cur.push(comp);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        bail!(
+                            "refusing to unpack through non-directory ancestor '{}'",
+                            cur.display()
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&cur)
+                        .with_context(|| format!("mkdir '{}'", cur.display()))?;
+                }
+                Err(e) => return Err(e).with_context(|| format!("stat '{}'", cur.display())),
+            }
+        }
     }
-    let mut files = Vec::new();
-    let mut dirs = Vec::new();
-    let mut all = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let rel = line.trim().trim_start_matches("./");
-        if rel.is_empty() || rel == "." || rel.starts_with('/') {
+    Ok(cur.join(
+        rel.file_name()
+            .ok_or_else(|| anyhow::anyhow!("missing archive entry filename"))?,
+    ))
+}
+
+fn unpack_tar_auto(
+    mut reader: impl StdRead,
+    dst: &Path,
+    archive: bool,
+    attrs: EntryAttrs,
+) -> Result<()> {
+    // TCP may split even the magic bytes. Replay the entire prefix, including for plain tar.
+    let mut prefix = Vec::with_capacity(6);
+    reader.by_ref().take(6).read_to_end(&mut prefix)?;
+    let input = StdRead::chain(prefix.as_slice(), reader);
+    let stream: Box<dyn StdRead + '_> = match prefix.as_slice() {
+        [0x1f, 0x8b, ..] => Box::new(flate2::read::GzDecoder::new(input)),
+        [0x28, 0xb5, 0x2f, 0xfd, ..] => Box::new(zstd::stream::read::Decoder::new(input)?),
+        [0xfd, b'7', b'z', b'X', b'Z', 0] => Box::new(lzma_rust2::XzReader::new(input, true)),
+        [b'B', b'Z', b'h', ..] => Box::new(bzip2::read::BzDecoder::new(input)),
+        _ => Box::new(input),
+    };
+
+    let mut ar = tar::Archive::new(stream);
+    ar.set_preserve_permissions(true);
+    ar.set_unpack_xattrs(archive);
+    ar.set_preserve_ownerships(
+        archive && attrs.owner.is_none() && nix::unistd::Uid::effective().is_root(),
+    );
+    ar.set_overwrite(true);
+    let mut deferred_dirs = Vec::new();
+    for entry_res in ar.entries()? {
+        let mut entry = entry_res?;
+        let raw_path = entry.path()?.into_owned();
+        let Some(rel) = validated_archive_rel_path(&raw_path)? else {
             continue;
-        }
-        let p = Path::new(rel);
-        if p.components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::ParentDir | std::path::Component::RootDir
-            )
-        }) {
-            continue;
-        }
-        let dst_p = dst_root.join(rel.trim_end_matches('/'));
-        if dst_p == dst_root {
-            continue;
+        };
+        let dst_p = ensure_real_parent_dirs(dst, &rel)?;
+        if entry.header().entry_type().is_hard_link() {
+            let raw_link = entry
+                .link_name()?
+                .ok_or_else(|| anyhow::anyhow!("hardlink missing target"))?
+                .into_owned();
+            let Some(link_rel) = validated_archive_rel_path(&raw_link)? else {
+                bail!("invalid hardlink target '{}'", raw_link.display());
+            };
+            let target_p = ensure_real_parent_dirs(dst, &link_rel)?;
+            if let Ok(m) = std::fs::symlink_metadata(&dst_p) {
+                if !m.is_dir() {
+                    let _ = std::fs::remove_file(&dst_p);
+                }
+            }
+            std::fs::hard_link(&target_p, &dst_p).with_context(|| {
+                format!("hardlink '{}' -> '{}'", dst_p.display(), target_p.display())
+            })?;
+        } else {
+            if !entry.header().entry_type().is_dir() {
+                if let Ok(m) = std::fs::symlink_metadata(&dst_p) {
+                    if !m.is_dir() {
+                        let _ = std::fs::remove_file(&dst_p);
+                    }
+                }
+            }
+            entry
+                .unpack(&dst_p)
+                .with_context(|| format!("unpack '{}'", dst_p.display()))?;
         }
         if let Ok(meta) = std::fs::symlink_metadata(&dst_p) {
-            all.push(dst_p.clone());
-            if meta.file_type().is_symlink() {
-                // Skip chmod on symlinks
-            } else if meta.is_dir() {
-                dirs.push(dst_p);
+            if meta.is_dir() && attrs.chmod.is_some() {
+                deferred_dirs.push(dst_p);
             } else {
-                files.push(dst_p);
+                apply_entry_attrs(&dst_p, meta.file_type(), attrs)?;
             }
         }
     }
-    Ok((files, dirs, all))
+    for dir_p in deferred_dirs.into_iter().rev() {
+        if let Ok(meta) = std::fs::symlink_metadata(&dir_p) {
+            apply_entry_attrs(&dir_p, meta.file_type(), attrs)?;
+        }
+    }
+    Ok(())
 }
 
-/// Copy a file or directory (or unpack a tar/zip archive) from an already-accessible guest path
-/// (such as a mounted `virtio-fs` build context or multi-stage root) into `params.dst`, preserving
-/// symlinks, permissions, and xattrs, and optionally applying `chown` / `chmod` strictly to the
-/// copied entries (never recursively clobbering pre-existing files in `params.dst`).
+/// Copy from a guest path, applying requested attributes only to copied entries.
 pub(crate) fn copy_from_path(params: &AgentCopyFromPathParams) -> Result<String> {
     let src = Path::new(&params.src);
     let src_meta = std::fs::symlink_metadata(src)
         .with_context(|| format!("stat copy source '{}'", src.display()))?;
+    let attrs = EntryAttrs {
+        owner: match params.chown {
+            Some(ref spec) => {
+                let u = resolve_user_spec(spec)?;
+                Some((u.uid, u.gid))
+            }
+            None => None,
+        },
+        chmod: match params.chmod {
+            Some(ref m) => Some(parse_chmod_modes(m)?),
+            None => None,
+        },
+        strip_quarantine: params.strip_quarantine,
+    };
 
     let dst_raw = params.dst.as_str();
-    let dst_ends_with_slash = dst_raw.ends_with('/');
     let dst = Path::new(dst_raw);
 
-    let (target_label, attr_files, attr_dirs, attr_all): (
-        PathBuf,
-        Vec<PathBuf>,
-        Vec<PathBuf>,
-        Vec<PathBuf>,
-    ) = if params.unpack_archive && src_meta.is_file() {
+    let target_label = if params.unpack_archive && src_meta.is_file() {
         std::fs::create_dir_all(dst)
             .with_context(|| format!("create archive unpack dir '{}'", dst.display()))?;
-        let out = Command::new("/usr/bin/tar")
-            .arg("-C")
-            .arg(dst)
-            .arg("-xp")
-            .arg("--no-same-owner")
-            .arg("-f")
-            .arg(src)
-            .output()
-            .with_context(|| format!("spawn tar unpack '{}'", src.display()))?;
-        if !out.status.success() {
-            bail!(
-                "tar unpack '{}' -> '{}' failed: {}",
-                src.display(),
-                dst.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        let (files, dirs, all) = list_archive_dest_paths(src, dst)?;
-        (dst.to_path_buf(), files, dirs, all)
+        let file = std::fs::File::open(src)
+            .with_context(|| format!("open archive '{}'", src.display()))?;
+        unpack_tar_auto(BufReader::new(file), dst, false, attrs)?;
+        dst.to_path_buf()
     } else if src_meta.is_dir() {
-        // Docker COPY directory semantics: copy contents of `src` into `dst` (creating `dst`).
         std::fs::create_dir_all(dst)
             .with_context(|| format!("create dest dir '{}'", dst.display()))?;
-        let (files, dirs, all) = collect_copied_dest_paths(src, dst)?;
-        if !all.is_empty() {
-            let src_dot = src.join(".");
-            let out = Command::new("/bin/cp")
-                .arg("-pPR")
-                .arg(&src_dot)
-                .arg(dst)
-                .output()
-                .with_context(|| {
-                    format!("spawn cp -pPR '{}' -> '{}'", src.display(), dst.display())
-                })?;
-            if !out.status.success() {
-                bail!(
-                    "cp -pPR '{}' -> '{}' failed: {}",
-                    src.display(),
-                    dst.display(),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_entry_in_process(&entry.path(), &dst.join(entry.file_name()), attrs)?;
         }
-        (dst.to_path_buf(), files, dirs, all)
+        dst.to_path_buf()
     } else {
-        // Single file or symlink.
-        let final_dst = if dst_ends_with_slash || dst.is_dir() {
+        let final_dst = if dst_raw.ends_with('/') || dst.is_dir() {
             std::fs::create_dir_all(dst)
                 .with_context(|| format!("create dest dir '{}'", dst.display()))?;
             let fname = src
@@ -716,106 +784,112 @@ pub(crate) fn copy_from_path(params: &AgentCopyFromPathParams) -> Result<String>
             }
             dst.to_path_buf()
         };
-        // Remove existing symlink/file at final_dst so `/bin/cp -pPR` overwrites cleanly.
-        if let Ok(m) = std::fs::symlink_metadata(&final_dst) {
-            if !m.is_dir() {
-                let _ = std::fs::remove_file(&final_dst);
-            }
-        }
-        let out = Command::new("/bin/cp")
-            .arg("-pPR")
-            .arg(src)
-            .arg(&final_dst)
-            .output()
-            .with_context(|| {
-                format!(
-                    "spawn cp -pPR '{}' -> '{}'",
-                    src.display(),
-                    final_dst.display()
-                )
-            })?;
-        if !out.status.success() {
-            bail!(
-                "cp -pPR '{}' -> '{}' failed: {}",
-                src.display(),
-                final_dst.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        let files = if src_meta.file_type().is_symlink() {
-            Vec::new()
-        } else {
-            vec![final_dst.clone()]
-        };
-        let all = vec![final_dst.clone()];
-        (final_dst, files, Vec::new(), all)
+        copy_entry_in_process(src, &final_dst, attrs)?;
+        final_dst
     };
 
-    const BATCH: usize = 200;
-
-    if let Some(ref spec) = params.chown {
-        let resolved = resolve_user_spec(spec)?;
-        let owner_arg = format!("{}:{}", resolved.uid, resolved.gid);
-        for chunk in attr_all.chunks(BATCH) {
-            let out = Command::new("/usr/sbin/chown")
-                .arg("-h")
-                .arg("--")
-                .arg(&owner_arg)
-                .args(chunk)
-                .output()
-                .with_context(|| format!("spawn chown -h {owner_arg}"))?;
-            if !out.status.success() {
-                bail!(
-                    "chown -h {owner_arg} failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-        }
-    }
-
-    if let Some(ref mode) = params.chmod {
-        for chunk in attr_files.chunks(BATCH) {
-            let out = Command::new("/bin/chmod")
-                .arg("--")
-                .arg(mode)
-                .args(chunk)
-                .output()
-                .with_context(|| format!("spawn chmod {mode}"))?;
-            if !out.status.success() {
-                bail!(
-                    "chmod {mode} failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-        }
-        let dir_mode = effective_dir_mode(mode);
-        for chunk in attr_dirs.chunks(BATCH) {
-            let out = Command::new("/bin/chmod")
-                .arg("--")
-                .arg(&dir_mode)
-                .args(chunk)
-                .output()
-                .with_context(|| format!("spawn chmod {dir_mode} on dirs"))?;
-            if !out.status.success() {
-                bail!(
-                    "chmod {dir_mode} on dirs failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-        }
-    }
-
-    if params.strip_quarantine {
-        #[cfg(target_os = "macos")]
-        {
-            for chunk in attr_all.chunks(BATCH) {
-                let _ = Command::new("/usr/bin/xattr")
-                    .args(["-d", "--", "com.apple.quarantine"])
-                    .args(chunk)
-                    .status();
-            }
-        }
-    }
-
     Ok(format!("copied to {}", target_label.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn sample_tar() -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(2);
+        header.set_mode(0o751);
+        header.set_uid(501);
+        header.set_gid(80);
+        tar.append_data(&mut header, "file", &b"hi"[..]).unwrap();
+        tar.into_inner().unwrap()
+    }
+
+    #[test]
+    fn unpack_all_formats_with_fragmented_headers() -> Result<()> {
+        struct OneByte<'a>(&'a [u8]);
+        impl Read for OneByte<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let len = buf.len().min(1);
+                Read::read(&mut self.0, &mut buf[..len])
+            }
+        }
+
+        let tar = sample_tar();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&tar)?;
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        bz.write_all(&tar)?;
+        let mut xz = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(0))?;
+        xz.write_all(&tar)?;
+        let zstd = zstd::encode_all(&tar[..], 1)?;
+        for bytes in [tar, gz.finish()?, bz.finish()?, xz.finish()?, zstd] {
+            let dst = tempfile::tempdir()?;
+            unpack_tar_auto(OneByte(&bytes), dst.path(), false, EntryAttrs::default())?;
+            assert_eq!(std::fs::read(dst.path().join("file"))?, b"hi");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn archive_owner_and_explicit_user_precedence() -> Result<()> {
+        let tar = sample_tar();
+        let root = nix::unistd::Uid::effective().is_root();
+        let dst = tempfile::tempdir()?;
+        let baseline = dst.path().join("baseline");
+        std::fs::write(&baseline, b"")?;
+        let md = baseline.metadata()?;
+        let default = (md.uid(), md.gid());
+        let archived = if root { (501, 80) } else { default };
+        for (archive, owner, expected) in [
+            (false, None, default),
+            (true, None, archived),
+            (true, Some(default), default),
+        ] {
+            let attrs = EntryAttrs {
+                owner,
+                ..Default::default()
+            };
+            unpack_tar_auto(&tar[..], dst.path(), archive, attrs)?;
+            let md = dst.path().join("file").metadata()?;
+            assert_eq!((md.uid(), md.gid()), expected);
+            assert_eq!(md.mode() & 0o777, 0o751);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disconnected_download_releases_producer() -> Result<()> {
+        use tokio::io::AsyncBufReadExt;
+        let file = tempfile::NamedTempFile::new()?;
+        file.as_file().set_len(32 * 1024 * 1024)?;
+        let path = file.path().to_str().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        for raw in [false, true] {
+            let client = TcpStream::connect(listener.local_addr()?).await?;
+            let (server, _) = listener.accept().await?;
+            let disconnect = async move {
+                let mut header = String::new();
+                tokio::io::BufReader::new(client)
+                    .read_line(&mut header)
+                    .await
+                    .unwrap();
+                assert!(serde_json::from_str::<AgentResp>(&header).unwrap().ok);
+            };
+            let download = async {
+                if raw {
+                    handle_cp_get_file(server, path, false).await;
+                } else {
+                    handle_cp_download(server, path, false).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(download, disconnect);
+            })
+            .await?;
+        }
+        Ok(())
+    }
 }

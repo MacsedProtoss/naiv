@@ -3,7 +3,7 @@
 //! - Real POSIX PTY mode (`openpty` + `setsid` + `TIOCSCTTY`) with live `TIOCSWINSZ` resize
 //! - Detached background mode (`detach: true`)
 
-use crate::{send_json_line, AgentResp};
+use crate::{send_json_line, sys, AgentResp};
 use anyhow::{anyhow, bail, Context, Result};
 use nai_protocol::{
     decode_agent_frame_header, decode_resize_payload, decode_signal_payload,
@@ -15,7 +15,7 @@ use nix::fcntl::{fcntl, FcntlArg, FdFlag};
 use nix::pty::{openpty, Winsize};
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::{setsid, Group, Pid, Uid, User};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -26,7 +26,6 @@ use tokio::sync::mpsc;
 nix::ioctl_write_ptr_bad!(tiocswinsz, nix::libc::TIOCSWINSZ, Winsize);
 
 pub(crate) const INTERNAL_DROP_PRIVS_FLAG: &str = "--internal-drop-privs";
-
 pub(crate) struct ResolvedUser {
     pub uid: u32,
     pub gid: u32,
@@ -35,86 +34,12 @@ pub(crate) struct ResolvedUser {
     pub supplementary_gids: Vec<u32>,
 }
 
-/// Resolve all supplementary groups for `username` + primary `gid` via `getgrouplist(3)`.
-/// Called before `fork()` so the child process can apply them safely without NSS lookups post-fork.
-fn lookup_supplementary_gids(username: Option<&str>, primary_gid: u32) -> Vec<u32> {
-    let Some(name) = username else {
-        return vec![primary_gid];
-    };
-    let Ok(c_name) = std::ffi::CString::new(name) else {
-        return vec![primary_gid];
-    };
-    let mut ngroups: nix::libc::c_int = 64;
-    #[cfg(target_os = "macos")]
-    let mut buf: Vec<nix::libc::c_int> = vec![0; ngroups as usize];
-    #[cfg(not(target_os = "macos"))]
-    let mut buf: Vec<nix::libc::gid_t> = vec![0; ngroups as usize];
-
-    #[cfg(target_os = "macos")]
-    let rc = unsafe {
-        nix::libc::getgrouplist(
-            c_name.as_ptr(),
-            primary_gid as nix::libc::c_int,
-            buf.as_mut_ptr(),
-            &mut ngroups,
-        )
-    };
-    #[cfg(not(target_os = "macos"))]
-    let rc = unsafe {
-        nix::libc::getgrouplist(
-            c_name.as_ptr(),
-            primary_gid as nix::libc::gid_t,
-            buf.as_mut_ptr(),
-            &mut ngroups,
-        )
-    };
-
-    if rc == -1 && ngroups > buf.len() as nix::libc::c_int && ngroups <= 1024 {
-        buf.resize(ngroups as usize, 0);
-        #[cfg(target_os = "macos")]
-        let _ = unsafe {
-            nix::libc::getgrouplist(
-                c_name.as_ptr(),
-                primary_gid as nix::libc::c_int,
-                buf.as_mut_ptr(),
-                &mut ngroups,
-            )
-        };
-        #[cfg(not(target_os = "macos"))]
-        let _ = unsafe {
-            nix::libc::getgrouplist(
-                c_name.as_ptr(),
-                primary_gid as nix::libc::gid_t,
-                buf.as_mut_ptr(),
-                &mut ngroups,
-            )
-        };
-    }
-
-    let count = (ngroups.max(0) as usize).min(buf.len());
-    let mut gids: Vec<u32> = buf[..count].iter().map(|&g| g as u32).collect();
-    if !gids.contains(&primary_gid) {
-        gids.insert(0, primary_gid);
-    }
-    // macOS `setgroups(2)` rejects `ngroups > NGROUPS_MAX` (16) with `EINVAL`, whereas
-    // `getgrouplist(3)` can return 20+ groups (e.g. for `root` or `admin` users).
-    #[cfg(target_os = "macos")]
-    gids.truncate(16);
-    gids
-}
-
 /// Internal single-threaded trampoline invoked via `/bin/launchctl asuser <uid> <nai-agent>
 /// --internal-drop-privs <uid> <gid> <username_or_dash> -- <cmd> [args...]`.
-///
-/// `launchctl asuser <uid>` switches the process's macOS Mach bootstrap namespace and audit
-/// session into `gui/<uid>` (or `user/<uid>`) while remaining `euid=0`, then `exec`s into this
-/// helper in the exact same PID/PGID/controlling-TTY. We initialize supplementary groups, drop
-/// GID/UID, and `execvp` the target command in-place.
 pub(crate) fn run_internal_drop_privs_and_exit() -> ! {
     use std::ffi::CString;
 
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    // Expected: [argv0, "--internal-drop-privs", uid, gid, username, "--", cmd, ...args]
     if raw_args.len() < 7 || raw_args[5] != "--" {
         eprintln!("nai-agent: invalid {INTERNAL_DROP_PRIVS_FLAG} invocation");
         std::process::exit(125);
@@ -142,22 +67,18 @@ pub(crate) fn run_internal_drop_privs_and_exit() -> ! {
 
     if let Some(ref name) = username {
         if let Ok(c_name) = CString::new(name.as_str()) {
-            #[cfg(target_os = "macos")]
-            let rc = unsafe { nix::libc::initgroups(c_name.as_ptr(), gid as nix::libc::c_int) };
-            #[cfg(not(target_os = "macos"))]
-            let rc = unsafe { nix::libc::initgroups(c_name.as_ptr(), gid as nix::libc::gid_t) };
+            let rc = unsafe { sys::initgroups_for_user(&c_name, gid) };
             if rc != 0 {
-                // Best-effort fallback to primary gid alone.
-                let g = gid as nix::libc::gid_t;
+                let g = [gid as nix::libc::gid_t];
                 unsafe {
-                    let _ = nix::libc::setgroups(1, &g);
+                    let _ = sys::set_supplementary_groups(&g);
                 }
             }
         }
     } else {
-        let g = gid as nix::libc::gid_t;
+        let g = [gid as nix::libc::gid_t];
         unsafe {
-            let _ = nix::libc::setgroups(1, &g);
+            let _ = sys::set_supplementary_groups(&g);
         }
     }
 
@@ -193,41 +114,6 @@ pub(crate) fn run_internal_drop_privs_and_exit() -> ! {
     std::process::exit(code);
 }
 
-/// On macOS, check whether launchd currently exposes a `gui/<uid>` or `user/<uid>` bootstrap
-/// domain that `/bin/launchctl asuser <uid>` can attach to.
-#[cfg(target_os = "macos")]
-fn should_use_launchctl_asuser(uid: u32) -> Option<std::path::PathBuf> {
-    if uid == 0 || unsafe { nix::libc::geteuid() } != 0 {
-        return None;
-    }
-    let launchctl = std::path::Path::new("/bin/launchctl");
-    if !launchctl.is_file() {
-        return None;
-    }
-    let self_exe = std::env::current_exe().ok()?;
-    for domain in [format!("gui/{uid}"), format!("user/{uid}")] {
-        if let Ok(st) = std::process::Command::new(launchctl)
-            .args(["print", &domain])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
-            if st.success() {
-                return Some(self_exe);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(not(target_os = "macos"))]
-fn should_use_launchctl_asuser(_uid: u32) -> Option<std::path::PathBuf> {
-    None
-}
-
-/// Deferred privilege drop executed inside `pre_exec` (after `setpgid` / `setsid+TIOCSCTTY`)
-/// when we are NOT routing through `/bin/launchctl asuser`.
 struct PendingPrivDrop {
     uid: u32,
     gid: u32,
@@ -236,16 +122,12 @@ struct PendingPrivDrop {
 }
 
 impl PendingPrivDrop {
-    /// Async-signal-safe privilege drop (`setgroups` -> `setgid` -> `setuid`).
     unsafe fn apply(&self) -> std::io::Result<()> {
-        if self.apply_groups && !self.gids.is_empty() {
-            #[cfg(target_os = "macos")]
-            let n = self.gids.len() as nix::libc::c_int;
-            #[cfg(not(target_os = "macos"))]
-            let n = self.gids.len() as _;
-            if nix::libc::setgroups(n, self.gids.as_ptr()) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+        if self.apply_groups
+            && !self.gids.is_empty()
+            && sys::set_supplementary_groups(&self.gids) != 0
+        {
+            return Err(std::io::Error::last_os_error());
         }
         if nix::libc::setgid(self.gid as nix::libc::gid_t) != 0 {
             return Err(std::io::Error::last_os_error());
@@ -257,20 +139,14 @@ impl PendingPrivDrop {
     }
 }
 
-/// Construct a `std::process::Command` configured for `params` + optional `user`.
-///
-/// On macOS when running as root for a non-root target user with an active launchd user/GUI
-/// domain, wraps execution through `/bin/launchctl asuser <uid> <self> --internal-drop-privs ...`
-/// so the child enters the user's Mach bootstrap namespace and audit session (enabling
-/// `securityd`, user Keychain search lists, `codesign`, and Aqua XPC services) while preserving
-/// PID, PGID, PTY controlling terminal, stdin/stdout/stderr, workdir, and environment.
 fn build_std_exec_command(
     params: &AgentExecStreamParams,
     user: Option<&ResolvedUser>,
 ) -> (std::process::Command, Option<PendingPrivDrop>) {
+    let resolved_prog = sys::resolve_guest_program(&params.cmd);
     let mut pending_drop = None;
     let mut cmd = if let Some(u) = user {
-        if let Some(self_exe) = should_use_launchctl_asuser(u.uid) {
+        if let Some(self_exe) = sys::should_use_launchctl_asuser(u.uid) {
             let mut c = std::process::Command::new("/bin/launchctl");
             c.arg("asuser")
                 .arg(u.uid.to_string())
@@ -280,11 +156,11 @@ fn build_std_exec_command(
                 .arg(u.gid.to_string())
                 .arg(u.username.as_deref().unwrap_or("-"))
                 .arg("--")
-                .arg(&params.cmd)
+                .arg(&resolved_prog)
                 .args(&params.args);
             c
         } else {
-            let mut c = std::process::Command::new(&params.cmd);
+            let mut c = std::process::Command::new(&resolved_prog);
             c.args(&params.args);
             let cur_euid = unsafe { nix::libc::geteuid() };
             let cur_egid = unsafe { nix::libc::getegid() };
@@ -306,7 +182,7 @@ fn build_std_exec_command(
             c
         }
     } else {
-        let mut c = std::process::Command::new(&params.cmd);
+        let mut c = std::process::Command::new(&resolved_prog);
         c.args(&params.args);
         c
     };
@@ -323,13 +199,15 @@ fn build_std_exec_command(
             cmd.env("LOGNAME", name);
         }
     }
+    if let Some(path) = sys::default_exec_path() {
+        cmd.env("PATH", path);
+    }
     for (k, v) in &params.env {
         cmd.env(k, v);
     }
     (cmd, pending_drop)
 }
 
-/// Resolve a Docker-style `user[:group]` spec (name or numeric uid/gid) using thread-safe `nix::unistd`.
 pub(crate) fn resolve_user_spec(spec: &str) -> Result<ResolvedUser> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
@@ -375,7 +253,7 @@ pub(crate) fn resolve_user_spec(spec: &str) -> Result<ResolvedUser> {
         default_gid
     };
 
-    let supplementary_gids = lookup_supplementary_gids(username.as_deref(), gid);
+    let supplementary_gids = sys::lookup_supplementary_gids(username.as_deref(), gid);
 
     Ok(ResolvedUser {
         uid,
@@ -512,8 +390,6 @@ async fn run_piped_stream(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Place the child in its own process group (`pgid == child_pid`) so timeout / cancellation /
-    // forwarded signals cleanly terminate the entire descendant tree (`-pgid`).
     unsafe {
         std_cmd.pre_exec(move || {
             if nix::libc::setpgid(0, 0) == -1 {
@@ -551,7 +427,6 @@ async fn run_piped_stream(
 
     let (tx, mut rx) = mpsc::channel::<(AgentStreamTag, Vec<u8>)>(64);
 
-    // Writer task: serializes outgoing frames to TCP socket.
     let writer_task = tokio::spawn(async move {
         while let Some((tag, data)) = rx.recv().await {
             if write_frame(&mut sock_w, tag, &data).await.is_err() {
@@ -561,7 +436,6 @@ async fn run_piped_stream(
         let _ = sock_w.shutdown().await;
     });
 
-    // Stdout pump
     let tx_out = tx.clone();
     let stdout_task = tokio::spawn(async move {
         let mut r = child_stdout;
@@ -583,7 +457,6 @@ async fn run_piped_stream(
         }
     });
 
-    // Stderr pump
     let tx_err = tx.clone();
     let stderr_task = tokio::spawn(async move {
         let mut r = child_stderr;
@@ -605,7 +478,6 @@ async fn run_piped_stream(
         }
     });
 
-    // Client input / signal reader task; signals `disconnect_notify` if the TCP stream drops.
     let disconnect_notify = Arc::new(tokio::sync::Notify::new());
     let disconnect_notify_in = Arc::clone(&disconnect_notify);
     let input_task = tokio::spawn(async move {
@@ -653,7 +525,6 @@ async fn run_piped_stream(
     )
     .await?;
 
-    // Wait for stdout and stderr pipes to fully drain before emitting Exit!
     let _ = stdout_task.await;
     let _ = stderr_task.await;
     input_task.abort();
@@ -670,9 +541,6 @@ async fn run_piped_stream(
     Ok(())
 }
 
-/// Wait for `child`, enforcing optional `timeout` and optional `cancel_on_disconnect` by sending
-/// `SIGTERM` to `-pgid`, waiting up to 3 seconds for graceful shutdown, then escalating to
-/// `SIGKILL` on `-pgid`.
 async fn wait_with_timeout_or_disconnect(
     child: &mut tokio::process::Child,
     child_pgrp: Option<Pid>,
@@ -764,7 +632,6 @@ async fn run_pty_stream(
         }
     };
 
-    // Clone slave fd safely for stdin/stdout/stderr so Stdio owns three distinct OwnedFds.
     let (fd_in, fd_out, fd_err) = match (
         slave_fd.try_clone(),
         slave_fd.try_clone(),
@@ -790,7 +657,6 @@ async fn run_pty_stream(
     unsafe {
         cmd.pre_exec(move || {
             setsid().map_err(std::io::Error::from)?;
-            // Acquire controlling terminal on stdin (fd 0 = PTY slave).
             #[allow(clippy::unnecessary_cast)]
             if nix::libc::ioctl(0, nix::libc::TIOCSCTTY as nix::libc::c_ulong, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
@@ -802,6 +668,7 @@ async fn run_pty_stream(
         });
     }
 
+    let mut cmd = tokio::process::Command::from(cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -813,12 +680,12 @@ async fn run_pty_stream(
             return Ok(());
         }
     };
-    // Close parent's copy of slave fd immediately so PTY master reads EOF when child exits!
+    drop(cmd);
     drop(slave_fd);
 
     send_json_line(&mut client, &AgentResp::ok_empty()).await?;
 
-    let child_pgrp = Pid::from_raw(-(child.id() as i32));
+    let child_pgrp = Pid::from_raw(-(child.id().unwrap_or(0) as i32));
     let master = Arc::new(master_fd);
     let (sock_r, mut sock_w) = client.into_split();
     let mut framed_r = std::io::Cursor::new(initial_buf).chain(sock_r);
@@ -834,7 +701,6 @@ async fn run_pty_stream(
         let _ = sock_w.shutdown().await;
     });
 
-    // Blocking PTY master reader task (reads until EOF / EIO after child exits).
     let master_read = Arc::clone(&master);
     let tx_pty = tx.clone();
     let pty_read_task = tokio::task::spawn_blocking(move || {
@@ -851,40 +717,35 @@ async fn run_pty_stream(
                     }
                 }
                 Err(Errno::EINTR) => continue,
-                // EIO / EBADF on macOS/Linux means all slave FDs closed.
                 Err(_) => break,
             }
         }
     });
 
-    // Client -> PTY master pump (Stdin / Resize / Signal)
-    let master_write = Arc::clone(&master);
+    let master_in = Arc::clone(&master);
+    let disconnect_notify = Arc::new(tokio::sync::Notify::new());
+    let disconnect_notify_in = Arc::clone(&disconnect_notify);
     let input_task = tokio::spawn(async move {
         while let Ok(Some((tag, payload))) = read_frame(&mut framed_r).await {
             match tag {
                 AgentStreamTag::Stdin => {
-                    let fd = Arc::clone(&master_write);
-                    let data = payload;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let mut written = 0usize;
-                        while written < data.len() {
-                            match nix::unistd::write(fd.as_fd(), &data[written..]) {
-                                Ok(0) => break,
-                                Ok(n) => written += n,
-                                Err(Errno::EINTR) => continue,
-                                Err(_) => break,
-                            }
+                    let mut off = 0;
+                    while off < payload.len() {
+                        match nix::unistd::write(&master_in, &payload[off..]) {
+                            Ok(0) => break,
+                            Ok(n) => off += n,
+                            Err(Errno::EINTR) => continue,
+                            Err(_) => break,
                         }
-                    })
-                    .await;
+                    }
                 }
                 AgentStreamTag::StdinEof => {
-                    // Send Ctrl-D (0x04) to PTY if client signals EOF
-                    let _ = nix::unistd::write(master_write.as_fd(), &[0x04u8]);
+                    let _ = nix::unistd::write(&master_in, &[0x04]);
                 }
                 AgentStreamTag::Resize => {
-                    if let Some((c, r)) = decode_resize_payload(&payload) {
-                        set_pty_winsize(master_write.as_raw_fd(), c, r);
+                    if let Some((cols, rows)) = decode_resize_payload(&payload) {
+                        use std::os::fd::AsRawFd;
+                        set_pty_winsize(master_in.as_raw_fd(), cols, rows);
                         let _ = kill(child_pgrp, Signal::SIGWINCH);
                     }
                 }
@@ -898,11 +759,24 @@ async fn run_pty_stream(
                 _ => {}
             }
         }
+        disconnect_notify_in.notify_one();
     });
 
-    // Wait for child process on blocking pool
-    let status = tokio::task::spawn_blocking(move || child.wait()).await??;
-    // Wait for PTY output reader to finish draining buffered terminal output
+    let timeout_dur = params
+        .timeout_secs
+        .filter(|&s| s > 0)
+        .map(std::time::Duration::from_secs);
+    let cancel_on_disconnect = params.cancel_on_disconnect;
+
+    let status = wait_with_timeout_or_disconnect(
+        &mut child,
+        Some(child_pgrp),
+        timeout_dur,
+        cancel_on_disconnect,
+        disconnect_notify,
+    )
+    .await?;
+
     let _ = pty_read_task.await;
     input_task.abort();
 
@@ -916,4 +790,31 @@ async fn run_pty_stream(
     drop(tx);
     let _ = writer_task.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_path_inherits_platform_default_and_allows_override() {
+        let mut params = AgentExecStreamParams {
+            cmd: "/bin/sh".into(),
+            ..Default::default()
+        };
+        let (cmd, _) = build_std_exec_command(&params, None);
+        let path = |cmd: &std::process::Command| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == "PATH")
+                .map(|(_, v)| v.unwrap().to_owned())
+        };
+        if std::env::consts::OS == "ios" {
+            assert!(path(&cmd).unwrap().to_string_lossy().contains("/var/jb/"));
+        } else {
+            assert_eq!(path(&cmd), None);
+        }
+        params.env.push(("PATH".into(), "/custom/bin".into()));
+        let (cmd, _) = build_std_exec_command(&params, None);
+        assert_eq!(path(&cmd), Some("/custom/bin".into()));
+    }
 }

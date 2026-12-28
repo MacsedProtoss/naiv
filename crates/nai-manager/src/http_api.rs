@@ -520,6 +520,8 @@ struct CpUploadQuery {
     #[serde(default)]
     archive: bool,
     #[serde(default)]
+    raw: bool,
+    #[serde(default)]
     size: Option<u64>,
     #[serde(default)]
     mode: Option<u32>,
@@ -2176,13 +2178,14 @@ async fn vm_cp_upload(
         )
     })?;
 
-    let is_raw_file = headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            ct.to_ascii_lowercase()
-                .starts_with("application/octet-stream")
-        });
+    let is_raw_file = q.raw
+        || headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| {
+                ct.to_ascii_lowercase()
+                    .starts_with("application/octet-stream")
+            });
 
     let content_len = q.size.or_else(|| {
         headers

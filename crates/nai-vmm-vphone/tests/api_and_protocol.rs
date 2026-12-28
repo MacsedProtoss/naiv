@@ -935,3 +935,156 @@ async fn control_sock_snapshot_rpc_rejects_concurrent_save_and_releases_guard() 
 
     let _ = std::fs::remove_dir_all(&short_dir);
 }
+
+#[tokio::test]
+async fn dial_sock_port_1339_bridges_http_ws_and_raw_to_vsock() {
+    use nai_net::dial_guest_tcp;
+
+    const VPHONED_PORT: u16 = 1339;
+    let short_dir = PathBuf::from(format!("/tmp/nai-vp-br-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&short_dir);
+    std::fs::create_dir_all(&short_dir).unwrap();
+
+    let (vsock_listener, vsock_path) = bind_unix_listener_safe(
+        &short_dir.join("vsock.sock"),
+        &short_dir,
+        "vsock.sock",
+        0o600,
+    )
+    .unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = vsock_listener.accept().await {
+            tokio::spawn(async move {
+                let mut hdr = Vec::new();
+                let mut b = [0u8; 4096];
+                let n0 = match s.read(&mut b).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                if b.starts_with(b"RAW:") {
+                    s.write_all(&b[..n0]).await.unwrap();
+                    return;
+                }
+                hdr.extend_from_slice(&b[..n0]);
+                let head_end = loop {
+                    if let Some(p) = hdr.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                    let Ok(n) = s.read(&mut b).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    hdr.extend_from_slice(&b[..n]);
+                };
+                let head_str = String::from_utf8_lossy(&hdr[..head_end]).to_string();
+                let lower = head_str.to_ascii_lowercase();
+                assert!(
+                    lower.contains("host: localhost\r\n"),
+                    "Host header must be rewritten to localhost: {head_str}"
+                );
+                assert!(
+                    !lower.contains("\r\norigin:"),
+                    "Origin header must be stripped: {head_str}"
+                );
+                if lower.contains("upgrade: websocket") {
+                    s.write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    let mut frame = [0u8; 6];
+                    s.read_exact(&mut frame).await.unwrap();
+                    assert_eq!(&frame, b"pingws");
+                    s.write_all(b"pongws").await.unwrap();
+                } else {
+                    assert!(
+                        lower.contains("connection: close\r\n"),
+                        "Non-upgrade upstream must set Connection: close: {head_str}"
+                    );
+                    let body = br#"{"status":"ok","daemon":"vphoned"}"#;
+                    s.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                    s.write_all(body).await.unwrap();
+                }
+            });
+        }
+    });
+
+    let dial_sock = short_dir.join("dial.sock");
+    let nat = VmUserspaceNat::new(&dial_sock);
+    nat.register_unix_http_localhost_override(VPHONED_PORT, vsock_path);
+    let _nat_task = nat.spawn().unwrap();
+
+    // 1. Two sequential keep-alive HTTP requests on ONE dial.sock connection
+    let s = dial_guest_tcp(&dial_sock, VPHONED_PORT).await.unwrap();
+    let mut br = BufReader::new(s);
+    for host in ["gateway.example.com:19011", "node2.example.com:9090"] {
+        br.get_mut()
+            .write_all(
+                format!(
+                    "GET /v1/health HTTP/1.1\r\nHost: {host}\r\nOrigin: https://web.example\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut status_line = String::new();
+        br.read_line(&mut status_line).await.unwrap();
+        assert!(status_line.starts_with("HTTP/1.1 200 OK"), "{status_line}");
+        let mut clen = 0usize;
+        loop {
+            let mut l = String::new();
+            br.read_line(&mut l).await.unwrap();
+            if let Some(v) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                clen = v.trim().parse().unwrap();
+            }
+            if l == "\r\n" || l.is_empty() {
+                break;
+            }
+        }
+        let mut body = vec![0u8; clen];
+        br.read_exact(&mut body).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(r#""daemon":"vphoned""#));
+    }
+
+    // 2. WebSocket 101 Switching Protocols upgrade -> raw bidirectional stream
+    let mut ws = dial_guest_tcp(&dial_sock, VPHONED_PORT).await.unwrap();
+    ws.write_all(
+        b"GET /v1/events HTTP/1.1\r\nHost: node.example.com:9090\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut br = BufReader::new(ws);
+    let mut line = String::new();
+    br.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("HTTP/1.1 101"), "ws status={line}");
+    loop {
+        line.clear();
+        br.read_line(&mut line).await.unwrap();
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+    }
+    let mut raw = br.into_inner();
+    raw.write_all(b"pingws").await.unwrap();
+    let mut pong = [0u8; 6];
+    raw.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"pongws");
+
+    // 3. Non-HTTP raw binary stream tunnels directly to vsock.sock
+    let mut rstream = dial_guest_tcp(&dial_sock, VPHONED_PORT).await.unwrap();
+    rstream.write_all(b"RAW:hello").await.unwrap();
+    let mut echo = [0u8; 9];
+    rstream.read_exact(&mut echo).await.unwrap();
+    assert_eq!(&echo, b"RAW:hello");
+
+    let _ = std::fs::remove_dir_all(&short_dir);
+}
