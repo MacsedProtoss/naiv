@@ -155,6 +155,7 @@ impl OciClient {
     pub(super) async fn upload_file(
         &self,
         path: &Path,
+        expected: Option<(&str, u64)>,
         label: &str,
         index: usize,
         progress: Option<&ProgressSink>,
@@ -168,6 +169,11 @@ impl OciClient {
             tokio::fs::metadata(path).await?.len(),
         );
         let (digest, total) = sha256_file(path).await?;
+        if let Some((expected_digest, expected_size)) = expected {
+            if digest != expected_digest || total != expected_size {
+                bail!("external layer mismatch for {label}: expected {expected_digest} ({expected_size} bytes), got {digest} ({total} bytes)");
+            }
+        }
         emit(LayerPhase::Hashing, total, total);
         if self.blob_exists(&digest).await? {
             emit(LayerPhase::Cached, total, total);

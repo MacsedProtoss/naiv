@@ -516,6 +516,27 @@ impl ImageRef {
         Self::parse_with_config(raw, &NaiRegistryConfig::default())
     }
 
+    fn same_registry(&self, other: &Self) -> bool {
+        self.scheme == other.scheme && self.host.eq_ignore_ascii_case(&other.host)
+    }
+
+    fn source_auth(
+        &self,
+        target: &Self,
+        target_auth: Option<&RegistryAuth>,
+        cfg: &NaiRegistryConfig,
+    ) -> Option<RegistryAuth> {
+        if self.same_registry(target) {
+            return target_auth.cloned();
+        }
+        // Stored credentials are keyed by host, so changing scheme on
+        // the same host must not silently reuse the target credentials.
+        if self.host.eq_ignore_ascii_case(&target.host) {
+            return None;
+        }
+        stored_auth(&self.host, cfg)
+    }
+
     pub fn base_url(&self) -> String {
         format!("{}://{}", self.scheme, self.host)
     }
@@ -590,13 +611,11 @@ pub fn resolve_auth(
             });
         }
     }
-    if let Some(auth) = lookup_auth_map(&nai_cfg.auths, host) {
-        return Some(auth);
-    }
-    if let Some(auth) = load_docker_config_auth(host) {
-        return Some(auth);
-    }
-    None
+    stored_auth(host, nai_cfg)
+}
+
+fn stored_auth(host: &str, cfg: &NaiRegistryConfig) -> Option<RegistryAuth> {
+    lookup_auth_map(&cfg.auths, host).or_else(|| load_docker_config_auth(host))
 }
 
 fn lookup_auth_map(auths: &BTreeMap<String, AuthEntry>, host: &str) -> Option<RegistryAuth> {
@@ -807,13 +826,8 @@ pub async fn push_oci_image_with_progress(
     }
     let nai_cfg = load_nai_config(data_dir);
     let img = ImageRef::parse_with_config(&args.reference, &nai_cfg)?;
-    let auth = resolve_auth(
-        &img.host,
-        &nai_cfg,
-        args.username.clone(),
-        args.password.clone(),
-    );
-    let client = OciClient::new(&img, auth).await?;
+    let auth = resolve_auth(&img.host, &nai_cfg, args.username, args.password);
+    let client = OciClient::new(&img, auth.clone()).await?;
 
     let store = BlobStore::new(data_dir);
     let mut layer_descs =
@@ -844,11 +858,10 @@ pub async fn push_oci_image_with_progress(
     let uploads = futures_util::stream::iter(jobs.into_iter().map(|(idx, layer_ref)| {
         let layer_client = &client;
         let data_dir = data_dir.to_path_buf();
-        let nai_cfg = nai_cfg.clone();
-        let img = img.clone();
+        let nai_cfg = &nai_cfg;
+        let img = &img;
         let store = &store;
-        let username = args.username.clone();
-        let password = args.password.clone();
+        let target_auth = auth.as_ref();
         let progress = progress.clone();
         let wants_startup_remap = args.startup_manifest_path.is_some();
         async move {
@@ -863,7 +876,7 @@ pub async fn push_oci_image_with_progress(
                     let codec = LayerEncoding::detect(upload_path)?;
                     let label = format!("layer-{idx}.{}.obd", codec.name());
                     let (digest, size) = layer_client
-                        .upload_file(upload_path, &label, idx, progress.as_ref())
+                        .upload_file(upload_path, None, &label, idx, progress.as_ref())
                         .await?;
                     let short = digest
                         .trim_start_matches("sha256:")
@@ -929,8 +942,8 @@ pub async fn push_oci_image_with_progress(
                         }
                         (digest.clone(), size_bytes)
                     } else {
-                        let src_img = ImageRef::parse_with_config(&oci_ref, &nai_cfg)?;
-                        let mounted = src_img.host == img.host && src_img.repo != img.repo
+                        let src_img = ImageRef::parse_with_config(&oci_ref, nai_cfg)?;
+                        let mounted = src_img.same_registry(img) && src_img.repo != img.repo
                             && layer_client.mount_blob(&digest, &src_img).await;
                         if mounted {
                             emit_layer(
@@ -950,12 +963,7 @@ pub async fn push_oci_image_with_progress(
                                     src_img.host, img.host
                                 );
                             }
-                            let src_auth = resolve_auth(
-                                &src_img.host,
-                                &nai_cfg,
-                                username.clone(),
-                                password.clone(),
-                            );
+                            let src_auth = src_img.source_auth(img, target_auth, nai_cfg);
                             let src_client = OciClient::new(&src_img, src_auth).await?;
                             let local_blob = src_client
                                 .download_blob_to_store(
@@ -968,7 +976,7 @@ pub async fn push_oci_image_with_progress(
                                 )
                                 .await?;
                             layer_client
-                                .upload_file(&local_blob, &label, idx, progress.as_ref())
+                                .upload_file(&local_blob, Some((&digest, size_bytes)), &label, idx, progress.as_ref())
                                 .await?
                         }
                     };
@@ -1010,7 +1018,7 @@ pub async fn push_oci_image_with_progress(
     if let Some(ref aux_path) = args.aux_disk {
         let aux_idx = effective_refs.len();
         let (digest, size) = client
-            .upload_file(aux_path, "aux.img", aux_idx, progress.as_ref())
+            .upload_file(aux_path, None, "aux.img", aux_idx, progress.as_ref())
             .await?;
         let mut ann = BTreeMap::new();
         ann.insert(
@@ -1032,6 +1040,7 @@ pub async fn push_oci_image_with_progress(
         let (digest, size) = client
             .upload_file(
                 kernel_path,
+                None,
                 "kernelcache.im4p",
                 kernel_idx,
                 progress.as_ref(),
@@ -1761,6 +1770,64 @@ mod tests {
         let auth = resolve_auth("registry.example.com", &cfg, None, None).unwrap();
         assert_eq!(auth.username, "nai-user");
         assert_eq!(auth.password, "nai-pass");
+    }
+
+    #[test]
+    fn external_layers_use_only_their_own_registry_credentials() {
+        let target = ImageRef::parse("https://registry.example/app:v1").unwrap();
+        let auth = Some(RegistryAuth {
+            username: "push".into(),
+            password: "pw".into(),
+        });
+        let mut cfg = NaiRegistryConfig::default();
+        for (host, user) in [
+            ("registry.example", "saved"),
+            ("registry.example:8443", "source"),
+        ] {
+            cfg.auths.insert(
+                host.into(),
+                AuthEntry {
+                    username: Some(user.into()),
+                    password: Some("pw".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let user = |source| {
+            ImageRef::parse(source)
+                .unwrap()
+                .source_auth(&target, auth.as_ref(), &cfg)
+                .map(|a| a.username)
+        };
+        assert_eq!(
+            user("https://registry.example/base:v1").as_deref(),
+            Some("push")
+        );
+        assert_eq!(
+            user("https://registry.example:8443/base:v1").as_deref(),
+            Some("source")
+        );
+        assert_eq!(user("http://registry.example/base:v1"), None);
+        assert_eq!(user("https://unconfigured.invalid/base:v1"), None);
+    }
+
+    #[tokio::test]
+    async fn external_layer_must_match_before_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cached-layer");
+        std::fs::write(&path, b"bad").unwrap();
+        let img = ImageRef::parse("http://127.0.0.1:1/app:v1").unwrap();
+        let client = OciClient::new(&img, None).await.unwrap();
+        for (digest, size) in [(sha256_bytes(b"abc"), 3), (sha256_bytes(b"bad"), 4)] {
+            let err = client
+                .upload_file(&path, Some((&digest, size)), "base", 0, None)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("external layer mismatch"),
+                "{err:#}"
+            );
+        }
     }
 
     #[test]
