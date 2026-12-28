@@ -282,7 +282,7 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 struct InputRing {
     file: File,
     name: String,
-    seq: u64,
+    next_seq: u64,
     pcm: Vec<u8>,
     pos: usize,
     phase: u32,
@@ -320,7 +320,7 @@ impl InputRing {
         Ok(Self {
             file,
             name: name.to_owned(),
-            seq: 0,
+            next_seq: 0,
             pcm: vec![],
             pos: 0,
             phase: 0,
@@ -332,22 +332,33 @@ impl InputRing {
         Ok(u64::from_le_bytes(b))
     }
     fn discard(&mut self) {
-        self.seq = 0;
+        self.next_seq = 0;
         self.phase = 0;
         self.pcm.clear();
         self.pos = 0;
     }
+    // Remember the live edge when RX starts waiting. By the deadline several
+    // smaller producer slots may have arrived. Starting at the newest slot
+    // then would discard the samples accumulated during the first period.
+    fn begin_period(&mut self) {
+        if self.next_seq == 0 {
+            self.next_seq = self.sequence(32).unwrap_or(0).max(1);
+        }
+    }
+
     fn refill(&mut self) -> bool {
         let Ok(latest) = self.sequence(32) else {
             return false;
         };
-        if latest == 0 || latest == self.seq {
+        if latest == 0 || latest.wrapping_add(1) == self.next_seq {
             return false;
         }
-        let seq = if self.seq == 0 || latest.wrapping_sub(self.seq) > AUDIO_SHM_SLOT_COUNT as u64 {
+        let seq = if self.next_seq == 0
+            || latest.wrapping_sub(self.next_seq) >= AUDIO_SHM_SLOT_COUNT as u64
+        {
             latest
         } else {
-            self.seq + 1
+            self.next_seq
         };
         let base = (AUDIO_SHM_HEADER_SIZE
             + ((seq - 1) as usize % AUDIO_SHM_SLOT_COUNT) * AUDIO_SHM_SLOT_STRIDE)
@@ -375,7 +386,7 @@ impl InputRing {
         {
             return false;
         }
-        self.seq = seq;
+        self.next_seq = seq.wrapping_add(1);
         self.pos = 0;
         true
     }
@@ -564,6 +575,9 @@ impl VirtioSndBackend {
     pub fn pause_capture(&self) {
         let _guard = self.rx_barrier.lock();
         self.clear_clock();
+        if let Some(InputSource::Ring(r)) = self.source.lock().as_mut() {
+            r.discard();
+        }
     }
 
     pub fn resume_capture(&self) {
@@ -976,6 +990,9 @@ impl VirtioSndBackend {
             let at = *clock.next.get_or_insert(now) + duration;
             if now < at {
                 if clock.deadline != Some(at) {
+                    if let Some(InputSource::Ring(r)) = self.source.lock().as_mut() {
+                        r.begin_period();
+                    }
                     clock.deadline = Some(at);
                     self.wake();
                 }
@@ -1072,9 +1089,6 @@ impl VirtioBackend for VirtioSndBackend {
     fn on_reset(&self) {
         self.pause_capture();
         self.streams.lock().fill(PcmStreamState::default());
-        if let Some(InputSource::Ring(r)) = self.source.lock().as_mut() {
-            r.discard();
-        }
         if let Some(ref w) = *self.shm.lock() {
             w.set_active_streams(0);
         }
@@ -1424,6 +1438,60 @@ mod tests {
         assert_eq!(mem.read_u16(0x3002).unwrap(), 4);
         assert!(!snd.streams.lock()[0].running);
         assert!(snd.clock.lock().deadline.is_none());
+    }
+
+    #[test]
+    fn first_rx_period_keeps_slots_written_while_waiting() {
+        let path = std::env::temp_dir().join(format!("nai-rx-period-{}.shm", std::process::id()));
+        let writer = AudioShmWriter::create(&path).unwrap();
+        let snd = VirtioSndBackend::with_directions(true, false).unwrap();
+        snd.set_input(Some(&format!("shm:{}", path.display())))
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mem = VecMem(StdMutex::new(vec![0; 32768]));
+        let chain = [
+            Descriptor {
+                addr: 0,
+                len: 4,
+                flags: 0,
+            },
+            Descriptor {
+                addr: 256,
+                len: 16392,
+                flags: 2,
+            },
+        ];
+        for slot in [480, 3840, 4096] {
+            prepare(&snd, &mem, 0);
+            assert_eq!(
+                control(&snd, &mem, 0, VIRTIO_SND_R_PCM_START),
+                VIRTIO_SND_S_OK
+            );
+            mem.write_u32(0, 0).unwrap();
+            writer.push_pcm_s16_stereo(48000, &vec![99; slot * 4], 0);
+            writer.push_pcm_s16_stereo(48000, &vec![1; slot * 4], 0);
+            assert_eq!(snd.process_chain(3, &chain, &mem), None);
+            let mut expected = vec![1; slot * 4];
+            for i in 2..=1 + 4096 / slot {
+                let block = vec![i as u8; slot * 4];
+                writer.push_pcm_s16_stereo(48000, &block, 0);
+                expected.extend(block);
+            }
+            // Advance the virtual deadline without relying on a wall-clock sleep.
+            snd.clock.lock().next =
+                Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+            assert_eq!(snd.process_chain(3, &chain, &mem), Some(16392));
+            let mut out = vec![0; 4096 * 4];
+            mem.read_bytes(256, &mut out).unwrap();
+            assert!(
+                out == expected[..out.len()],
+                "lost samples for {slot}-frame slots"
+            );
+            assert_eq!(
+                control(&snd, &mem, 0, VIRTIO_SND_R_PCM_STOP),
+                VIRTIO_SND_S_OK
+            );
+        }
     }
 
     #[test]
