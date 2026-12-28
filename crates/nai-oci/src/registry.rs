@@ -26,6 +26,64 @@ pub(super) struct OciClient {
     auth: Credentials,
 }
 
+/// Parse `NAI_TRUSTED_TOKEN_ORIGINS` (`registry=https://origin1,https://origin2;reg2=...`)
+/// and merge with `trusted_token_origins` from `<data_dir>/config.json`.
+pub(super) fn resolve_trusted_token_origins(
+    cfg: &NaiRegistryConfig,
+    env_override: Option<&str>,
+) -> std::collections::HashMap<String, Vec<reqwest::Url>> {
+    let mut map: std::collections::HashMap<String, Vec<reqwest::Url>> =
+        std::collections::HashMap::new();
+    let mut push_origin = |registry: &str, raw_url: &str| {
+        let reg = registry.trim();
+        let raw = raw_url.trim();
+        if reg.is_empty() || raw.is_empty() {
+            return;
+        }
+        if let Ok(url) = reqwest::Url::parse(raw) {
+            let entry = map.entry(reg.to_string()).or_default();
+            if !entry.contains(&url) {
+                entry.push(url);
+            }
+        }
+    };
+
+    for (reg, origins) in &cfg.trusted_token_origins {
+        for raw in origins {
+            push_origin(reg, raw);
+        }
+    }
+    if let Some(raw_env) = env_override {
+        for pair in raw_env.split(';') {
+            let Some((reg, origins)) = pair.split_once('=') else {
+                continue;
+            };
+            for raw in origins.split(',') {
+                push_origin(reg, raw);
+            }
+        }
+    }
+    map
+}
+
+fn load_trusted_token_origins() -> std::collections::HashMap<String, Vec<reqwest::Url>> {
+    let data_dir = std::env::var("NAI_DATA_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| std::path::PathBuf::from(h).join(".nai"))
+        });
+    let cfg = data_dir
+        .as_deref()
+        .map(load_nai_config)
+        .unwrap_or_default();
+    let env_val = std::env::var("NAI_TRUSTED_TOKEN_ORIGINS").ok();
+    resolve_trusted_token_origins(&cfg, env_val.as_deref())
+}
+
 pub(super) fn client_config(scheme: &str) -> ClientConfig {
     ClientConfig {
         protocol: if scheme == "http" {
@@ -33,6 +91,7 @@ pub(super) fn client_config(scheme: &str) -> ClientConfig {
         } else {
             ClientProtocol::Https
         },
+        trusted_token_origins: load_trusted_token_origins(),
         connect_timeout: Some(Duration::from_secs(20)),
         read_timeout: Some(Duration::from_secs(120)),
         max_push_chunk_retries: 3,
@@ -218,5 +277,45 @@ impl OciClient {
             );
         }
         Ok((digest, total))
+    }
+}
+
+#[cfg(test)]
+mod trusted_origin_tests {
+    use super::*;
+
+    #[test]
+    fn merges_config_and_env_trusted_token_origins_without_duplicates() {
+        let mut cfg = NaiRegistryConfig::default();
+        cfg.trusted_token_origins.insert(
+            "registry.example.com".into(),
+            vec![
+                "https://auth.example.com".into(),
+                "not-a-valid-url".into(),
+            ],
+        );
+        let env = "registry.example.com=https://auth.example.com,https://sso.example.com:8443;other.example=https://tok.other.example";
+        let resolved = resolve_trusted_token_origins(&cfg, Some(env));
+        assert_eq!(
+            resolved["registry.example.com"],
+            vec![
+                reqwest::Url::parse("https://auth.example.com").unwrap(),
+                reqwest::Url::parse("https://sso.example.com:8443").unwrap(),
+            ]
+        );
+        assert_eq!(
+            resolved["other.example"],
+            vec![reqwest::Url::parse("https://tok.other.example").unwrap()]
+        );
+    }
+
+    #[test]
+    fn config_round_trips_trusted_token_origins() {
+        let raw = r#"{"trusted_token_origins":{"registry.example":["https://auth.example"]}}"#;
+        let parsed: NaiRegistryConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            parsed.trusted_token_origins.get("registry.example"),
+            Some(&vec!["https://auth.example".to_string()])
+        );
     }
 }

@@ -152,6 +152,10 @@ pub struct NaiRegistryConfig {
     pub registry_mirrors: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auths: BTreeMap<String, AuthEntry>,
+    /// Extra trusted Bearer token origins per registry host, e.g.
+    /// `{ "registry.corp.example": ["https://auth.corp.example"] }`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_token_origins: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_cluster: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
