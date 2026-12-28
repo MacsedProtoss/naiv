@@ -14,7 +14,7 @@
 //!   guest -> host RX open; guest FIN drops `to_host_tx` so host side calls `shutdown().await`.
 //! - Respects `smoltcp` `send_capacity - send_queue` window & backpressures guest RX cleanly.
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use smoltcp::iface::SocketHandle;
 use std::io;
 use std::net::IpAddr;
@@ -201,40 +201,146 @@ pub async fn relay_bridge_to_stream<S>(bridge: BridgeIo, host_stream: S)
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
-    let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
+    let BridgeIo {
+        mut rx,
+        read_buf,
+        tx,
+        raw_tx,
+        notify,
+        shutdown_sent,
+    } = bridge;
+    // Return any permit held by poll_write before switching to direct channel writes.
+    drop(tx);
     let (mut host_rd, mut host_wr) = tokio::io::split(host_stream);
 
     let g2h = async {
-        let mut buf = vec![0u8; HOST_READ_CHUNK_BYTES];
+        // The reactor already owns a Bytes for each delivery. Avoid a second
+        // fixed-size buffer on every idle connection, including half-closed ones.
+        let mut pending = read_buf.map(|(buf, off)| buf.slice(off..));
         loop {
-            match bridge_rd.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if host_wr.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+            let chunk = if let Some(rest) = pending.take() {
+                rest
+            } else if let Some(next) = rx.recv().await {
+                notify.notify_one();
+                next
+            } else {
+                break;
+            };
+            if host_wr.write_all(&chunk).await.is_err() {
+                break;
             }
         }
+        drop(rx);
         let _ = host_wr.shutdown().await;
     };
 
     let h2g = async {
-        let mut buf = vec![0u8; HOST_READ_CHUNK_BYTES];
-        loop {
-            match host_rd.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if bridge_wr.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
+        if shutdown_sent {
+            return;
         }
-        let _ = bridge_wr.shutdown().await;
+        // Keep idle sockets small. Grow only for sustained full reads and
+        // transfer ownership to the bounded queue without copying the payload.
+        const INITIAL: usize = 16 * 1024;
+        let mut next = INITIAL;
+        let mut buf = BytesMut::new();
+        loop {
+            if buf.capacity() < INITIAL / 4 {
+                buf.reserve(next);
+            }
+            let mut window = (&mut buf).limit(HOST_READ_CHUNK_BYTES);
+            let result = tokio::select! {
+                _ = raw_tx.closed() => return,
+                read = host_rd.read_buf(&mut window) => read,
+            };
+            let Ok(n @ 1..) = result else { break };
+            next = if n >= next {
+                (2 * next).min(HOST_READ_CHUNK_BYTES)
+            } else {
+                INITIAL
+            };
+            let data = HostToGuestMsg::Data(buf.split().freeze());
+            if raw_tx.send(data).await.is_err() {
+                return;
+            }
+            notify.notify_one();
+        }
+        let _ = raw_tx.send(HostToGuestMsg::Eof).await;
+        notify.notify_one();
     };
 
     tokio::join!(g2h, h2g);
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use smoltcp::iface::SocketSet;
+    use smoltcp::socket::tcp::{Socket, SocketBuffer};
+    use tokio::time::{timeout, Duration};
+
+    fn pair() -> (TcpBridgeState, BridgeIo) {
+        let mut sockets = SocketSet::new(vec![]);
+        let handle = sockets.add(Socket::new(
+            SocketBuffer::new(vec![0; 512]),
+            SocketBuffer::new(vec![0; 512]),
+        ));
+        new_tcp_bridge(handle, None, Arc::new(Notify::new()))
+    }
+
+    #[tokio::test]
+    async fn relay_drains_partial_reads_and_preserves_host_half_close() {
+        timeout(Duration::from_secs(10), async {
+            let (mut state, mut bridge) = pair();
+            let tx = state.to_host_tx.take().unwrap();
+            tx.send(Bytes::from_static(b"abcde")).await.unwrap();
+            let mut first = [0; 2];
+            bridge.read_exact(&mut first).await.unwrap();
+            assert_eq!(&first, b"ab");
+            let (mut client, host) = tokio::io::duplex(8192);
+            let task = tokio::spawn(relay_bridge_to_stream(bridge, host));
+            let data: Vec<u8> = (0..2_000_000).map(|i| (i % 251) as u8).collect();
+            let ((), reply) = tokio::join!(
+                async {
+                    client.write_all(&data).await.unwrap();
+                    client.shutdown().await.unwrap();
+                },
+                async {
+                    let mut received = Vec::new();
+                    loop {
+                        match state.from_host_rx.recv().await.unwrap() {
+                            HostToGuestMsg::Eof => break,
+                            HostToGuestMsg::Data(chunk) => received.extend_from_slice(&chunk),
+                            HostToGuestMsg::Abort => panic!("unexpected abort"),
+                        }
+                    }
+                    received
+                }
+            );
+            assert_eq!(data, reply);
+            tx.send(Bytes::copy_from_slice(&data)).await.unwrap();
+            drop(tx);
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).await.unwrap();
+            assert_eq!(&received[..3], b"cde");
+            assert_eq!(received[3..], data);
+            task.await.unwrap();
+            assert!(state.from_host_rx.recv().await.is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reactor_drop_releases_an_idle_stream_even_if_host_keeps_writing_open() {
+        let (state, bridge) = pair();
+        let (mut client, host) = tokio::io::duplex(1024);
+        let task = tokio::spawn(relay_bridge_to_stream(bridge, host));
+        tokio::task::yield_now().await;
+        drop(state);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+    }
 }
