@@ -12,7 +12,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const NAI_AGENT_GUEST_PORT: u16 = 9900;
 
-
 /// Collect guest mount paths and specs for non-snapshotted (`snapshot == false`) block disks.
 /// With `snapshot == false`, each fork resumes a warm VM with a clean workspace from the base
 /// image while the parent retains its own COW writes (`snapshot == true` carries parent writes
@@ -29,7 +28,10 @@ pub(crate) fn external_disks_to_unmount_for_snapshot(
             if !d.snapshot {
                 if let Some(ref gp) = d.guest_path {
                     unmount_paths.push(gp.clone());
-                    remount_specs.push(m.clone());
+                    // Restoring an existing volume must never seed it with image files again.
+                    let mut remount = d.clone();
+                    remount.copy_up = false;
+                    remount_specs.push(MountSpec::Disk(remount));
                 }
             }
         }
@@ -519,7 +521,7 @@ mod tests {
                 snapshot: false,
                 fs_type: Some("apfs".into()),
                 overlaybd_lower_layers: Vec::new(),
-                copy_up: false,
+                copy_up: true,
                 uid: Some(501),
                 gid: Some(20),
                 no_owners: true,
@@ -543,6 +545,8 @@ mod tests {
         let (unmount_paths, remount_specs) = external_disks_to_unmount_for_snapshot(&mounts);
         assert_eq!(unmount_paths, vec![PathBuf::from("/private/var/workspace")]);
         assert_eq!(remount_specs.len(), 1);
+        assert!(build_agent_directives(&mounts)[1].copy_up);
+        assert!(!build_agent_directives(&remount_specs)[0].copy_up);
     }
 
     #[test]

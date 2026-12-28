@@ -803,7 +803,8 @@ fn apply_resume_context(ctx: &ResumeContext) -> AgentResp {
     notes.push(format!("epoch={}", ctx.epoch));
     notes.push(format!("host_time_ns={}", ctx.host_time_ns));
 
-    let (mounts_ok, mount_items, mount_err) = reconcile_mounts(&ctx.mounts, &ctx.unmount_paths, true);
+    let (mounts_ok, mount_items, mount_err) =
+        reconcile_mounts(&ctx.mounts, &ctx.unmount_paths, true);
     if !mount_items.is_empty() {
         notes.push(format!("mounts={}", mount_items.len()));
     }
