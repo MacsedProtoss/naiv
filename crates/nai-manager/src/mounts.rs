@@ -12,6 +12,133 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const NAI_AGENT_GUEST_PORT: u16 = 9900;
 
+
+/// Collect guest mount paths and specs for non-snapshotted (`snapshot == false`) block disks.
+/// With `snapshot == false`, each fork resumes a warm VM with a clean workspace from the base
+/// image while the parent retains its own COW writes (`snapshot == true` carries parent writes
+/// into the child snapshot instead). Unmounting `snapshot == false` external volumes non-forcibly
+/// before pausing vCPUs prevents APFS checkpoint XID drift between frozen guest RAM and the clean
+/// base disk attached on `nai fork`.
+pub(crate) fn external_disks_to_unmount_for_snapshot(
+    mounts: &[MountSpec],
+) -> (Vec<PathBuf>, Vec<MountSpec>) {
+    let mut unmount_paths = Vec::new();
+    let mut remount_specs = Vec::new();
+    for m in mounts {
+        if let MountSpec::Disk(d) = m {
+            if !d.snapshot {
+                if let Some(ref gp) = d.guest_path {
+                    unmount_paths.push(gp.clone());
+                    remount_specs.push(m.clone());
+                }
+            }
+        }
+    }
+    (unmount_paths, remount_specs)
+}
+
+/// Inspect an `apply_mounts` response from `nai-agent` after a pre-snapshot non-forced unmount.
+/// Returns `(actually_removed_specs, overall_result)`:
+/// - `actually_removed_specs` contains ONLY mounts that were genuinely unmounted (`kind == "unmount"`
+///   and `ok == true`), so rollback / post-snapshot restoration never touches mounts that were
+///   already unmounted or failed to unmount.
+/// - `overall_result` is `Err` whenever `resp["ok"] != Some(true)` or any per-disk unmount item
+///   failed, so snapshot creation aborts instead of persisting inconsistent APFS state.
+pub(crate) fn parse_pre_snapshot_unmount_response(
+    resp: &Value,
+    candidate_specs: &[MountSpec],
+) -> (Vec<MountSpec>, Result<()>) {
+    let top_ok = resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let top_err = resp
+        .get("error")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut removed_targets = std::collections::HashSet::<String>::new();
+    let mut failed_details = Vec::<String>::new();
+    if let Some(items) = resp.get("mounts").and_then(|v| v.as_array()) {
+        for item in items {
+            let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            if kind != "unmount" {
+                continue;
+            }
+            let target = item.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            let ok = item.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            if ok && !target.is_empty() {
+                removed_targets.insert(target.to_string());
+            } else {
+                let detail = item
+                    .get("detail")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unmount failed");
+                failed_details.push(format!("{target}: {detail}"));
+            }
+        }
+    }
+
+    let actually_removed: Vec<MountSpec> = candidate_specs
+        .iter()
+        .filter(|spec| match spec {
+            MountSpec::Disk(d) => d
+                .guest_path
+                .as_ref()
+                .is_some_and(|gp| removed_targets.contains(&gp.display().to_string())),
+            MountSpec::Bind(_) => false,
+        })
+        .cloned()
+        .collect();
+
+    if !top_ok || !failed_details.is_empty() {
+        let reason = if !failed_details.is_empty() {
+            failed_details.join("; ")
+        } else if let Some(err) = top_err {
+            err.to_string()
+        } else {
+            "nai-agent reported ok=false during pre-snapshot unmount".to_string()
+        };
+        return (
+            actually_removed,
+            Err(anyhow::anyhow!(
+                "pre-snapshot unmount of external disk(s) failed: {reason}"
+            )),
+        );
+    }
+
+    (actually_removed, Ok(()))
+}
+
+/// Strictly validate an `apply_mounts` remount response (`push_agent_request` returns `Ok` even
+/// when the guest agent answers `{"ok": false}`).
+pub(crate) fn verify_agent_mounts_response(resp: &Value, context_label: &str) -> Result<()> {
+    let top_ok = resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut failed = Vec::<String>::new();
+    if let Some(items) = resp.get("mounts").and_then(|v| v.as_array()) {
+        for item in items {
+            if item.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                let target = item.get("target").and_then(|v| v.as_str()).unwrap_or("?");
+                let detail = item
+                    .get("detail")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("failed");
+                failed.push(format!("{target}: {detail}"));
+            }
+        }
+    }
+    if !top_ok || !failed.is_empty() {
+        let msg = if !failed.is_empty() {
+            failed.join("; ")
+        } else {
+            resp.get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("agent returned ok=false")
+                .to_string()
+        };
+        bail!("{context_label}: {msg}");
+    }
+    Ok(())
+}
+
 pub(crate) fn build_agent_directives(mounts: &[MountSpec]) -> Vec<AgentMountDirective> {
     nai_protocol::mounts_to_agent_directives(mounts)
 }
@@ -365,5 +492,127 @@ mod tests {
         })];
         let err = reconcile_fork_mounts(&parent_slots, &requested).unwrap_err();
         assert!(err.to_string().contains("--mount-slots"));
+    }
+
+    #[test]
+    fn external_disks_to_unmount_excludes_snapshotted_disks_and_binds() {
+        let mounts = vec![
+            MountSpec::Bind(BindMountSpec {
+                tag: "shared".into(),
+                volume_name: None,
+                host_path: PathBuf::from("/tmp/shared"),
+                guest_path: PathBuf::from("/mnt/shared"),
+                read_only: false,
+                uid: None,
+                gid: None,
+                cache: None,
+                xattr: FsXattrMode::On,
+                copy_up: false,
+            }),
+            MountSpec::Disk(DiskMountSpec {
+                id: "ws-ext".into(),
+                volume_name: Some("ws-ext".into()),
+                source_path: PathBuf::from("/tmp/ws-ext.obd"),
+                guest_path: Some(PathBuf::from("/private/var/workspace")),
+                backend: Some(nai_protocol::DiskBackendKind::OverlayBd),
+                mode: DiskMountMode::Cow,
+                snapshot: false,
+                fs_type: Some("apfs".into()),
+                overlaybd_lower_layers: Vec::new(),
+                copy_up: false,
+                uid: Some(501),
+                gid: Some(20),
+                no_owners: true,
+            }),
+            MountSpec::Disk(DiskMountSpec {
+                id: "ws-snap".into(),
+                volume_name: Some("ws-snap".into()),
+                source_path: PathBuf::from("/tmp/ws-snap.obd"),
+                guest_path: Some(PathBuf::from("/private/var/snap-data")),
+                backend: Some(nai_protocol::DiskBackendKind::OverlayBd),
+                mode: DiskMountMode::Cow,
+                snapshot: true,
+                fs_type: Some("apfs".into()),
+                overlaybd_lower_layers: Vec::new(),
+                copy_up: false,
+                uid: None,
+                gid: None,
+                no_owners: false,
+            }),
+        ];
+        let (unmount_paths, remount_specs) = external_disks_to_unmount_for_snapshot(&mounts);
+        assert_eq!(unmount_paths, vec![PathBuf::from("/private/var/workspace")]);
+        assert_eq!(remount_specs.len(), 1);
+    }
+
+    #[test]
+    fn pre_snapshot_unmount_tracks_only_removed_mounts_and_fails_on_partial_busy() {
+        let disk_a = MountSpec::Disk(DiskMountSpec {
+            id: "ws-a".into(),
+            volume_name: Some("ws-a".into()),
+            source_path: PathBuf::from("/tmp/a.obd"),
+            guest_path: Some(PathBuf::from("/private/var/ws-a")),
+            backend: Some(nai_protocol::DiskBackendKind::OverlayBd),
+            mode: DiskMountMode::Cow,
+            snapshot: false,
+            fs_type: Some("apfs".into()),
+            overlaybd_lower_layers: Vec::new(),
+            copy_up: false,
+            uid: Some(501),
+            gid: Some(20),
+            no_owners: true,
+        });
+        let disk_b = MountSpec::Disk(DiskMountSpec {
+            id: "ws-b".into(),
+            volume_name: Some("ws-b".into()),
+            source_path: PathBuf::from("/tmp/b.obd"),
+            guest_path: Some(PathBuf::from("/private/var/ws-b")),
+            backend: Some(nai_protocol::DiskBackendKind::OverlayBd),
+            mode: DiskMountMode::Cow,
+            snapshot: false,
+            fs_type: Some("apfs".into()),
+            overlaybd_lower_layers: Vec::new(),
+            copy_up: false,
+            uid: Some(501),
+            gid: Some(20),
+            no_owners: true,
+        });
+        let candidates = vec![disk_a, disk_b];
+
+        // Partial failure: ws-a unmounted cleanly, ws-b is busy -> must abort AND only restore ws-a.
+        let partial_resp = serde_json::json!({
+            "ok": false,
+            "error": "unmount /private/var/ws-b: non-forced umount failed (volume may be busy): Resource busy",
+            "mounts": [
+                {"target": "/private/var/ws-a", "kind": "unmount", "ok": true, "detail": "unmounted"},
+                {"target": "/private/var/ws-b", "kind": "unmount", "ok": false, "detail": "non-forced umount failed: Resource busy"}
+            ]
+        });
+        let (removed, res) = parse_pre_snapshot_unmount_response(&partial_resp, &candidates);
+        assert!(res.is_err());
+        assert_eq!(removed.len(), 1);
+        match &removed[0] {
+            MountSpec::Disk(d) => assert_eq!(d.id, "ws-a"),
+            _ => panic!("expected disk"),
+        }
+
+        // Already-unmounted volumes emit no unmount items -> ok and empty restore list.
+        let already_unmounted = serde_json::json!({"ok": true, "mounts": []});
+        let (removed2, res2) = parse_pre_snapshot_unmount_response(&already_unmounted, &candidates);
+        assert!(res2.is_ok());
+        assert!(removed2.is_empty());
+
+        // Remount verification must reject ok=false instead of silently succeeding.
+        let bad_remount = serde_json::json!({
+            "ok": false,
+            "error": "mount_apfs failed",
+            "mounts": [{"target": "/private/var/ws-a", "kind": "virtio-blk:ws-a", "ok": false, "detail": "mount failed"}]
+        });
+        assert!(verify_agent_mounts_response(&bad_remount, "remount").is_err());
+        let good_remount = serde_json::json!({
+            "ok": true,
+            "mounts": [{"target": "/private/var/ws-a", "kind": "virtio-blk:ws-a", "ok": true, "detail": "mounted"}]
+        });
+        assert!(verify_agent_mounts_response(&good_remount, "remount").is_ok());
     }
 }

@@ -35,6 +35,10 @@ fn default_tunnel_host() -> String {
     "127.0.0.1".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum AgentReq {
@@ -47,6 +51,10 @@ enum AgentReq {
         mounts: Vec<AgentMountDirective>,
         #[serde(default)]
         unmount_paths: Vec<PathBuf>,
+        /// Whether to fall back to `umount -f` when a normal unmount fails (default: `true`).
+        /// Set to `false` for non-disruptive pre-snapshot unmounts so busy volumes fail cleanly.
+        #[serde(default = "default_true")]
+        force_unmount: bool,
     },
     ListMounts,
     Exec {
@@ -499,7 +507,8 @@ fn handle_sync_req(req: AgentReq) -> AgentResp {
         AgentReq::ApplyMounts {
             mounts,
             unmount_paths,
-        } => apply_mounts_request(&mounts, &unmount_paths),
+            force_unmount,
+        } => apply_mounts_request(&mounts, &unmount_paths, force_unmount),
         AgentReq::ListMounts => run_exec("/sbin/mount", &[]),
         AgentReq::Exec { cmd, args } => run_exec(&cmd, &args),
         AgentReq::StatPath { path, follow_link } => {
@@ -794,7 +803,7 @@ fn apply_resume_context(ctx: &ResumeContext) -> AgentResp {
     notes.push(format!("epoch={}", ctx.epoch));
     notes.push(format!("host_time_ns={}", ctx.host_time_ns));
 
-    let (mounts_ok, mount_items, mount_err) = reconcile_mounts(&ctx.mounts, &ctx.unmount_paths);
+    let (mounts_ok, mount_items, mount_err) = reconcile_mounts(&ctx.mounts, &ctx.unmount_paths, true);
     if !mount_items.is_empty() {
         notes.push(format!("mounts={}", mount_items.len()));
     }
@@ -815,8 +824,12 @@ fn apply_resume_context(ctx: &ResumeContext) -> AgentResp {
     }
 }
 
-fn apply_mounts_request(mounts: &[AgentMountDirective], unmount_paths: &[PathBuf]) -> AgentResp {
-    let (ok, items, error) = reconcile_mounts(mounts, unmount_paths);
+fn apply_mounts_request(
+    mounts: &[AgentMountDirective],
+    unmount_paths: &[PathBuf],
+    force_unmount: bool,
+) -> AgentResp {
+    let (ok, items, error) = reconcile_mounts(mounts, unmount_paths, force_unmount);
     AgentResp {
         ok,
         output: Some(format!("reconciled {} mount(s)", items.len())),
@@ -1355,5 +1368,28 @@ mod tests {
         }
         let pid_str = std::fs::read_to_string(&pid_file2).unwrap_or_default();
         panic!("grandchild pid ({pid_str}) survived cancel_on_disconnect!");
+    }
+}
+
+#[cfg(test)]
+mod apply_mounts_req_tests {
+    use super::*;
+
+    #[test]
+    fn apply_mounts_defaults_force_unmount_true_and_parses_false() {
+        let req_default: AgentReq =
+            serde_json::from_str(r#"{"op":"apply_mounts","unmount_paths":["/mnt/ws"]}"#).unwrap();
+        match req_default {
+            AgentReq::ApplyMounts { force_unmount, .. } => assert!(force_unmount),
+            _ => panic!("expected ApplyMounts"),
+        }
+        let req_non_forced: AgentReq = serde_json::from_str(
+            r#"{"op":"apply_mounts","unmount_paths":["/mnt/ws"],"force_unmount":false}"#,
+        )
+        .unwrap();
+        match req_non_forced {
+            AgentReq::ApplyMounts { force_unmount, .. } => assert!(!force_unmount),
+            _ => panic!("expected ApplyMounts"),
+        }
     }
 }

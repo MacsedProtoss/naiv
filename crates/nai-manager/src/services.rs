@@ -923,7 +923,106 @@ impl ManagerState {
         if !obj.contains_key("commit_mode") {
             obj.insert("commit_mode".to_string(), json!("sealed"));
         }
-        let res = self.proxy_vmm_rpc(vm_id, "snapshot", p).await?;
+        // Non-forcibly unmount non-snapshotted (`snapshot == false`) external block volumes before
+        // pausing vCPUs so forked children mount the clean base volume without APFS checkpoint XID
+        // drift (`mount_apfs: Illegal byte sequence`), while busy parent volumes abort safely
+        // instead of forcing `umount -f`.
+        let (dial_sock, unmount_paths, candidate_specs) = {
+            let guard = self.vms.lock();
+            if let Some(entry) = guard.get(vm_id) {
+                let (paths, specs) = crate::mounts::external_disks_to_unmount_for_snapshot(
+                    &entry.config.vm.storage.mounts(),
+                );
+                (Some(entry.record.dial_sock.clone()), paths, specs)
+            } else {
+                (None, Vec::new(), Vec::new())
+            }
+        };
+        let restore_removed = |sock: PathBuf, specs: Vec<nai_protocol::MountSpec>| async move {
+            if specs.is_empty() {
+                return Ok(());
+            }
+            let directives = crate::mounts::build_agent_directives(&specs);
+            let resp = crate::mounts::push_agent_request(
+                &sock,
+                json!({
+                    "op": "apply_mounts",
+                    "mounts": directives,
+                    "unmount_paths": Vec::<PathBuf>::new(),
+                }),
+            )
+            .await
+            .context("remount external disks via nai-agent")?;
+            crate::mounts::verify_agent_mounts_response(&resp, "remount external disks")
+        };
+
+        let mut actually_removed: Vec<nai_protocol::MountSpec> = Vec::new();
+        if let Some(ref sock) = dial_sock {
+            if !unmount_paths.is_empty() {
+                let agent_resp = crate::mounts::push_agent_request(
+                    sock,
+                    json!({
+                        "op": "apply_mounts",
+                        "mounts": Vec::<serde_json::Value>::new(),
+                        "unmount_paths": &unmount_paths,
+                        "force_unmount": false,
+                    }),
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "pre-snapshot non-forced unmount request failed for vm '{vm_id}'; aborting snapshot"
+                    )
+                })?;
+                let (removed, prep_res) = crate::mounts::parse_pre_snapshot_unmount_response(
+                    &agent_resp,
+                    &candidate_specs,
+                );
+                actually_removed = removed;
+                if let Err(prep_err) = prep_res {
+                    if !actually_removed.is_empty() {
+                        if let Err(rb_err) = restore_removed(sock.clone(), actually_removed).await {
+                            tracing::error!(
+                                vm_id = %vm_id,
+                                error = %rb_err,
+                                "failed to rollback partially unmounted external disks after aborted snapshot preparation"
+                            );
+                        }
+                    }
+                    return Err(prep_err);
+                }
+                if !actually_removed.is_empty() {
+                    tracing::info!(
+                        vm_id = %vm_id,
+                        count = actually_removed.len(),
+                        "non-forcibly unmounted external non-snapshotted disks via nai-agent before snapshot"
+                    );
+                }
+            }
+        }
+        let snap_res = self.proxy_vmm_rpc(vm_id, "snapshot", p).await;
+        let remount_res = if let Some(ref sock) = dial_sock {
+            restore_removed(sock.clone(), actually_removed).await
+        } else {
+            Ok(())
+        };
+        let res = match (snap_res, remount_res) {
+            (Ok(res), Ok(())) => res,
+            (Ok(_), Err(remount_err)) => {
+                bail!(
+                    "snapshot '{snap_id}' saved, but failed to remount external disk(s) on parent VM '{vm_id}': {remount_err:#}"
+                );
+            }
+            (Err(snap_err), Ok(())) => return Err(snap_err),
+            (Err(snap_err), Err(remount_err)) => {
+                tracing::error!(
+                    vm_id = %vm_id,
+                    error = %remount_err,
+                    "failed to restore external disk(s) on parent VM after failed snapshot"
+                );
+                return Err(snap_err);
+            }
+        };
         self.events
             .emit("snapshot.created", "snapshot", &snap_id, res.clone());
         Ok(res)

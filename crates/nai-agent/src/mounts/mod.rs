@@ -20,6 +20,7 @@ pub struct MountResultItem {
 pub fn reconcile_mounts(
     mounts: &[AgentMountDirective],
     unmount_paths: &[PathBuf],
+    force_unmount: bool,
 ) -> (bool, Vec<MountResultItem>, Option<String>) {
     let mut items = Vec::new();
     let mut errors = Vec::new();
@@ -29,7 +30,7 @@ pub fn reconcile_mounts(
     to_unmount.sort_by_key(|path| std::cmp::Reverse(path.as_os_str().len()));
     for path in &to_unmount {
         if is_path_mounted(path) || virtiofs::is_app_wrapper(path) {
-            match run_umount(path) {
+            match run_umount_with_mode(path, force_unmount) {
                 Ok(detail) => items.push(MountResultItem {
                     target: path.display().to_string(),
                     kind: "unmount".into(),
@@ -217,9 +218,15 @@ pub(super) fn copy_up_if_volume_empty(
 }
 
 pub(super) fn run_umount(path: &Path) -> Result<String> {
+    run_umount_with_mode(path, true)
+}
+
+pub(super) fn run_umount_with_mode(path: &Path, force: bool) -> Result<String> {
     if let Some(backing) = virtiofs::unwrap_app_backing(path) {
-        let _ = std::fs::remove_dir_all(path);
-        return run_umount(&backing);
+        if force {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        return run_umount_with_mode(&backing, force);
     }
 
     let out = Command::new("/sbin/umount")
@@ -228,6 +235,12 @@ pub(super) fn run_umount(path: &Path) -> Result<String> {
         .with_context(|| format!("invoke /sbin/umount {}", path.display()))?;
     if out.status.success() {
         return Ok("unmounted".into());
+    }
+    if !force {
+        bail!(
+            "non-forced umount failed (volume may be busy): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
     let forced = Command::new("/sbin/umount")
         .arg("-f")
