@@ -20,6 +20,7 @@ pub struct MountResultItem {
 pub fn reconcile_mounts(
     mounts: &[AgentMountDirective],
     unmount_paths: &[PathBuf],
+    force_unmount: bool,
 ) -> (bool, Vec<MountResultItem>, Option<String>) {
     let mut items = Vec::new();
     let mut errors = Vec::new();
@@ -27,9 +28,22 @@ pub fn reconcile_mounts(
     // 1. Unmount stale paths from parent snapshot first (reverse depth order so nested paths unmount cleanly).
     let mut to_unmount = unmount_paths.to_vec();
     to_unmount.sort_by_key(|path| std::cmp::Reverse(path.as_os_str().len()));
+    // Check the whole snapshot batch before detaching any disk.
+    let snapshot_table = if !force_unmount && !to_unmount.is_empty() {
+        match snapshot_mount_table("/sbin/mount") {
+            Ok(table) => Some(table),
+            Err(e) => return (false, items, Some(format!("{e:#}"))),
+        }
+    } else {
+        None
+    };
     for path in &to_unmount {
-        if is_path_mounted(path) || virtiofs::is_app_wrapper(path) {
-            match run_umount(path) {
+        let mounted = match &snapshot_table {
+            Some(table) => find_mount_source(table, path).is_some(),
+            None => is_path_mounted(path),
+        };
+        if mounted || virtiofs::is_app_wrapper(path) {
+            match run_umount_with_mode(path, force_unmount) {
                 Ok(detail) => items.push(MountResultItem {
                     target: path.display().to_string(),
                     kind: "unmount".into(),
@@ -134,6 +148,22 @@ pub fn reconcile_mounts(
     (ok, items, err)
 }
 
+fn snapshot_mount_table(program: &str) -> Result<String> {
+    let output = Command::new(program).output().context("read mount table")?;
+    if !output.status.success() {
+        bail!(
+            "read mount table failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let table = String::from_utf8(output.stdout).context("decode mount table")?;
+    if table.trim().is_empty() {
+        bail!("empty mount table");
+    }
+    Ok(table)
+}
+
 pub(super) fn current_mount_table() -> String {
     Command::new("/sbin/mount")
         .output()
@@ -217,9 +247,15 @@ pub(super) fn copy_up_if_volume_empty(
 }
 
 pub(super) fn run_umount(path: &Path) -> Result<String> {
+    run_umount_with_mode(path, true)
+}
+
+pub(super) fn run_umount_with_mode(path: &Path, force: bool) -> Result<String> {
     if let Some(backing) = virtiofs::unwrap_app_backing(path) {
-        let _ = std::fs::remove_dir_all(path);
-        return run_umount(&backing);
+        if force {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        return run_umount_with_mode(&backing, force);
     }
 
     let out = Command::new("/sbin/umount")
@@ -228,6 +264,12 @@ pub(super) fn run_umount(path: &Path) -> Result<String> {
         .with_context(|| format!("invoke /sbin/umount {}", path.display()))?;
     if out.status.success() {
         return Ok("unmounted".into());
+    }
+    if !force {
+        bail!(
+            "non-forced umount failed (volume may be busy): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
     let forced = Command::new("/sbin/umount")
         .arg("-f")
@@ -246,6 +288,13 @@ pub(super) fn run_umount(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mount_table_rejects_missing_command_failure_and_empty_output() {
+        assert!(snapshot_mount_table("/nonexistent/nai-mount").is_err());
+        assert!(snapshot_mount_table("/usr/bin/false").is_err());
+        assert!(snapshot_mount_table("/usr/bin/true").is_err());
+    }
 
     #[test]
     fn find_mount_source_handles_spaces_in_app_paths() {
