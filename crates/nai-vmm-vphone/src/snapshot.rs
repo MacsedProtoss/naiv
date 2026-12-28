@@ -306,6 +306,34 @@ pub(crate) fn save_vphone_snapshot_guarded(
     )
 }
 
+/// Execute `op` while `driver` is paused, preserving an already-paused VM's state, failing
+/// immediately if `pause()` fails, and always attempting `resume()` (propagating `resume()`
+/// errors both on success and alongside `op` failures).
+pub fn run_while_paused<D: PlatformSnapshotDriver + ?Sized, T>(
+    driver: &D,
+    action_label: &str,
+    op: impl FnOnce(&D) -> Result<T>,
+) -> Result<T> {
+    let was_paused = driver.is_paused();
+    if !was_paused {
+        driver
+            .pause()
+            .with_context(|| format!("pause VMM before {action_label}"))?;
+    }
+    let res = op(driver);
+    if !was_paused {
+        if let Err(resume_err) = driver.resume() {
+            return match res {
+                Ok(_) => Err(resume_err.context(format!("resume VMM after {action_label}"))),
+                Err(op_err) => Err(op_err.context(format!(
+                    "also failed to resume VMM after {action_label} failure: {resume_err:#}"
+                ))),
+            };
+        }
+    }
+    res
+}
+
 pub fn pause_save_and_export<D: PlatformSnapshotDriver + ?Sized>(
     driver: &D,
     root_disk: &dyn BlockBackend,
@@ -313,28 +341,13 @@ pub fn pause_save_and_export<D: PlatformSnapshotDriver + ?Sized>(
     snap_dir: &Path,
     read_nat_port_while_paused: impl FnOnce() -> Option<u16>,
 ) -> Result<Option<u16>> {
-    let was_paused = driver.is_paused();
-    if !was_paused {
-        driver.pause().context("pause VMM before snapshot")?;
-    }
-    let res = (|| -> Result<Option<u16>> {
-        driver.save_platform(platform_dir)?;
+    run_while_paused(driver, "snapshot", |drv| {
+        drv.save_platform(platform_dir)?;
         root_disk
             .export_snapshot_layer(&snap_dir.join("disk.obd"))
             .context("export OverlayBD snapshot layer")?;
         Ok(read_nat_port_while_paused())
-    })();
-    if !was_paused {
-        if let Err(resume_err) = driver.resume() {
-            return match res {
-                Ok(_) => Err(resume_err.context("resume VMM after snapshot")),
-                Err(cap_err) => Err(cap_err.context(format!(
-                    "also failed to resume VMM after snapshot failure: {resume_err:#}"
-                ))),
-            };
-        }
-    }
-    res
+    })
 }
 
 fn save_vphone_snapshot_with_session(

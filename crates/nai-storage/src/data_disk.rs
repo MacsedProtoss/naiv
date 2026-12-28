@@ -169,7 +169,15 @@ mod tests {
         let base_upper = dir.path().join("base-upper");
         let base_obd = dir.path().join("base.zstd.obd");
         {
-            let b = OverlayBdBackend::create_and_open(&base_upper, &[], 4 * 1024 * 1024, 512, "zstd", None).unwrap();
+            let b = OverlayBdBackend::create_and_open(
+                &base_upper,
+                &[],
+                4 * 1024 * 1024,
+                512,
+                "zstd",
+                None,
+            )
+            .unwrap();
             b.write_at(0, b"BASE_BLOCK_0____").unwrap();
             b.write_at(8192, b"BASE_BLOCK_2____").unwrap();
             b.flush().unwrap();
@@ -206,8 +214,14 @@ mod tests {
         let mut b2 = [0u8; 16];
         d2.read_at(0, &mut b0).unwrap();
         d2.read_at(8192, &mut b2).unwrap();
-        assert_eq!(&b0, b"BASE_BLOCK_0____", "unmodified base block must survive snapshot delta stacking");
-        assert_eq!(&b2, b"DELTA_BLOCK_2!!!", "snapshot delta block must overlay base block");
+        assert_eq!(
+            &b0, b"BASE_BLOCK_0____",
+            "unmodified base block must survive snapshot delta stacking"
+        );
+        assert_eq!(
+            &b2, b"DELTA_BLOCK_2!!!",
+            "snapshot delta block must overlay base block"
+        );
     }
 
     #[test]

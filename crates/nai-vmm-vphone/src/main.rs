@@ -7,7 +7,8 @@ use nai_net::VmUserspaceNat;
 use nai_protocol::APPLE_SILICON_PAGE_SIZE;
 use nai_storage::{is_remote_layer_uri, OverlayBdBackend};
 use nai_vmm_vphone::config::{
-    bind_unix_listener_safe, prepare_sun_safe_path, CliArgs, ResolvedRuntimeConfig,
+    bind_unix_listener_safe, export_updated_aux_bundle, prepare_sun_safe_path, CliArgs,
+    ResolvedRuntimeConfig,
 };
 use nai_vmm_vphone::control_sock::serve_nai_control_sock;
 use nai_vmm_vphone::ffi::{
@@ -350,6 +351,7 @@ fn main() -> Result<()> {
         machine_type: cfg.machine_type,
         session: Mutex::new(Some(hv_session)),
         nbd_disk: Mutex::new(Some(nbd_session)),
+        root_disk: Some(Arc::clone(&root_disk)),
         snapshot_ctx: Some(SnapshotRuntimeContext {
             store: snapshot_store,
             root_disk,
@@ -410,5 +412,9 @@ fn main() -> Result<()> {
     HvSession::check_disk_after_destroy()?;
     let code = EXIT_CODE.load(Ordering::Acquire);
     ensure!(code == 0, "vPhone session exited with code {code}");
+    if cfg.export_aux_on_exit {
+        export_updated_aux_bundle(&cfg.template_dir, &cfg.run_dir)
+            .context("export updated aux.raw bundle on exit")?;
+    }
     Ok(())
 }

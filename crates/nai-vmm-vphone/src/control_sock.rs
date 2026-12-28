@@ -5,7 +5,9 @@
 use crate::ffi::{save_surface_png, stop_main_runloop};
 use crate::input::{dispatch_host_input, macos_vk_to_key_name, resolve_norm_coords};
 use crate::state::RuntimeState;
+use anyhow::Context as _;
 use nai_protocol::{RpcRequest, RpcResponse};
+use nai_storage::{repoint_lower_layer_json, seal_layer_json, BlockBackend};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -268,6 +270,107 @@ async fn handle_nai_rpc(state: &Arc<RuntimeState>, req: RpcRequest) -> RpcRespon
                 ),
                 Ok(Err(e)) => RpcResponse::err(req.id, -32000, format!("snapshot failed: {e:#}")),
                 Err(e) => RpcResponse::err(req.id, -32000, format!("snapshot join failed: {e}")),
+            }
+        }
+        "seal_layer" => {
+            let Some(dest_path) = req
+                .params
+                .get("dest_path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+            else {
+                return RpcResponse::err(req.id, -32602, "missing dest_path");
+            };
+            let compression = req
+                .params
+                .get("compression")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let Some(disk) = state.root_disk.clone().or_else(|| {
+                state
+                    .snapshot_ctx
+                    .as_ref()
+                    .map(|c| Arc::clone(&c.root_disk))
+            }) else {
+                return RpcResponse::err(req.id, -32000, "root_disk backend unavailable");
+            };
+            let permit = match state.snapshot_ctx.as_ref() {
+                Some(ctx) => match Arc::clone(&ctx.save_permits).try_acquire_owned() {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        return RpcResponse::err(
+                            req.id,
+                            -32000,
+                            "snapshot or layer seal already in progress",
+                        );
+                    }
+                },
+                None => None,
+            };
+            let st_c = Arc::clone(state);
+            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+                let _permit = permit;
+                let sess_guard = st_c.session.lock();
+                let sess = sess_guard.as_ref().context("VMM session is not active")?;
+                crate::snapshot::run_while_paused(sess, "seal_layer", |_drv| {
+                    seal_layer_json(
+                        disk.as_ref() as &dyn BlockBackend,
+                        &dest_path,
+                        compression.as_deref(),
+                    )
+                })
+            })
+            .await;
+            match res {
+                Ok(Ok(val)) => RpcResponse::ok(req.id, val),
+                Ok(Err(e)) => RpcResponse::err(req.id, -32000, format!("seal_layer failed: {e:#}")),
+                Err(e) => RpcResponse::err(req.id, -32000, format!("seal_layer join failed: {e}")),
+            }
+        }
+        "repoint_lower_layer" => {
+            let Some(old_path) = req
+                .params
+                .get("old_path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+            else {
+                return RpcResponse::err(req.id, -32602, "missing old_path");
+            };
+            let Some(new_path) = req
+                .params
+                .get("new_path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+            else {
+                return RpcResponse::err(req.id, -32602, "missing new_path");
+            };
+            let Some(disk) = state
+                .root_disk
+                .as_ref()
+                .or_else(|| state.snapshot_ctx.as_ref().map(|c| &c.root_disk))
+            else {
+                return RpcResponse::err(req.id, -32000, "root_disk backend unavailable");
+            };
+            let permit = match state.snapshot_ctx.as_ref() {
+                Some(ctx) => match Arc::clone(&ctx.save_permits).try_acquire_owned() {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        return RpcResponse::err(
+                            req.id,
+                            -32000,
+                            "snapshot or layer seal already in progress",
+                        );
+                    }
+                },
+                None => None,
+            };
+            let _permit = permit;
+            match repoint_lower_layer_json(disk.as_ref() as &dyn BlockBackend, &old_path, &new_path)
+            {
+                Ok(val) => RpcResponse::ok(req.id, val),
+                Err(e) => {
+                    RpcResponse::err(req.id, -32000, format!("repoint_lower_layer failed: {e:#}"))
+                }
             }
         }
         "input_mouse_button" => {

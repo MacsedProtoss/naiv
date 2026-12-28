@@ -95,6 +95,7 @@ pub struct ResolvedRuntimeConfig {
     pub restore_snapshot_id: Option<String>,
     pub restore_chain: Vec<SnapshotManifest>,
     pub obd_upper_dir: PathBuf,
+    pub export_aux_on_exit: bool,
     pub vsock_sock_requested: PathBuf,
     pub control_sock_requested: PathBuf,
     pub dial_sock_requested: PathBuf,
@@ -258,6 +259,181 @@ pub fn ensure_unpacked_aux_bundle(
     }
 }
 
+fn append_regular_tree_no_symlinks<W: std::io::Write>(
+    builder: &mut tar::Builder<W>,
+    archive_rel: &Path,
+    host_path: &Path,
+) -> Result<()> {
+    let meta = std::fs::symlink_metadata(host_path)
+        .with_context(|| format!("stat {}", host_path.display()))?;
+    let ft = meta.file_type();
+    ensure!(
+        !ft.is_symlink(),
+        "refusing to archive symlink in aux bundle: {}",
+        host_path.display()
+    );
+    if ft.is_dir() {
+        builder
+            .append_dir(archive_rel, host_path)
+            .with_context(|| format!("append dir {}", host_path.display()))?;
+        let mut entries: Vec<_> = std::fs::read_dir(host_path)
+            .with_context(|| format!("read dir {}", host_path.display()))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| format!("iter dir {}", host_path.display()))?;
+        entries.sort_by_key(|e| e.file_name());
+        for child in entries {
+            let child_name = child.file_name();
+            append_regular_tree_no_symlinks(
+                builder,
+                &archive_rel.join(&child_name),
+                &child.path(),
+            )?;
+        }
+    } else if ft.is_file() {
+        let mut f = std::fs::File::open(host_path)
+            .with_context(|| format!("open {}", host_path.display()))?;
+        builder
+            .append_file(archive_rel, &mut f)
+            .with_context(|| format!("append file {}", host_path.display()))?;
+    } else {
+        bail!(
+            "refusing to archive special file in aux bundle: {}",
+            host_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Atomically export an updated zstd-compressed tar `aux.raw` bundle into `run_dir/aux.raw`
+/// (`aux.raw.tmp.*` -> `tar::Builder::into_inner()` -> `zstd::Encoder::finish()` -> `sync_all()`
+/// -> `rename("aux.raw")`), substituting `run_dir/{nvram.bin,SEPStorage}` and rejecting symlinks
+/// or special files anywhere in the exported tree.
+pub fn export_updated_aux_bundle(template_dir: &Path, run_dir: &Path) -> Result<PathBuf> {
+    let tpl_meta = std::fs::symlink_metadata(template_dir)
+        .with_context(|| format!("stat template_dir {}", template_dir.display()))?;
+    ensure!(
+        tpl_meta.file_type().is_dir(),
+        "template_dir is not a real directory: {}",
+        template_dir.display()
+    );
+    let run_meta = std::fs::symlink_metadata(run_dir)
+        .with_context(|| format!("stat run_dir {}", run_dir.display()))?;
+    ensure!(
+        run_meta.file_type().is_dir(),
+        "run_dir is not a real directory: {}",
+        run_dir.display()
+    );
+
+    let aux_out = run_dir.join("aux.raw");
+    let aux_tmp = run_dir.join(format!(
+        ".aux.raw.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let write_res = (|| -> Result<()> {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&aux_tmp)
+            .with_context(|| format!("create {}", aux_tmp.display()))?;
+        let zstd_enc = zstd::stream::write::Encoder::new(f, 3)
+            .with_context(|| format!("init zstd encoder for {}", aux_tmp.display()))?;
+        let mut builder = tar::Builder::new(zstd_enc);
+        builder.follow_symlinks(false);
+
+        let mut entries: Vec<_> = std::fs::read_dir(template_dir)
+            .with_context(|| format!("read template_dir {}", template_dir.display()))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| format!("iter template_dir {}", template_dir.display()))?;
+        entries.sort_by_key(|e| e.file_name());
+
+        const MUTABLE_STATE_FILES: [&str; 2] = ["nvram.bin", "SEPStorage"];
+
+        // 1. Archive static firmware files/directories from `template_dir`, skipping mutable state
+        // files (`nvram.bin`, `SEPStorage`) which are handled separately below.
+        for entry in entries {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.')
+                || name_str == "aux.img"
+                || name_str == "aux.raw"
+                || name_str == "Disk.obd"
+                || name_str.ends_with(".obd")
+                || MUTABLE_STATE_FILES.contains(&name_str.as_ref())
+            {
+                continue;
+            }
+            let tpl_entry_path = entry.path();
+            append_regular_tree_no_symlinks(&mut builder, Path::new(&name), &tpl_entry_path)?;
+        }
+
+        // 2. Archive mutable firmware state files (`nvram.bin`, `SEPStorage`), preferring newly
+        // generated or updated copies in `run_dir` even when absent from `template_dir`.
+        for state_name in MUTABLE_STATE_FILES {
+            let run_candidate = run_dir.join(state_name);
+            let tpl_candidate = template_dir.join(state_name);
+            let chosen = match std::fs::symlink_metadata(&run_candidate) {
+                Ok(m) => {
+                    ensure!(
+                        !m.file_type().is_symlink() && m.file_type().is_file(),
+                        "invalid runtime firmware state file {}",
+                        run_candidate.display()
+                    );
+                    Some(run_candidate)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match std::fs::symlink_metadata(&tpl_candidate) {
+                        Ok(m) => {
+                            ensure!(
+                                !m.file_type().is_symlink() && m.file_type().is_file(),
+                                "invalid template firmware state file {}",
+                                tpl_candidate.display()
+                            );
+                            Some(tpl_candidate)
+                        }
+                        Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e2) => {
+                            return Err(e2)
+                                .with_context(|| format!("stat {}", tpl_candidate.display()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("stat {}", run_candidate.display()));
+                }
+            };
+            if let Some(src_path) = chosen {
+                append_regular_tree_no_symlinks(&mut builder, Path::new(state_name), &src_path)?;
+            }
+        }
+
+        let zstd_enc = builder
+            .into_inner()
+            .context("finalize tar archive for aux.raw")?;
+        let out_file = zstd_enc
+            .finish()
+            .context("finalize zstd stream for aux.raw")?;
+        out_file
+            .sync_all()
+            .with_context(|| format!("fsync {}", aux_tmp.display()))?;
+        std::fs::rename(&aux_tmp, &aux_out).with_context(|| {
+            format!(
+                "atomic rename {} -> {}",
+                aux_tmp.display(),
+                aux_out.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&aux_tmp);
+    }
+    write_res?;
+    Ok(aux_out)
+}
+
 impl ResolvedRuntimeConfig {
     pub fn from_cli(args: CliArgs) -> Result<Self> {
         let (cfg, _store, _leases) = Self::resolve_with_store(args)?;
@@ -412,6 +588,10 @@ impl ResolvedRuntimeConfig {
             }
         }
 
+        let export_aux_on_exit = vm_cfg
+            .labels
+            .get("nai.export_aux_on_exit")
+            .is_some_and(|v| v == "true");
         let obd_upper_dir = vm_cfg
             .vm
             .storage
@@ -512,6 +692,7 @@ impl ResolvedRuntimeConfig {
                 restore_snapshot_id,
                 restore_chain,
                 obd_upper_dir,
+                export_aux_on_exit,
                 vsock_sock_requested,
                 control_sock_requested,
                 dial_sock_requested,

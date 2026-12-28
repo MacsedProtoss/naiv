@@ -554,19 +554,8 @@ impl AgentV2Client {
                 collect_staged_guest_targets(staged_host_dir, dest_dir)?
             };
 
-        // Ensure destination directory exists in guest.
-        let mkdir_resp = self
-            .rpc_json(&serde_json::json!({
-                "op": "exec",
-                "cmd": "/bin/mkdir",
-                "args": ["-p", dest_dir],
-            }))
-            .await?;
-        if !mkdir_resp.ok {
-            bail!("guest mkdir -p '{dest_dir}' failed: {:?}", mkdir_resp.error);
-        }
-
         // Validate non-empty staging directory before opening a network stream.
+        // (`handle_cp_upload` creates `dest_dir` in-process via `std::fs::create_dir_all`.)
         let staged_entries: Option<Vec<String>> = if unpack_single_archive.is_some() {
             None
         } else {
@@ -1673,6 +1662,23 @@ impl BuildSession for Stage1VmSession {
         if self.ensured_workdirs.contains(&cache_key) {
             return Ok(());
         }
+        if user.is_none() {
+            let exists = self
+                .agent
+                .rpc_json(&serde_json::json!({
+                    "op": "stat_path",
+                    "path": trimmed,
+                    "follow_link": true,
+                }))
+                .await
+                .ok()
+                .and_then(|r| r.stat)
+                .is_some_and(|s| s.exists && s.is_dir);
+            if exists {
+                self.ensured_workdirs.insert(cache_key);
+                return Ok(());
+            }
+        }
         let q_wd = shell_single_quote(trimmed);
         let script = if let Some(u) = user {
             let q_u = shell_single_quote(u);
@@ -2459,17 +2465,29 @@ exit 0"#;
             self.powered_off = true;
             // Optionally capture the VM's flushed `aux.raw` (NVRAM / LocalPolicy edits) into BlobStore.
             let captured_aux = if opts.capture_aux {
-                if let Some(ref aux_raw) = self.vm.aux_raw_path {
-                    if aux_raw.is_file() {
-                        let (aux_digest, _sz, aux_blob) =
-                            blob_store.ingest_copy_or_existing(aux_raw, None)?;
-                        Some((aux_digest, aux_blob))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+                let aux_raw = self.vm.aux_raw_path.as_ref().ok_or_else(|| {
+                    anyhow!(
+                        "capture_aux requested for build VM '{}', but VM has no aux_raw_path configured",
+                        self.vm.vm_id
+                    )
+                })?;
+                let meta = std::fs::symlink_metadata(aux_raw).with_context(|| {
+                    format!(
+                        "capture_aux requested for build VM '{}', but exported aux bundle '{}' is missing",
+                        self.vm.vm_id,
+                        aux_raw.display()
+                    )
+                })?;
+                if !meta.file_type().is_file() {
+                    bail!(
+                        "capture_aux requested for build VM '{}', but '{}' is not a regular file",
+                        self.vm.vm_id,
+                        aux_raw.display()
+                    );
                 }
+                let (aux_digest, _sz, aux_blob) =
+                    blob_store.ingest_copy_or_existing(aux_raw, None)?;
+                Some((aux_digest, aux_blob))
             } else {
                 None
             };

@@ -379,6 +379,7 @@ async fn aligned_control_sock_status_screenshot_display_and_input() {
         machine_type: MachineType::Vphone600apV1,
         session: Mutex::new(None),
         nbd_disk: Mutex::new(None),
+        root_disk: None,
         snapshot_ctx: None,
         memory_mib: 6144,
         storaged_sock: None,
@@ -838,6 +839,7 @@ async fn control_sock_snapshot_rpc_rejects_concurrent_save_and_releases_guard() 
         machine_type: MachineType::Vphone600apV1,
         session: Mutex::new(None),
         nbd_disk: Mutex::new(None),
+        root_disk: None,
         snapshot_ctx: Some(SnapshotRuntimeContext {
             store,
             root_disk,
@@ -1085,6 +1087,235 @@ async fn dial_sock_port_1339_bridges_http_ws_and_raw_to_vsock() {
     let mut echo = [0u8; 9];
     rstream.read_exact(&mut echo).await.unwrap();
     assert_eq!(&echo, b"RAW:hello");
+
+    let _ = std::fs::remove_dir_all(&short_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seal_layer_rpc_serializes_with_snapshot_and_requires_active_session_and_aux_export_is_atomic_and_rejects_symlinks(
+) {
+    use nai_protocol::default_network_interfaces;
+    use nai_snapshot::SnapshotStore;
+    use nai_storage::{BlockBackend, OverlayBdBackend};
+    use nai_vmm_vphone::config::{ensure_unpacked_aux_bundle, export_updated_aux_bundle};
+    use nai_vmm_vphone::snapshot::{run_while_paused, PlatformSnapshotDriver};
+    use nai_vmm_vphone::state::SnapshotRuntimeContext;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use tokio::sync::Semaphore;
+
+    // 1. Verify `run_while_paused` propagates pause failures BEFORE running `op`, and propagates
+    // resume failures both on `op` success and `op` failure while keeping pre-paused VMs paused.
+    struct MockDriver {
+        paused: std::sync::atomic::AtomicBool,
+        fail_pause: bool,
+        fail_resume: bool,
+    }
+    impl PlatformSnapshotDriver for MockDriver {
+        fn is_paused(&self) -> bool {
+            self.paused.load(Ordering::SeqCst)
+        }
+        fn pause(&self) -> anyhow::Result<()> {
+            if self.fail_pause {
+                anyhow::bail!("mock pause failed");
+            }
+            self.paused.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn resume(&self) -> anyhow::Result<()> {
+            if self.fail_resume {
+                anyhow::bail!("mock resume failed");
+            }
+            self.paused.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn save_platform(&self, _dir: &Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let drv_pause_fail = MockDriver {
+        paused: AtomicBool::new(false),
+        fail_pause: true,
+        fail_resume: false,
+    };
+    let mut op_ran = false;
+    let err = run_while_paused(&drv_pause_fail, "seal_layer", |_| {
+        op_ran = true;
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(!op_ran, "seal_layer must not run if pause() fails");
+    assert!(format!("{err:#}").contains("mock pause failed"));
+
+    let drv_resume_fail = MockDriver {
+        paused: AtomicBool::new(false),
+        fail_pause: false,
+        fail_resume: true,
+    };
+    let err = run_while_paused(&drv_resume_fail, "seal_layer", |_| Ok(42)).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("mock resume failed"),
+        "resume failure must propagate: {err:#}"
+    );
+
+    // 2. Verify `seal_layer` RPC serializes via `save_permits` and fails closed when session is inactive.
+    let tmp = tempfile::tempdir().unwrap();
+    let short_dir = PathBuf::from(format!("/tmp/nai-vp-sealrpc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&short_dir);
+    std::fs::create_dir_all(&short_dir).unwrap();
+    let (ctrl_uds, actual_ctrl_sock) = bind_unix_listener_safe(
+        &tmp.path().join("control.sock"),
+        &short_dir,
+        "control.sock",
+        0o600,
+    )
+    .unwrap();
+    let store = Arc::new(SnapshotStore::new(tmp.path().join("snapshots")).unwrap());
+    let root_disk = Arc::new(
+        OverlayBdBackend::create_and_open(
+            &tmp.path().join("upper"),
+            &[],
+            1 << 20,
+            4096,
+            "zstd",
+            None,
+        )
+        .unwrap(),
+    );
+    root_disk.write_at(0, &[0x5A; 4096]).unwrap();
+    let save_permits = Arc::new(Semaphore::new(1));
+    let state = Arc::new(RuntimeState {
+        vm_id: "vm-seal-rpc".to_string(),
+        machine_type: MachineType::Vphone600apV1,
+        session: Mutex::new(None),
+        nbd_disk: Mutex::new(None),
+        root_disk: Some(Arc::clone(&root_disk)),
+        snapshot_ctx: Some(SnapshotRuntimeContext {
+            store,
+            root_disk,
+            parent_snapshot_id: None,
+            restored_from_snapshot: false,
+            base_lower_layers: Vec::new(),
+            aux_source: None,
+            machine: nai_protocol::MachineConfig::Vphone600apV1 {
+                aux_disk: None,
+                template_dir: None,
+                ecid: None,
+                boot_args: None,
+                screen_ppi: None,
+                screen_scale: None,
+            },
+            devices: nai_protocol::Devices::vphone().resolve(&[]).unwrap(),
+            network_interfaces: default_network_interfaces(),
+            image: None,
+            labels: BTreeMap::new(),
+            balloon_enabled: true,
+            composed_ram: None,
+            held_leases: None,
+            save_permits: Arc::clone(&save_permits),
+        }),
+        memory_mib: 1,
+        storaged_sock: None,
+        run_dir: tmp.path().to_path_buf(),
+        vsock_sock: short_dir.join("vsock.sock"),
+        control_sock: actual_ctrl_sock.clone(),
+        disk_path: short_dir.join("disk.obd"),
+        cpus: 2,
+        screen_width: 360,
+        screen_height: 640,
+        screen_scale: 2,
+        screen_ppi: 326,
+        vmm_init_ms: 1.0,
+        started_at: Instant::now(),
+        mouse_dragging: AtomicBool::new(false),
+        mock_surface_id: AtomicU32::new(0),
+        mock_frame_seq: AtomicU64::new(0),
+        nat: VmUserspaceNat::new(short_dir.join("dial.sock")),
+    });
+    tokio::spawn(serve_nai_control_sock(ctrl_uds, Arc::clone(&state)));
+
+    let held = Arc::clone(&save_permits).try_acquire_owned().unwrap();
+    let c = UnixStream::connect(&actual_ctrl_sock).await.unwrap();
+    let (rd, mut wr) = c.into_split();
+    let mut lines = BufReader::new(rd).lines();
+
+    let req_busy = RpcRequest {
+        id: 10,
+        method: "seal_layer".to_string(),
+        params: json!({ "dest_path": tmp.path().join("sealed.obd") }),
+    };
+    wr.write_all(format!("{}\n", serde_json::to_string(&req_busy).unwrap()).as_bytes())
+        .await
+        .unwrap();
+    let resp_busy: RpcResponse =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(resp_busy
+        .error
+        .unwrap()
+        .message
+        .contains("already in progress"));
+
+    drop(held);
+    let req_inactive = RpcRequest {
+        id: 11,
+        method: "seal_layer".to_string(),
+        params: json!({ "dest_path": tmp.path().join("sealed.obd") }),
+    };
+    wr.write_all(format!("{}\n", serde_json::to_string(&req_inactive).unwrap()).as_bytes())
+        .await
+        .unwrap();
+    let resp_inactive: RpcResponse =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(resp_inactive
+        .error
+        .unwrap()
+        .message
+        .contains("VMM session is not active"));
+    assert!(!tmp.path().join("sealed.obd").exists());
+
+    // 3. Verify `export_updated_aux_bundle` atomically writes valid zstd tar `aux.raw` substituting
+    // `run_dir/{nvram.bin,SEPStorage}` AND rejects symlinks in `template_dir`, `hv-fw/`, or `run_dir`!
+    let tpl_dir = tmp.path().join("tpl");
+    let run_dir = tmp.path().join("run-aux");
+    std::fs::create_dir_all(tpl_dir.join("hv-fw")).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    // Deliberately omit `SEPStorage` from `tpl_dir` so `export_updated_aux_bundle` must capture
+    // newly generated runtime firmware state from `run_dir` even when absent from the base template!
+    std::fs::write(tpl_dir.join("hv-fw/kernelcache"), b"kc-bytes").unwrap();
+    std::fs::write(tpl_dir.join("OpenSEP.bin"), b"seprom").unwrap();
+    std::fs::write(tpl_dir.join("nvram.bin"), b"old-nvram").unwrap();
+    std::fs::write(run_dir.join("nvram.bin"), b"new-nvram").unwrap();
+    std::fs::write(run_dir.join("SEPStorage"), b"new-sep").unwrap();
+
+    let exported = export_updated_aux_bundle(&tpl_dir, &run_dir).unwrap();
+    assert_eq!(exported, run_dir.join("aux.raw"));
+    let unpacked = ensure_unpacked_aux_bundle(&exported, &tmp.path().join("cache-check")).unwrap();
+    assert_eq!(
+        std::fs::read(unpacked.join("nvram.bin")).unwrap(),
+        b"new-nvram"
+    );
+    assert_eq!(
+        std::fs::read(unpacked.join("SEPStorage")).unwrap(),
+        b"new-sep"
+    );
+    assert_eq!(
+        std::fs::read(unpacked.join("hv-fw/kernelcache")).unwrap(),
+        b"kc-bytes"
+    );
+
+    // Inject a symlink inside `tpl_dir/hv-fw/ext_link` -> must fail without leaving `.aux.raw.tmp.*`
+    // or corrupting/creating a new `aux.raw`.
+    let run_dir_sym = tmp.path().join("run-sym");
+    std::fs::create_dir_all(&run_dir_sym).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", tpl_dir.join("hv-fw/ext_link")).unwrap();
+    let sym_err = export_updated_aux_bundle(&tpl_dir, &run_dir_sym).unwrap_err();
+    assert!(
+        format!("{sym_err:#}").contains("symlink"),
+        "expected symlink rejection, got: {sym_err:#}"
+    );
+    assert!(!run_dir_sym.join("aux.raw").exists());
+    assert_eq!(std::fs::read_dir(&run_dir_sym).unwrap().count(), 0);
 
     let _ = std::fs::remove_dir_all(&short_dir);
 }

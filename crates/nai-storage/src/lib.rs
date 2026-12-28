@@ -261,3 +261,57 @@ pub fn apfs_clonefile(src: &Path, dst: &Path) -> Result<()> {
     })?;
     Ok(())
 }
+
+/// Flush and seal `disk`'s upper layer to `dest_path`, returning the canonical VMM control RPC
+/// JSON payload (`sealed`, `empty`, `path`, `size_bytes`, `sha256`, `lower_layers`).
+pub fn seal_layer_json(
+    disk: &dyn BlockBackend,
+    dest_path: &Path,
+    compression: Option<&str>,
+) -> Result<serde_json::Value> {
+    disk.flush()?;
+    let outcome = disk.seal_layer(dest_path, compression)?;
+    let lower_layers: Vec<String> = disk
+        .lower_layers()
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    Ok(match outcome {
+        SealResult::Empty => serde_json::json!({
+            "sealed": false,
+            "empty": true,
+            "lower_layers": lower_layers,
+        }),
+        SealResult::Sealed {
+            path,
+            size_bytes,
+            sha256,
+        } => serde_json::json!({
+            "sealed": true,
+            "empty": false,
+            "path": path.display().to_string(),
+            "size_bytes": size_bytes,
+            "sha256": sha256,
+            "lower_layers": lower_layers,
+        }),
+    })
+}
+
+/// Repoint `old_path` -> `new_path` in `disk`'s lower-layer stack and return the VMM control RPC
+/// JSON payload (`updated`, `lower_layers`).
+pub fn repoint_lower_layer_json(
+    disk: &dyn BlockBackend,
+    old_path: &Path,
+    new_path: &Path,
+) -> Result<serde_json::Value> {
+    let updated = disk.repoint_lower_layer(old_path, new_path)?;
+    let lower_layers: Vec<String> = disk
+        .lower_layers()
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    Ok(serde_json::json!({
+        "updated": updated,
+        "lower_layers": lower_layers,
+    }))
+}

@@ -829,9 +829,14 @@ impl VmRuntimeProvider for ManagerVmProvider {
                     root_uuid: None,
                 }
             }
-            nai_protocol::MachineType::Vphone600apV1 => {
-                anyhow::bail!("vphone does not support Dockerfile RUN")
-            }
+            nai_protocol::MachineType::Vphone600apV1 => MachineConfig::Vphone600apV1 {
+                aux_disk: req.aux_path.clone(),
+                template_dir: None,
+                ecid: req.ecid,
+                boot_args: req.boot_args.clone(),
+                screen_ppi: None,
+                screen_scale: None,
+            },
             nai_protocol::MachineType::VmappleV1 => MachineConfig::VmappleV1 {
                 firmware_path: nai_protocol::default_firmware_path(),
                 ecid: req.ecid,
@@ -843,9 +848,14 @@ impl VmRuntimeProvider for ManagerVmProvider {
                 boot_args: req.boot_args.clone(),
             },
         };
-        let slot_budget =
-            nai_protocol::max_mount_slots_for_devices(&devices, machine.aux_disk().is_some());
-        let reserved_fs_slots = slot_budget.saturating_sub(mounts.len()).min(4) as u8;
+        let is_vphone = req.machine_type == nai_protocol::MachineType::Vphone600apV1;
+        let reserved_fs_slots = if is_vphone {
+            0
+        } else {
+            let slot_budget =
+                nai_protocol::max_mount_slots_for_devices(&devices, machine.aux_disk().is_some());
+            slot_budget.saturating_sub(mounts.len()).min(4) as u8
+        };
         let config = LaunchConfig {
             disk_parent: None,
             restore: false,
@@ -854,7 +864,11 @@ impl VmRuntimeProvider for ManagerVmProvider {
             name: format!("builder-{}", req.stage_name),
 
             image_id: None,
-            labels: BTreeMap::new(),
+            labels: if is_vphone {
+                BTreeMap::from([("nai.export_aux_on_exit".to_string(), "true".to_string())])
+            } else {
+                BTreeMap::new()
+            },
             vm: nai_protocol::VmConfig {
                 devices,
                 cpus,
@@ -891,7 +905,11 @@ impl VmRuntimeProvider for ManagerVmProvider {
                 memory_reclaim: Default::default(),
                 tools_dir: None,
                 tools_digest: None,
-                dax_mode: nai_protocol::DaxMode::Auto,
+                dax_mode: if is_vphone {
+                    nai_protocol::DaxMode::Disabled
+                } else {
+                    nai_protocol::DaxMode::Auto
+                },
                 dax_file: None,
             },
         };

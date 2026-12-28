@@ -597,7 +597,7 @@ impl BuildOrchestrator {
         let host_abi = self.executor.host_abi();
         let limits = BuildResourceLimits::host_default();
         let (eff, clamp_warnings) =
-            resolve_effective_build_options(&req, &plan.directives, &limits)?;
+            resolve_effective_build_options(req, &plan.directives, &limits)?;
         for warn in clamp_warnings {
             tracing::warn!(build_id = %job.build_id, "{warn}");
             observer.on_event(BuildEvent::StepProgress {
@@ -770,6 +770,11 @@ impl BuildOrchestrator {
             let mut cur_user = runtime_cfg.user.clone();
             let mut parent_key = execution_base_key(&base)?;
             let os_ver = base.os_version.as_deref().unwrap_or("26.5");
+            let stage_capture_aux = job
+                .request
+                .capture_aux
+                .or(plan.directives.capture_aux)
+                .unwrap_or(base.machine_type == nai_protocol::MachineType::Vphone600apV1);
 
             let mut prepared = Vec::with_capacity(stage.steps.len());
             for (local_idx, step) in stage.steps.iter().enumerate() {
@@ -959,7 +964,7 @@ impl BuildOrchestrator {
                     workdir: &cur_workdir,
                     user: cur_user.as_deref(),
                     copy_content_hash: copy_hash.as_deref(),
-                    capture_aux: eff.capture_aux,
+                    capture_aux: stage_capture_aux,
                 });
 
                 // Execution env = in-scope ARG + ENV (ENV overrides ARG)
@@ -1759,7 +1764,7 @@ impl BuildOrchestrator {
                                         final_clean: is_last_disk,
                                         skip_root_seal,
                                         save_builder_checkpoint: false,
-                                        capture_aux: eff.capture_aux && is_last_disk,
+                                        capture_aux: stage_capture_aux && is_last_disk,
                                         compression: compression.clone(),
                                         checkpoint_tag: Some(tag_short),
                                     },

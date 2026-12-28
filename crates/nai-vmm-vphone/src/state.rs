@@ -37,6 +37,7 @@ pub struct RuntimeState {
     pub machine_type: MachineType,
     pub session: Mutex<Option<HvSession>>,
     pub nbd_disk: Mutex<Option<NbdServer>>,
+    pub root_disk: Option<Arc<OverlayBdBackend>>,
     pub snapshot_ctx: Option<SnapshotRuntimeContext>,
     pub memory_mib: u64,
     pub storaged_sock: Option<PathBuf>,
