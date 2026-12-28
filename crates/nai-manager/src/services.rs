@@ -69,18 +69,25 @@ impl ManagerState {
                     _ = st.shutdown.notified() => break,
                     _ = interval.tick() => {
                         tick_count = tick_count.wrapping_add(1);
-                        let targets: Vec<(String, Option<u32>, u64, PathBuf, PathBuf)> = {
+                        let mut reclaim_targets = Vec::new();
+                        let sample_reclaim = tick_count.is_multiple_of(5);
+                        let targets: Vec<_> = {
                             let vms = st.vms.lock();
                             vms.values()
                                 .filter(|v| matches!(v.record.state, VmState::Running | VmState::Paused))
                                 .map(|v| {
-                                    (
-                                        v.record.vm_id.clone(),
-                                        v.record.pid,
-                                        v.record.memory_mib.saturating_mul(1024 * 1024),
-                                        st.data_dir.join("run").join(&v.record.vm_id),
-                                        v.record.control_sock.clone(),
-                                    )
+                                    let r = &v.record;
+                                    // vPhone doesn't support memory_reclaim or reclaim_set_host_pressure.
+                                    // A status call can render a frame and pin an IOSurface ring.
+                                    if sample_reclaim
+                                        && !matches!(
+                                            v.config.vm.machine,
+                                            nai_protocol::MachineConfig::Vphone600apV1 { .. }
+                                        )
+                                    {
+                                        reclaim_targets.push((r.vm_id.clone(), r.control_sock.clone()));
+                                    }
+                                    (r.vm_id.clone(), r.pid, r.memory_mib.saturating_mul(1024 * 1024))
                                 })
                                 .collect()
                         };
@@ -88,25 +95,21 @@ impl ManagerState {
                             continue;
                         }
                         let st_bg = Arc::clone(&st);
-                        let targets_proc: Vec<(String, Option<u32>, u64, PathBuf)> = targets
-                            .iter()
-                            .map(|(id, pid, alloc, rd, _)| (id.clone(), *pid, *alloc, rd.clone()))
-                            .collect();
                         let _ = tokio::task::spawn_blocking(move || {
                             let now = now_unix_ms();
-                            for (vm_id, pid, alloc_bytes, run_dir) in targets_proc {
-                                let upper_bytes = dir_size_recursive(&run_dir.join("root-upper"));
+                            let run = st_bg.data_dir.join("run");
+                            for (vm_id, pid, alloc_bytes) in targets {
+                                let upper_bytes = dir_size_recursive(&run.join(&vm_id).join("root-upper"));
                                 let sample = st_bg.metrics.sample_process(pid, alloc_bytes, upper_bytes, now);
                                 st_bg.metrics.record(&vm_id, sample);
                             }
                         })
                         .await;
 
-                        // Every 5 s, refresh cached `memory_reclaim` telemetry from each VM's
-                        // `control_sock` (300 ms timeout) so `/metrics` never fans out UDS RPCs.
-                        if tick_count.is_multiple_of(5) {
+                        // Cache reclaim telemetry so /metrics never fans out UDS RPCs.
+                        if !reclaim_targets.is_empty() {
                             let pressure = crate::cluster::host_memory_pressure();
-                            for (vm_id, _, _, _, ctrl_sock) in targets {
+                            for (vm_id, ctrl_sock) in reclaim_targets {
                                 if !ctrl_sock.exists() {
                                     continue;
                                 }
