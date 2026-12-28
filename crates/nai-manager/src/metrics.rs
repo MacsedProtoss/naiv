@@ -159,7 +159,30 @@ impl MetricsStore {
         self.reclaim_cache.lock().remove(vm_id);
     }
 
-    /// Sample host RSS (bytes) and CPU% for a live child PID via `sysinfo`.
+    /// Physical footprint of the entire VMM process, including non-guest memory.
+    #[cfg(target_os = "macos")]
+    fn sample_phys_footprint_bytes(pid: u32) -> Option<u64> {
+        let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        let ret = unsafe {
+            libc::proc_pid_rusage(
+                pid as libc::c_int,
+                libc::RUSAGE_INFO_V4,
+                (&mut info as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>(),
+            )
+        };
+        if ret == 0 {
+            Some(info.ri_phys_footprint)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn sample_phys_footprint_bytes(_pid: u32) -> Option<u64> {
+        None
+    }
+
+    /// Sample host RSS, macOS `phys_footprint` (bytes), and CPU% for a live child PID.
     pub(crate) fn sample_process(
         &self,
         pid: Option<u32>,
@@ -181,15 +204,17 @@ impl MetricsStore {
             })
             .unwrap_or((0, 0.0));
 
-        let cow_shared_bytes = allocated_bytes.saturating_sub(host_rss_bytes);
+        let phys_footprint_bytes = pid.and_then(Self::sample_phys_footprint_bytes);
         VmMetricsSample {
             timestamp_ms,
             cpu_percent,
             memory: VmMemoryMetrics {
                 allocated_bytes,
                 host_rss_bytes,
-                cow_shared_bytes,
-                cow_dirty_bytes: host_rss_bytes,
+                phys_footprint_bytes,
+                // Process totals cannot identify shared or dirty guest pages.
+                cow_shared_bytes: None,
+                cow_dirty_bytes: None,
             },
             storage: VmStorageMetrics {
                 upper_disk_bytes,
@@ -362,6 +387,22 @@ impl MetricsStore {
                         escape_prom_label(id),
                         escape_prom_label(profile),
                         s.memory.host_rss_bytes
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "# HELP nai_vm_memory_phys_footprint_bytes Latest sampled macOS VMM physical footprint bytes per running VM\n# TYPE nai_vm_memory_phys_footprint_bytes gauge"
+                );
+                for (id, profile, s) in &sampled {
+                    let Some(bytes) = s.memory.phys_footprint_bytes else {
+                        continue;
+                    };
+                    let _ = writeln!(
+                        out,
+                        "nai_vm_memory_phys_footprint_bytes{{vm_id=\"{}\",profile=\"{}\"}} {}",
+                        escape_prom_label(id),
+                        escape_prom_label(profile),
+                        bytes
                     );
                 }
                 let _ = writeln!(
@@ -696,6 +737,15 @@ pub(crate) fn normalize_manager_route(path: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_sampling_leaves_guest_cow_counts_unknown() {
+        let sample = MetricsStore::new().sample_process(Some(std::process::id()), 1 << 30, 0, 0);
+        let memory = serde_json::to_value(sample.memory).unwrap();
+        for key in ["cow_dirty_bytes", "cow_shared_bytes"] {
+            assert_eq!(memory.get(key), Some(&serde_json::Value::Null));
+        }
+    }
 
     #[test]
     fn route_normalization_prevents_cardinality_explosion() {

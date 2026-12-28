@@ -3133,8 +3133,9 @@ mod tests {
                     memory: nai_protocol::VmMemoryMetrics {
                         allocated_bytes: 1024 * 1024 * 1024,
                         host_rss_bytes: 256 * 1024 * 1024,
-                        cow_shared_bytes: 768 * 1024 * 1024,
-                        cow_dirty_bytes: 256 * 1024 * 1024,
+                        phys_footprint_bytes: Some(123456),
+                        cow_shared_bytes: None,
+                        cow_dirty_bytes: None,
                     },
                     storage: nai_protocol::VmStorageMetrics {
                         upper_disk_bytes: 4096,
@@ -3164,6 +3165,10 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200"), "batch resp={resp}");
         let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
         let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            v["vms"]["vm-prom-1"][0]["memory"]["phys_footprint_bytes"],
+            123456
+        );
         assert_eq!(v["vms"]["vm-prom-1"][0]["cpu_percent"], 33.5);
         assert!(v["vms"].get("vm-missing").is_none());
 
@@ -3191,6 +3196,7 @@ mod tests {
             "nai_node_vms{state=\"running\"} 1",
             "nai_vm_vcpus{vm_id=\"vm-prom-1\",profile=\"headless\"} 2",
             "nai_vm_memory_rss_bytes{vm_id=\"vm-prom-1\",profile=\"headless\"} 268435456",
+            "nai_vm_memory_phys_footprint_bytes{vm_id=\"vm-prom-1\",profile=\"headless\"} 123456",
             "nai_storaged_up 0",
             "nai_manager_http_request_duration_seconds_count{method=\"GET\",route=\"/v1/vms/metrics\",status=\"200\"} 1",
         ] {

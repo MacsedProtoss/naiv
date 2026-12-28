@@ -245,8 +245,10 @@ pub struct PortEndpoint {
 pub struct VmMemoryMetrics {
     pub allocated_bytes: u64,
     pub host_rss_bytes: u64,
-    pub cow_shared_bytes: u64,
-    pub cow_dirty_bytes: u64,
+    /// macOS ri_phys_footprint for the VMM process, when available.
+    pub phys_footprint_bytes: Option<u64>,
+    pub cow_shared_bytes: Option<u64>,
+    pub cow_dirty_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
