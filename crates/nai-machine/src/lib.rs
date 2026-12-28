@@ -306,14 +306,18 @@ impl<M: Machine> VmMachine<M> {
             (None, None)
         };
 
-        // 4b. Standard 4-queue virtio-snd audio output device (0x1af4:0x1059, Subsystem 0x0019)
+        // 4b. Standard 4-queue virtio-snd audio device (0x1af4:0x1059, Subsystem 0x0019)
         //     for macOS `AppleVirtIOSound` + host A/V MP4 recording.
-        let snd_backend = if config.vm.devices.has(nai_protocol::Device::Audio) {
-            let backend = Arc::new(VirtioSndBackend::new());
+        let snd_backend = if let Some(audio) = config.vm.devices.get(nai_protocol::Device::Audio) {
+            let backend = Arc::new(VirtioSndBackend::with_directions(
+                audio.input.unwrap_or(false),
+                audio.output.unwrap_or(true),
+            )?);
             let dev = add_virtio("audio", backend.clone());
+            backend.bind(&dev)?;
             tracing::info!(
                 snd_slot = dev.dev_index,
-                "registered 4-queue virtio-snd audio output device (0x1af4:0x1059)"
+                "registered 4-queue virtio-snd audio device (0x1af4:0x1059)"
             );
             Some(backend)
         } else {

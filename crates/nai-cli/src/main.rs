@@ -704,6 +704,9 @@ mod tests {
     #[test]
     fn device_and_legacy_camera_commands() {
         for cmd in [
+            "device audio status dev",
+            "device audio attach dev --input test-tone",
+            "device audio detach dev --input",
             "device ls dev",
             "device display status dev",
             "device display resize dev --width 1440 --height 900",

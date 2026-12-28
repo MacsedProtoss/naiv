@@ -9,15 +9,30 @@ frameworks = [
   "System/Library/Frameworks/AudioToolbox.framework",
   "System/Library/Frameworks/AudioUnit.framework",
 ]
-optional = [
-  "System/Library/Audio/Plug-Ins/HAL",
-  "usr/sbin/coreaudiod",
+binaries = ["usr/sbin/coreaudiod", "usr/sbin/ioreg", "usr/bin/afplay"]
+paths = [
+  "System/Library/Audio/Plug-Ins/HAL/AppleVirtIOSound.driver",
+  "System/Library/Components/CoreAudio.component",
+  "System/Library/LaunchDaemons/com.apple.audio.coreaudiod.plist",
+  "System/Library/LaunchDaemons/com.apple.audio.AudioComponentRegistrar.daemon.plist",
+  "System/Library/LaunchAgents/com.apple.audio.AudioComponentRegistrar.plist",
+  "System/Library/LaunchDaemons/com.apple.tccd.system.plist",
+  "System/Library/LaunchAgents/com.apple.tccd.plist",
+  "System/Library/LaunchDaemons/com.apple.UserNotificationCenter.plist",
+  "System/Library/LaunchAgents/com.apple.UserNotificationCenterAgent.plist",
+  "System/Library/LaunchAgents/com.apple.security.agent.plist",
 ]
 
 [launchd]
 enable = [
   "com.apple.audio.coreaudiod",
   "com.apple.audiomxd",
+  "com.apple.audio.AudioComponentRegistrar",
+  "com.apple.tccd.system",
+  "com.apple.tccd",
+  "com.apple.UserNotificationCenter",
+  "com.apple.UserNotificationCenterAgent",
+  "com.apple.security.agent",
 ]
 
 [smoke]

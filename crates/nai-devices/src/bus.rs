@@ -268,7 +268,7 @@ pub enum MachineState {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeviceStates {
     pub pci_slots: Vec<PciSlot>,
-    pub audio: Option<crate::virtio::PcmStreamState>,
+    pub audio: Option<crate::virtio::SoundSnapshot>,
     pub pl011: Option<crate::platform::Pl011State>,
     pub machine: MachineState,
     pub virtio_queues: Vec<crate::virtio::VirtioPciSnapshot>,

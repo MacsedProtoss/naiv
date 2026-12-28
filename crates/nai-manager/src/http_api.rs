@@ -359,6 +359,11 @@ fn build_router(state: Arc<ManagerState>) -> Router {
             "/v1/vms/{id}/camera/{index}",
             get(vm_camera).put(vm_camera).delete(vm_camera),
         )
+        .route("/v1/vms/{id}/audio", get(vm_audio))
+        .route(
+            "/v1/vms/{id}/audio/input",
+            axum::routing::put(vm_audio).delete(vm_audio),
+        )
         // VMs: WebSocket Interactive Streams & `/cp/stat`
         .route("/v1/vms/{id}/exec", any(vm_ws_exec))
         .route("/v1/vms/{id}/console", any(vm_ws_console))
@@ -1534,6 +1539,30 @@ fn check_camera_source(local: bool, value: &Value) -> ApiResult<()> {
 struct CameraPath {
     id: String,
     index: Option<u8>,
+}
+
+async fn vm_audio(
+    State(state): State<Arc<ManagerState>>,
+    AxumPath(id): AxumPath<String>,
+    local: Option<axum::Extension<LocalSocket>>,
+    method: Method,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let params = parse_optional_json(&body)?;
+    let rpc = match method {
+        Method::PUT => {
+            let source = params["source"]
+                .as_str()
+                .ok_or_else(|| device_error("missing audio source"))?;
+            if source != "test-tone" && !(local.is_some() && source.starts_with("shm:")) {
+                return Err(device_error("expected test-tone or local shm:/path"));
+            }
+            "audio_attach_input"
+        }
+        Method::DELETE => "audio_detach_input",
+        _ => "audio_status",
+    };
+    Ok(Json(state.proxy_vmm_rpc(&id, rpc, params).await?))
 }
 
 async fn vm_camera(

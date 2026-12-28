@@ -13,6 +13,24 @@ pub enum DeviceCmd {
     Display(Display),
     #[command(subcommand)]
     Camera(Camera),
+    #[command(subcommand)]
+    Audio(Audio),
+}
+#[derive(Subcommand, Debug)]
+pub enum Audio {
+    Status {
+        vm_id: String,
+    },
+    Attach {
+        vm_id: String,
+        #[arg(long)]
+        input: String,
+    },
+    Detach {
+        vm_id: String,
+        #[arg(long, required = true)]
+        input: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -62,6 +80,26 @@ pub enum Camera {
 
 pub async fn handle(client: &NaiClient, sub: DeviceCmd, out: OutputCtx) -> Result<()> {
     let cmd = match sub {
+        DeviceCmd::Audio(action) => {
+            let path = |vm: &str| format!("/v1/vms/{}/audio", percent_encode(vm));
+            let value = match action {
+                Audio::Status { vm_id } => client.get_json(&path(&vm_id)).await?,
+                Audio::Attach { vm_id, input } => {
+                    client
+                        .put_json(
+                            &format!("{}/input", path(&vm_id)),
+                            &serde_json::json!({"source":input}),
+                        )
+                        .await?
+                }
+                Audio::Detach { vm_id, .. } => {
+                    client
+                        .delete_json(&format!("{}/input", path(&vm_id)))
+                        .await?
+                }
+            };
+            return out.print_value(&value);
+        }
         DeviceCmd::Ls { vm_id } => {
             let vm = client
                 .get_json(&format!("/v1/vms/{}", percent_encode(&vm_id)))
