@@ -443,11 +443,18 @@ impl VmUserspaceNat {
         let (barrier_tx, mut barrier_rx) = mpsc::unbounded_channel::<PolicySwitchBarrier>();
         *nat.barrier_tx.lock() = Some(barrier_tx);
 
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
         // Task 1: accept `DIAL tcp <port>\n` / `DIAL_QUIET tcp <port>\n` on `vm-<id>.dial.sock`
         let overrides = Arc::clone(&nat.loopback_override);
         let on_activity = Arc::clone(&nat.on_dial_activity);
         let dial_notify = Arc::clone(&nat.tx_notify);
-        tokio::spawn(async move {
+        let accept_guard = AbortOnDrop(tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
@@ -462,10 +469,11 @@ impl VmUserspaceNat {
                     }
                 });
             }
-        });
+        }));
 
         // Task 2: event-driven dual-stack (IPv4 + IPv6) reactor backed by `TcpNatEngine`
         tokio::spawn(async move {
+            let _accept_guard = accept_guard;
             let nat_plain = Arc::clone(&nat);
             let sink: GuestFrameSink = Arc::new(move |frame| {
                 nat_plain.push_frame_to_guest(frame);
@@ -1735,17 +1743,24 @@ mod unix_override_tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("guest");
             let dial = dir.path().join("dial");
+            let listener = UnixListener::bind(&path).unwrap();
             let nat = VmUserspaceNat::new(&dial);
             nat.register_unix_override(1339, path.clone());
             let start = nat.prepare_spawn().unwrap();
             let mut client = UnixStream::connect(&dial).await.unwrap();
             client.write_all(b"DIAL tcp 1339\nping").await.unwrap();
             let mut response = [0; 3];
-            assert!(matches!(
-                client.try_read(&mut response),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-            ));
-            let listener = UnixListener::bind(&path).unwrap();
+            let early = tokio::time::timeout(Duration::from_millis(50), async {
+                tokio::select! {
+                    res = listener.accept() => { let _ = res; }
+                    res = client.read(&mut response) => { let _ = res; }
+                }
+            })
+            .await;
+            assert!(
+                early.is_err(),
+                "dial must stay queued until start() is called"
+            );
             let task = start();
             let (mut server, _) = listener.accept().await.unwrap();
             client.read_exact(&mut response).await.unwrap();
@@ -1754,6 +1769,41 @@ mod unix_override_tests {
             server.read_exact(&mut request).await.unwrap();
             assert_eq!(&request, b"ping");
             task.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_reactor_stops_accepting_unix_override_dials() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for i in 0..10 {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join(format!("guest-{i}"));
+                let dial = dir.path().join(format!("dial-{i}"));
+                let listener = UnixListener::bind(&path).unwrap();
+                let nat = VmUserspaceNat::new(&dial);
+                nat.register_unix_override(1339, path.clone());
+                let start = nat.prepare_spawn().unwrap();
+                let task = start();
+                task.abort();
+                let _ = task.await;
+                drop(nat);
+
+                let dial_res =
+                    tokio::time::timeout(Duration::from_millis(200), dial_guest_tcp(&dial, 1339))
+                        .await;
+                assert!(
+                    matches!(dial_res, Ok(Err(_))),
+                    "dial after reactor cancellation must fail cleanly, got {dial_res:?}"
+                );
+                let accepted =
+                    tokio::time::timeout(Duration::from_millis(30), listener.accept()).await;
+                assert!(
+                    accepted.is_err(),
+                    "upstream listener must not accept dials after reactor cancellation"
+                );
+            }
         })
         .await
         .unwrap();
