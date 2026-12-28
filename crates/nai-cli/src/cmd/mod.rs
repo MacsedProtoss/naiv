@@ -4,6 +4,7 @@ pub mod completion;
 pub mod context;
 pub mod cp;
 pub mod daemon;
+pub mod device;
 pub mod exec;
 pub mod gui;
 pub mod image;

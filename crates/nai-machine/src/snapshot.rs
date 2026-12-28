@@ -403,7 +403,7 @@ impl<M: crate::Machine> VmMachine<M> {
         }
         if let Some(port) = blob.nat_next_ephemeral_port {
             if let Some(net) = &self.net_backend {
-                net.channel().set_next_ephemeral_port(port);
+                net.channel().restore_ephemeral_port(port);
             }
         }
         if let Some(ref pl011) = blob.devices.pl011 {
@@ -419,7 +419,7 @@ impl<M: crate::Machine> VmMachine<M> {
             fs.backend.restore_snapshot(snap);
         }
         if let (Some(ref xhci_dev), Some(ref xhci_snap)) = (&self.xhci, &blob.devices.xhci) {
-            xhci_dev.restore_state(xhci_snap);
+            xhci_dev.restore_state(xhci_snap)?;
         }
         if let (Some(ref balloon), Some(ref balloon_snap)) =
             (&self.balloon_backend, &blob.devices.balloon)

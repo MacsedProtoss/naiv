@@ -24,7 +24,8 @@ typedef struct NaiRecorderConfig {
     uint32_t    max_fps;               /* 0 = uncapped VFR */
     uint32_t    bitrate_bps;           /* 0 = auto based on resolution & codec */
     uint32_t    keyframe_interval_sec; /* 0 = default 2s */
-    uint32_t    fragment_interval_sec; /* 0 = default 2s (crash-safe fMP4) */
+    uint32_t    fragment_interval_sec; /* 0 = default 2s (crash-safe fMP4); ignored when faststart != 0 */
+    uint8_t     faststart;             /* non-zero = single-moov faststart MP4 (moov before mdat) */
     bool        realtime;              /* true for live recording */
     bool        enable_audio;          /* true to mux AAC audio track into the same MP4 */
     uint32_t    audio_sample_rate;     /* 0 = default 48000 Hz */

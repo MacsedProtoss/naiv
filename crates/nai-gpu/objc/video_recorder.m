@@ -377,7 +377,7 @@ static bool init_pipeline(
         ? r->cfg.bitrate_bps
         : compute_default_bitrate(w, h, r->cfg.max_fps, codec);
     uint32_t keyframe_sec = r->cfg.keyframe_interval_sec ? r->cfg.keyframe_interval_sec : 2;
-    uint32_t frag_sec = r->cfg.fragment_interval_sec ? r->cfg.fragment_interval_sec : 2;
+    uint32_t frag_sec = r->cfg.faststart ? 0 : (r->cfg.fragment_interval_sec ? r->cfg.fragment_interval_sec : 2);
     uint32_t expected_fps = r->cfg.max_fps ? r->cfg.max_fps : 30;
 
     /* 1. Hardware BGRA -> NV12 BT.709 + Letterbox VTPixelTransferSession. */
@@ -549,6 +549,8 @@ static bool init_pipeline(
         writer.movieFragmentInterval = CMTimeMakeWithSeconds((double)frag_sec, 600);
     } else {
         writer.shouldOptimizeForNetworkUse = YES;
+        writer.movieFragmentInterval = kCMTimeInvalid;
+        writer.directoryForTemporaryFiles = [writer.outputURL URLByDeletingLastPathComponent];
     }
 
     r->xfer_session = xfer;

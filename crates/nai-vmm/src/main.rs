@@ -675,7 +675,7 @@ async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<()> 
     //    (a) `SmoltcpEngine` starts from the persisted `nat_next_ephemeral_port` before any
     //        inbound `dial.sock` client can race in on port 40000 (`TIME_WAIT` collision), and
     //    (b) `ParavirtualizedGraphics` can restore PGDevice/PGIOSurfaceHostDevice atomically.
-    let restored_blob = if let Some(ref vmstate_path) = restored_vmstate {
+    let mut restored_blob = if let Some(ref vmstate_path) = restored_vmstate {
         Some(VmStateBlob::read_from_file(vmstate_path)?)
     } else {
         None
@@ -690,9 +690,11 @@ async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<()> 
     let (nat, _nat_task, _dial_sock_guard) = start_userspace_nat(
         &dial_sock,
         config.initial_network_snapshot(),
+        // Consume the cursor before accepting dials. Restoring devices later
+        // must not rewind the cursor after the reactor has allocated ports.
         restored_blob
-            .as_ref()
-            .and_then(|b| b.nat_next_ephemeral_port),
+            .as_mut()
+            .and_then(|b| b.nat_next_ephemeral_port.take()),
         has_nic,
     )?;
     let port_forwards =
@@ -835,7 +837,7 @@ async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<()> 
                         let streaming = cam_machine
                             .xhci
                             .as_ref()
-                            .map(|x| x.camera_status().streaming)
+                            .map(|x| x.is_any_streaming())
                             .unwrap_or(false);
                         if streaming {
                             std::thread::sleep(Duration::from_millis(2));
@@ -1126,7 +1128,8 @@ fn run_standalone_recorder(
             Some(bitrate_bps)
         },
         keyframe_interval_sec: 2,
-        fragment_interval_sec: if faststart { 0 } else { 2 },
+        fragment_interval_sec: 2,
+        faststart,
         realtime: true,
         enable_audio: true,
         audio_sample_rate: 48_000,
@@ -1263,7 +1266,7 @@ fn start_userspace_nat(
     let nat = VmUserspaceNat::with_snapshot(dial_sock, snapshot)?;
     if let Some(port) = restored_next_ephemeral_port {
         use nai_devices::NetFrameChannel;
-        nat.set_next_ephemeral_port(port);
+        nat.restore_ephemeral_port(port);
     }
     let nat_task = has_nic.then(|| nat.spawn()).transpose()?;
     let dial_sock_guard = nat_task
@@ -1276,6 +1279,21 @@ fn start_userspace_nat(
 mod tests {
     use super::*;
     use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
+
+    #[tokio::test]
+    async fn nat_startup_skips_saved_ports_only_on_restore() {
+        use nai_devices::NetFrameChannel;
+        for (saved, expected) in [(None, 40000), (Some(40000), 40064), (Some(60000), 40063)] {
+            let (nat, _, _) = start_userspace_nat(
+                Path::new("unused.dial.sock"),
+                VmNetworkRoutingSnapshot::default(),
+                saved,
+                false,
+            )
+            .unwrap();
+            assert_eq!(nat.next_ephemeral_port(), Some(expected));
+        }
+    }
 
     #[tokio::test]
     async fn pre_bind_policy_failure_leaves_existing_listener_reachable() {

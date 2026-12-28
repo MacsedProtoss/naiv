@@ -135,12 +135,12 @@ impl CameraSourceSpec {
                 .parse::<u32>()
                 .map_err(|e| anyhow::anyhow!("invalid height '{h_s}': {e}"))?;
             anyhow::ensure!(
-                width >= 16
-                    && height >= 16
+                (16..=4096).contains(&width)
+                    && (16..=4096).contains(&height)
                     && width % 2 == 0
                     && height % 2 == 0
                     && (1..=120).contains(&fps),
-                "invalid test-pattern geometry {}x{}@{} (must be even >=16, fps 1..=120)",
+                "invalid test-pattern geometry {}x{}@{} (must be even 16..=4096, fps 1..=120)",
                 width,
                 height,
                 fps
@@ -272,6 +272,7 @@ pub struct UvcCamera {
     overlay: Option<LabelOverlay>,
     serial: String,
     product_name: String,
+    product_id: u16,
     configuration: u8,
     streaming: bool,
     probe: [u8; UVC_PROBE_COMMIT_LEN],
@@ -288,7 +289,12 @@ pub struct UvcCamera {
 
 impl UvcCamera {
     pub fn new(serial: String, product_name: String) -> Self {
+        Self::new_with_pid(serial, product_name, 0x0010)
+    }
+
+    pub fn new_with_pid(serial: String, product_name: String, product_id: u16) -> Self {
         let mut cam = Self {
+            product_id,
             source: None,
             overlay: None,
             serial,
@@ -722,8 +728,8 @@ impl UvcCamera {
             9,    // bMaxPacketSize0 = 2^9 = 512 (SuperSpeed mandatory)
             0x36,
             0x1B, // idVendor = 0x1B36 (RedHat/QEMU generic)
-            0x10,
-            0x00, // idProduct = 0x0010 (nai Virtual UVC Camera)
+            (self.product_id & 0xFF) as u8,
+            (self.product_id >> 8) as u8, // idProduct (0x0010 primary, 0x0011 secondary)
             0x00,
             0x01, // bcdDevice = 1.00
             1,    // iManufacturer
