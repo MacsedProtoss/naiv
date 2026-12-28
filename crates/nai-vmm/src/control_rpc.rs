@@ -1124,7 +1124,15 @@ async fn handle_control_rpc<M: nai_machine::Machine>(
                     "VM has no virtual xHCI USB camera controller",
                 );
             };
-            RpcResponse::ok(req.id, serde_json::to_value(xhci.camera_status()).unwrap())
+            let idx = req
+                .params
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            match xhci.camera_status_at(idx) {
+                Ok(status) => RpcResponse::ok(req.id, serde_json::to_value(status).unwrap()),
+                Err(e) => RpcResponse::err(req.id, -32602, format!("{e:#}")),
+            }
         }
         "camera_attach" => {
             let Some(ref xhci) = machine.xhci else {
@@ -1134,6 +1142,11 @@ async fn handle_control_rpc<M: nai_machine::Machine>(
                     "VM has no virtual xHCI USB camera controller",
                 );
             };
+            let idx = req
+                .params
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
             let Some(source_str) = req.params.get("source").and_then(|v| v.as_str()) else {
                 return RpcResponse::err(req.id, -32602, "missing 'source' parameter");
             };
@@ -1142,7 +1155,7 @@ async fn handle_control_rpc<M: nai_machine::Machine>(
                 Ok(s) => s,
                 Err(e) => return RpcResponse::err(req.id, -32602, format!("{e:#}")),
             };
-            match xhci.attach_camera(spec, label) {
+            match xhci.attach_camera_at(idx, spec, label) {
                 Ok(status) => RpcResponse::ok(req.id, serde_json::to_value(status).unwrap()),
                 Err(e) => RpcResponse::err(req.id, -32000, format!("camera_attach failed: {e:#}")),
             }
@@ -1155,9 +1168,16 @@ async fn handle_control_rpc<M: nai_machine::Machine>(
                     "VM has no virtual xHCI USB camera controller",
                 );
             };
+            let idx = req
+                .params
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
             let label = req.params.get("label").and_then(|v| v.as_str());
-            xhci.set_label(label);
-            RpcResponse::ok(req.id, serde_json::to_value(xhci.camera_status()).unwrap())
+            match xhci.set_label_at(idx, label) {
+                Ok(status) => RpcResponse::ok(req.id, serde_json::to_value(status).unwrap()),
+                Err(e) => RpcResponse::err(req.id, -32602, format!("{e:#}")),
+            }
         }
         "camera_detach" => {
             let Some(ref xhci) = machine.xhci else {
@@ -1167,8 +1187,15 @@ async fn handle_control_rpc<M: nai_machine::Machine>(
                     "VM has no virtual xHCI USB camera controller",
                 );
             };
-            xhci.detach_camera();
-            RpcResponse::ok(req.id, serde_json::to_value(xhci.camera_status()).unwrap())
+            let idx = req
+                .params
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            match xhci.detach_camera_at(idx) {
+                Ok(status) => RpcResponse::ok(req.id, serde_json::to_value(status).unwrap()),
+                Err(e) => RpcResponse::err(req.id, -32602, format!("{e:#}")),
+            }
         }
         "record_start" => {
             if machine.display.is_none() {

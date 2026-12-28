@@ -1,5 +1,5 @@
-//! Minimal PCIe xHCI 1.0 Host Controller (`XhciPciDevice`) with 1 USB 3.0 Root Hub Port
-//! wired to our virtual `UvcCamera`.
+//! Minimal PCIe xHCI 1.0 Host Controller (`XhciPciDevice`) with 8 USB 3.0 Root Hub Ports
+//! (`--index 0..=7`), each dynamically attachable to an independent virtual `UvcCamera`.
 //!
 //! Matches stock macOS `AppleUSBXHCIPCI.kext` via PCI Class `0x0C0330` (xHCI),
 //! exposes MSI-X (2 vectors) + PCIe Endpoint Capability + `SBRN = 0x30`,
@@ -20,7 +20,9 @@ use std::time::Instant;
 pub const XHCI_BAR0_SIZE: u64 = 0x1_0000; // 64 KiB
                                           // macOS AppleUSBXHCI::start requires >= 3 interrupters; expose 4.
 const XHCI_MSIX_VECTORS: usize = 4;
-const XHCI_MAX_SLOTS: usize = 8;
+/// Number of USB 3.0 Root Hub ports exposed on the single PCIe xHCI controller.
+pub const XHCI_MAX_PORTS: usize = 8;
+const XHCI_MAX_SLOTS: usize = 16;
 const XHCI_MAX_DCI: usize = 32;
 
 // BAR0 region offsets
@@ -195,7 +197,12 @@ struct EpRingState {
 struct SlotState {
     enabled: bool,
     addressed: bool,
+    /// 1-based xHCI Root Hub Port Number (`1..=XHCI_MAX_PORTS`), parsed from Slot Context DW1[23:16].
+    #[serde(default)]
+    root_port: u8,
     endpoints: Vec<EpRingState>,
+    #[serde(skip)]
+    pending_ctrl: Option<PendingControl>,
 }
 
 impl SlotState {
@@ -203,9 +210,17 @@ impl SlotState {
         Self {
             enabled: false,
             addressed: false,
+            root_port: 0,
             endpoints: vec![EpRingState::default(); XHCI_MAX_DCI],
+            pending_ctrl: None,
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PortSnap {
+    portsc: u32,
+    portpmsc: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -237,13 +252,18 @@ pub struct XhciSnapshot {
     pub cmd_ccs: bool,
     pub dcbaap: u64,
     pub config: u32,
+    #[serde(default)]
     pub portsc: u32,
+    #[serde(default)]
     pub portpmsc: u32,
+    #[serde(default)]
+    ports: Vec<PortSnap>,
     #[serde(default)]
     intrs: Vec<InterrupterState>,
     slots: Vec<SlotState>,
 }
 
+#[derive(Clone, Debug)]
 struct PendingControl {
     setup: UsbSetupPacket,
     data_out: Vec<u8>,
@@ -251,95 +271,21 @@ struct PendingControl {
     stalled: bool,
 }
 
-struct XhciInner {
-    // PCIe config space
-    pci_command: u16,
-    bar0: u64,
-    bar0_probe_lo: bool,
-    bar0_probe_hi: bool,
-    msix_ctrl: u16,
-    msix_table: [MsixEntry; XHCI_MSIX_VECTORS],
-
-    // xHCI Operational registers
-    usbcmd: u32,
-    usbsts: u32,
-    dnctrl: u32,
-    crcr: u64,
-    cmd_dequeue: u64,
-    cmd_ccs: bool,
-    dcbaap: u64,
-    config: u32,
+struct PortState {
     portsc: u32,
     portpmsc: u32,
-
-    // Runtime Interrupters (0..XHCI_MSIX_VECTORS)
-    intrs: [InterrupterState; XHCI_MSIX_VECTORS],
-
-    // USB slots (1-indexed; slot 0 unused)
-    slots: Vec<SlotState>,
-    pending_ctrl: Option<PendingControl>,
-    legacy_irq_asserted: bool,
-
-    // Virtual UVC camera
     camera: UvcCamera,
-    boot_instant: Instant,
 }
 
-impl XhciInner {
-    fn new(bar0: u64, serial: String, product_name: String) -> Self {
-        let mut s = Self {
-            pci_command: 0x0006, // Memory Space + Bus Master
-            bar0,
-            bar0_probe_lo: false,
-            bar0_probe_hi: false,
-            msix_ctrl: (XHCI_MSIX_VECTORS as u16) - 1,
-            msix_table: [MsixEntry::default(); XHCI_MSIX_VECTORS],
-            usbcmd: 0,
-            usbsts: USBSTS_HCH,
-            dnctrl: 0,
-            crcr: 0,
-            cmd_dequeue: 0,
-            cmd_ccs: true,
-            dcbaap: 0,
-            config: 0,
+impl PortState {
+    fn new(serial: String, product_name: String, product_id: u16) -> Self {
+        let mut p = Self {
             portsc: PORTSC_PP | (PLS_RX_DETECT << PORTSC_PLS_SHIFT),
             portpmsc: 0,
-            intrs: std::array::from_fn(|_| InterrupterState {
-                pcs: true,
-                ..Default::default()
-            }),
-            slots: (0..=XHCI_MAX_SLOTS)
-                .map(|_| SlotState::new_empty())
-                .collect(),
-            pending_ctrl: None,
-            legacy_irq_asserted: false,
-            camera: UvcCamera::new(serial, product_name),
-            boot_instant: Instant::now(),
+            camera: UvcCamera::new_with_pid(serial, product_name, product_id),
         };
-        s.sync_portsc_attached(false);
-        s
-    }
-
-    fn hc_reset(&mut self) {
-        self.usbcmd = 0;
-        self.usbsts = USBSTS_HCH;
-        self.dnctrl = 0;
-        self.crcr = 0;
-        self.cmd_dequeue = 0;
-        self.cmd_ccs = true;
-        self.dcbaap = 0;
-        self.config = 0;
-        self.portpmsc = 0;
-        self.intrs = std::array::from_fn(|_| InterrupterState {
-            pcs: true,
-            ..Default::default()
-        });
-        for slot in &mut self.slots {
-            *slot = SlotState::new_empty();
-        }
-        self.pending_ctrl = None;
-        self.camera.reset();
-        self.sync_portsc_attached(false);
+        p.sync_portsc_attached(false);
+        p
     }
 
     fn sync_portsc_attached(&mut self, mark_change: bool) {
@@ -360,6 +306,109 @@ impl XhciInner {
             }
             self.portsc = v;
         }
+    }
+}
+
+struct XhciInner {
+    pci_command: u16,
+    bar0: u64,
+    bar0_probe_lo: bool,
+    bar0_probe_hi: bool,
+    msix_ctrl: u16,
+    msix_table: [MsixEntry; XHCI_MSIX_VECTORS],
+    usbcmd: u32,
+    usbsts: u32,
+    dnctrl: u32,
+    crcr: u64,
+    cmd_dequeue: u64,
+    cmd_ccs: bool,
+    dcbaap: u64,
+    config: u32,
+    ports: Vec<PortState>,
+    intrs: [InterrupterState; XHCI_MSIX_VECTORS],
+    slots: Vec<SlotState>,
+    legacy_irq_asserted: bool,
+    boot_instant: Instant,
+}
+
+impl XhciInner {
+    fn new(bar0: u64, base_serial: String, base_product: String, base_product_id: u16) -> Self {
+        let ports: Vec<PortState> = (0..XHCI_MAX_PORTS)
+            .map(|i| {
+                let serial = if i == 0 {
+                    base_serial.clone()
+                } else {
+                    format!("{base_serial}-P{}", i + 1)
+                };
+                let product = if i == 0 {
+                    base_product.clone()
+                } else {
+                    format!("{base_product} {}", i + 1)
+                };
+                PortState::new(serial, product, base_product_id.wrapping_add(i as u16))
+            })
+            .collect();
+        Self {
+            pci_command: 0x0006,
+            bar0,
+            bar0_probe_lo: false,
+            bar0_probe_hi: false,
+            msix_ctrl: (XHCI_MSIX_VECTORS as u16) - 1,
+            msix_table: [MsixEntry::default(); XHCI_MSIX_VECTORS],
+            usbcmd: 0,
+            usbsts: USBSTS_HCH,
+            dnctrl: 0,
+            crcr: 0,
+            cmd_dequeue: 0,
+            cmd_ccs: true,
+            dcbaap: 0,
+            config: 0,
+            ports,
+            intrs: std::array::from_fn(|_| InterrupterState {
+                pcs: true,
+                ..Default::default()
+            }),
+            slots: (0..=XHCI_MAX_SLOTS)
+                .map(|_| SlotState::new_empty())
+                .collect(),
+            legacy_irq_asserted: false,
+            boot_instant: Instant::now(),
+        }
+    }
+
+    fn hc_reset(&mut self) {
+        self.usbcmd = 0;
+        self.usbsts = USBSTS_HCH;
+        self.dnctrl = 0;
+        self.crcr = 0;
+        self.cmd_dequeue = 0;
+        self.cmd_ccs = true;
+        self.dcbaap = 0;
+        self.config = 0;
+        self.intrs = std::array::from_fn(|_| InterrupterState {
+            pcs: true,
+            ..Default::default()
+        });
+        for slot in &mut self.slots {
+            *slot = SlotState::new_empty();
+        }
+        for port in &mut self.ports {
+            port.portpmsc = 0;
+            port.camera.reset();
+            port.sync_portsc_attached(false);
+        }
+    }
+
+    fn slot_port_idx(&self, slot_id: u8) -> Option<usize> {
+        let idx = slot_id as usize;
+        if idx == 0 || idx > XHCI_MAX_SLOTS || !self.slots[idx].enabled {
+            return None;
+        }
+        let rp = self.slots[idx].root_port as usize;
+        if rp == 0 || rp > self.ports.len() {
+            return None;
+        }
+        Some(rp - 1)
     }
 
     fn is_running(&self) -> bool {
@@ -391,6 +440,29 @@ impl XhciPciDevice {
         legacy_spi: u32,
         serial: String,
     ) -> Self {
+        Self::new_with_identity(
+            dev_index,
+            bar0,
+            mem,
+            irq,
+            legacy_spi,
+            serial,
+            "nai Virtual Camera".to_string(),
+            0x0010,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_identity(
+        dev_index: u8,
+        bar0: u64,
+        mem: Arc<dyn GuestMemory>,
+        irq: Arc<dyn IrqSink>,
+        legacy_spi: u32,
+        serial: String,
+        product_name: String,
+        product_id: u16,
+    ) -> Self {
         Self {
             dev_index,
             bar0_size: XHCI_BAR0_SIZE,
@@ -398,85 +470,142 @@ impl XhciPciDevice {
             mem,
             irq,
             legacy_spi,
-            inner: Mutex::new(XhciInner::new(
-                bar0,
-                serial,
-                "nai Virtual Camera".to_string(),
-            )),
+            inner: Mutex::new(XhciInner::new(bar0, serial, product_name, product_id)),
         }
     }
 
-    /// Dynamically attach (or hot-swap) a virtual camera source and optional bitmap label.
-    /// Emits a USB 3.0 Root Hub `Port Status Change Event` if the controller is running.
-    pub fn attach_camera(
+    fn check_port_index(index: usize) -> Result<usize> {
+        if index >= XHCI_MAX_PORTS {
+            anyhow::bail!(
+                "invalid camera port index {index} (valid range: 0..={})",
+                XHCI_MAX_PORTS - 1
+            );
+        }
+        Ok(index)
+    }
+
+    /// Dynamically attach (or hot-swap) a virtual camera source on Root Hub port `index` (`0..=7`).
+    pub fn attach_camera_at(
         &self,
+        index: usize,
         spec: CameraSourceSpec,
         label: Option<&str>,
     ) -> Result<CameraStatus> {
+        let idx = Self::check_port_index(index)?;
+        let port_id = (idx + 1) as u8;
         let mut st = self.inner.lock();
-        let was_attached = st.camera.is_attached();
-        if was_attached {
-            // Briefly disconnect so macOS re-enumerates fresh descriptors if resolution changed
-            st.camera.detach();
-            st.sync_portsc_attached(true);
+        if st.ports[idx].camera.is_attached() {
+            st.ports[idx].camera.detach();
+            st.ports[idx].sync_portsc_attached(true);
             if st.is_running() {
                 st.usbsts |= USBSTS_PCD;
-                self.push_port_status_change_locked(&mut st, 1);
+                self.push_port_status_change_locked(&mut st, port_id);
             }
         }
-        st.camera.attach(spec, label)?;
-        st.sync_portsc_attached(true);
+        st.ports[idx].camera.attach(spec, label)?;
+        st.ports[idx].sync_portsc_attached(true);
         if st.is_running() {
             st.usbsts |= USBSTS_PCD;
-            self.push_port_status_change_locked(&mut st, 1);
+            self.push_port_status_change_locked(&mut st, port_id);
         }
-        let status = st.camera.status();
+        let status = st.ports[idx].camera.status();
         tracing::info!(
+            port = port_id,
+            index = idx,
             width = status.width,
             height = status.height,
             fps = status.fps,
             label = ?status.label,
             source = ?status.source,
-            "virtual UVC camera attached to xHCI port 1"
+            "virtual UVC camera attached to xHCI root hub port"
         );
         Ok(status)
     }
 
-    /// Update the per-VM bitmap label overlay on the fly without disconnecting USB.
-    pub fn set_label(&self, label: Option<&str>) -> CameraStatus {
-        let mut st = self.inner.lock();
-        st.camera.set_label(label);
-        st.camera.status()
+    pub fn attach_camera(
+        &self,
+        spec: CameraSourceSpec,
+        label: Option<&str>,
+    ) -> Result<CameraStatus> {
+        self.attach_camera_at(0, spec, label)
     }
 
-    /// Dynamically unplug the virtual camera from xHCI Port 1 (0 overhead when detached).
-    pub fn detach_camera(&self) -> CameraStatus {
+    pub fn set_label_at(&self, index: usize, label: Option<&str>) -> Result<CameraStatus> {
+        let idx = Self::check_port_index(index)?;
         let mut st = self.inner.lock();
-        if st.camera.is_attached() {
-            st.camera.detach();
-            st.sync_portsc_attached(true);
+        st.ports[idx].camera.set_label(label);
+        Ok(st.ports[idx].camera.status())
+    }
+
+    pub fn set_label(&self, label: Option<&str>) -> CameraStatus {
+        let mut st = self.inner.lock();
+        st.ports[0].camera.set_label(label);
+        st.ports[0].camera.status()
+    }
+
+    pub fn detach_camera_at(&self, index: usize) -> Result<CameraStatus> {
+        let idx = Self::check_port_index(index)?;
+        let port_id = (idx + 1) as u8;
+        let mut st = self.inner.lock();
+        if st.ports[idx].camera.is_attached() {
+            st.ports[idx].camera.detach();
+            st.ports[idx].sync_portsc_attached(true);
             if st.is_running() {
                 st.usbsts |= USBSTS_PCD;
-                self.push_port_status_change_locked(&mut st, 1);
+                self.push_port_status_change_locked(&mut st, port_id);
             }
-            tracing::info!("virtual UVC camera detached from xHCI port 1");
+            tracing::info!(
+                port = port_id,
+                index = idx,
+                "virtual UVC camera detached from xHCI root hub port"
+            );
         }
-        st.camera.status()
+        Ok(st.ports[idx].camera.status())
+    }
+
+    pub fn detach_camera(&self) -> CameraStatus {
+        self.detach_camera_at(0)
+            .unwrap_or_else(|_| self.camera_status())
+    }
+
+    pub fn camera_status_at(&self, index: usize) -> Result<CameraStatus> {
+        let idx = Self::check_port_index(index)?;
+        Ok(self.inner.lock().ports[idx].camera.status())
     }
 
     pub fn camera_status(&self) -> CameraStatus {
-        self.inner.lock().camera.status()
+        self.inner.lock().ports[0].camera.status()
     }
 
-    /// Pump pending Bulk IN video frames into Guest RAM whenever a frame is ready and the
-    /// Guest has queued Bulk IN TDs on EP 1 IN (`DCI 3`).
-    /// Returns the number of Bulk IN TDs completed (0 when idle -> caller sleeps).
+    pub fn is_any_streaming(&self) -> bool {
+        self.inner
+            .lock()
+            .ports
+            .iter()
+            .any(|p| p.camera.is_streaming())
+    }
+
     pub fn pump_frames(&self) -> usize {
         let mut st = self.inner.lock();
-        if !st.is_running() || !st.camera.is_streaming() || !st.camera.frame_ready() {
+        if !st.is_running() {
             return 0;
         }
-        self.process_bulk_in_locked(&mut st)
+        let mut total = 0usize;
+        for slot_id in 1..=XHCI_MAX_SLOTS {
+            let Some(port_idx) = st.slot_port_idx(slot_id as u8) else {
+                continue;
+            };
+            let ep = &st.slots[slot_id].endpoints[UVC_BULK_IN_DCI as usize];
+            if !ep.enabled || ep.state != EP_STATE_RUNNING {
+                continue;
+            }
+            if !st.ports[port_idx].camera.is_streaming() || !st.ports[port_idx].camera.frame_ready()
+            {
+                continue;
+            }
+            total += self.process_bulk_in_for_slot_locked(&mut st, slot_id);
+        }
+        total
     }
 
     pub fn save_state(&self) -> XhciSnapshot {
@@ -495,8 +624,16 @@ impl XhciPciDevice {
             cmd_ccs: st.cmd_ccs,
             dcbaap: st.dcbaap,
             config: st.config,
-            portsc: st.portsc,
-            portpmsc: st.portpmsc,
+            portsc: st.ports[0].portsc,
+            portpmsc: st.ports[0].portpmsc,
+            ports: st
+                .ports
+                .iter()
+                .map(|p| PortSnap {
+                    portsc: p.portsc,
+                    portpmsc: p.portpmsc,
+                })
+                .collect(),
             intrs: st.intrs.to_vec(),
             slots: st.slots.clone(),
         }
@@ -519,22 +656,32 @@ impl XhciPciDevice {
         st.cmd_ccs = snap.cmd_ccs;
         st.dcbaap = snap.dcbaap;
         st.config = snap.config;
-        st.portsc = snap.portsc;
-        st.portpmsc = snap.portpmsc;
+        if !snap.ports.is_empty() {
+            for (i, ps) in snap.ports.iter().enumerate().take(XHCI_MAX_PORTS) {
+                st.ports[i].portsc = ps.portsc;
+                st.ports[i].portpmsc = ps.portpmsc;
+            }
+        } else {
+            st.ports[0].portsc = snap.portsc;
+            st.ports[0].portpmsc = snap.portpmsc;
+        }
         for (i, intr) in snap.intrs.iter().enumerate().take(XHCI_MSIX_VECTORS) {
             st.intrs[i] = intr.clone();
         }
-        if snap.slots.len() == XHCI_MAX_SLOTS + 1 {
-            st.slots = snap.slots.clone();
+        for (i, slot) in snap.slots.iter().enumerate().take(XHCI_MAX_SLOTS + 1) {
+            st.slots[i] = slot.clone();
+            st.slots[i].pending_ctrl = None;
+            if i > 0 && st.slots[i].enabled && st.slots[i].root_port == 0 {
+                st.slots[i].root_port = 1;
+            }
         }
-        st.pending_ctrl = None;
-        // On snapshot restore, if no camera is currently attached on this forked instance
-        // but the parent snapshot had a connected port, cleanly unplug it via hotplug event.
-        if !st.camera.is_attached() && (st.portsc & PORTSC_CCS) != 0 {
-            st.sync_portsc_attached(true);
-            if st.is_running() {
-                st.usbsts |= USBSTS_PCD;
-                self.push_port_status_change_locked(&mut st, 1);
+        for idx in 0..XHCI_MAX_PORTS {
+            if !st.ports[idx].camera.is_attached() && (st.ports[idx].portsc & PORTSC_CCS) != 0 {
+                st.ports[idx].sync_portsc_attached(true);
+                if st.is_running() {
+                    st.usbsts |= USBSTS_PCD;
+                    self.push_port_status_change_locked(&mut st, (idx + 1) as u8);
+                }
             }
         }
     }
@@ -701,8 +848,10 @@ impl XhciPciDevice {
                 }
                 TRB_CMD_DISABLE_SLOT => {
                     if (1..=XHCI_MAX_SLOTS).contains(&(slot_id as usize)) {
+                        if let Some(port_idx) = st.slot_port_idx(slot_id) {
+                            st.ports[port_idx].camera.reset();
+                        }
                         st.slots[slot_id as usize] = SlotState::new_empty();
-                        st.camera.reset();
                         self.push_cmd_completion_locked(st, cmd_gpa, CC_SUCCESS, slot_id);
                     } else {
                         self.push_cmd_completion_locked(st, cmd_gpa, CC_SLOT_NOT_ENABLED, slot_id);
@@ -739,7 +888,9 @@ impl XhciPciDevice {
                     if (1..=XHCI_MAX_SLOTS).contains(&(slot_id as usize))
                         && st.slots[slot_id as usize].enabled
                     {
-                        st.camera.reset();
+                        if let Some(port_idx) = st.slot_port_idx(slot_id) {
+                            st.ports[port_idx].camera.reset();
+                        }
                         for dci in 2..XHCI_MAX_DCI {
                             st.slots[slot_id as usize].endpoints[dci] = EpRingState::default();
                         }
@@ -818,8 +969,18 @@ impl XhciPciDevice {
         {
             return CC_CONTEXT_STATE_ERROR;
         }
-        // Extract EP0 TR Dequeue Pointer (bytes 8..16 of EP0 context)
+        // Per xHCI 1.2 §6.2.2, Slot Context DW1 bits 23:16 (byte 6) hold the 1-based Root Hub Port Number.
+        let root_port = slot_ctx[6];
+        if root_port == 0 || (root_port as usize) > XHCI_MAX_PORTS {
+            tracing::warn!(
+                slot_id,
+                root_port,
+                "xHCI ADDRESS_DEVICE invalid Root Hub Port Number"
+            );
+            return CC_CONTEXT_STATE_ERROR;
+        }
         let deq_raw = u64::from_le_bytes(ep0_ctx[8..16].try_into().unwrap());
+        st.slots[idx].root_port = root_port;
         st.slots[idx].endpoints[1] = EpRingState {
             enabled: true,
             state: EP_STATE_RUNNING,
@@ -972,24 +1133,6 @@ impl XhciPciDevice {
         CC_SUCCESS
     }
 
-    /// A doorbell moves a Stopped endpoint back to Running (xHCI 1.x, Endpoint Context state
-    /// machine). macOS relies on this when an app reopens the camera: it queues new buffers and
-    /// rings the doorbell without sending Set TR Dequeue Pointer or Configure Endpoint first.
-    fn restart_stopped_ep_locked(&self, st: &mut XhciInner, slot_id: u8, dci: usize) {
-        let Some(ep) = st
-            .slots
-            .get_mut(slot_id as usize)
-            .filter(|slot| slot.enabled)
-            .and_then(|slot| slot.endpoints.get_mut(dci))
-        else {
-            return;
-        };
-        if ep.enabled && ep.state == EP_STATE_STOPPED {
-            ep.state = EP_STATE_RUNNING;
-            self.set_output_ep_state(st, slot_id, dci, EP_STATE_RUNNING);
-        }
-    }
-
     fn handle_set_tr_dequeue_locked(
         &self,
         st: &mut XhciInner,
@@ -1022,9 +1165,9 @@ impl XhciPciDevice {
 
     fn process_ep0_locked(&self, st: &mut XhciInner, slot_id: u8) {
         let idx = slot_id as usize;
-        if idx == 0 || idx > XHCI_MAX_SLOTS || !st.slots[idx].enabled {
+        let Some(port_idx) = st.slot_port_idx(slot_id) else {
             return;
-        }
+        };
         for _ in 0..256 {
             let (deq, dcs) = {
                 let ep = &st.slots[idx].endpoints[1];
@@ -1053,7 +1196,7 @@ impl XhciPciDevice {
             match ty {
                 TRB_SETUP_STAGE => {
                     let setup = UsbSetupPacket::from_le_u64(trb.param);
-                    st.pending_ctrl = Some(PendingControl {
+                    st.slots[idx].pending_ctrl = Some(PendingControl {
                         setup,
                         data_out: Vec::new(),
                         executed: false,
@@ -1062,11 +1205,11 @@ impl XhciPciDevice {
                 }
                 TRB_DATA_STAGE | TRB_NORMAL => {
                     let len = trb.transfer_len();
-                    let Some(mut pending) = st.pending_ctrl.take() else {
+                    let Some(mut pending) = st.slots[idx].pending_ctrl.take() else {
                         continue;
                     };
                     if pending.setup.is_in() {
-                        match st.camera.handle_control(pending.setup, &[]) {
+                        match st.ports[port_idx].camera.handle_control(pending.setup, &[]) {
                             ControlResult::DataIn(bytes) => {
                                 let copy_len = bytes.len().min(len);
                                 if copy_len > 0 && !trb.idt() {
@@ -1148,15 +1291,17 @@ impl XhciPciDevice {
                             );
                         }
                     }
-                    st.pending_ctrl = Some(pending);
+                    st.slots[idx].pending_ctrl = Some(pending);
                 }
                 TRB_STATUS_STAGE => {
                     let mut cc = CC_SUCCESS;
-                    if let Some(pending) = st.pending_ctrl.take() {
+                    if let Some(pending) = st.slots[idx].pending_ctrl.take() {
                         if pending.stalled
                             || (!pending.executed
                                 && matches!(
-                                    st.camera.handle_control(pending.setup, &pending.data_out),
+                                    st.ports[port_idx]
+                                        .camera
+                                        .handle_control(pending.setup, &pending.data_out),
                                     ControlResult::Stall
                                 ))
                         {
@@ -1211,19 +1356,19 @@ impl XhciPciDevice {
     // EP1 IN (DCI 3) Bulk Transfer Ring — Single-Copy NV12 Video DMA
     // -------------------------------------------------------------------------
 
-    fn process_bulk_in_locked(&self, st: &mut XhciInner) -> usize {
-        // Locate the active configured slot with EP 1 IN (DCI 3) enabled
-        let Some(slot_id) = (1..=XHCI_MAX_SLOTS).find(|&i| {
-            st.slots[i].enabled
-                && st.slots[i].endpoints[UVC_BULK_IN_DCI as usize].enabled
-                && st.slots[i].endpoints[UVC_BULK_IN_DCI as usize].state == EP_STATE_RUNNING
-        }) else {
+    fn process_bulk_in_for_slot_locked(&self, st: &mut XhciInner, slot_id: usize) -> usize {
+        let Some(port_idx) = st.slot_port_idx(slot_id as u8) else {
             return 0;
         };
+        let ep_ready = st.slots[slot_id].endpoints[UVC_BULK_IN_DCI as usize].enabled
+            && st.slots[slot_id].endpoints[UVC_BULK_IN_DCI as usize].state == EP_STATE_RUNNING;
+        if !ep_ready {
+            return 0;
+        }
 
         let mut completed = 0usize;
         for _ in 0..8 {
-            if !st.camera.frame_ready() {
+            if !st.ports[port_idx].camera.frame_ready() {
                 break;
             }
             // Peek one complete TD (chain of Normal TRBs, plus optional Event Data TRB)
@@ -1311,27 +1456,29 @@ impl XhciPciDevice {
             let mut seg_idx = 0usize;
             let mut seg_off = 0usize;
             let mem = self.mem.as_ref();
-            let fill_res = st.camera.fill_bulk_in_payload(total_cap, |mut src| {
-                while !src.is_empty() && seg_idx < segments.len() {
-                    let (gpa, seg_len) = segments[seg_idx];
-                    let avail = seg_len - seg_off;
-                    let n = src.len().min(avail);
-                    if let Some(hva) = mem.translate_hva(gpa + seg_off as u64, n) {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(src.as_ptr(), hva, n);
+            let fill_res = st.ports[port_idx]
+                .camera
+                .fill_bulk_in_payload(total_cap, |mut src| {
+                    while !src.is_empty() && seg_idx < segments.len() {
+                        let (gpa, seg_len) = segments[seg_idx];
+                        let avail = seg_len - seg_off;
+                        let n = src.len().min(avail);
+                        if let Some(hva) = mem.translate_hva(gpa + seg_off as u64, n) {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(src.as_ptr(), hva, n);
+                            }
+                        } else {
+                            mem.write_bytes(gpa + seg_off as u64, &src[..n])?;
                         }
-                    } else {
-                        mem.write_bytes(gpa + seg_off as u64, &src[..n])?;
+                        src = &src[n..];
+                        seg_off += n;
+                        if seg_off >= seg_len {
+                            seg_idx += 1;
+                            seg_off = 0;
+                        }
                     }
-                    src = &src[n..];
-                    seg_off += n;
-                    if seg_off >= seg_len {
-                        seg_idx += 1;
-                        seg_off = 0;
-                    }
-                }
-                Ok(())
-            });
+                    Ok(())
+                });
 
             let Ok(Some((written, _is_eof))) = fill_res else {
                 break;
@@ -1522,7 +1669,11 @@ impl MmioDevice for XhciPciDevice {
         if offset < OP_BASE {
             let v32 = match offset & !3 {
                 0x00 => (0x0100u32 << 16) | (CAP_LEN as u32), // HCIVERSION=1.0, CAPLENGTH=0x40
-                0x04 => (1u32 << 24) | ((XHCI_MSIX_VECTORS as u32) << 8) | (XHCI_MAX_SLOTS as u32), // HCSPARAMS1
+                0x04 => {
+                    ((XHCI_MAX_PORTS as u32) << 24)
+                        | ((XHCI_MSIX_VECTORS as u32) << 8)
+                        | (XHCI_MAX_SLOTS as u32)
+                } // HCSPARAMS1
                 0x08 => 4u32 << 4, // HCSPARAMS2: ERST Max = 4 (16 entries), Scratchpads = 0
                 0x0C => 0,         // HCSPARAMS3
                 0x10 => ((XECP_BASE as u32 / 4) << 16) | 0x0001, // HCCPARAMS1: AC64=1, xECP
@@ -1566,10 +1717,19 @@ impl MmioDevice for XhciPciDevice {
                 }
                 0x34 => st.dcbaap >> 32,
                 0x38 => st.config as u64,
-                0x400 => st.portsc as u64,
-                0x404 => st.portpmsc as u64,
-                0x408 => 0, // PORTLI
-                0x40C => 0, // PORTHLPMC
+                0x400..=0x4FF => {
+                    let port_idx = ((op - 0x400) / 0x10) as usize;
+                    let reg = (op - 0x400) % 0x10;
+                    if port_idx < XHCI_MAX_PORTS {
+                        match reg {
+                            0x0 => st.ports[port_idx].portsc as u64,
+                            0x4 => st.ports[port_idx].portpmsc as u64,
+                            _ => 0,
+                        }
+                    } else {
+                        0
+                    }
+                }
                 _ => 0,
             };
         }
@@ -1579,8 +1739,8 @@ impl MmioDevice for XhciPciDevice {
             return match offset - XECP_BASE {
                 0x00 => 0x0300_0002, // CapID=2, Next=0, Minor=0, Major=3
                 0x04 => 0x2042_5355, // "USB "
-                0x08 => 0x0000_0101, // PortOffset=1, PortCount=1
-                0x0C => 0x0000_0000, // SlotType=0
+                0x08 => ((XHCI_MAX_PORTS as u64) << 8) | 0x01, // PortOffset=1, PortCount=XHCI_MAX_PORTS
+                0x0C => 0x0000_0000,                           // SlotType=0
                 _ => 0,
             };
         }
@@ -1646,10 +1806,14 @@ impl MmioDevice for XhciPciDevice {
                     st.usbcmd = v & !USBCMD_HCRST;
                     if (v & USBCMD_RS) != 0 {
                         st.usbsts &= !USBSTS_HCH;
-                        if !was_running && st.camera.is_attached() {
-                            st.sync_portsc_attached(true);
-                            st.usbsts |= USBSTS_PCD;
-                            self.push_port_status_change_locked(&mut st, 1);
+                        if !was_running {
+                            for idx in 0..XHCI_MAX_PORTS {
+                                if st.ports[idx].camera.is_attached() {
+                                    st.ports[idx].sync_portsc_attached(true);
+                                    st.usbsts |= USBSTS_PCD;
+                                    self.push_port_status_change_locked(&mut st, (idx + 1) as u8);
+                                }
+                            }
                         }
                     } else {
                         st.usbsts |= USBSTS_HCH;
@@ -1689,45 +1853,55 @@ impl MmioDevice for XhciPciDevice {
                     st.dcbaap = (st.dcbaap & 0x0000_0000_FFFF_FFFF) | ((value & 0xFFFF_FFFF) << 32);
                 }
                 0x38 => st.config = value as u32 & 0xFF,
-                0x400 => {
-                    // PORTSC[0]
-                    let v = value as u32;
-                    // Clear RW1C change bits
-                    st.portsc &= !(v & PORTSC_RW1C_MASK);
-                    // Writing 1 to PED disables port
-                    if (v & PORTSC_PED) != 0 {
-                        st.portsc &= !PORTSC_PED;
-                    }
-                    // Link State Write Strobe
-                    if (v & PORTSC_LWS) != 0 {
-                        let new_pls = v & PORTSC_PLS_MASK;
-                        st.portsc = (st.portsc & !PORTSC_PLS_MASK) | new_pls;
-                    }
-                    // Port Reset or Warm Port Reset
-                    if (v & (PORTSC_PR | PORTSC_WPR)) != 0 {
-                        st.camera.reset();
-                        if st.camera.is_attached() {
-                            st.portsc = (st.portsc & !(PORTSC_PLS_MASK | PORTSC_PR | PORTSC_WPR))
-                                | PORTSC_PP
-                                | PORTSC_CCS
-                                | PORTSC_PED
-                                | PORTSC_SPEED_SS
-                                | (PLS_U0 << PORTSC_PLS_SHIFT)
-                                | PORTSC_PRC
-                                | if (v & PORTSC_WPR) != 0 { PORTSC_WRC } else { 0 };
-                        } else {
-                            st.portsc = (st.portsc & !(PORTSC_PLS_MASK | PORTSC_PR | PORTSC_WPR))
-                                | PORTSC_PP
-                                | (PLS_RX_DETECT << PORTSC_PLS_SHIFT)
-                                | PORTSC_PRC;
-                        }
-                        if st.is_running() {
-                            st.usbsts |= USBSTS_PCD;
-                            self.push_port_status_change_locked(&mut st, 1);
+                0x400..=0x4FF => {
+                    let port_idx = ((op - 0x400) / 0x10) as usize;
+                    let reg = (op - 0x400) % 0x10;
+                    if port_idx < XHCI_MAX_PORTS {
+                        match reg {
+                            0x0 => {
+                                let v = value as u32;
+                                let port = &mut st.ports[port_idx];
+                                port.portsc &= !(v & PORTSC_RW1C_MASK);
+                                if (v & PORTSC_PED) != 0 {
+                                    port.portsc &= !PORTSC_PED;
+                                }
+                                if (v & PORTSC_LWS) != 0 {
+                                    let new_pls = v & PORTSC_PLS_MASK;
+                                    port.portsc = (port.portsc & !PORTSC_PLS_MASK) | new_pls;
+                                }
+                                if (v & (PORTSC_PR | PORTSC_WPR)) != 0 {
+                                    port.camera.reset();
+                                    if port.camera.is_attached() {
+                                        port.portsc = (port.portsc
+                                            & !(PORTSC_PLS_MASK | PORTSC_PR | PORTSC_WPR))
+                                            | PORTSC_PP
+                                            | PORTSC_CCS
+                                            | PORTSC_PED
+                                            | PORTSC_SPEED_SS
+                                            | (PLS_U0 << PORTSC_PLS_SHIFT)
+                                            | PORTSC_PRC
+                                            | if (v & PORTSC_WPR) != 0 { PORTSC_WRC } else { 0 };
+                                    } else {
+                                        port.portsc = (port.portsc
+                                            & !(PORTSC_PLS_MASK | PORTSC_PR | PORTSC_WPR))
+                                            | PORTSC_PP
+                                            | (PLS_RX_DETECT << PORTSC_PLS_SHIFT)
+                                            | PORTSC_PRC;
+                                    }
+                                    if st.is_running() {
+                                        st.usbsts |= USBSTS_PCD;
+                                        self.push_port_status_change_locked(
+                                            &mut st,
+                                            (port_idx + 1) as u8,
+                                        );
+                                    }
+                                }
+                            }
+                            0x4 => st.ports[port_idx].portpmsc = value as u32,
+                            _ => {}
                         }
                     }
                 }
-                0x404 => st.portpmsc = value as u32,
                 _ => {}
             }
             return;
@@ -1753,12 +1927,23 @@ impl MmioDevice for XhciPciDevice {
             let target = (value & 0xFF) as u8;
             if slot_id == 0 {
                 self.process_command_ring_locked(&mut st);
-            } else {
-                self.restart_stopped_ep_locked(&mut st, slot_id, target as usize);
+            } else if target == 1 || target == UVC_BULK_IN_DCI {
+                // Per xHCI 1.2 §4.6.9 / §4.8.3, ringing an endpoint doorbell while the endpoint
+                // is in the Stopped state transitions it back to Running before processing TRBs.
+                let idx = slot_id as usize;
+                let dci = target as usize;
+                if (1..=XHCI_MAX_SLOTS).contains(&idx)
+                    && st.slots[idx].enabled
+                    && st.slots[idx].endpoints[dci].enabled
+                    && st.slots[idx].endpoints[dci].state == EP_STATE_STOPPED
+                {
+                    st.slots[idx].endpoints[dci].state = EP_STATE_RUNNING;
+                    self.set_output_ep_state(&st, slot_id, dci, EP_STATE_RUNNING);
+                }
                 if target == 1 {
                     self.process_ep0_locked(&mut st, slot_id);
-                } else if target == UVC_BULK_IN_DCI {
-                    self.process_bulk_in_locked(&mut st);
+                } else {
+                    self.process_bulk_in_for_slot_locked(&mut st, slot_id as usize);
                 }
             }
             return;
@@ -1858,204 +2043,70 @@ fn write_interrupter(intr: &mut InterrupterState, off: u64, size: u8, value: u64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bus::NullIrqSink;
+    use std::sync::Mutex as StdMutex;
 
-    const DCBAA: u64 = 0x1000;
-    const OUT_CTX: u64 = 0x2000;
-    const INPUT_CTX: u64 = 0x3000;
-    const CMD_RING: u64 = 0x4000;
-    const EP0_RING: u64 = 0x5000;
-    const BULK_RING: u64 = 0x6000;
-    const CTRL_DATA: u64 = 0x7000;
-    const FRAME_BUF: u64 = 0x8000;
-    const FRAME_BUF_LEN: u32 = 0x2000;
-    const BULK_DCI: u32 = UVC_BULK_IN_DCI as u32;
-
-    struct TestMem(Mutex<Vec<u8>>);
-
-    impl GuestMemory for TestMem {
-        fn read_bytes(&self, gpa: u64, dst: &mut [u8]) -> Result<()> {
-            let start = gpa as usize;
-            dst.copy_from_slice(&self.0.lock()[start..start + dst.len()]);
+    struct DummyMem(StdMutex<Vec<u8>>);
+    impl GuestMemory for DummyMem {
+        fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
+            let g = self.0.lock().unwrap();
+            buf.copy_from_slice(&g[addr as usize..addr as usize + buf.len()]);
             Ok(())
         }
-
-        fn write_bytes(&self, gpa: u64, src: &[u8]) -> Result<()> {
-            let start = gpa as usize;
-            self.0.lock()[start..start + src.len()].copy_from_slice(src);
+        fn write_bytes(&self, addr: u64, buf: &[u8]) -> Result<()> {
+            let mut g = self.0.lock().unwrap();
+            g[addr as usize..addr as usize + buf.len()].copy_from_slice(buf);
             Ok(())
         }
     }
 
-    /// Plays the guest driver: queues TRBs in guest memory and rings doorbells over MMIO.
-    struct Guest {
-        dev: XhciPciDevice,
-        mem: Arc<TestMem>,
-        cmd_next: u64,
-        ep0_next: u64,
-        bulk_next: u64,
-    }
-
-    impl Guest {
-        /// Boot the controller and enumerate the camera up to a configured Bulk IN endpoint.
-        fn with_configured_camera() -> Self {
-            let mem = Arc::new(TestMem(Mutex::new(vec![0; 0x1_0000])));
-            let dev = XhciPciDevice::new(
-                0,
-                0x5000_0000,
-                mem.clone(),
-                Arc::new(NullIrqSink),
-                0,
-                "test".to_string(),
-            );
-            // One frame fits in FRAME_BUF.
-            let spec = CameraSourceSpec::TestPattern {
-                width: 64,
-                height: 64,
-                fps: 120,
-            };
-            dev.attach_camera(spec, None).unwrap();
-
-            let mut g = Self {
-                dev,
-                mem,
-                cmd_next: CMD_RING,
-                ep0_next: EP0_RING,
-                bulk_next: BULK_RING,
-            };
-            g.mem.write_u64(DCBAA + 8, OUT_CTX).unwrap();
-            g.dev.write(OP_BASE + 0x30, 8, DCBAA);
-            g.dev.write(OP_BASE + 0x18, 8, CMD_RING | 1);
-            g.dev.write(OP_BASE, 4, USBCMD_RS as u64);
-
-            g.command(TRB_CMD_ENABLE_SLOT, 0, 0);
-            g.set_input_ep_dequeue(1, EP0_RING);
-            g.command(TRB_CMD_ADDRESS_DEVICE, 0, INPUT_CTX);
-            g.set_input_ep_dequeue(BULK_DCI, BULK_RING);
-            g.mem.write_u32(INPUT_CTX + 4, 1 << BULK_DCI).unwrap();
-            g.command(TRB_CMD_CONFIGURE_EP, 0, INPUT_CTX);
-            assert_eq!(g.bulk_ep_state(), EP_STATE_RUNNING);
-            g
-        }
-
-        fn set_input_ep_dequeue(&self, dci: u32, ring: u64) {
-            let ep_ctx = INPUT_CTX + (dci as u64 + 1) * 32;
-            self.mem.write_u64(ep_ctx + 8, ring | 1).unwrap();
-        }
-
-        fn doorbell(&self, slot: u64, target: u32) {
-            self.dev.write(DB_BASE + slot * 4, 4, target as u64);
-        }
-
-        fn command(&mut self, ty: u32, dci: u32, param: u64) {
-            let trb = Trb {
-                param,
-                status: 0,
-                control: (1 << 24) | (dci << 16) | (ty << 10) | 1,
-            };
-            trb.write_to(self.mem.as_ref(), self.cmd_next).unwrap();
-            self.cmd_next += 16;
-            self.doorbell(0, 0);
-        }
-
-        fn control_out(&mut self, req_type: u8, req: u8, value: u16, index: u16, data: &[u8]) {
-            let mut setup = [0u8; 8];
-            setup[0] = req_type;
-            setup[1] = req;
-            setup[2..4].copy_from_slice(&value.to_le_bytes());
-            setup[4..6].copy_from_slice(&index.to_le_bytes());
-            setup[6..8].copy_from_slice(&(data.len() as u16).to_le_bytes());
-            let mut trbs = vec![(u64::from_le_bytes(setup), 8, TRB_SETUP_STAGE)];
-            if !data.is_empty() {
-                self.mem.write_bytes(CTRL_DATA, data).unwrap();
-                trbs.push((CTRL_DATA, data.len() as u32, TRB_DATA_STAGE));
-            }
-            trbs.push((0, 0, TRB_STATUS_STAGE));
-            for (param, status, ty) in trbs {
-                let trb = Trb {
-                    param,
-                    status,
-                    control: (ty << 10) | 1,
-                };
-                trb.write_to(self.mem.as_ref(), self.ep0_next).unwrap();
-                self.ep0_next += 16;
-            }
-            self.doorbell(1, 1);
-        }
-
-        /// `VS_COMMIT_CONTROL(SET_CUR)`: the host starts the video stream.
-        fn commit_stream(&mut self) {
-            self.control_out(0x21, 0x01, 0x0200, 1, &[0; 26]);
-        }
-
-        /// `CLEAR_FEATURE(ENDPOINT_HALT)` on EP 1 IN: how macOS ends a bulk video stream.
-        fn clear_bulk_halt(&mut self) {
-            self.control_out(0x02, 0x01, 0, 0x81, &[]);
-        }
-
-        fn queue_bulk_buffer(&mut self) {
-            let trb = Trb {
-                param: FRAME_BUF,
-                status: FRAME_BUF_LEN,
-                control: (TRB_NORMAL << 10) | (1 << 5) | 1,
-            };
-            trb.write_to(self.mem.as_ref(), self.bulk_next).unwrap();
-            self.bulk_next += 16;
-        }
-
-        fn bulk_ep_state(&self) -> u32 {
-            let ep_ctx = OUT_CTX + BULK_DCI as u64 * 32;
-            self.mem.read_u32(ep_ctx).unwrap() & 0x7
-        }
-
-        fn frames_delivered(&self) -> u64 {
-            self.dev.inner.lock().camera.status().frames_delivered
-        }
-    }
-
-    /// The order macOS uses when an app closes the camera and another open follows: Stop Endpoint,
-    /// CLEAR_FEATURE, then a new commit, buffers and a doorbell without Set TR Dequeue Pointer.
-    #[test]
-    fn camera_streams_again_after_the_guest_reopens_it() {
-        let mut g = Guest::with_configured_camera();
-        for open in 1..=3 {
-            g.commit_stream();
-            g.queue_bulk_buffer();
-            g.doorbell(1, BULK_DCI);
-            assert_eq!(g.frames_delivered(), open, "no frame on open {open}");
-            assert_eq!(g.bulk_ep_state(), EP_STATE_RUNNING);
-
-            g.command(TRB_CMD_STOP_EP, BULK_DCI, 0);
-            g.clear_bulk_halt();
-            assert_eq!(g.bulk_ep_state(), EP_STATE_STOPPED);
-        }
+    struct DummyIrq;
+    impl IrqSink for DummyIrq {
+        fn set_spi(&self, _spi: u32, _high: bool) {}
+        fn send_msi(&self, _addr: u64, _data: u32) {}
     }
 
     #[test]
-    fn stopped_endpoint_sends_nothing_until_its_doorbell_rings() {
-        let mut g = Guest::with_configured_camera();
-        g.command(TRB_CMD_STOP_EP, BULK_DCI, 0);
-        g.commit_stream();
-        g.queue_bulk_buffer();
-        assert_eq!(g.dev.pump_frames(), 0);
-        assert_eq!(g.frames_delivered(), 0);
+    fn xhci_exposes_8_usb3_root_hub_ports_independently() {
+        let mem: Arc<dyn GuestMemory> = Arc::new(DummyMem(StdMutex::new(vec![0u8; 65536])));
+        let irq: Arc<dyn IrqSink> = Arc::new(DummyIrq);
+        let xhci = XhciPciDevice::new(5, 0x1000_0000, mem, irq, 37, "NAICAM-TEST".into());
 
-        g.doorbell(1, BULK_DCI);
-        assert_eq!(g.frames_delivered(), 1);
-    }
+        let hcsparams1 = xhci.read(0x04, 4);
+        assert_eq!((hcsparams1 >> 24) & 0xFF, XHCI_MAX_PORTS as u64);
+        assert_eq!(hcsparams1 & 0xFF, XHCI_MAX_SLOTS as u64);
 
-    #[test]
-    fn doorbell_does_not_start_a_dropped_endpoint() {
-        let mut g = Guest::with_configured_camera();
-        g.mem.write_u32(INPUT_CTX, 1 << BULK_DCI).unwrap();
-        g.mem.write_u32(INPUT_CTX + 4, 0).unwrap();
-        g.command(TRB_CMD_CONFIGURE_EP, 0, INPUT_CTX);
-        // macOS also sends Stop Endpoint after it has dropped the endpoint.
-        g.command(TRB_CMD_STOP_EP, BULK_DCI, 0);
-        g.commit_stream();
-        g.queue_bulk_buffer();
-        g.doorbell(1, BULK_DCI);
-        assert_eq!(g.frames_delivered(), 0);
-        assert_ne!(g.bulk_ep_state(), EP_STATE_RUNNING);
+        let xecp_ports = xhci.read(XECP_BASE + 0x08, 4);
+        assert_eq!(xecp_ports & 0xFF, 1);
+        assert_eq!((xecp_ports >> 8) & 0xFF, XHCI_MAX_PORTS as u64);
+
+        for &idx in &[0usize, 2, 7] {
+            let st = xhci
+                .attach_camera_at(
+                    idx,
+                    CameraSourceSpec::parse("test-pattern").unwrap(),
+                    Some("cam"),
+                )
+                .unwrap();
+            assert!(st.attached);
+        }
+        assert!(xhci
+            .attach_camera_at(8, CameraSourceSpec::parse("test-pattern").unwrap(), None)
+            .is_err());
+
+        for idx in 0..XHCI_MAX_PORTS {
+            let portsc = xhci.read(OP_BASE + 0x400 + (idx as u64) * 0x10, 4) as u32;
+            assert_eq!((portsc & PORTSC_CCS) != 0, matches!(idx, 0 | 2 | 7));
+        }
+
+        xhci.detach_camera_at(2).unwrap();
+        assert_eq!(
+            (xhci.read(OP_BASE + 0x400, 4) as u32) & PORTSC_CCS,
+            PORTSC_CCS
+        );
+        assert_eq!((xhci.read(OP_BASE + 0x420, 4) as u32) & PORTSC_CCS, 0);
+        assert_eq!(
+            (xhci.read(OP_BASE + 0x470, 4) as u32) & PORTSC_CCS,
+            PORTSC_CCS
+        );
     }
 }

@@ -1501,21 +1501,35 @@ async fn vm_recording_stop(
     ))
 }
 
+#[derive(Deserialize, Default)]
+struct CameraIndexQuery {
+    index: Option<u64>,
+}
+
 async fn vm_camera_status(
     State(state): State<Arc<ManagerState>>,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<CameraIndexQuery>,
 ) -> ApiResult<Json<Value>> {
+    let params = match q.index {
+        Some(idx) => json!({ "index": idx }),
+        None => json!({}),
+    };
     Ok(Json(
-        state.proxy_vmm_rpc(&id, "camera_status", json!({})).await?,
+        state.proxy_vmm_rpc(&id, "camera_status", params).await?,
     ))
 }
 
 async fn vm_camera_update(
     State(state): State<Arc<ManagerState>>,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<CameraIndexQuery>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    let val = parse_optional_json(&body)?;
+    let mut val = parse_optional_json(&body)?;
+    if let (Some(idx), Some(obj)) = (q.index, val.as_object_mut()) {
+        obj.entry("index").or_insert_with(|| json!(idx));
+    }
     let rpc_method = if val.get("source").is_some() {
         "camera_attach"
     } else {
@@ -1527,9 +1541,14 @@ async fn vm_camera_update(
 async fn vm_camera_detach(
     State(state): State<Arc<ManagerState>>,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<CameraIndexQuery>,
 ) -> ApiResult<Json<Value>> {
+    let params = match q.index {
+        Some(idx) => json!({ "index": idx }),
+        None => json!({}),
+    };
     Ok(Json(
-        state.proxy_vmm_rpc(&id, "camera_detach", json!({})).await?,
+        state.proxy_vmm_rpc(&id, "camera_detach", params).await?,
     ))
 }
 
