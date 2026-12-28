@@ -22,6 +22,7 @@ struct NaiRecorderConfig {
     bitrate_bps: u32,
     keyframe_interval_sec: u32,
     fragment_interval_sec: u32,
+    faststart: u8,
     realtime: bool,
     enable_audio: bool,
     audio_sample_rate: u32,
@@ -172,6 +173,8 @@ pub struct RecorderConfig {
     pub keyframe_interval_sec: u32,
     #[serde(default = "default_fragment_sec")]
     pub fragment_interval_sec: u32,
+    #[serde(default)]
+    pub faststart: bool,
     #[serde(default = "default_realtime")]
     pub realtime: bool,
     /// Mux guest `virtio-snd` audio (`audio.shm`) into an AAC track alongside video.
@@ -218,6 +221,7 @@ impl RecorderConfig {
             bitrate_bps: None,
             keyframe_interval_sec: 2,
             fragment_interval_sec: 2,
+            faststart: false,
             realtime: true,
             enable_audio: false,
             audio_sample_rate: 48_000,
@@ -290,6 +294,7 @@ impl VideoRecorder {
             bitrate_bps: cfg.bitrate_bps.unwrap_or(0),
             keyframe_interval_sec: cfg.keyframe_interval_sec,
             fragment_interval_sec: cfg.fragment_interval_sec,
+            faststart: u8::from(cfg.faststart),
             realtime: cfg.realtime,
             enable_audio: cfg.enable_audio,
             audio_sample_rate: cfg.audio_sample_rate,
@@ -932,13 +937,17 @@ mod tests {
         cfg.realtime = false;
 
         let mut rec = VideoRecorder::create(&cfg).expect("create HEVC recorder");
-        let base_ns = clock_uptime_ns();
+        let mut base_ns = clock_uptime_ns();
         for i in 0..30u64 {
             let slot = (i % 3) as usize;
             let rgb = if i < 15 { [20, 40, 220] } else { [220, 50, 30] };
             ring.fill(slot, rgb, ((i * 18) % 560) as u32, 60);
             let info = ring.frame_info(1, i + 1, slot as u32, base_ns + i * 33_333_333);
             rec.submit_frame(&info).expect("submit frame");
+            // The first submit initializes VideoToolbox and may re-anchor a stale PTS.
+            if i == 0 {
+                base_ns = clock_uptime_ns();
+            }
         }
         let stats = rec.finish().expect("finish HEVC recording");
         assert!(stats.hardware_accelerated, "expected hardware HEVC encoder");
