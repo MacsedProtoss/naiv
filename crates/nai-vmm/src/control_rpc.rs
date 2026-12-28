@@ -1116,6 +1116,23 @@ async fn handle_control_rpc<M: nai_machine::Machine>(
             machine.uart.push_rx(text.as_bytes());
             RpcResponse::ok(req.id, serde_json::json!({ "ok": true, "len": text.len() }))
         }
+        "audio_status" | "audio_attach_input" | "audio_detach_input" => {
+            let Some(snd) = &machine.snd_backend else {
+                return RpcResponse::err(req.id, -32000, "VM has no audio device");
+            };
+            let result = match req.method.as_str() {
+                "audio_attach_input" => match req.params["source"].as_str() {
+                    Some(source) => snd.set_input(Some(source)),
+                    None => return RpcResponse::err(req.id, -32602, "missing audio source"),
+                },
+                "audio_detach_input" => snd.set_input(None),
+                _ => Ok(()),
+            };
+            match result {
+                Ok(()) => RpcResponse::ok(req.id, snd.status()),
+                Err(e) => RpcResponse::err(req.id, -32602, format!("{e:#}")),
+            }
+        }
         "camera_status"
         | "camera_attach"
         | "camera_set_label"

@@ -38,9 +38,26 @@ pub struct DeviceSpec {
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<u32>,
+    /// Guest microphone (default off) and speaker (default on).
+    #[serde(
+        default,
+        deserialize_with = "audio_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub input: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "audio_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output: Option<bool>,
     /// VirtIO GPU 2D scanout does not imply GPU acceleration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub virtio_gpu_2d: bool,
+}
+
+fn audio_flag<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(de).map(Some)
 }
 
 impl DeviceSpec {
@@ -48,6 +65,8 @@ impl DeviceSpec {
         Self {
             device,
             policy: DevicePolicy::Default,
+            input: None,
+            output: None,
             width: None,
             height: None,
             scale: None,
@@ -71,7 +90,17 @@ impl TryFrom<Vec<DeviceSpec>> for Devices {
                 return Err(format!("duplicate device {:?}", pair[0].device));
             }
         }
-        for spec in &specs {
+        for spec in &mut specs {
+            if spec.device == Device::Audio {
+                if spec.input != Some(true) && spec.output == Some(false) {
+                    return Err("audio requires input or output".into());
+                }
+                // Normalize explicit defaults for image, warm-cache and snapshot comparisons.
+                spec.input = spec.input.filter(|v| *v);
+                spec.output = spec.output.filter(|v| !*v);
+            } else if spec.input.is_some() || spec.output.is_some() {
+                return Err("input and output are audio-only fields".into());
+            }
             if spec.device != Device::Display
                 && (spec.width.is_some()
                     || spec.height.is_some()
@@ -241,6 +270,13 @@ impl Devices {
     pub fn validate_for_machine(&self, machine: crate::MachineType) -> Result<(), String> {
         self.validate_resolved()?;
         if machine == crate::MachineType::Vphone600apV1
+            && self
+                .get(Device::Audio)
+                .is_some_and(|a| a.input == Some(true))
+        {
+            return Err("vphone600ap-v1 only supports audio output".into());
+        }
+        if machine == crate::MachineType::Vphone600apV1
             && (self.has(Device::Camera) || Self::vphone().0.iter().any(|d| !self.has(d.device)))
         {
             return Err(
@@ -336,5 +372,38 @@ mod tests {
             .has(Device::Camera));
         assert!(image.resolve(&[(Device::Audio, true)]).is_err());
         assert!(serde_json::from_str::<Devices>(r#"[{"type":"gpu"},{"type":"gpu"}]"#).is_err());
+    }
+}
+
+#[test]
+fn audio_direction_contract() {
+    let parse = |s: &str| serde_json::from_str::<Devices>(s);
+    let default = parse(r#"[{"type":"audio"}]"#).unwrap();
+    assert_eq!(
+        default,
+        parse(r#"[{"type":"audio","input":false,"output":true}]"#).unwrap()
+    );
+    for invalid in [
+        r#"[{"type":"audio","input":false,"output":false}]"#,
+        r#"[{"type":"camera","input":false}]"#,
+        r#"[{"type":"audio","output":null}]"#,
+    ] {
+        assert!(parse(invalid).is_err());
+    }
+    for output in [true, false] {
+        let image: Devices = serde_json::from_value(
+            serde_json::json!([{"type":"audio","input":true,"output":output,"policy":"optional"}]),
+        )
+        .unwrap();
+        assert!(image.resolve(&[]).unwrap().is_empty());
+        let enabled = image.resolve(&[(Device::Audio, true)]).unwrap();
+        let audio = enabled.get(Device::Audio).unwrap();
+        assert_eq!(audio.input, Some(true));
+        assert_eq!(audio.output.unwrap_or(true), output);
+        assert_ne!(enabled.canonical(), default.canonical());
+        assert_eq!(
+            enabled,
+            parse(&serde_json::to_string(&enabled).unwrap()).unwrap()
+        );
     }
 }

@@ -2,11 +2,8 @@
 //! matching Apple macOS `AppleVirtIOSound` (`IOVirtIOPrimaryMatch = 0x00191af4`)
 //! and VirtIO 1.2 Sound Device Specification.
 //!
-//! Exposes 1 stereo output jack + 1 stereo PCM playback stream (`stream_id = 0`,
-//! 48 kHz / 44.1 kHz, S16_LE / S32_LE / F32_LE) and tees all guest PCM playback
-//! frames into a lock-free host shared-memory ring buffer (`<run_dir>/audio.shm`,
-//! magic `NAIAUD01`) consumed by `nai-vmm --recorder-for` for synchronized
-//! hardware HEVC/H.264 + AAC MP4 recording.
+//! Enumerate the selected playback and capture directions in that order.
+//! Playback writes NAIAUD01. Capture consumes a separate, optional host source.
 
 use super::{
     Descriptor, VirtioBackend, VIRTIO_F_VERSION_1, VIRTIO_PCI_DEVICE_SND,
@@ -16,6 +13,7 @@ use crate::bus::GuestMemory;
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
 use std::fs::{File, OpenOptions};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -244,6 +242,14 @@ pub struct PcmStreamState {
     rate_code: u8,
     sample_rate: u32,
     running: bool,
+    #[serde(default)]
+    prepared: bool,
+    #[serde(default)]
+    buffer_bytes: u32,
+    #[serde(default)]
+    period_bytes: u32,
+    #[serde(default)]
+    frames_delivered: u64,
     tx_packets: u64,
     tx_bytes: u64,
 }
@@ -256,54 +262,467 @@ impl Default for PcmStreamState {
             rate_code: VIRTIO_SND_PCM_RATE_48000,
             sample_rate: 48_000,
             running: false,
+            prepared: false,
+            buffer_bytes: 0,
+            period_bytes: 0,
+            frames_delivered: 0,
             tx_packets: 0,
             tx_bytes: 0,
         }
     }
 }
 
-/// 4-queue VirtIO Sound v1.2 backend capturing guest playback PCM into `audio.shm`.
+const MAX_TRANSFER: usize = 1024 * 1024;
+fn word(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+// Read one committed NAIAUD01 slot at a time. pread also handles producers
+// truncating or replacing their backing file without faulting the VMM.
+struct InputRing {
+    file: File,
+    name: String,
+    seq: u64,
+    pcm: Vec<u8>,
+    pos: usize,
+    phase: u32,
+}
+impl InputRing {
+    fn open(name: &str, path: &str) -> Result<Self> {
+        anyhow::ensure!(
+            Path::new(path).is_absolute(),
+            "expected an absolute input ring path"
+        );
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        anyhow::ensure!(
+            meta.is_file()
+                && meta.len()
+                    == (AUDIO_SHM_HEADER_SIZE + AUDIO_SHM_SLOT_COUNT * AUDIO_SHM_SLOT_STRIDE)
+                        as u64,
+            "invalid audio ring length"
+        );
+        let mut hdr = [0; AUDIO_SHM_HEADER_SIZE];
+        file.read_exact_at(&mut hdr, 0)?;
+        anyhow::ensure!(
+            hdr[..8] == AUDIO_SHM_MAGIC
+                && word(&hdr, 8) == AUDIO_SHM_VERSION
+                && word(&hdr, 12) == 48000
+                && word(&hdr, 16) == 2
+                && word(&hdr, 20) == AUDIO_SHM_SLOT_COUNT as u32
+                && word(&hdr, 24) == AUDIO_SHM_SLOT_STRIDE as u32
+                && word(&hdr, 28) == AUDIO_SHM_MAX_PCM_BYTES as u32,
+            "expected NAIAUD01 48 kHz stereo S16"
+        );
+        Ok(Self {
+            file,
+            name: name.to_owned(),
+            seq: 0,
+            pcm: vec![],
+            pos: 0,
+            phase: 0,
+        })
+    }
+    fn sequence(&self, offset: u64) -> std::io::Result<u64> {
+        let mut b = [0; 8];
+        self.file.read_exact_at(&mut b, offset)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn discard(&mut self) {
+        self.seq = 0;
+        self.phase = 0;
+        self.pcm.clear();
+        self.pos = 0;
+    }
+    fn refill(&mut self) -> bool {
+        let Ok(latest) = self.sequence(32) else {
+            return false;
+        };
+        if latest == 0 || latest == self.seq {
+            return false;
+        }
+        let seq = if self.seq == 0 || latest.wrapping_sub(self.seq) > AUDIO_SHM_SLOT_COUNT as u64 {
+            latest
+        } else {
+            self.seq + 1
+        };
+        let base = (AUDIO_SHM_HEADER_SIZE
+            + ((seq - 1) as usize % AUDIO_SHM_SLOT_COUNT) * AUDIO_SHM_SLOT_STRIDE)
+            as u64;
+        let mut header = [0; AUDIO_SHM_SLOT_HEADER_SIZE];
+        if self.file.read_exact_at(&mut header, base).is_err() || header[..8] != seq.to_le_bytes() {
+            return false;
+        }
+        let n = word(&header, 28) as usize;
+        if n == 0
+            || n > AUDIO_SHM_MAX_PCM_BYTES
+            || word(&header, 24) as usize * 4 != n
+            || word(&header, 16) != 48000
+            || header[20..22] != 2u16.to_le_bytes()
+        {
+            return false;
+        }
+        self.pcm.resize(n, 0);
+        self.pos = n;
+        if self
+            .file
+            .read_exact_at(&mut self.pcm, base + AUDIO_SHM_SLOT_HEADER_SIZE as u64)
+            .is_err()
+            || self.sequence(base).ok() != Some(seq)
+        {
+            return false;
+        }
+        self.seq = seq;
+        self.pos = 0;
+        true
+    }
+}
+enum InputSource {
+    Tone,
+    Ring(InputRing),
+}
+impl InputSource {
+    fn open(name: &str) -> Result<Self> {
+        if name == "test-tone" {
+            return Ok(Self::Tone);
+        }
+        let path = name
+            .strip_prefix("shm:")
+            .context("expected test-tone or shm:/path")?;
+        Ok(Self::Ring(InputRing::open(name, path)?))
+    }
+    fn name(&self) -> &str {
+        match self {
+            Self::Tone => "test-tone",
+            Self::Ring(r) => &r.name,
+        }
+    }
+    fn fill(&mut self, st: &PcmStreamState, out: &mut [u8]) {
+        for (i, frame) in out.chunks_exact_mut(st.frame_bytes()).enumerate() {
+            let at = st.frames_delivered.wrapping_add(i as u64);
+            let samples = match self {
+                Self::Tone => {
+                    // One 1 kHz cycle train with a 10 ms marker at each second.
+                    let phase = at % st.sample_rate as u64;
+                    let level = if phase < st.sample_rate as u64 / 100 {
+                        12000.0
+                    } else {
+                        4000.0
+                    };
+                    let v = (level
+                        * (std::f64::consts::TAU * 1000. * phase as f64 / st.sample_rate as f64)
+                            .sin()) as i16;
+                    [v, v]
+                }
+                Self::Ring(r) => {
+                    if r.pos == r.pcm.len() && !r.refill() {
+                        break;
+                    }
+                    let sample = &r.pcm[r.pos..r.pos + 4];
+                    let pair = [
+                        i16::from_le_bytes([sample[0], sample[1]]),
+                        i16::from_le_bytes([sample[2], sample[3]]),
+                    ];
+                    r.pos += 4;
+                    // The input ring runs at 48 kHz. Skip a frame whenever the
+                    // fractional source position crosses a frame boundary.
+                    r.phase += 48_000 - st.sample_rate;
+                    if r.phase >= st.sample_rate {
+                        r.phase -= st.sample_rate;
+                        if r.pos < r.pcm.len() || r.refill() {
+                            r.pos += 4;
+                        }
+                    }
+                    pair
+                }
+            };
+            for (j, channel) in frame
+                .chunks_exact_mut(st.frame_bytes() / st.channels as usize)
+                .enumerate()
+            {
+                let v = samples[j];
+                match st.format {
+                    VIRTIO_SND_PCM_FMT_S16 => channel.copy_from_slice(&v.to_le_bytes()),
+                    VIRTIO_SND_PCM_FMT_S32 => {
+                        channel.copy_from_slice(&((v as i32) << 16).to_le_bytes())
+                    }
+                    _ => channel.copy_from_slice(&(v as f32 / 32768.).to_le_bytes()),
+                }
+            }
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum SoundSnapshot {
+    Current {
+        version: u8,
+        output: Option<PcmStreamState>,
+        input: Option<PcmStreamState>,
+    },
+    Playback(PcmStreamState),
+}
+
+impl PcmStreamState {
+    fn frame_bytes(&self) -> usize {
+        self.channels as usize
+            * if self.format == VIRTIO_SND_PCM_FMT_S16 {
+                2
+            } else {
+                4
+            }
+    }
+    fn valid(&self) -> bool {
+        matches!(self.channels, 1 | 2)
+            && matches!(
+                self.format,
+                VIRTIO_SND_PCM_FMT_S16 | VIRTIO_SND_PCM_FMT_S32 | VIRTIO_SND_PCM_FMT_FLOAT
+            )
+            && matches!(
+                self.rate_code,
+                VIRTIO_SND_PCM_RATE_44100 | VIRTIO_SND_PCM_RATE_48000
+            )
+            && self.sample_rate == VirtioSndBackend::rate_code_to_hz(self.rate_code)
+    }
+}
+
+#[derive(Default)]
+struct CaptureClock {
+    // A deadline exists only while a descriptor is waiting for its samples.
+    deadline: Option<std::time::Instant>,
+    next: Option<std::time::Instant>,
+}
+
 pub struct VirtioSndBackend {
-    stream: Mutex<PcmStreamState>,
-    rx_stream: Mutex<PcmStreamState>,
+    directions: Vec<u8>,
+    streams: Mutex<Vec<PcmStreamState>>,
     shm: Mutex<Option<AudioShmWriter>>,
+    source: Mutex<Option<InputSource>>,
+    clock: Mutex<CaptureClock>,
+    rx_barrier: Mutex<()>,
+    device: std::sync::OnceLock<std::sync::Weak<super::VirtioPciDevice>>,
+    worker: std::sync::OnceLock<std::thread::Thread>,
+}
+impl Drop for VirtioSndBackend {
+    fn drop(&mut self) {
+        self.wake();
+    }
 }
 
 impl VirtioSndBackend {
     pub fn new() -> Self {
-        Self {
-            stream: Mutex::new(PcmStreamState::default()),
-            rx_stream: Mutex::new(PcmStreamState::default()),
-            shm: Mutex::new(None),
+        Self::with_directions(false, true).unwrap()
+    }
+    pub fn with_directions(input: bool, output: bool) -> Result<Self> {
+        let mut directions = Vec::new();
+        if output {
+            directions.push(VIRTIO_SND_D_OUTPUT);
+        }
+        if input {
+            directions.push(VIRTIO_SND_D_INPUT);
+        }
+        anyhow::ensure!(
+            !directions.is_empty(),
+            "audio requires at least one direction"
+        );
+        Ok(Self {
+            streams: Mutex::new(vec![PcmStreamState::default(); directions.len()]),
+            directions,
+            shm: Mutex::default(),
+            source: Mutex::default(),
+            clock: Mutex::default(),
+            rx_barrier: Mutex::new(()),
+            device: Default::default(),
+            worker: Default::default(),
+        })
+    }
+    fn index(&self, dir: u8) -> Option<usize> {
+        self.directions.iter().position(|&d| d == dir)
+    }
+    pub fn has_output(&self) -> bool {
+        self.index(VIRTIO_SND_D_OUTPUT).is_some()
+    }
+    fn wake(&self) {
+        if let Some(w) = self.worker.get() {
+            w.unpark();
+        }
+    }
+    fn clear_clock(&self) {
+        *self.clock.lock() = CaptureClock::default();
+        self.wake();
+    }
+    fn retry(&self, dir: u8) {
+        if let Some(dev) = self.device.get().and_then(|d| d.upgrade()) {
+            dev.process_queue(if dir == VIRTIO_SND_D_INPUT { 3 } else { 2 });
+        }
+    }
+    // The vCPUs are stopped here. Wait for any in-flight used-ring write before
+    // saving memory, then discard the old host time base.
+    pub fn pause_capture(&self) {
+        let _guard = self.rx_barrier.lock();
+        self.clear_clock();
+    }
+
+    pub fn resume_capture(&self) {
+        if let Some(idx) = self.index(VIRTIO_SND_D_INPUT) {
+            if self.streams.lock()[idx].running {
+                self.retry(VIRTIO_SND_D_INPUT);
+            }
         }
     }
 
-    pub fn save_state(&self) -> PcmStreamState {
-        self.stream.lock().clone()
+    pub fn bind(
+        self: &std::sync::Arc<Self>,
+        dev: &std::sync::Arc<super::VirtioPciDevice>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.device.set(std::sync::Arc::downgrade(dev)).is_ok(),
+            "sound device already bound"
+        );
+        if self.index(VIRTIO_SND_D_INPUT).is_some() {
+            let weak = std::sync::Arc::downgrade(self);
+            std::thread::Builder::new()
+                .name("nai-snd-rx".into())
+                .spawn(move || {
+                    while let Some(snd) = weak.upgrade() {
+                        snd.worker.get_or_init(std::thread::current);
+                        let at = snd.clock.lock().deadline;
+                        if let Some(t) = at {
+                            if t <= std::time::Instant::now() {
+                                // Consume before retrying. Only a still-running queue can rearm it.
+                                let _guard = snd.rx_barrier.lock();
+                                let mut clock = snd.clock.lock();
+                                if clock.deadline != at {
+                                    continue;
+                                }
+                                clock.deadline = None;
+                                drop(clock);
+                                snd.retry(VIRTIO_SND_D_INPUT);
+                                continue;
+                            }
+                        }
+                        drop(snd);
+                        match at {
+                            None => std::thread::park(),
+                            Some(t) => std::thread::park_timeout(
+                                t.saturating_duration_since(std::time::Instant::now()),
+                            ),
+                        }
+                    }
+                })?;
+        }
+        Ok(())
     }
-
-    // The host ring belongs to this process. Only resume the guest's negotiated stream.
-    pub fn restore_state(&self, snapshot: &PcmStreamState) {
-        *self.stream.lock() = snapshot.clone();
-        if let Some(w) = self.shm.lock().as_ref() {
-            w.set_active_streams(u32::from(snapshot.running));
+    pub fn set_input(&self, source: Option<&str>) -> Result<()> {
+        anyhow::ensure!(
+            self.index(VIRTIO_SND_D_INPUT).is_some(),
+            "VM has no audio input"
+        );
+        let next = source.map(InputSource::open).transpose()?;
+        if let Some(InputSource::Ring(ring)) = &next {
+            if let Some(writer) = self.shm.lock().as_ref() {
+                let input = ring.file.metadata()?;
+                let output = writer._file.metadata()?;
+                anyhow::ensure!(
+                    (input.dev(), input.ino()) != (output.dev(), output.ino()),
+                    "audio input and output must use different rings"
+                );
+            }
+        }
+        *self.source.lock() = next;
+        Ok(())
+    }
+    pub fn status(&self) -> serde_json::Value {
+        use serde_json::json;
+        let streams = self.streams.lock();
+        let output = self
+            .index(VIRTIO_SND_D_OUTPUT)
+            .map(|i| json!({"running":streams[i].running}));
+        let input = self.index(VIRTIO_SND_D_INPUT).map(|i| {
+            let source = self.source.lock();
+            json!({
+                "running":streams[i].running,
+                "source":source.as_ref().map(InputSource::name),
+                "frames_delivered":streams[i].frames_delivered
+            })
+        });
+        json!({"input":input,"output":output})
+    }
+    pub fn save_state(&self) -> SoundSnapshot {
+        let streams = self.streams.lock();
+        let get = |dir| self.index(dir).map(|i| streams[i].clone());
+        SoundSnapshot::Current {
+            version: 1,
+            output: get(VIRTIO_SND_D_OUTPUT),
+            input: get(VIRTIO_SND_D_INPUT),
         }
     }
-
+    pub fn restore_state(&self, snapshot: &SoundSnapshot) -> Result<()> {
+        let (output, input) = match snapshot {
+            SoundSnapshot::Current {
+                version: 1,
+                output,
+                input,
+            } => (output.clone(), input.clone()),
+            SoundSnapshot::Playback(st) => {
+                let mut st = st.clone();
+                st.prepared = st.running;
+                (Some(st), None)
+            }
+            _ => bail!("unsupported audio snapshot version"),
+        };
+        anyhow::ensure!(
+            output.is_some() == self.has_output()
+                && input.is_some() == self.index(VIRTIO_SND_D_INPUT).is_some(),
+            "incompatible audio directions"
+        );
+        let active = output.as_ref().is_some_and(|s| s.running);
+        let states: Vec<_> = output.into_iter().chain(input).collect();
+        anyhow::ensure!(
+            states
+                .iter()
+                .all(|s| s.valid() && (!s.running || s.prepared)),
+            "invalid PCM snapshot"
+        );
+        {
+            let mut streams = self.streams.lock();
+            *streams = states;
+            *self.source.lock() = None;
+            self.clear_clock();
+            if let Some(w) = self.shm.lock().as_ref() {
+                w.set_active_streams(active as u32);
+            }
+        }
+        for (i, &dir) in self.directions.iter().enumerate() {
+            if self.streams.lock()[i].running {
+                self.retry(dir);
+            }
+        }
+        Ok(())
+    }
     pub fn attach_audio_shm(&self, path: &Path) -> Result<()> {
+        let i = self
+            .index(VIRTIO_SND_D_OUTPUT)
+            .context("VM has no audio output")?;
         let writer = AudioShmWriter::create(path)?;
-        writer.set_active_streams(u32::from(self.stream.lock().running));
+        writer.set_active_streams(self.streams.lock()[i].running as u32);
         *self.shm.lock() = Some(writer);
         Ok(())
     }
-
     fn read_chain_in(chain: &[Descriptor], mem: &dyn GuestMemory) -> Vec<u8> {
         let mut out = Vec::new();
         for d in chain {
             if !d.is_write_only() && d.len > 0 {
-                let mut buf = vec![0u8; d.len as usize];
-                if mem.read_bytes(d.addr, &mut buf).is_ok() {
-                    out.extend_from_slice(&buf);
+                let from = out.len();
+                if from + d.len as usize > MAX_TRANSFER + 4 {
+                    return Vec::new();
+                }
+                out.resize(from + d.len as usize, 0);
+                if mem.read_bytes(d.addr, &mut out[from..]).is_err() {
+                    return Vec::new();
                 }
             }
         }
@@ -384,233 +803,208 @@ impl VirtioSndBackend {
 
     fn handle_control(&self, chain: &[Descriptor], mem: &dyn GuestMemory) -> u32 {
         let req = Self::read_chain_in(chain, mem);
-        if req.len() < 4 {
-            return Self::write_chain_out(chain, mem, &VIRTIO_SND_S_BAD_MSG.to_le_bytes());
+        let cap = Self::writable(chain);
+        let reply = |code: u32| Self::write_chain_out(chain, mem, &code.to_le_bytes());
+        if cap < 4 {
+            return 0;
         }
-        let code = u32::from_le_bytes([req[0], req[1], req[2], req[3]]);
-        let mut resp = Vec::new();
+        if req.len() < 8 {
+            return reply(VIRTIO_SND_S_BAD_MSG);
+        }
+        let code = word(&req, 0);
+        let id = word(&req, 4) as usize;
+        let size = match code {
+            VIRTIO_SND_R_JACK_INFO => 20,
+            VIRTIO_SND_R_PCM_INFO => 32,
+            VIRTIO_SND_R_CHMAP_INFO => 24,
+            VIRTIO_SND_R_JACK_REMAP => return reply(VIRTIO_SND_S_NOT_SUPP),
+            _ => 0,
+        };
+        if size != 0 {
+            if req.len() < 16 {
+                return reply(VIRTIO_SND_S_BAD_MSG);
+            }
+            let count = word(&req, 8) as usize;
+            if count == 0
+                || id + count > self.directions.len()
+                || word(&req, 12) as usize != size
+                || cap < 4 + count * size
+            {
+                return reply(VIRTIO_SND_S_BAD_MSG);
+            }
+            let mut resp = VIRTIO_SND_S_OK.to_le_bytes().to_vec();
+            for i in id..id + count {
+                let dir = self.directions[i];
+                let mut info = [0u8; 32];
+                info[..4].copy_from_slice(&(i as u32).to_le_bytes());
+                match code {
+                    VIRTIO_SND_R_JACK_INFO => {
+                        let conf: u32 = if dir == VIRTIO_SND_D_OUTPUT {
+                            0x0101_4010
+                        } else {
+                            0x01A1_9020
+                        };
+                        info[8..12].copy_from_slice(&conf.to_le_bytes());
+                        info[16] = 1;
+                    }
+                    VIRTIO_SND_R_PCM_INFO => {
+                        let formats = (1u64 << VIRTIO_SND_PCM_FMT_S16)
+                            | (1u64 << VIRTIO_SND_PCM_FMT_S32)
+                            | (1u64 << VIRTIO_SND_PCM_FMT_FLOAT);
+                        let rates = (1u64 << VIRTIO_SND_PCM_RATE_48000)
+                            | (1u64 << VIRTIO_SND_PCM_RATE_44100);
+                        info[8..16].copy_from_slice(&formats.to_le_bytes());
+                        info[16..24].copy_from_slice(&rates.to_le_bytes());
+                        info[24..27].copy_from_slice(&[dir, 1, 2]);
+                    }
+                    _ => info[4..8].copy_from_slice(&[
+                        dir,
+                        2,
+                        VIRTIO_SND_CHMAP_FL,
+                        VIRTIO_SND_CHMAP_FR,
+                    ]),
+                }
+                resp.extend_from_slice(&info[..size]);
+            }
+            return Self::write_chain_out(chain, mem, &resp);
+        }
+        let Some(&dir) = self.directions.get(id) else {
+            return reply(VIRTIO_SND_S_BAD_MSG);
+        };
+        let mut streams = self.streams.lock();
+        let st = &mut streams[id];
         match code {
-            VIRTIO_SND_R_JACK_INFO => {
-                // virtio_snd_query_info: code(4) start_id(4) count(4) size(4)
-                let start_id = if req.len() >= 8 {
-                    u32::from_le_bytes([req[4], req[5], req[6], req[7]])
-                } else {
-                    0
-                };
-                let count = if req.len() >= 12 {
-                    u32::from_le_bytes([req[8], req[9], req[10], req[11]])
-                } else {
-                    0
-                };
-                if start_id.saturating_add(count) > 2 {
-                    resp.extend_from_slice(&VIRTIO_SND_S_BAD_MSG.to_le_bytes());
-                } else {
-                    resp.extend_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
-                    for id in start_id..start_id + count {
-                        let defconf: u32 = if id == 0 {
-                            0x0101_4010 // Line Out / Speaker
-                        } else {
-                            0x01A1_9020 // Microphone In
-                        };
-                        resp.extend_from_slice(&id.to_le_bytes());
-                        resp.extend_from_slice(&0u32.to_le_bytes());
-                        resp.extend_from_slice(&defconf.to_le_bytes());
-                        resp.extend_from_slice(&0u32.to_le_bytes());
-                        resp.push(1u8); // connected
-                        resp.extend_from_slice(&[0u8; 3]);
-                    }
-                }
-            }
-            VIRTIO_SND_R_JACK_REMAP => {
-                resp.extend_from_slice(&VIRTIO_SND_S_NOT_SUPP.to_le_bytes());
-            }
-            VIRTIO_SND_R_PCM_INFO => {
-                let start_id = if req.len() >= 8 {
-                    u32::from_le_bytes([req[4], req[5], req[6], req[7]])
-                } else {
-                    0
-                };
-                let count = if req.len() >= 12 {
-                    u32::from_le_bytes([req[8], req[9], req[10], req[11]])
-                } else {
-                    0
-                };
-                if start_id.saturating_add(count) > 2 {
-                    resp.extend_from_slice(&VIRTIO_SND_S_BAD_MSG.to_le_bytes());
-                } else {
-                    resp.extend_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
-                    let formats: u64 = (1u64 << VIRTIO_SND_PCM_FMT_S16)
-                        | (1u64 << VIRTIO_SND_PCM_FMT_S32)
-                        | (1u64 << VIRTIO_SND_PCM_FMT_FLOAT);
-                    let rates: u64 =
-                        (1u64 << VIRTIO_SND_PCM_RATE_48000) | (1u64 << VIRTIO_SND_PCM_RATE_44100);
-                    for id in start_id..start_id + count {
-                        let dir = if id == 0 {
-                            VIRTIO_SND_D_OUTPUT
-                        } else {
-                            VIRTIO_SND_D_INPUT
-                        };
-                        resp.extend_from_slice(&id.to_le_bytes());
-                        resp.extend_from_slice(&0u32.to_le_bytes());
-                        resp.extend_from_slice(&formats.to_le_bytes());
-                        resp.extend_from_slice(&rates.to_le_bytes());
-                        resp.push(dir);
-                        resp.push(1u8); // channels_min (mono or stereo)
-                        resp.push(2u8); // channels_max
-                        resp.extend_from_slice(&[0u8; 5]);
-                    }
-                }
-            }
             VIRTIO_SND_R_PCM_SET_PARAMS => {
-                // code(4) stream_id(4) buffer_bytes(4) period_bytes(4) features(4) channels(1) format(1) rate(1) pad(1)
-                if req.len() < 24 {
-                    resp.extend_from_slice(&VIRTIO_SND_S_BAD_MSG.to_le_bytes());
-                } else {
-                    let stream_id = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
-                    let channels = req[20];
-                    let format = req[21];
-                    let rate_code = req[22];
-                    if stream_id > 1 {
-                        resp.extend_from_slice(&VIRTIO_SND_S_BAD_MSG.to_le_bytes());
-                    } else {
-                        let mut st = if stream_id == 0 {
-                            self.stream.lock()
-                        } else {
-                            self.rx_stream.lock()
-                        };
-                        st.channels = channels.clamp(1, 2);
-                        st.format = format;
-                        st.rate_code = rate_code;
-                        st.sample_rate = Self::rate_code_to_hz(rate_code);
-                        tracing::info!(
-                            stream_id,
-                            channels = st.channels,
-                            format = st.format,
-                            sample_rate = st.sample_rate,
-                            "virtio-snd PCM_SET_PARAMS"
-                        );
-                        resp.extend_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
-                    }
+                if req.len() < 24 || st.running {
+                    return reply(VIRTIO_SND_S_BAD_MSG);
                 }
-            }
-            VIRTIO_SND_R_PCM_PREPARE | VIRTIO_SND_R_PCM_RELEASE => {
-                resp.extend_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
-            }
-            VIRTIO_SND_R_PCM_START => {
-                let stream_id = if req.len() >= 8 {
-                    u32::from_le_bytes([req[4], req[5], req[6], req[7]])
-                } else {
-                    0
+                let next = PcmStreamState {
+                    channels: req[20],
+                    format: req[21],
+                    rate_code: req[22],
+                    sample_rate: Self::rate_code_to_hz(req[22]),
+                    buffer_bytes: word(&req, 8),
+                    period_bytes: word(&req, 12),
+                    ..Default::default()
                 };
-                if stream_id == 0 {
-                    self.stream.lock().running = true;
-                    if let Some(ref w) = *self.shm.lock() {
-                        w.set_active_streams(1);
-                    }
-                } else if stream_id == 1 {
-                    self.rx_stream.lock().running = true;
+                if !next.valid()
+                    || word(&req, 16) != 0
+                    || next.period_bytes == 0
+                    || next.buffer_bytes == 0
+                    || next.buffer_bytes % next.period_bytes != 0
+                    || next.period_bytes as usize % next.frame_bytes() != 0
+                    || next.period_bytes > MAX_TRANSFER as u32
+                {
+                    return reply(VIRTIO_SND_S_BAD_MSG);
                 }
-                tracing::info!(stream_id, "virtio-snd PCM_START");
-                resp.extend_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
+                *st = next;
             }
-            VIRTIO_SND_R_PCM_STOP => {
-                let stream_id = if req.len() >= 8 {
-                    u32::from_le_bytes([req[4], req[5], req[6], req[7]])
-                } else {
-                    0
-                };
-                if stream_id == 0 {
-                    self.stream.lock().running = false;
-                    if let Some(ref w) = *self.shm.lock() {
-                        w.set_active_streams(0);
-                    }
-                } else if stream_id == 1 {
-                    self.rx_stream.lock().running = false;
-                }
-                tracing::info!(stream_id, "virtio-snd PCM_STOP");
-                resp.extend_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
+            VIRTIO_SND_R_PCM_PREPARE if st.period_bytes > 0 && !st.running => st.prepared = true,
+            VIRTIO_SND_R_PCM_START if st.prepared => st.running = true,
+            VIRTIO_SND_R_PCM_STOP if st.prepared => st.running = false,
+            VIRTIO_SND_R_PCM_RELEASE => {
+                st.prepared = false;
+                st.running = false;
             }
-            VIRTIO_SND_R_CHMAP_INFO => {
-                let start_id = if req.len() >= 8 {
-                    u32::from_le_bytes([req[4], req[5], req[6], req[7]])
-                } else {
-                    0
-                };
-                let count = if req.len() >= 12 {
-                    u32::from_le_bytes([req[8], req[9], req[10], req[11]])
-                } else {
-                    0
-                };
-                if start_id.saturating_add(count) > 2 {
-                    resp.extend_from_slice(&VIRTIO_SND_S_BAD_MSG.to_le_bytes());
-                } else {
-                    resp.extend_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
-                    for id in start_id..start_id + count {
-                        let dir = if id == 0 {
-                            VIRTIO_SND_D_OUTPUT
-                        } else {
-                            VIRTIO_SND_D_INPUT
-                        };
-                        resp.extend_from_slice(&id.to_le_bytes());
-                        resp.push(dir);
-                        resp.push(2u8);
-                        let mut pos = [0u8; 18];
-                        pos[0] = VIRTIO_SND_CHMAP_FL;
-                        pos[1] = VIRTIO_SND_CHMAP_FR;
-                        resp.extend_from_slice(&pos);
-                    }
-                }
+            VIRTIO_SND_R_PCM_PREPARE | VIRTIO_SND_R_PCM_START | VIRTIO_SND_R_PCM_STOP => {
+                return reply(VIRTIO_SND_S_BAD_MSG)
             }
-            _ => {
-                resp.extend_from_slice(&VIRTIO_SND_S_NOT_SUPP.to_le_bytes());
+            _ => return reply(VIRTIO_SND_S_NOT_SUPP),
+        }
+        if dir == VIRTIO_SND_D_OUTPUT {
+            if let Some(w) = self.shm.lock().as_ref() {
+                w.set_active_streams(st.running as u32);
+            }
+        } else if !st.running {
+            self.clear_clock();
+            if let Some(InputSource::Ring(r)) = self.source.lock().as_mut() {
+                r.discard();
             }
         }
-        Self::write_chain_out(chain, mem, &resp)
-    }
-
-    fn handle_tx(&self, chain: &[Descriptor], mem: &dyn GuestMemory) -> u32 {
-        let data = Self::read_chain_in(chain, mem);
-        // virtio_snd_pcm_xfer contains only the little-endian stream ID.
-        const HEADER_LEN: usize = std::mem::size_of::<u32>();
-        if data.len() > HEADER_LEN {
-            let pcm_raw = &data[HEADER_LEN..];
-            let (format, channels, sample_rate) = {
-                let mut st = self.stream.lock();
-                st.tx_packets = st.tx_packets.wrapping_add(1);
-                st.tx_bytes = st.tx_bytes.saturating_add(pcm_raw.len() as u64);
-                (st.format, st.channels, st.sample_rate)
-            };
-            let s16_stereo = Self::normalize_to_s16_stereo(pcm_raw, format, channels);
-            if let Some(ref w) = *self.shm.lock() {
-                w.push_pcm_s16_stereo(sample_rate, &s16_stereo, monotonic_uptime_ns());
-            }
+        drop(streams);
+        // START consumes preposted buffers. RELEASE returns any outstanding chains.
+        if matches!(code, VIRTIO_SND_R_PCM_START | VIRTIO_SND_R_PCM_RELEASE) {
+            self.retry(dir);
         }
-        let mut status = [0u8; 8];
-        status[0..4].copy_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
-        status[4..8].copy_from_slice(&0u32.to_le_bytes()); // latency_bytes = 0
-        Self::write_chain_out(chain, mem, &status)
+        reply(VIRTIO_SND_S_OK)
     }
-
-    fn handle_rx(&self, chain: &[Descriptor], mem: &dyn GuestMemory) -> u32 {
-        // VirtIO 1.2 §5.14.6.8.2: writable chain holds [pcm_data..., virtio_snd_pcm_status(8)].
-        let total_w: usize = chain
+    fn writable(chain: &[Descriptor]) -> usize {
+        chain
             .iter()
             .filter(|d| d.is_write_only())
             .map(|d| d.len as usize)
-            .sum();
-        if total_w < 8 {
-            return 0;
+            .sum()
+    }
+    fn transfer(&self, dir: u8, chain: &[Descriptor], mem: &dyn GuestMemory) -> Option<u32> {
+        let input = dir == VIRTIO_SND_D_INPUT;
+        let cap = Self::writable(chain);
+        if cap < 8 || cap > MAX_TRANSFER + 8 {
+            return Some(0);
         }
-        let pcm_len = total_w - 8;
-        let mut out = vec![0u8; total_w];
-        out[pcm_len..pcm_len + 4].copy_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
-        out[pcm_len + 4..pcm_len + 8].copy_from_slice(&0u32.to_le_bytes());
+        let data = Self::read_chain_in(chain, mem);
+        let fail = || {
+            let mut out = vec![0; cap];
+            out[cap - 8..cap - 4].copy_from_slice(&VIRTIO_SND_S_BAD_MSG.to_le_bytes());
+            Some(Self::write_chain_out(chain, mem, &out))
+        };
+        if data.len() < 4 || (input && data.len() != 4) || (!input && cap != 8) {
+            return fail();
+        }
+        let id = word(&data, 0) as usize;
+        if self.directions.get(id) != Some(&dir) {
+            return fail();
+        }
+        let len = if input { cap - 8 } else { data.len() - 4 };
+        let mut streams = self.streams.lock();
+        let st = &mut streams[id];
+        if !st.prepared
+            || len == 0
+            || len % st.frame_bytes() != 0
+            || (st.buffer_bytes != 0 && len > st.buffer_bytes as usize)
         {
-            let mut st = self.rx_stream.lock();
-            st.tx_packets = st.tx_packets.wrapping_add(1);
-            st.tx_bytes = st.tx_bytes.saturating_add(pcm_len as u64);
+            return fail();
         }
-        Self::write_chain_out(chain, mem, &out)
+        if !st.running {
+            return None;
+        }
+        let frames = (len / st.frame_bytes()) as u64;
+        if input {
+            let mut clock = self.clock.lock();
+            let now = std::time::Instant::now();
+            let duration =
+                std::time::Duration::from_nanos(frames * 1_000_000_000 / st.sample_rate as u64);
+            let at = *clock.next.get_or_insert(now) + duration;
+            if now < at {
+                if clock.deadline != Some(at) {
+                    clock.deadline = Some(at);
+                    self.wake();
+                }
+                return None;
+            }
+            clock.deadline = None;
+            // After starvation rebase rather than replaying a backlog of missed periods.
+            clock.next = Some(if now.duration_since(at) >= duration {
+                now
+            } else {
+                at
+            });
+        }
+        let mut out = vec![0; cap];
+        if input {
+            if let Some(src) = self.source.lock().as_mut() {
+                src.fill(st, &mut out[..len]);
+            }
+            st.frames_delivered = st.frames_delivered.wrapping_add(frames);
+        } else {
+            st.tx_packets = st.tx_packets.wrapping_add(1);
+            st.tx_bytes = st.tx_bytes.saturating_add(len as u64);
+            if let Some(w) = self.shm.lock().as_ref() {
+                let pcm = Self::normalize_to_s16_stereo(&data[4..], st.format, st.channels);
+                w.push_pcm_s16_stereo(st.sample_rate, &pcm, monotonic_uptime_ns());
+            }
+        }
+        out[cap - 8..cap - 4].copy_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
+        Some(Self::write_chain_out(chain, mem, &out))
     }
 }
 
@@ -644,9 +1038,9 @@ impl VirtioBackend for VirtioSndBackend {
     fn read_config(&self, offset: u64, size: u8) -> u64 {
         // struct virtio_snd_config { le32 jacks; le32 streams; le32 chmaps; }
         let mut cfg = [0u8; 12];
-        cfg[0..4].copy_from_slice(&2u32.to_le_bytes()); // jacks = 2 (line-out + mic-in)
-        cfg[4..8].copy_from_slice(&2u32.to_le_bytes()); // streams = 2 (playback + capture)
-        cfg[8..12].copy_from_slice(&2u32.to_le_bytes()); // chmaps = 2
+        for field in cfg.chunks_exact_mut(4) {
+            field.copy_from_slice(&(self.directions.len() as u32).to_le_bytes());
+        }
         let off = offset as usize;
         if off >= cfg.len() {
             return 0;
@@ -669,15 +1063,18 @@ impl VirtioBackend for VirtioSndBackend {
         match q_idx {
             0 => Some(self.handle_control(chain, mem)),
             1 => None, // eventq: keep descriptors queued asynchronously
-            2 => Some(self.handle_tx(chain, mem)),
-            3 => Some(self.handle_rx(chain, mem)),
+            2 => self.transfer(VIRTIO_SND_D_OUTPUT, chain, mem),
+            3 => self.transfer(VIRTIO_SND_D_INPUT, chain, mem),
             _ => Some(0),
         }
     }
 
     fn on_reset(&self) {
-        *self.stream.lock() = PcmStreamState::default();
-        *self.rx_stream.lock() = PcmStreamState::default();
+        self.pause_capture();
+        self.streams.lock().fill(PcmStreamState::default());
+        if let Some(InputSource::Ring(r)) = self.source.lock().as_mut() {
+            r.discard();
+        }
         if let Some(ref w) = *self.shm.lock() {
             w.set_active_streams(0);
         }
@@ -720,18 +1117,22 @@ mod tests {
             },
         ];
         mem.write_u32(0, VIRTIO_SND_R_PCM_SET_PARAMS).unwrap();
+        mem.write_u32(8, 16384).unwrap();
+        mem.write_u32(12, 4096).unwrap();
         mem.write_bytes(20, &[2, VIRTIO_SND_PCM_FMT_S16, VIRTIO_SND_PCM_RATE_44100])
             .unwrap();
+        snd.process_chain(0, &chain, &mem).unwrap();
+        mem.write_u32(0, VIRTIO_SND_R_PCM_PREPARE).unwrap();
         snd.process_chain(0, &chain, &mem).unwrap();
         mem.write_u32(0, VIRTIO_SND_R_PCM_START).unwrap();
         snd.process_chain(0, &chain, &mem).unwrap();
         let saved = snd.save_state();
-        assert!(saved.running);
-        assert_eq!(saved.sample_rate, 44100);
+        assert!(snd.streams.lock()[0].running);
+        assert_eq!(snd.streams.lock()[0].sample_rate, 44100);
         let fork = VirtioSndBackend::new();
         let path = std::env::temp_dir().join(format!("nai-snd-fork-{}.shm", std::process::id()));
         fork.attach_audio_shm(&path).unwrap();
-        fork.restore_state(&saved);
+        fork.restore_state(&saved).unwrap();
         assert_eq!(fork.save_state(), saved);
         assert_eq!(
             fork.shm
@@ -744,14 +1145,14 @@ mod tests {
             1
         );
         fork.on_reset();
-        assert_eq!(fork.save_state(), PcmStreamState::default());
+        assert_eq!(fork.save_state(), VirtioSndBackend::new().save_state());
         assert_eq!(snd.save_state(), saved);
         std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn virtio_snd_matches_apple_pci_id_and_writes_pcm_to_shm() {
-        let snd = VirtioSndBackend::new();
+        let snd = VirtioSndBackend::with_directions(true, true).unwrap();
         assert_eq!(snd.pci_vendor_id(), 0x1af4);
         assert_eq!(snd.pci_device_id(), 0x1059);
         assert_eq!(snd.pci_subsystem_device_id(), 0x0019);
@@ -761,6 +1162,9 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!("nai-snd-test-{}.shm", std::process::id()));
         snd.attach_audio_shm(&tmp).unwrap();
+        assert!(snd
+            .set_input(Some(&format!("shm:{}", tmp.display())))
+            .is_err());
 
         let mem = VecMem(StdMutex::new(vec![0u8; 4096]));
         // PCM_INFO request
@@ -791,6 +1195,8 @@ mod tests {
             VIRTIO_SND_S_OK
         );
 
+        snd.streams.lock()[0].prepared = true;
+        snd.streams.lock()[0].running = true;
         // TX PCM packet (4-byte stream ID + 16 bytes stereo S16 = 4 frames)
         let mut tx = [0u8; 20];
         tx[4..6].copy_from_slice(&1000i16.to_le_bytes());
@@ -812,7 +1218,233 @@ mod tests {
         let ring = std::fs::read(&tmp).unwrap();
         let start = AUDIO_SHM_HEADER_SIZE + AUDIO_SHM_SLOT_HEADER_SIZE;
         assert_eq!(&ring[start..start + 16], &tx[4..]);
-        assert_eq!(snd.save_state().tx_bytes, 16);
+        assert_eq!(snd.streams.lock()[0].tx_bytes, 16);
         let _ = std::fs::remove_file(&tmp);
+    }
+    fn control(snd: &VirtioSndBackend, mem: &VecMem, id: u32, code: u32) -> u32 {
+        let chain = [
+            Descriptor {
+                addr: 0,
+                len: 24,
+                flags: 0,
+            },
+            Descriptor {
+                addr: 256,
+                len: 72,
+                flags: 2,
+            },
+        ];
+        mem.write_u32(0, code).unwrap();
+        mem.write_u32(4, id).unwrap();
+        snd.process_chain(0, &chain, mem).unwrap();
+        mem.read_u32(256).unwrap()
+    }
+    fn prepare(snd: &VirtioSndBackend, mem: &VecMem, id: u32) {
+        mem.write_u32(8, 65536).unwrap();
+        mem.write_u32(12, 4096).unwrap();
+        mem.write_bytes(20, &[2, VIRTIO_SND_PCM_FMT_S16, VIRTIO_SND_PCM_RATE_48000])
+            .unwrap();
+        for code in [VIRTIO_SND_R_PCM_SET_PARAMS, VIRTIO_SND_R_PCM_PREPARE] {
+            assert_eq!(control(snd, mem, id, code), VIRTIO_SND_S_OK);
+        }
+    }
+    #[test]
+    fn directions_drive_enumeration_control_and_data() {
+        assert!(VirtioSndBackend::with_directions(false, false).is_err());
+        for (input, output, dirs) in [
+            (true, true, vec![0, 1]),
+            (true, false, vec![1]),
+            (false, true, vec![0]),
+        ] {
+            let snd = VirtioSndBackend::with_directions(input, output).unwrap();
+            let mem = VecMem(StdMutex::new(vec![0; 8192]));
+            for offset in [0, 4, 8] {
+                assert_eq!(snd.read_config(offset, 4), dirs.len() as u64);
+            }
+            assert_eq!(snd.status()["input"].is_null(), !input);
+            assert_eq!(snd.status()["output"].is_null(), !output);
+            assert_eq!(snd.set_input(Some("test-tone")).is_ok(), input);
+            assert_eq!(
+                control(&snd, &mem, 77, VIRTIO_SND_R_PCM_START),
+                VIRTIO_SND_S_BAD_MSG
+            );
+            for (id, dir) in dirs.iter().enumerate() {
+                for (cmd, size) in [
+                    (VIRTIO_SND_R_PCM_INFO, 32),
+                    (VIRTIO_SND_R_CHMAP_INFO, 24),
+                    (VIRTIO_SND_R_JACK_INFO, 20),
+                ] {
+                    mem.write_u32(8, 1).unwrap();
+                    mem.write_u32(12, size).unwrap();
+                    assert_eq!(control(&snd, &mem, id as u32, cmd), VIRTIO_SND_S_OK);
+                    let mut buf = [0; 32];
+                    mem.read_bytes(260, &mut buf).unwrap();
+                    match size {
+                        32 => assert_eq!(buf[24], *dir),
+                        24 => assert_eq!(buf[4], *dir),
+                        _ => assert_eq!(word(&buf, 8) == 0x01A1_9020, *dir == 1),
+                    }
+                }
+                prepare(&snd, &mem, id as u32);
+                mem.write_u32(0, id as u32).unwrap();
+                let chain = [
+                    Descriptor {
+                        addr: 0,
+                        len: 4,
+                        flags: 0,
+                    },
+                    Descriptor {
+                        addr: 256,
+                        len: 4104,
+                        flags: 2,
+                    },
+                ];
+                assert_eq!(
+                    snd.process_chain(3, &chain, &mem),
+                    if *dir == 1 { None } else { Some(4104) }
+                );
+                assert!(snd.clock.lock().deadline.is_none());
+            }
+            mem.write_bytes(20, &[3, 5, 7]).unwrap();
+            assert_eq!(
+                control(&snd, &mem, 0, VIRTIO_SND_R_PCM_SET_PARAMS),
+                VIRTIO_SND_S_BAD_MSG
+            );
+            if !output {
+                assert!(snd
+                    .attach_audio_shm(Path::new("/dev/null/not-created"))
+                    .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn capture_pci_retry_stop_detach_and_fork() {
+        use crate::bus::{MmioDevice, NullIrqSink};
+        use std::sync::Arc;
+        let snd = Arc::new(VirtioSndBackend::with_directions(true, false).unwrap());
+        let mem = Arc::new(VecMem(StdMutex::new(vec![0; 65536])));
+        let dev = Arc::new(super::super::VirtioPciDevice::new(
+            0,
+            0x50000000,
+            snd.clone(),
+            mem.clone(),
+            Arc::new(NullIrqSink),
+            40,
+        ));
+        snd.bind(&dev).unwrap();
+        dev.write(0x16, 2, 3);
+        dev.write(0x18, 2, 16);
+        dev.write(0x20, 8, 0x1000);
+        dev.write(0x28, 8, 0x2000);
+        dev.write(0x30, 8, 0x3000);
+        dev.write(0x1c, 2, 1);
+        for (off, addr, len, flags, next) in [
+            (0x1000, 0x4000u64, 4u32, 1u16, 1u16),
+            (0x1010, 0x5000, 4104, 2, 0),
+        ] {
+            mem.write_bytes(off, &addr.to_le_bytes()).unwrap();
+            mem.write_u32(off + 8, len).unwrap();
+            mem.write_bytes(off + 12, &flags.to_le_bytes()).unwrap();
+            mem.write_bytes(off + 14, &next.to_le_bytes()).unwrap();
+        }
+        let post = |idx: u16| {
+            mem.write_bytes(0x2002, &idx.to_le_bytes()).unwrap();
+            assert_eq!(dev.process_queue(3), 0);
+        };
+        let wait = |idx| {
+            let start = std::time::Instant::now();
+            while mem.read_u16(0x3002).unwrap() != idx {
+                assert!(start.elapsed().as_secs() < 2);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        prepare(&snd, &mem, 0);
+        snd.set_input(Some("test-tone")).unwrap();
+        assert!(snd.set_input(Some("shm:/dev/null/missing")).is_err());
+        post(1);
+        assert_eq!(mem.read_u16(0x3002).unwrap(), 0);
+        let start = std::time::Instant::now();
+        assert_eq!(
+            control(&snd, &mem, 0, VIRTIO_SND_R_PCM_START),
+            VIRTIO_SND_S_OK
+        );
+        wait(1);
+        assert!(start.elapsed() >= std::time::Duration::from_millis(20));
+        assert_ne!(mem.read_u32(0x5004).unwrap(), 0);
+        assert_eq!(snd.status()["input"]["frames_delivered"], 1024);
+        assert!(snd.clock.lock().deadline.is_none());
+        let snapshot = snd.save_state();
+        let fork = VirtioSndBackend::with_directions(true, false).unwrap();
+        fork.restore_state(&snapshot).unwrap();
+        assert!(fork.status()["input"]["source"].is_null());
+        assert_eq!(fork.status()["input"]["running"], true);
+        assert!(VirtioSndBackend::new().restore_state(&snapshot).is_err());
+        snd.set_input(None).unwrap();
+        snd.set_input(None).unwrap();
+        post(2);
+        snd.pause_capture();
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        assert_eq!(mem.read_u16(0x3002).unwrap(), 1);
+        snd.resume_capture();
+        wait(2);
+        assert_eq!(mem.read_u32(0x5004).unwrap(), 0);
+        post(3);
+        assert_eq!(
+            control(&snd, &mem, 0, VIRTIO_SND_R_PCM_STOP),
+            VIRTIO_SND_S_OK
+        );
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        assert!(snd.clock.lock().deadline.is_none());
+        assert_eq!(mem.read_u16(0x3002).unwrap(), 2);
+        assert_eq!(
+            control(&snd, &mem, 0, VIRTIO_SND_R_PCM_START),
+            VIRTIO_SND_S_OK
+        );
+        wait(3);
+        post(4);
+        assert_eq!(
+            control(&snd, &mem, 0, VIRTIO_SND_R_PCM_STOP),
+            VIRTIO_SND_S_OK
+        );
+        assert_eq!(
+            control(&snd, &mem, 0, VIRTIO_SND_R_PCM_RELEASE),
+            VIRTIO_SND_S_OK
+        );
+        wait(4);
+        assert_ne!(mem.read_u32(0x6000).unwrap(), VIRTIO_SND_S_OK);
+        prepare(&snd, &mem, 0);
+        assert_eq!(
+            control(&snd, &mem, 0, VIRTIO_SND_R_PCM_START),
+            VIRTIO_SND_S_OK
+        );
+        post(5);
+        dev.write(0x14, 1, 0);
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        assert_eq!(mem.read_u16(0x3002).unwrap(), 4);
+        assert!(!snd.streams.lock()[0].running);
+        assert!(snd.clock.lock().deadline.is_none());
+    }
+
+    #[test]
+    fn input_ring_short_read_pads_silence_and_legacy_is_playback_only() {
+        let path = std::env::temp_dir().join(format!("nai-mic-{}.shm", std::process::id()));
+        let writer = AudioShmWriter::create(&path).unwrap();
+        let mut source = InputSource::open(&format!("shm:{}", path.display())).unwrap();
+        writer.push_pcm_s16_stereo(48000, &[1, 2, 3, 4, 5, 6, 7, 8], 0);
+        let mut buf = [0; 12];
+        source.fill(&PcmStreamState::default(), &mut buf);
+        assert_eq!(buf, [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0]);
+        std::fs::remove_file(path).unwrap();
+        let legacy: SoundSnapshot = serde_json::from_value(serde_json::json!({
+            "channels":2,"format":5,"rate_code":7,"sample_rate":48000,
+            "running":true,"tx_packets":0,"tx_bytes":0
+        }))
+        .unwrap();
+        VirtioSndBackend::new().restore_state(&legacy).unwrap();
+        assert!(VirtioSndBackend::with_directions(true, true)
+            .unwrap()
+            .restore_state(&legacy)
+            .is_err());
     }
 }

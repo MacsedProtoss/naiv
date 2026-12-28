@@ -545,9 +545,7 @@ pub fn run_recorder_on_ctrl_sock(
     let audio_shm_path = ctrl_sock.parent().map(|d| d.join("audio.shm"));
     let mut audio_reader = audio_shm_path.as_deref().and_then(AudioShmReader::open);
     let mut effective_cfg = cfg.clone();
-    if audio_reader.is_some() {
-        effective_cfg.enable_audio = true;
-    }
+    effective_cfg.enable_audio = audio_reader.is_some();
     let mut recorder = VideoRecorder::create(&effective_cfg)?;
     let deadline = max_duration.map(|d| Instant::now() + d);
     let min_interval = cfg

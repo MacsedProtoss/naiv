@@ -766,13 +766,13 @@ async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<()> 
     }
 
     // Attach lock-free shared-memory PCM ring (`audio.shm`) for host A/V recording.
-    if let Some(ref snd) = machine.snd_backend {
-        let audio_shm_path = run_dir.join("audio.shm");
-        if let Err(err) = snd.attach_audio_shm(&audio_shm_path) {
-            tracing::warn!(path = %audio_shm_path.display(), error = %err, "failed to attach audio.shm");
-        } else {
-            tracing::info!(path = %audio_shm_path.display(), "attached virtio-snd audio.shm ring");
-        }
+    let audio_shm_path = run_dir.join("audio.shm");
+    if let Some(snd) = machine.snd_backend.as_ref().filter(|s| s.has_output()) {
+        snd.attach_audio_shm(&audio_shm_path)
+            .context("create playback ring")?;
+    } else if audio_shm_path.exists() {
+        // A reused runtime directory must not enable a stale recording track.
+        std::fs::remove_file(&audio_shm_path).context("remove stale playback ring")?;
     }
 
     // Restored registers replace the reset PC before any guest instruction executes.

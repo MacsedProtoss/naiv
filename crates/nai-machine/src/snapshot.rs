@@ -29,6 +29,9 @@ impl<M: crate::Machine> VmMachine<M> {
         let _lock = self.operation.lock();
         if !self.control.is_paused() {
             self.control.pause_all();
+            if let Some(snd) = &self.snd_backend {
+                snd.pause_capture();
+            }
             self.board.pause();
         }
     }
@@ -36,6 +39,9 @@ impl<M: crate::Machine> VmMachine<M> {
         let _lock = self.operation.lock();
         if self.control.is_paused() {
             self.board.resume();
+            if let Some(snd) = &self.snd_backend {
+                snd.resume_capture();
+            }
             self.control.resume_all();
         }
     }
@@ -79,6 +85,9 @@ impl<M: crate::Machine> VmMachine<M> {
         let resume = !self.control.is_paused();
         if resume {
             self.control.pause_all();
+            if let Some(snd) = &self.snd_backend {
+                snd.pause_capture();
+            }
             self.board.pause();
         }
         let result = f();
@@ -88,6 +97,9 @@ impl<M: crate::Machine> VmMachine<M> {
                 .load(std::sync::atomic::Ordering::Acquire)
         {
             self.board.resume();
+            if let Some(snd) = &self.snd_backend {
+                snd.resume_capture();
+            }
             self.control.resume_all();
         }
         result
@@ -413,7 +425,7 @@ impl<M: crate::Machine> VmMachine<M> {
             dev.restore_state(snap);
         }
         if let (Some(snd), Some(state)) = (&self.snd_backend, &saved.audio) {
-            snd.restore_state(state);
+            snd.restore_state(state)?;
         }
         for (fs, snap) in self.virtio_fs.iter().zip(&saved.virtio_fs) {
             fs.backend.restore_snapshot(snap);

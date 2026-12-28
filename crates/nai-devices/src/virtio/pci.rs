@@ -795,6 +795,17 @@ impl MmioDevice for VirtioPciDevice {
 
     fn write(&self, offset: u64, size: u8, value: u64) {
         if offset < Self::ISR_OFF as u64 {
+            // A deferred sound completion can run independently of the vCPUs.
+            // Drain queue users in control -> data order before resetting the rings.
+            let reset_guards = (offset == 0x14
+                && value as u8 == 0
+                && self.backend.pci_device_id() == super::VIRTIO_PCI_DEVICE_SND)
+                .then(|| {
+                    self.queue_locks
+                        .iter()
+                        .map(|q| q.lock())
+                        .collect::<Vec<_>>()
+                });
             let mut did_reset = false;
             let mut became_driver_ok_features: Option<u64> = None;
             {
@@ -915,6 +926,7 @@ impl MmioDevice for VirtioPciDevice {
                     _ => {}
                 }
             }
+            drop(reset_guards);
             if did_reset {
                 self.backend.on_reset();
             } else if let Some(features) = became_driver_ok_features {
