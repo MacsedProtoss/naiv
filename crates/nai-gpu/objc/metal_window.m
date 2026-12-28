@@ -1110,6 +1110,7 @@ NaiMetalWindow *nai_metal_window_create(
             ? [NSString stringWithUTF8String:cfg->title_utf8]
             : @"nai — macOS VM";
         win.title = title;
+        win.releasedWhenClosed = NO;
         win.backgroundColor = [NSColor blackColor];
         win.acceptsMouseMovedEvents = YES;
 

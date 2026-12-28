@@ -491,6 +491,91 @@ static void notify_cursor_locked(NaiPvgHandle *h, NaiCursorCallback cb, void *ct
     cb(ctx, &info);
 }
 
+static void publish_cursor_glyph_rgba(
+    NaiPvgHandle *h,
+    uint32_t      w,
+    uint32_t      hp,
+    uint32_t      hot_x,
+    uint32_t      hot_y,
+    bool          non_premult,
+    uint8_t      *packed,
+    size_t        total_len
+) {
+    uint64_t ghash = fnv1a_cursor_hash(w, hp, hot_x, hot_y, non_premult, packed, total_len);
+
+    NaiCursorCallback cb = h->cfg.cursor_cb;
+    void *ctx = h->cfg.cursor_ctx;
+
+    os_unfair_lock_lock(&h->cursor_lock);
+    if (h->cursor_has_glyph && h->cursor_glyph_hash == ghash && h->cursor_rgba_len == total_len) {
+        os_unfair_lock_unlock(&h->cursor_lock);
+        free(packed);
+        return;
+    }
+    free(h->cursor_rgba);
+    h->cursor_rgba = packed;
+    h->cursor_rgba_len = total_len;
+    h->cursor_has_glyph = true;
+    h->cursor_non_premultiplied = non_premult;
+    h->cursor_width = w;
+    h->cursor_height = hp;
+    h->cursor_hot_x = hot_x;
+    h->cursor_hot_y = hot_y;
+    h->cursor_glyph_hash = ghash;
+    h->cursor_seq += 1;
+    notify_cursor_locked(h, cb, ctx);
+    os_unfair_lock_unlock(&h->cursor_lock);
+}
+
+static void handle_cursor_glyph_cgimage(
+    NaiPvgHandle     *h,
+    CGImageRef        glyph,
+    PGDisplayCoord_t  hotSpot
+) {
+    if (!h || !glyph || !atomic_load_explicit(&h->alive, memory_order_acquire)) return;
+    size_t pw = CGImageGetWidth(glyph);
+    size_t ph = CGImageGetHeight(glyph);
+    if (pw == 0 || ph == 0 || pw > 512 || ph > 512) {
+        return;
+    }
+    uint32_t w = (uint32_t)pw;
+    uint32_t hp = (uint32_t)ph;
+    size_t row_bytes = (size_t)w * 4;
+    size_t total_len = row_bytes * (size_t)hp;
+    uint8_t *packed = (uint8_t *)calloc(1, total_len);
+    if (!packed) return;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) {
+        cs = CGColorSpaceCreateDeviceRGB();
+    }
+    if (!cs) {
+        free(packed);
+        return;
+    }
+    CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | (CGBitmapInfo)kCGBitmapByteOrder32Big;
+    CGContextRef ctx = CGBitmapContextCreate(packed, w, hp, 8, row_bytes, cs, bi);
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        free(packed);
+        return;
+    }
+    CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)hp), glyph);
+    CGContextRelease(ctx);
+
+    publish_cursor_glyph_rgba(
+        h,
+        w,
+        hp,
+        (uint32_t)hotSpot.x,
+        (uint32_t)hotSpot.y,
+        false,
+        packed,
+        total_len
+    );
+}
+
 static void handle_cursor_glyph(
     NaiPvgHandle     *h,
     NSBitmapImageRep *glyph,
@@ -519,32 +604,16 @@ static void handle_cursor_glyph(
     }
 
     bool non_premult = (glyph.bitmapFormat & NSBitmapFormatAlphaNonpremultiplied) != 0;
-    uint32_t hot_x = (uint32_t)hotSpot.x;
-    uint32_t hot_y = (uint32_t)hotSpot.y;
-    uint64_t ghash = fnv1a_cursor_hash(w, hp, hot_x, hot_y, non_premult, packed, total_len);
-
-    NaiCursorCallback cb = h->cfg.cursor_cb;
-    void *ctx = h->cfg.cursor_ctx;
-
-    os_unfair_lock_lock(&h->cursor_lock);
-    if (h->cursor_has_glyph && h->cursor_glyph_hash == ghash && h->cursor_rgba_len == total_len) {
-        os_unfair_lock_unlock(&h->cursor_lock);
-        free(packed);
-        return;
-    }
-    free(h->cursor_rgba);
-    h->cursor_rgba = packed;
-    h->cursor_rgba_len = total_len;
-    h->cursor_has_glyph = true;
-    h->cursor_non_premultiplied = non_premult;
-    h->cursor_width = w;
-    h->cursor_height = hp;
-    h->cursor_hot_x = hot_x;
-    h->cursor_hot_y = hot_y;
-    h->cursor_glyph_hash = ghash;
-    h->cursor_seq += 1;
-    notify_cursor_locked(h, cb, ctx);
-    os_unfair_lock_unlock(&h->cursor_lock);
+    publish_cursor_glyph_rgba(
+        h,
+        w,
+        hp,
+        (uint32_t)hotSpot.x,
+        (uint32_t)hotSpot.y,
+        non_premult,
+        packed,
+        total_len
+    );
 }
 
 static void handle_cursor_show(NaiPvgHandle *h, BOOL show) {
@@ -873,17 +942,35 @@ static id<PGDisplay> create_pg_display_for_device(
      * Bind the separate hardware cursor channel so macOS renders cursor glyphs
      * out-of-band (native host NSCursor at 120Hz) instead of pre-compositing
      * them into the framebuffer or triggering cursor-layer mode swaps.
-     * Use objc_msgSend for setCursorGlyphHandler: so this compiles cleanly on
-     * SDK 27+ (where PGDisplay.h marks cursorGlyphHandler API_OBSOLETED) while
-     * still binding cleanly at runtime on macOS 15–26.
+     *
+     * On macOS 27+, Apple obsoleted legacy NSBitmapImageRep cursorGlyphHandler
+     * (removed from _PGDisplay) and only delivers cursor glyphs through
+     * cursorGlyphHandler2 (CGImageRef, PGDisplayCoord_t). On macOS 15–26, keep
+     * using the proven public cursorGlyphHandler path for zero behavior change,
+     * falling back to cursorGlyphHandler2 only if the legacy selector is absent.
      */
-    SEL setGlyphSel = @selector(setCursorGlyphHandler:);
-    if ([dd respondsToSelector:setGlyphSel]) {
+    NSOperatingSystemVersion osVer = [[NSProcessInfo processInfo] operatingSystemVersion];
+    SEL setGlyph2Sel = @selector(setCursorGlyphHandler2:);
+    SEL setGlyphSel  = @selector(setCursorGlyphHandler:);
+    bool prefer_glyph2 = (osVer.majorVersion >= 27);
+    if (prefer_glyph2 && [dd respondsToSelector:setGlyph2Sel]) {
+        typedef void (^NaiCursorGlyphBlock2)(CGImageRef _Nonnull glyph, PGDisplayCoord_t hotSpot);
+        NaiCursorGlyphBlock2 glyphBlock2 = ^(CGImageRef glyph, PGDisplayCoord_t hotSpot) {
+            handle_cursor_glyph_cgimage(h, glyph, hotSpot);
+        };
+        ((void (*)(id, SEL, NaiCursorGlyphBlock2))objc_msgSend)(dd, setGlyph2Sel, glyphBlock2);
+    } else if ([dd respondsToSelector:setGlyphSel]) {
         typedef void (^NaiCursorGlyphBlock)(NSBitmapImageRep * _Nonnull glyph, PGDisplayCoord_t hotSpot);
         NaiCursorGlyphBlock glyphBlock = ^(NSBitmapImageRep *glyph, PGDisplayCoord_t hotSpot) {
             handle_cursor_glyph(h, glyph, hotSpot);
         };
         ((void (*)(id, SEL, NaiCursorGlyphBlock))objc_msgSend)(dd, setGlyphSel, glyphBlock);
+    } else if ([dd respondsToSelector:setGlyph2Sel]) {
+        typedef void (^NaiCursorGlyphBlock2)(CGImageRef _Nonnull glyph, PGDisplayCoord_t hotSpot);
+        NaiCursorGlyphBlock2 glyphBlock2 = ^(CGImageRef glyph, PGDisplayCoord_t hotSpot) {
+            handle_cursor_glyph_cgimage(h, glyph, hotSpot);
+        };
+        ((void (*)(id, SEL, NaiCursorGlyphBlock2))objc_msgSend)(dd, setGlyph2Sel, glyphBlock2);
     }
     dd.cursorShowHandler = ^(BOOL show) {
         handle_cursor_show(h, show);
