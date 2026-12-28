@@ -530,8 +530,10 @@ impl VirtioSndBackend {
 
     fn handle_tx(&self, chain: &[Descriptor], mem: &dyn GuestMemory) -> u32 {
         let data = Self::read_chain_in(chain, mem);
-        if data.len() > 8 {
-            let pcm_raw = &data[8..];
+        // virtio_snd_pcm_xfer contains only the little-endian stream ID.
+        const HEADER_LEN: usize = std::mem::size_of::<u32>();
+        if data.len() > HEADER_LEN {
+            let pcm_raw = &data[HEADER_LEN..];
             let (format, channels, sample_rate) = {
                 let mut st = self.stream.lock();
                 st.tx_packets = st.tx_packets.wrapping_add(1);
@@ -708,15 +710,15 @@ mod tests {
             VIRTIO_SND_S_OK
         );
 
-        // TX PCM packet (8-byte header + 16 bytes stereo S16 = 4 frames)
-        let mut tx = [0u8; 24];
-        tx[8..10].copy_from_slice(&1000i16.to_le_bytes());
-        tx[10..12].copy_from_slice(&(-1000i16).to_le_bytes());
+        // TX PCM packet (4-byte stream ID + 16 bytes stereo S16 = 4 frames)
+        let mut tx = [0u8; 20];
+        tx[4..6].copy_from_slice(&1000i16.to_le_bytes());
+        tx[6..8].copy_from_slice(&(-1000i16).to_le_bytes());
         mem.write_bytes(512, &tx).unwrap();
         let tx_chain = [
             Descriptor {
                 addr: 512,
-                len: 24,
+                len: 20,
                 flags: 0,
             },
             Descriptor {
@@ -726,6 +728,10 @@ mod tests {
             },
         ];
         assert_eq!(snd.process_chain(2, &tx_chain, &mem), Some(8));
+        let ring = std::fs::read(&tmp).unwrap();
+        let start = AUDIO_SHM_HEADER_SIZE + AUDIO_SHM_SLOT_HEADER_SIZE;
+        assert_eq!(&ring[start..start + 16], &tx[4..]);
+        assert_eq!(snd.save_state().tx_bytes, 16);
         let _ = std::fs::remove_file(&tmp);
     }
 }
