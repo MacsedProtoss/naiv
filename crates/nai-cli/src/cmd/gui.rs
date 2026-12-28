@@ -610,7 +610,7 @@ pub fn run_record_foreground(data_dir: &Path, args: &RecordArgs, out: OutputCtx)
             Some(args.bitrate)
         },
         keyframe_interval_sec: 2,
-        fragment_interval_sec: if args.faststart { 0 } else { 2 },
+        fragment_interval_sec: 2,
         faststart: args.faststart,
         realtime: true,
         enable_audio: true,

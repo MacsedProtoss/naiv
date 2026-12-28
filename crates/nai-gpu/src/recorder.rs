@@ -937,13 +937,17 @@ mod tests {
         cfg.realtime = false;
 
         let mut rec = VideoRecorder::create(&cfg).expect("create HEVC recorder");
-        let base_ns = clock_uptime_ns();
+        let mut base_ns = clock_uptime_ns();
         for i in 0..30u64 {
             let slot = (i % 3) as usize;
             let rgb = if i < 15 { [20, 40, 220] } else { [220, 50, 30] };
             ring.fill(slot, rgb, ((i * 18) % 560) as u32, 60);
             let info = ring.frame_info(1, i + 1, slot as u32, base_ns + i * 33_333_333);
             rec.submit_frame(&info).expect("submit frame");
+            // The first submit initializes VideoToolbox and may re-anchor a stale PTS.
+            if i == 0 {
+                base_ns = clock_uptime_ns();
+            }
         }
         let stats = rec.finish().expect("finish HEVC recording");
         assert!(stats.hardware_accelerated, "expected hardware HEVC encoder");

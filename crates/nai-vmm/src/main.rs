@@ -1126,7 +1126,7 @@ fn run_standalone_recorder(
             Some(bitrate_bps)
         },
         keyframe_interval_sec: 2,
-        fragment_interval_sec: if faststart { 0 } else { 2 },
+        fragment_interval_sec: 2,
         faststart,
         realtime: true,
         enable_audio: true,
