@@ -181,7 +181,7 @@ pub fn resolve_connection(
                 source: "flag/env (--context local)".to_string(),
             });
         }
-        let cfg = load_nai_config(data_dir);
+        let cfg = load_nai_config(data_dir)?;
         let ctx = cfg.clusters.get(ctx_name).ok_or_else(|| {
             anyhow!(
                 "unknown cluster context '{ctx_name}' (run `nai context ls` or `nai context set {ctx_name} <url>`)"
@@ -210,7 +210,7 @@ pub fn resolve_connection(
     }
 
     // 4. Persisted `current_cluster` in `<data_dir>/config.json`
-    let cfg = load_nai_config(data_dir);
+    let cfg = load_nai_config(data_dir)?;
     if let Some(ref active_name) = cfg.current_cluster {
         if let Some(ctx) = cfg.clusters.get(active_name) {
             let ep =
@@ -271,7 +271,7 @@ pub fn handle(
             validate_context_name(&args.name)?;
             // Validate endpoint URL syntax up front.
             let parsed = RemoteEndpoint::parse(&args.endpoint, None)?;
-            let mut cfg = load_nai_config(data_dir);
+            let mut cfg = load_nai_config(data_dir)?;
             let prev = cfg.clusters.get(&args.name).cloned();
 
             let token = if args.clear_token {
@@ -358,7 +358,7 @@ pub fn handle(
             Ok(())
         }
         ContextCmd::Use { name } => {
-            let mut cfg = load_nai_config(data_dir);
+            let mut cfg = load_nai_config(data_dir)?;
             if name.eq_ignore_ascii_case("local") {
                 cfg.current_cluster = None;
                 save_nai_config(data_dir, &cfg)?;
@@ -390,7 +390,7 @@ pub fn handle(
             Ok(())
         }
         ContextCmd::Ls => {
-            let cfg = load_nai_config(data_dir);
+            let cfg = load_nai_config(data_dir)?;
             let active = cfg.current_cluster.as_deref();
 
             if out.quiet {
@@ -556,7 +556,7 @@ pub fn handle(
             }
         },
         ContextCmd::Rm { names } => {
-            let mut cfg = load_nai_config(data_dir);
+            let mut cfg = load_nai_config(data_dir)?;
             let mut removed = Vec::new();
             let mut errors = Vec::new();
             for name in names {
@@ -601,7 +601,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
 
         // Seed existing OCI registry auth to ensure `nai context` never clobbers `auths`!
-        let mut init_cfg = load_nai_config(tmp.path());
+        let mut init_cfg = load_nai_config(tmp.path()).unwrap();
         init_cfg.default_registry = Some("registry.example.com".into());
         init_cfg.auths.insert(
             "registry.example.com".into(),
@@ -642,7 +642,7 @@ mod tests {
             out,
         )
         .unwrap();
-        assert!(load_nai_config(tmp.path()).clusters["prod"].insecure_tls);
+        assert!(load_nai_config(tmp.path()).unwrap().clusters["prod"].insecure_tls);
 
         // Configuring `--ca-cert` without `--insecure-tls` automatically resets `insecure_tls = false`.
         let fake_ca = tmp.path().join("corp-ca.pem");
@@ -668,7 +668,7 @@ mod tests {
             out,
         )
         .unwrap();
-        let after_ca = load_nai_config(tmp.path());
+        let after_ca = load_nai_config(tmp.path()).unwrap();
         assert!(!after_ca.clusters["prod"].insecure_tls);
         assert!(after_ca.clusters["prod"].ca_cert.is_some());
         assert_eq!(after_ca.clusters["prod"].token.as_deref(), Some("tok-prod"));
@@ -695,7 +695,7 @@ mod tests {
             out,
         )
         .unwrap();
-        let cleared = load_nai_config(tmp.path());
+        let cleared = load_nai_config(tmp.path()).unwrap();
         assert!(cleared.clusters["prod"].ca_cert.is_none());
         assert!(cleared.clusters["prod"].region.is_none());
         assert!(cleared.clusters["prod"].dc.is_none());
@@ -725,7 +725,7 @@ mod tests {
         .unwrap();
 
         // Verify OCI auths survived untouched and `prod` became active automatically.
-        let reloaded = load_nai_config(tmp.path());
+        let reloaded = load_nai_config(tmp.path()).unwrap();
         assert_eq!(
             reloaded.default_registry.as_deref(),
             Some("registry.example.com")
@@ -778,6 +778,9 @@ mod tests {
             out,
         )
         .unwrap();
-        assert!(load_nai_config(tmp.path()).current_cluster.is_none());
+        assert!(load_nai_config(tmp.path())
+            .unwrap()
+            .current_cluster
+            .is_none());
     }
 }

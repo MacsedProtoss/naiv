@@ -26,8 +26,8 @@ pub(super) struct OciClient {
     auth: Credentials,
 }
 
-pub(super) fn client_config(scheme: &str) -> ClientConfig {
-    ClientConfig {
+pub(super) fn client_config(scheme: &str, registry: &str, cfg: &NaiRegistryConfig) -> ClientConfig {
+    let mut config = ClientConfig {
         protocol: if scheme == "http" {
             ClientProtocol::Http
         } else {
@@ -37,17 +37,28 @@ pub(super) fn client_config(scheme: &str) -> ClientConfig {
         read_timeout: Some(Duration::from_secs(120)),
         max_push_chunk_retries: 3,
         ..Default::default()
+    };
+    if let Some(origins) = cfg.trusted_token_origins.get(registry) {
+        config
+            .trusted_token_origins
+            .insert(registry.to_owned(), origins.clone());
     }
+    config
 }
 
 impl OciClient {
-    pub(super) async fn new(img: &ImageRef, auth: Option<RegistryAuth>) -> Result<Self> {
+    pub(super) async fn new(
+        img: &ImageRef,
+        auth: Option<RegistryAuth>,
+        cfg: &NaiRegistryConfig,
+    ) -> Result<Self> {
         let image = img.oci_reference();
         let auth = match auth {
             Some(a) => Credentials::Basic(a.username, a.password),
             None => Credentials::Anonymous,
         };
-        let inner = RegistryClient::try_from(client_config(&img.scheme))?;
+        let inner =
+            RegistryClient::try_from(client_config(&img.scheme, image.resolve_registry(), cfg))?;
         // Blob-only pulls and pushes may run before any manifest request.
         inner
             .store_auth_if_needed(image.resolve_registry(), &auth)
@@ -218,5 +229,35 @@ impl OciClient {
             );
         }
         Ok((digest, total))
+    }
+}
+
+#[cfg(test)]
+mod trusted_origin_tests {
+    use super::*;
+
+    #[test]
+    fn trust_is_scoped_to_registry_and_data_dir() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let raw = r#"{"trusted_token_origins":{"r.example":["https://auth.example"],"other.example":["https://other.example"]}}"#;
+        std::fs::write(a.path().join("config.json"), raw).unwrap();
+        let cfg = load_nai_config(a.path()).unwrap();
+        save_nai_config(a.path(), &cfg).unwrap();
+        let cfg = load_nai_config(a.path()).unwrap();
+        let other = load_nai_config(b.path()).unwrap();
+        let realm = "https://auth.example/token";
+        let client = client_config("https", "r.example", &cfg);
+        assert_eq!(client.trusted_token_origins.len(), 1);
+        assert!(client.token_realm("r.example", realm).is_ok());
+        for (host, config) in [
+            ("other.example", &cfg),
+            ("r.example:5000", &cfg),
+            ("r.example", &other),
+        ] {
+            assert!(client_config("https", host, config)
+                .token_realm(host, realm)
+                .is_err());
+        }
     }
 }

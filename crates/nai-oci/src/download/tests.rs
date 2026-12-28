@@ -91,13 +91,12 @@ async fn registry(blob: Vec<u8>, replies: Vec<Reply>) -> Registry {
             let _ = sock.shutdown().await;
         }
     });
-    let image = ImageRef::parse_with_config(
-        &format!("oci+http://127.0.0.1:{port}/org/app:v1"),
-        &NaiRegistryConfig::default(),
-    )
-    .unwrap();
+    let cfg = NaiRegistryConfig::default();
+    let image =
+        ImageRef::parse_with_config(&format!("oci+http://127.0.0.1:{port}/org/app:v1"), &cfg)
+            .unwrap();
     Registry {
-        client: OciClient::new(&image, None).await.unwrap(),
+        client: OciClient::new(&image, None, &cfg).await.unwrap(),
         offsets,
     }
 }
