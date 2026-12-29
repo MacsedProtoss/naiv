@@ -749,6 +749,13 @@ dock_apps = []
         )
         .unwrap();
         assert_eq!(gui_res.base, ProfileBase::BuiltinGui);
+        assert!(gui_res
+            .feature_packs
+            .iter()
+            .any(|pack| pack.name == "audio"));
+        assert!(gui_res
+            .launchd_enable
+            .contains("com.apple.audio.coreaudiod"));
         assert!(
             gui_res.system_apps.is_empty(),
             "gui-base must not ship opinionated system apps"

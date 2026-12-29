@@ -7,7 +7,7 @@
 # for WindowManager/Spaces to drop the WindowServer login shield and display AppKit windows.
 inherits = "builtin:gui"
 strip_rosetta = true
-features = []
+features = ["audio"]
 drop_features = ["terminal", "finder", "spotlight", "wallpaper"]
 
 [extra]

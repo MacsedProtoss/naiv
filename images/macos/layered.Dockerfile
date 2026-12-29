@@ -64,6 +64,7 @@ ARG STRIP_ROSETTA
 ARG GUI_USER=nai
 ARG GUI_PASSWORD=password
 COPY profiles/gui-base.toml /var/db/nai-build/gui-base.toml
+COPY features/audio/feature.toml /var/db/nai-build/audio/feature.toml
 COPY --chmod=0755 nai-netinit /tmp/nai-netinit
 RUN --mount=type=bind,source=.,target=/tmp/ctx,ro \
     --mount=type=disk,id=gui,from=l1-core:core,mode=cow \
