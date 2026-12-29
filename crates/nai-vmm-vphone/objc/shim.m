@@ -66,6 +66,7 @@ typedef struct nai_vphone_hv_wrap {
     uint32_t active_slot;
     uint64_t exported_seq;
     uint64_t ring_epoch;
+    bool metal_ring;
 } nai_vphone_hv_wrap_t;
 
 static IOSurfaceRef create_global_bgra_surface(uint32_t w, uint32_t h) {
@@ -90,6 +91,17 @@ static void release_ring_locked(nai_vphone_hv_wrap_t *w) {
         }
         w->ring_ids[i] = 0;
     }
+    w->ring_w = 0;
+    w->ring_h = 0;
+    w->exported_seq = 0;
+    w->active_slot = 0;
+}
+
+void nai_vphone_hv_release_frame_ring(nai_vphone_hv_wrap_t *w) {
+    if (!w) return;
+    pthread_mutex_lock(&w->ring_mu);
+    release_ring_locked(w);
+    pthread_mutex_unlock(&w->ring_mu);
 }
 
 int nai_vphone_sep_worker_entry(int argc, char **argv) {
@@ -139,6 +151,19 @@ nai_vphone_hv_wrap_t *nai_vphone_hv_create(
         }
     }
     cfg.disk_io.nbd_connections = nbd_conns;
+    /* For high-density warm guests, allow opting into a compact disk cache.
+     * Retain default read-ahead and write buffer on cold-start workers. */
+    const char *cache = getenv("NAI_VPHONE_DISK_CACHE");
+    if (cache && strcmp(cache, "compact") == 0) {
+        if (p->snapshot_load_dir && p->snapshot_load_dir[0] != '\0') {
+            cfg.disk_io.memory_cache_kb = 2048;
+            cfg.disk_io.write_buffer_kb = 4096;
+            cfg.disk_io.no_read_ahead = true;
+        }
+    } else if (cache && *cache && strcmp(cache, "default") != 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "NAI_VPHONE_DISK_CACHE must be default or compact");
+        return NULL;
+    }
     cfg.on_exit = p->on_exit;
     cfg.on_exit_ctx = p->on_exit_ctx;
 
@@ -153,6 +178,8 @@ nai_vphone_hv_wrap_t *nai_vphone_hv_create(
     }
     w->inner = inner;
     pthread_mutex_init(&w->ring_mu, NULL);
+    const char *metal = getenv("NAI_VPHONE_FRAME_TRANSPORT");
+    w->metal_ring = metal && strcmp(metal, "metal") == 0;
     return w;
 }
 
@@ -234,21 +261,89 @@ void nai_vphone_hv_balloon_query(
     vphone_hv_session_balloon_query(w->inner, cur_mb, tgt_mb, min_mb, &inf, reclaimed_16k, &auto_m);
 }
 
-/* Exports the latest guest frame into a triple-buffered ring of global (`kIOSurfaceIsGlobal`)
- * BGRA IOSurfaces so `nai-manager` (`display/stream`) and `nai viewer` (`MetalWindow`) can
- * import frames across processes via `IOSurfaceLookup`. */
-int nai_vphone_hv_export_frame(nai_vphone_hv_wrap_t *w, nai_vphone_frame_info_t *out) {
-    if (!w || !w->inner || !out) return -1;
-    memset(out, 0, sizeof(*out));
+/* Keep all three IDs stable until resize or explicit idle release. */
+static bool ensure_ring_locked(nai_vphone_hv_wrap_t *w, uint32_t sw, uint32_t sh) {
+    if (!sw || !sh) return false;
+    if (w->ring_w == sw && w->ring_h == sh && w->ring_surfaces[0]) return true;
 
+    /* Allocate before releasing the old ring to keep the IDs disjoint. */
+    IOSurfaceRef next[NAI_VPHONE_RING_SLOTS] = { NULL };
+    for (int i = 0; i < NAI_VPHONE_RING_SLOTS; i++) {
+        next[i] = create_global_bgra_surface(sw, sh);
+        if (!next[i] || !IOSurfaceGetID(next[i])) {
+            for (int j = 0; j <= i; j++) if (next[j]) CFRelease(next[j]);
+            return false;
+        }
+    }
+    release_ring_locked(w);
+    for (int i = 0; i < NAI_VPHONE_RING_SLOTS; i++) {
+        w->ring_surfaces[i] = next[i];
+        w->ring_ids[i] = IOSurfaceGetID(next[i]);
+    }
+    w->ring_w = sw;
+    w->ring_h = sh;
+    w->ring_epoch++;
+    return true;
+}
+
+static uint32_t next_slot(const nai_vphone_hv_wrap_t *w) {
+    return w->exported_seq ? (w->active_slot + 1U) % NAI_VPHONE_RING_SLOTS : 0U;
+}
+
+/* Fallback for older embedders, mode transitions and unsupported texture layouts. */
+static bool copy_frame_locked(nai_vphone_hv_wrap_t *w) {
+    IOSurfaceRef src = vphone_hv_session_copy_iosurface(w->inner);
+    if (!src) return false;
+    uint32_t sw = (uint32_t)IOSurfaceGetWidth(src);
+    uint32_t sh = (uint32_t)IOSurfaceGetHeight(src);
+    bool ok = false;
+    if (ensure_ring_locked(w, sw, sh) &&
+        IOSurfaceLock(src, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+        IOSurfaceRef dst = w->ring_surfaces[next_slot(w)];
+        if (IOSurfaceLock(dst, 0, NULL) == kIOReturnSuccess) {
+            const uint8_t *s = IOSurfaceGetBaseAddress(src);
+            uint8_t *d = IOSurfaceGetBaseAddress(dst);
+            size_t sb = IOSurfaceGetBytesPerRow(src);
+            size_t db = IOSurfaceGetBytesPerRow(dst);
+            size_t bytes = (size_t)sw * 4U;
+            if (s && d && sb >= bytes && db >= bytes) {
+                if (sb == db) memcpy(d, s, db * sh);
+                else for (uint32_t y = 0; y < sh; y++) memcpy(d + y * db, s + y * sb, bytes);
+                ok = true;
+            }
+            if (IOSurfaceUnlock(dst, 0, NULL) != kIOReturnSuccess) ok = false;
+        }
+        IOSurfaceUnlock(src, kIOSurfaceLockReadOnly, NULL);
+    }
+    CFRelease(src);
+    return ok;
+}
+
+/* Export the latest guest frame into the existing triple-buffered global
+ * IOSurface ring. Never publish a slot until the GPU or the CPU has finished. */
+static int export_frame_locked(nai_vphone_hv_wrap_t *w, nai_vphone_frame_info_t *out) {
     uint64_t fc = vphone_hv_session_get_frame_count(w->inner);
     uint32_t dw = 0, dh = 0;
     vphone_hv_session_get_display_size(w->inner, &dw, &dh);
-    if (fc == 0 || dw == 0 || dh == 0) return -1;
+    if (!fc || !dw || !dh) return -1;
 
-    pthread_mutex_lock(&w->ring_mu);
-    if (fc == w->exported_seq && dw == w->ring_w && dh == w->ring_h &&
-        w->ring_ids[w->active_slot] != 0) {
+    if (fc != w->exported_seq || dw != w->ring_w || dh != w->ring_h ||
+        w->ring_ids[w->active_slot] == 0) {
+        @autoreleasepool {
+            bool rendered = false;
+#ifdef VPHONE_RENDER_IOSURFACE_API
+            if (w->metal_ring && ensure_ring_locked(w, dw, dh)) {
+                rendered = vphone_hv_session_render_iosurface(w->inner, w->ring_surfaces[next_slot(w)]);
+            }
+#endif
+            if (!rendered && !copy_frame_locked(w)) {
+                return -1;
+            }
+            w->active_slot = next_slot(w);
+            w->exported_seq = fc;
+        }
+    }
+    if (out) {
         out->iosurface_id = w->ring_ids[w->active_slot];
         out->active_slot = w->active_slot;
         for (int i = 0; i < NAI_VPHONE_RING_SLOTS; i++) out->surface_ids[i] = w->ring_ids[i];
@@ -256,87 +351,17 @@ int nai_vphone_hv_export_frame(nai_vphone_hv_wrap_t *w, nai_vphone_frame_info_t 
         out->height = w->ring_h;
         out->frame_seq = w->exported_seq;
         out->epoch = w->ring_epoch;
-        pthread_mutex_unlock(&w->ring_mu);
-        return 0;
     }
+    return 0;
+}
+
+int nai_vphone_hv_export_frame(nai_vphone_hv_wrap_t *w, nai_vphone_frame_info_t *out) {
+    if (!w || !w->inner || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&w->ring_mu);
+    int rc = export_frame_locked(w, out);
     pthread_mutex_unlock(&w->ring_mu);
-
-    @autoreleasepool {
-        IOSurfaceRef src = vphone_hv_session_copy_iosurface(w->inner);
-        if (!src) return -1;
-
-        uint32_t sw = (uint32_t)IOSurfaceGetWidth(src);
-        uint32_t sh = (uint32_t)IOSurfaceGetHeight(src);
-        if (sw == 0 || sh == 0) {
-            CFRelease(src);
-            return -1;
-        }
-
-        pthread_mutex_lock(&w->ring_mu);
-        if (w->ring_w != sw || w->ring_h != sh || w->ring_surfaces[0] == NULL) {
-            /* Allocate the new ring BEFORE releasing the old ring so IOSurfaceIDs stay disjoint. */
-            IOSurfaceRef new_surfs[NAI_VPHONE_RING_SLOTS] = { NULL, NULL, NULL };
-            uint32_t new_ids[NAI_VPHONE_RING_SLOTS] = { 0, 0, 0 };
-            for (int i = 0; i < NAI_VPHONE_RING_SLOTS; i++) {
-                new_surfs[i] = create_global_bgra_surface(sw, sh);
-                if (!new_surfs[i]) {
-                    for (int j = 0; j < i; j++) CFRelease(new_surfs[j]);
-                    pthread_mutex_unlock(&w->ring_mu);
-                    CFRelease(src);
-                    return -1;
-                }
-                new_ids[i] = (uint32_t)IOSurfaceGetID(new_surfs[i]);
-            }
-            release_ring_locked(w);
-            for (int i = 0; i < NAI_VPHONE_RING_SLOTS; i++) {
-                w->ring_surfaces[i] = new_surfs[i];
-                w->ring_ids[i] = new_ids[i];
-            }
-            w->ring_w = sw;
-            w->ring_h = sh;
-            w->active_slot = 0;
-            w->exported_seq = 0;
-            w->ring_epoch += 1;
-        }
-
-        uint32_t slot = (w->exported_seq == 0) ? 0U : ((w->active_slot + 1U) % NAI_VPHONE_RING_SLOTS);
-        IOSurfaceRef dst = w->ring_surfaces[slot];
-
-        if (IOSurfaceLock(src, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
-            if (IOSurfaceLock(dst, 0, NULL) == kIOReturnSuccess) {
-                const uint8_t *s_base = (const uint8_t *)IOSurfaceGetBaseAddress(src);
-                uint8_t *d_base = (uint8_t *)IOSurfaceGetBaseAddress(dst);
-                size_t s_bpr = IOSurfaceGetBytesPerRow(src);
-                size_t d_bpr = IOSurfaceGetBytesPerRow(dst);
-                size_t row_bytes = (size_t)sw * 4U;
-                if (s_base && d_base) {
-                    if (s_bpr == d_bpr) {
-                        memcpy(d_base, s_base, d_bpr * (size_t)sh);
-                    } else {
-                        for (uint32_t y = 0; y < sh; y++) {
-                            memcpy(d_base + (size_t)y * d_bpr, s_base + (size_t)y * s_bpr, row_bytes);
-                        }
-                    }
-                }
-                IOSurfaceUnlock(dst, 0, NULL);
-            }
-            IOSurfaceUnlock(src, kIOSurfaceLockReadOnly, NULL);
-        }
-        CFRelease(src);
-
-        w->active_slot = slot;
-        w->exported_seq = fc;
-
-        out->iosurface_id = w->ring_ids[slot];
-        out->active_slot = slot;
-        for (int i = 0; i < NAI_VPHONE_RING_SLOTS; i++) out->surface_ids[i] = w->ring_ids[i];
-        out->width = w->ring_w;
-        out->height = w->ring_h;
-        out->frame_seq = w->exported_seq;
-        out->epoch = w->ring_epoch;
-        pthread_mutex_unlock(&w->ring_mu);
-        return 0;
-    }
+    return rc;
 }
 
 static atomic_int g_stop_runloop = 0;
@@ -359,50 +384,79 @@ uint64_t nai_vphone_self_phys_footprint(void) {
     return (kr == KERN_SUCCESS) ? (uint64_t)info.phys_footprint : 0ULL;
 }
 
-static void cgdata_release_iosurface(void *info, const void *data, size_t size) {
+static void cgdata_release_malloc(void *info, const void *data, size_t size) {
     (void)data;
     (void)size;
-    IOSurfaceRef sfc = (IOSurfaceRef)info;
-    if (sfc) {
-        IOSurfaceUnlock(sfc, kIOSurfaceLockReadOnly, NULL);
-        CFRelease(sfc);
-    }
+    free(info);
 }
 
-int nai_vphone_save_surface_png(
-    uint32_t surface_id,
+void nai_vphone_free_buffer(uint8_t *buf) {
+    free(buf);
+}
+
+static uint8_t *copy_iosurface_bytes(
+    IOSurfaceRef surface,
+    size_t *out_w,
+    size_t *out_h,
+    size_t *out_bpr
+) {
+    if (!surface) return NULL;
+    size_t w = IOSurfaceGetWidth(surface);
+    size_t h = IOSurfaceGetHeight(surface);
+    size_t bpr = IOSurfaceGetBytesPerRow(surface);
+    if (w == 0 || h == 0 || bpr < w * 4 || h > SIZE_MAX / bpr) return NULL;
+    size_t total = bpr * h;
+    if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return NULL;
+    const void *base = IOSurfaceGetBaseAddress(surface);
+    uint8_t *buf = NULL;
+    if (base) {
+        buf = malloc(total);
+        if (buf) memcpy(buf, base, total);
+    }
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+    if (buf) {
+        *out_w = w;
+        *out_h = h;
+        *out_bpr = bpr;
+    }
+    return buf;
+}
+
+uint8_t *nai_vphone_hv_capture_frame_bgra(
+    nai_vphone_hv_wrap_t *w,
+    size_t *out_w,
+    size_t *out_h,
+    size_t *out_bpr
+) {
+    if (!w || !w->inner || !out_w || !out_h || !out_bpr) return NULL;
+    uint8_t *buf = NULL;
+    pthread_mutex_lock(&w->ring_mu);
+    if (export_frame_locked(w, NULL) == 0) {
+        buf = copy_iosurface_bytes(w->ring_surfaces[w->active_slot], out_w, out_h, out_bpr);
+    }
+    pthread_mutex_unlock(&w->ring_mu);
+    return buf;
+}
+
+int nai_vphone_encode_bgra_png(
+    uint8_t *buf,
+    size_t w,
+    size_t h,
+    size_t bpr,
     const char *out_path,
     uint32_t *out_w,
     uint32_t *out_h
 ) {
-    if (surface_id == 0 || !out_path || !out_path[0]) return -1;
+    if (!buf) return -1;
+    if (!out_path || !out_path[0] || w == 0 || h == 0 || bpr < w * 4 || h > SIZE_MAX / bpr) {
+        free(buf);
+        return -1;
+    }
     @autoreleasepool {
-        IOSurfaceRef surface = IOSurfaceLookup((IOSurfaceID)surface_id);
-        if (!surface) return -1;
-
-        size_t w = IOSurfaceGetWidth(surface);
-        size_t h = IOSurfaceGetHeight(surface);
-        size_t bpr = IOSurfaceGetBytesPerRow(surface);
-        if (w == 0 || h == 0 || bpr < w * 4) {
-            CFRelease(surface);
-            return -1;
-        }
-        if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
-            CFRelease(surface);
-            return -1;
-        }
-        const void *base = IOSurfaceGetBaseAddress(surface);
-        if (!base) {
-            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
-            CFRelease(surface);
-            return -1;
-        }
-
         CGDataProviderRef provider =
-            CGDataProviderCreateWithData(surface, base, bpr * h, cgdata_release_iosurface);
+            CGDataProviderCreateWithData(buf, buf, bpr * h, cgdata_release_malloc);
         if (!provider) {
-            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
-            CFRelease(surface);
+            free(buf);
             return -1;
         }
 
@@ -446,6 +500,57 @@ int nai_vphone_save_surface_png(
         if (out_h) *out_h = (uint32_t)h;
         return 0;
     }
+}
+
+int nai_vphone_save_surface_png(
+    uint32_t surface_id,
+    const char *out_path,
+    uint32_t *out_w,
+    uint32_t *out_h
+) {
+    if (surface_id == 0 || !out_path || !out_path[0]) return -1;
+    @autoreleasepool {
+        IOSurfaceRef surface = IOSurfaceLookup((IOSurfaceID)surface_id);
+        if (!surface) return -1;
+        size_t w = 0, h = 0, bpr = 0;
+        uint8_t *buf = copy_iosurface_bytes(surface, &w, &h, &bpr);
+        CFRelease(surface);
+        if (!buf) return -1;
+        return nai_vphone_encode_bgra_png(buf, w, h, bpr, out_path, out_w, out_h);
+    }
+}
+
+int nai_vphone_test_ring_reset_after_release(void) {
+    nai_vphone_hv_wrap_t w;
+    memset(&w, 0, sizeof(w));
+    pthread_mutex_init(&w.ring_mu, NULL);
+    if (!ensure_ring_locked(&w, 64, 64)) {
+        pthread_mutex_destroy(&w.ring_mu);
+        return -1;
+    }
+    /* Simulate Guest static at frame 42 rendered into slot 1, then idle TTL release. */
+    w.active_slot = 1;
+    w.exported_seq = 42;
+    uint64_t epoch_before = w.ring_epoch;
+    nai_vphone_hv_release_frame_ring(&w);
+    if (w.exported_seq != 0 || w.active_slot != 0 || w.ring_w != 0 || w.ring_h != 0) {
+        pthread_mutex_destroy(&w.ring_mu);
+        return -2;
+    }
+    /* Recreate ring and simulate failed first render at static frame 42:
+     * exported_seq must still be 0 so the next retry does NOT serve a blank slot. */
+    if (!ensure_ring_locked(&w, 64, 64)) {
+        pthread_mutex_destroy(&w.ring_mu);
+        return -3;
+    }
+    if (w.ring_epoch != epoch_before + 1 || w.exported_seq != 0 || w.active_slot != 0 || w.ring_ids[0] == 0) {
+        release_ring_locked(&w);
+        pthread_mutex_destroy(&w.ring_mu);
+        return -4;
+    }
+    release_ring_locked(&w);
+    pthread_mutex_destroy(&w.ring_mu);
+    return 0;
 }
 
 void *nai_vphone_test_create_global_surface(

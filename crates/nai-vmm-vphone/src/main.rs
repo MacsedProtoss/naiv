@@ -15,7 +15,7 @@ use nai_vmm_vphone::ffi::{
     nai_vphone_sep_worker_entry, run_main_runloop, stop_main_runloop, HvSession, NaiVphoneHvParams,
 };
 use nai_vmm_vphone::net_bridge::{create_dgram_socketpair_4mb, spawn_dgram_nat_bridge};
-use nai_vmm_vphone::state::{RuntimeState, SnapshotRuntimeContext};
+use nai_vmm_vphone::state::{RuntimeState, SnapshotRuntimeContext, MAX_CONCURRENT_SCREENSHOTS};
 use parking_lot::Mutex;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int};
@@ -110,9 +110,38 @@ impl Drop for RuntimeSockets<'_> {
     }
 }
 
+fn vphone_fd_limit(current: libc::rlim_t, hard: libc::rlim_t) -> libc::rlim_t {
+    current.max(hard.min(4096))
+}
+
+// The VMM owns the guest's NAT sockets and the NBD backend. On macOS a
+// 256-fd soft limit lets a burst of connections prevent OverlayBD from
+// opening upper.data / upper.index for FLUSH, failing the entire guest disk.
+fn reserve_file_descriptors() -> std::io::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls use a live rlimit and only change this process's soft limit.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let target = vphone_fd_limit(limit.rlim_cur, limit.rlim_max);
+    if limit.rlim_cur < target {
+        limit.rlim_cur = target;
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     // Intercept `--sep-worker` immediately before ObjC / Tokio / tracing initialization!
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Err(err) = reserve_file_descriptors() {
+        eprintln!("[nai-vmm-vphone] failed to raise RLIMIT_NOFILE: {err}");
+    }
     if raw_args.iter().any(|a| a.as_os_str() == "--sep-worker") {
         let mut c_strs: Vec<CString> = raw_args
             .iter()
@@ -385,6 +414,7 @@ fn main() -> Result<()> {
         mouse_dragging: AtomicBool::new(false),
         mock_surface_id: AtomicU32::new(0),
         mock_frame_seq: AtomicU64::new(0),
+        screenshot_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SCREENSHOTS)),
         nat: Arc::clone(&nat),
     });
 

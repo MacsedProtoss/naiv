@@ -14,7 +14,7 @@ use nai_vmm_vphone::config::{bind_unix_listener_safe, CliArgs, ResolvedRuntimeCo
 use nai_vmm_vphone::control_sock::serve_nai_control_sock;
 use nai_vmm_vphone::ffi::RetainedIoSurface;
 use nai_vmm_vphone::input::{macos_vk_to_key_name, normalize_coord};
-use nai_vmm_vphone::state::RuntimeState;
+use nai_vmm_vphone::state::{RuntimeState, MAX_CONCURRENT_SCREENSHOTS};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -397,6 +397,7 @@ async fn aligned_control_sock_status_screenshot_display_and_input() {
         mouse_dragging: AtomicBool::new(false),
         mock_surface_id: AtomicU32::new(global_sid),
         mock_frame_seq: AtomicU64::new(7),
+        screenshot_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SCREENSHOTS)),
         nat,
     });
 
@@ -880,6 +881,7 @@ async fn control_sock_snapshot_rpc_rejects_concurrent_save_and_releases_guard() 
         mouse_dragging: AtomicBool::new(false),
         mock_surface_id: AtomicU32::new(0),
         mock_frame_seq: AtomicU64::new(0),
+        screenshot_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SCREENSHOTS)),
         nat: VmUserspaceNat::new(short_dir.join("dial.sock")),
     });
 
@@ -1231,6 +1233,7 @@ async fn seal_layer_rpc_serializes_with_snapshot_and_requires_active_session_and
         mouse_dragging: AtomicBool::new(false),
         mock_surface_id: AtomicU32::new(0),
         mock_frame_seq: AtomicU64::new(0),
+        screenshot_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SCREENSHOTS)),
         nat: VmUserspaceNat::new(short_dir.join("dial.sock")),
     });
     tokio::spawn(serve_nai_control_sock(ctrl_uds, Arc::clone(&state)));

@@ -2,7 +2,7 @@
 //! (`status`, `display_info`, `display_subscribe`, `screenshot`,
 //! `balloon_set_target`, `pause`, `resume`, `input_*`, and `shutdown`).
 
-use crate::ffi::{save_surface_png, stop_main_runloop};
+use crate::ffi::{save_surface_png, stop_main_runloop, ExportedFrameInfo};
 use crate::input::{dispatch_host_input, macos_vk_to_key_name, resolve_norm_coords};
 use crate::state::RuntimeState;
 use anyhow::Context as _;
@@ -15,9 +15,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
+use tokio::sync::watch;
+use tokio::time::{Instant, MissedTickBehavior};
 
 fn build_display_frame_info(state: &RuntimeState) -> Value {
-    let fi = state.current_frame_info();
+    display_frame_json(state.current_frame_info(), state.screen_scale)
+}
+
+fn display_frame_json(fi: ExportedFrameInfo, scale: u32) -> Value {
     let slots = if fi.surface_ids.iter().any(|&s| s != 0) {
         fi.surface_ids
     } else {
@@ -27,10 +32,10 @@ fn build_display_frame_info(state: &RuntimeState) -> Value {
         "iosurface_id": fi.iosurface_id,
         "width": fi.width,
         "height": fi.height,
-        "scale": state.screen_scale,
-        "scale_factor": state.screen_scale,
+        "scale": scale,
+        "scale_factor": scale,
         "frame_seq": fi.frame_seq,
-        "epoch": u64::from(fi.iosurface_id != 0),
+        "epoch": fi.epoch,
         "pts_ns": SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -85,6 +90,75 @@ fn subscriber_disconnected(wr: &tokio::net::unix::OwnedWriteHalf) -> bool {
     )
 }
 
+// Only frame RPCs pin the IOSurfaces. Hold the pin through a screenshot encode,
+// the reply write, or the whole subscription (including slow readers).
+struct FrameUse<'a>(&'a watch::Sender<usize>);
+
+impl<'a> FrameUse<'a> {
+    fn acquire(tx: &'a watch::Sender<usize>) -> Self {
+        tx.send_modify(|users| *users += 1);
+        Self(tx)
+    }
+}
+
+impl Drop for FrameUse<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|users| *users -= 1);
+    }
+}
+
+fn frame_expiry(
+    ttl: Duration,
+    release: impl Fn() -> bool + Send + 'static,
+) -> watch::Sender<usize> {
+    let (tx, mut rx) = watch::channel(0usize);
+    tokio::spawn(async move {
+        let mut armed = false;
+        loop {
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() { break; }
+                    armed = *rx.borrow_and_update() == 0;
+                }
+                _ = tokio::time::sleep(ttl), if armed => {
+                    // Hold the watch read lock through release so a new export
+                    // cannot race expiry. A coalesced use restarts the timeout.
+                    let users = rx.borrow();
+                    if !users.has_changed() && *users == 0 {
+                        armed = !release();
+                    }
+                }
+            }
+        }
+    });
+    tx
+}
+
+fn configure_frame_expiry(state: &Arc<RuntimeState>) -> Option<watch::Sender<usize>> {
+    // Off by default for clients relying on stable IOSurface IDs after detach.
+    let value = std::env::var("NAI_VPHONE_FRAME_IDLE_SECS").ok()?;
+    let seconds = value.parse::<u32>().ok()?;
+    if seconds == 0 {
+        return None;
+    }
+    let state = Arc::downgrade(state);
+    Some(frame_expiry(
+        Duration::from_secs(seconds.into()),
+        move || {
+            let Some(state) = state.upgrade() else {
+                return true;
+            };
+            let Some(mut guard) = state.session.try_lock() else {
+                return false;
+            };
+            if let Some(session) = guard.as_mut() {
+                session.release_frame_ring();
+            }
+            true
+        },
+    ))
+}
+
 async fn stream_display_subscribe(
     mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
     mut wr: tokio::net::unix::OwnedWriteHalf,
@@ -97,20 +171,26 @@ async fn stream_display_subscribe(
         .and_then(Value::as_u64)
         .unwrap_or(60)
         .clamp(1, 120);
-    let tick = Duration::from_micros(1_000_000 / max_fps);
+    let tick = Duration::from_nanos(1_000_000_000u64.div_ceil(max_fps));
+    // Pace from the start of each frame, not from the end of the render/write.
+    // Never send a backlog of frames when rendering falls behind.
+    let mut ticks = tokio::time::interval_at(Instant::now() + tick, tick);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut last_write = Instant::now();
 
-    let init = build_display_frame_info(&state);
-    let mut last_seq = init.get("frame_seq").and_then(Value::as_u64).unwrap_or(0);
-    let mut ack = serde_json::to_vec(&RpcResponse::ok(req.id, init)).unwrap_or_default();
+    let first = state.current_frame_info();
+    let mut last = (first.epoch, first.frame_seq);
+    let init = display_frame_json(first, state.screen_scale);
+    let mut ack = serde_json::to_vec(&RpcResponse::ok(req.id, init.clone())).unwrap_or_default();
     ack.push(b'\n');
     if wr.write_all(&ack).await.is_err() {
         return;
     }
 
-    if last_seq > 0 {
+    if first.frame_seq > 0 {
         let mut ev = serde_json::to_vec(&json!({
             "event": "frame",
-            "frame": build_display_frame_info(&state),
+            "frame": init,
         }))
         .unwrap_or_default();
         ev.push(b'\n');
@@ -122,7 +202,7 @@ async fn stream_display_subscribe(
     let mut rd_closed = false;
     loop {
         tokio::select! {
-            _ = tokio::time::sleep(tick) => {
+            _ = ticks.tick() => {
                 if rd_closed && subscriber_disconnected(&wr) {
                     break;
                 }
@@ -141,12 +221,22 @@ async fn stream_display_subscribe(
                 }
             }
         }
-        let info = build_display_frame_info(&state);
-        let seq = info.get("frame_seq").and_then(Value::as_u64).unwrap_or(0);
-        if seq == 0 || seq == last_seq {
+        let fi = state.current_frame_info();
+        // A mode change can replace the ring without advancing the guest frame.
+        // Avoid timestamps and JSON allocation on polls of an unchanged display.
+        let key = (fi.epoch, fi.frame_seq);
+        if fi.frame_seq == 0 || key == last {
+            if last_write.elapsed() >= Duration::from_secs(1) {
+                if subscriber_disconnected(&wr) {
+                    break;
+                }
+                last_write = Instant::now();
+            }
             continue;
         }
-        last_seq = seq;
+        last_write = Instant::now();
+        last = key;
+        let info = display_frame_json(fi, state.screen_scale);
         let mut ev = serde_json::to_vec(&json!({
             "event": "frame",
             "frame": info,
@@ -160,11 +250,13 @@ async fn stream_display_subscribe(
 }
 
 pub async fn serve_nai_control_sock(listener: UnixListener, state: Arc<RuntimeState>) {
+    let expiry = configure_frame_expiry(&state);
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             break;
         };
         let st = Arc::clone(&state);
+        let expiry = expiry.clone();
         tokio::spawn(async move {
             let (rd, mut wr) = stream.into_split();
             let mut lines = BufReader::new(rd).lines();
@@ -178,6 +270,12 @@ pub async fn serve_nai_control_sock(listener: UnixListener, state: Arc<RuntimeSt
                         .write_all(b"{\"id\":0,\"result\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}\n")
                         .await;
                     continue;
+                };
+                let _pin = match req.method.as_str() {
+                    "display_subscribe" | "display_info" | "screenshot" | "status" => {
+                        expiry.as_ref().map(FrameUse::acquire)
+                    }
+                    _ => None,
                 };
                 if req.method == "display_subscribe" {
                     stream_display_subscribe(lines, wr, st, req).await;
@@ -210,15 +308,31 @@ async fn handle_nai_rpc(state: &Arc<RuntimeState>, req: RpcRequest) -> RpcRespon
         "status" => RpcResponse::ok(req.id, build_status_json(state)),
         "display_info" => RpcResponse::ok(req.id, build_display_frame_info(state)),
         "screenshot" => {
+            let Ok(permit) = Arc::clone(&state.screenshot_permits).acquire_owned().await else {
+                return RpcResponse::err(req.id, -32000, "screenshot semaphore closed");
+            };
             let out_path = req
                 .params
                 .get("path")
                 .and_then(Value::as_str)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| state.run_dir.join("screenshot.png"));
-            let sid = state.current_frame_info().iosurface_id;
+            let captured = state
+                .session
+                .lock()
+                .as_ref()
+                .map(|s| s.capture_frame_bgra());
+            let mock_sid = state.mock_surface_id.load(Ordering::Relaxed);
             let path_for_task = out_path.clone();
-            match tokio::task::spawn_blocking(move || save_surface_png(sid, &path_for_task)).await {
+            match tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                match captured {
+                    Some(res) => res?.save_png(&path_for_task),
+                    None => save_surface_png(mock_sid, &path_for_task),
+                }
+            })
+            .await
+            {
                 Ok(Ok((w, h))) => RpcResponse::ok(
                     req.id,
                     json!({
@@ -539,6 +653,9 @@ mod tests {
             mouse_dragging: AtomicBool::new(false),
             mock_surface_id: AtomicU32::new(0),
             mock_frame_seq: AtomicU64::new(0),
+            screenshot_permits: Arc::new(tokio::sync::Semaphore::new(
+                crate::state::MAX_CONCURRENT_SCREENSHOTS,
+            )),
             nat: VmUserspaceNat::new(dir.path().join("dial.sock")),
         });
         let req = RpcRequest {
@@ -567,5 +684,146 @@ mod tests {
             .await
             .expect("stream_display_subscribe must exit promptly on peer close")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_detects_disconnect_but_allows_half_close_without_sending_bytes() {
+        use tokio::io::AsyncReadExt;
+        let (server, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let (_rd, mut wr) = server.into_split();
+        wr.writable().await.unwrap();
+        assert!(!subscriber_disconnected(&wr));
+        peer.shutdown().await.unwrap();
+        assert!(!subscriber_disconnected(&wr));
+        wr.write_all(b"f").await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), b'f');
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !subscriber_disconnected(&wr) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a closed subscriber must not keep a static display alive");
+    }
+
+    #[tokio::test]
+    async fn expiry_waits_for_all_viewers_then_retries_a_busy_session_once() {
+        let ttl = Duration::from_millis(20);
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let tx = frame_expiry(ttl, move || {
+            let n = attempts.fetch_add(1, Ordering::Relaxed);
+            let _ = events.send(n);
+            n > 0
+        });
+        let viewer = FrameUse::acquire(&tx);
+        let screenshot = FrameUse::acquire(&tx);
+        drop(viewer);
+        tokio::time::sleep(ttl * 3).await;
+        assert!(rx.try_recv().is_err());
+        drop(screenshot);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert_eq!(rx.recv().await, Some(0));
+            assert_eq!(rx.recv().await, Some(1));
+        })
+        .await
+        .expect("idle frame ring was never released");
+        tokio::time::sleep(ttl * 3).await;
+        assert!(rx.try_recv().is_err());
+        drop(tx);
+        assert_eq!(rx.recv().await, None);
+    }
+
+    #[test]
+    fn reports_replaced_ring_even_if_frame_sequence_is_unchanged() {
+        let mut fi = ExportedFrameInfo::default();
+        assert_eq!(display_frame_json(fi, 3)["epoch"], 0);
+        fi.iosurface_id = 27;
+        fi.frame_seq = 18;
+        fi.epoch = 1;
+        let first = display_frame_json(fi, 3);
+        assert_eq!(first["surface_ids"], json!([27, 0, 0]));
+        fi.iosurface_id = 30;
+        fi.surface_ids = [29, 30, 31];
+        fi.active_slot = 1;
+        fi.epoch += 1;
+        let next = display_frame_json(fi, 3);
+        assert_eq!(next["epoch"], 2);
+        assert_eq!(next["frame_seq"], first["frame_seq"]);
+        assert_eq!(next["scale_factor"], 3);
+        assert_eq!(next["surface_ids"], json!([29, 30, 31]));
+        assert_eq!(next["iosurface_id"], next["surface_ids"][1]);
+    }
+
+    #[tokio::test]
+    async fn screenshot_rpc_waits_for_bounded_permit_before_capturing_frame() {
+        use nai_net::VmUserspaceNat;
+        use nai_protocol::MachineType;
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(
+            crate::state::MAX_CONCURRENT_SCREENSHOTS,
+        ));
+        let held_1 = Arc::clone(&permits).acquire_owned().await.unwrap();
+        let held_2 = Arc::clone(&permits).acquire_owned().await.unwrap();
+
+        let state = Arc::new(RuntimeState {
+            vm_id: "test-vm-shot-cap".to_string(),
+            machine_type: MachineType::Vphone600apV1,
+            session: Mutex::new(None),
+            nbd_disk: Mutex::new(None),
+            root_disk: None,
+            snapshot_ctx: None,
+            memory_mib: 6144,
+            storaged_sock: None,
+            run_dir: dir.path().to_path_buf(),
+            vsock_sock: dir.path().join("vsock.sock"),
+            control_sock: dir.path().join("control.sock"),
+            disk_path: dir.path().join("disk.obd"),
+            cpus: 2,
+            screen_width: 360,
+            screen_height: 640,
+            screen_scale: 2,
+            screen_ppi: 326,
+            vmm_init_ms: 1.0,
+            started_at: Instant::now(),
+            mouse_dragging: AtomicBool::new(false),
+            mock_surface_id: AtomicU32::new(0),
+            mock_frame_seq: AtomicU64::new(0),
+            screenshot_permits: permits,
+            nat: VmUserspaceNat::new(dir.path().join("dial.sock")),
+        });
+
+        let st = Arc::clone(&state);
+        let mut shot_task = tokio::spawn(async move {
+            handle_nai_rpc(
+                &st,
+                RpcRequest {
+                    id: 7,
+                    method: "screenshot".to_string(),
+                    params: json!({}),
+                },
+            )
+            .await
+        });
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut shot_task)
+                .await
+                .is_err(),
+            "screenshot must queue on semaphore before allocating BGRA frame buffer"
+        );
+
+        drop(held_1);
+        let resp = tokio::time::timeout(Duration::from_secs(1), shot_task)
+            .await
+            .expect("screenshot must proceed once a permit is freed")
+            .unwrap();
+        assert!(resp.error.is_some());
+        drop(held_2);
     }
 }

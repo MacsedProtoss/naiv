@@ -64,17 +64,17 @@
     "vphone-cli": {
       "flake": false,
       "locked": {
-        "lastModified": 1798094047,
-        "narHash": "sha256-wyvmZh0Ljo65KBIN9WUUcXMOYtV34SVe3bcq72EP0dw=",
+        "lastModified": 1798535920,
+        "narHash": "sha256-o6Vq0XyUZgMnVD2hiryWwzSvccEVSmJbvUbJJL2sTD8=",
         "owner": "Lakr233",
         "repo": "vphone-cli",
-        "rev": "c06e81be81f3f4cad35484814f3a6f033be6b706",
+        "rev": "2d415d26c4d5a6c1e9f92337199f2d61203869b2",
         "type": "github"
       },
       "original": {
         "owner": "Lakr233",
         "repo": "vphone-cli",
-        "rev": "c06e81be81f3f4cad35484814f3a6f033be6b706",
+        "rev": "2d415d26c4d5a6c1e9f92337199f2d61203869b2",
         "type": "github"
       }
     }

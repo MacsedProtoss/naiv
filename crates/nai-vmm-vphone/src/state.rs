@@ -32,6 +32,10 @@ pub struct SnapshotRuntimeContext {
     pub save_permits: Arc<Semaphore>,
 }
 
+/// Upper bound on concurrent in-flight PNG screenshot captures per VM so a burst of
+/// `screenshot` RPCs cannot accumulate unbounded ~11 MiB BGRA frame copies in memory.
+pub const MAX_CONCURRENT_SCREENSHOTS: usize = 2;
+
 pub struct RuntimeState {
     pub vm_id: String,
     pub machine_type: MachineType,
@@ -56,6 +60,7 @@ pub struct RuntimeState {
     /// Optional override `IOSurfaceID` + `frame_seq` used in headless unit/integration tests.
     pub mock_surface_id: AtomicU32,
     pub mock_frame_seq: AtomicU64,
+    pub screenshot_permits: Arc<Semaphore>,
     pub nat: Arc<VmUserspaceNat>,
 }
 

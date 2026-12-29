@@ -79,6 +79,7 @@ extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> c_int;
+    fn nai_vphone_hv_release_frame_ring(s: *mut VphoneHvWrapOpaque);
     pub fn nai_vphone_hv_export_frame(
         s: *mut VphoneHvWrapOpaque,
         out: *mut ExportedFrameInfo,
@@ -101,12 +102,30 @@ extern "C" {
     pub fn nai_vphone_run_main_runloop();
     pub fn nai_vphone_stop_main_runloop();
     pub fn nai_vphone_self_phys_footprint() -> u64;
+    pub fn nai_vphone_hv_capture_frame_bgra(
+        w: *mut VphoneHvWrapOpaque,
+        out_w: *mut usize,
+        out_h: *mut usize,
+        out_bpr: *mut usize,
+    ) -> *mut u8;
+    pub fn nai_vphone_encode_bgra_png(
+        buf: *mut u8,
+        w: usize,
+        h: usize,
+        bpr: usize,
+        out_path: *const c_char,
+        out_w: *mut u32,
+        out_h: *mut u32,
+    ) -> c_int;
+    pub fn nai_vphone_free_buffer(buf: *mut u8);
     pub fn nai_vphone_save_surface_png(
         surface_id: u32,
         out_path: *const c_char,
         out_w: *mut u32,
         out_h: *mut u32,
     ) -> c_int;
+    #[cfg(test)]
+    pub fn nai_vphone_test_ring_reset_after_release() -> c_int;
     pub fn nai_vphone_test_create_global_surface(
         width: u32,
         height: u32,
@@ -217,6 +236,26 @@ impl HvSession {
         Ok(())
     }
 
+    pub fn release_frame_ring(&mut self) {
+        unsafe { nai_vphone_hv_release_frame_ring(self.ptr) };
+    }
+
+    pub fn capture_frame_bgra(&self) -> Result<CapturedFrameBgra> {
+        let mut w = 0usize;
+        let mut h = 0usize;
+        let mut bpr = 0usize;
+        let ptr = unsafe { nai_vphone_hv_capture_frame_bgra(self.ptr, &mut w, &mut h, &mut bpr) };
+        if ptr.is_null() {
+            bail!("display_unavailable");
+        }
+        Ok(CapturedFrameBgra {
+            ptr,
+            width: w,
+            height: h,
+            bytes_per_row: bpr,
+        })
+    }
+
     pub fn export_frame(&self) -> Option<ExportedFrameInfo> {
         let mut out = ExportedFrameInfo::default();
         let rc = unsafe { nai_vphone_hv_export_frame(self.ptr, &mut out) };
@@ -321,4 +360,58 @@ pub fn run_main_runloop() {
 
 pub fn stop_main_runloop() {
     unsafe { nai_vphone_stop_main_runloop() };
+}
+
+pub struct CapturedFrameBgra {
+    ptr: *mut u8,
+    width: usize,
+    height: usize,
+    bytes_per_row: usize,
+}
+
+unsafe impl Send for CapturedFrameBgra {}
+
+impl CapturedFrameBgra {
+    pub fn save_png(mut self, path: &Path) -> Result<(u32, u32)> {
+        let c_path = CString::new(path.to_string_lossy().as_bytes())?;
+        let ptr = std::mem::replace(&mut self.ptr, std::ptr::null_mut());
+        let mut w = 0u32;
+        let mut h = 0u32;
+        // Ownership of `ptr` transfers into `nai_vphone_encode_bgra_png`.
+        let rc = unsafe {
+            nai_vphone_encode_bgra_png(
+                ptr,
+                self.width,
+                self.height,
+                self.bytes_per_row,
+                c_path.as_ptr(),
+                &mut w,
+                &mut h,
+            )
+        };
+        if rc != 0 {
+            bail!("failed to encode screenshot PNG");
+        }
+        Ok((w, h))
+    }
+}
+
+impl Drop for CapturedFrameBgra {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { nai_vphone_free_buffer(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_ring_resets_exported_seq_and_active_slot_across_idle_release() {
+        let rc = unsafe { nai_vphone_test_ring_reset_after_release() };
+        assert_eq!(rc, 0, "ring reset state check failed with rc={rc}");
+    }
 }
