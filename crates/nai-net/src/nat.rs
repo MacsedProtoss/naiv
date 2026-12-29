@@ -527,8 +527,8 @@ impl VmUserspaceNat {
             let mut tmp_buf = vec![0u8; HOST_READ_CHUNK_BYTES];
             let mut drained: Vec<([u8; 12], Vec<u8>)> = Vec::with_capacity(256);
             let mut last_reap = std::time::Instant::now();
-            let mut last_ra_sent = std::time::Instant::now();
-            let mut guest_seen_ipv6 = false;
+            let mut last_ra_sent: Option<std::time::Instant> = None;
+            let mut guest_seen_frame = false;
 
             loop {
                 if nat.queues.lock().shutdown {
@@ -557,10 +557,16 @@ impl VmUserspaceNat {
                     last_reap = std::time::Instant::now();
                 }
 
-                // Low-frequency periodic unsolicited NDP RA renewal (every 10m < 30m lifetime)
-                // so long-lived SLAAC macOS GUI / Linux guests never lose their default IPv6 route.
-                if guest_seen_ipv6
-                    && last_ra_sent.elapsed() >= NDP_RA_RENEWAL_INTERVAL
+                // Emit an initial unsolicited NDP RA once the guest NIC is active (e.g. after a
+                // warm-snapshot resume where wall-clock jumps can expire cached SLAAC router
+                // lifetimes) and renew every 10m (< 30m router_lifetime) so long-lived guests
+                // never lose their default IPv6 route. Skip unsolicited RA when airgapped.
+                let cur_airgapped = nat.active_state.read().policy.airgapped;
+                if guest_seen_frame
+                    && !cur_airgapped
+                    && last_ra_sent
+                        .map(|t| t.elapsed() >= NDP_RA_RENEWAL_INTERVAL)
+                        .unwrap_or(true)
                     && nat.ipv6_enabled()
                 {
                     let mtu = nat.guest_mtu_atomic.load(Ordering::Relaxed).max(1500) as u32;
@@ -572,7 +578,7 @@ impl VmUserspaceNat {
                         mtu,
                     );
                     (sink)(ra);
-                    last_ra_sent = std::time::Instant::now();
+                    last_ra_sent = Some(std::time::Instant::now());
                 }
 
                 // Process synchronous policy-switch barriers FIRST.
@@ -597,6 +603,7 @@ impl VmUserspaceNat {
                     drained.extend(q.from_guest.drain(..));
                 }
                 for (hdr, mut frame) in drained.drain(..) {
+                    guest_seen_frame = true;
                     if complete_virtio_tx_checksum(hdr, &mut frame) {
                         nat.counters
                             .tx_csum_completed
@@ -737,7 +744,6 @@ impl VmUserspaceNat {
                                 continue;
                             }
                             let l4_slice = &ipv6_slice[l4_off..];
-                            guest_seen_ipv6 = true;
 
                             if proto == IpProtocol::Icmpv6 {
                                 let (forward_to_smoltcp, sent_ra) = handle_guest_icmpv6(
@@ -752,7 +758,7 @@ impl VmUserspaceNat {
                                     &sink,
                                 );
                                 if sent_ra {
-                                    last_ra_sent = std::time::Instant::now();
+                                    last_ra_sent = Some(std::time::Instant::now());
                                 }
                                 if forward_to_smoltcp {
                                     tcp_engine.push_guest_frame(frame);
