@@ -23,10 +23,12 @@ pub struct VmStateBlob {
     pub gic_state: Vec<u8>,
     pub devices: DeviceStates,
     pub virtual_timer_offset: u64,
-    /// Host `CNTVCT_EL0` (24 MHz ARM generic counter, same clock domain as `CNTPCT_EL0` on Apple Silicon)
+    /// Host `mach_absolute_time()` ticks (the 24 MHz Apple Hypervisor.framework base clock for
+    /// `hv_vcpu_set_vtimer_offset`, where `guest CNTVCT_EL0 = mach_absolute_time() - vtimer_offset`)
     /// captured when all vCPUs were paused for this snapshot. On restore, each vCPU's `vtimer_offset`
-    /// is shifted forward by `now_cntpct - saved_host_cntpct` so guest `CNTVCT_EL0` resumes seamlessly
-    /// without a forward time jump (avoiding timer/watchdog storms on snapshots restored minutes/days later).
+    /// is shifted by `now_mach_absolute_time.wrapping_sub(saved_host_cntpct)` so guest `CNTVCT_EL0`
+    /// resumes seamlessly across both host sleep/wake and host reboots without ever jumping backwards.
+    /// The JSON field name `saved_host_cntpct` is preserved for on-disk backward compatibility.
     #[serde(default)]
     pub saved_host_cntpct: u64,
     /// Optional guest XNU real-time free-page bitmap (`_vm_pages_free_masks`) registered via

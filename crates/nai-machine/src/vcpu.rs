@@ -176,11 +176,15 @@ impl<M: crate::Machine> VmMachine<M> {
                                 tracing::info!(len = blob.gic_state.len(), "GICv3 state restored");
                             }
                             if blob.saved_host_cntpct != 0 {
-                                let shift = host_cntpct().wrapping_sub(blob.saved_host_cntpct);
+                                let shift = compute_vtimer_shift(
+                                    blob.saved_host_cntpct,
+                                    host_vtimer_reference(),
+                                );
                                 vt_shift.store(shift, Ordering::Release);
                                 tracing::info!(
-                                    shift_ticks = shift,
-                                    shift_secs = shift as f64 / 24_000_000.0,
+                                    shift_ticks = shift as i64,
+                                    shift_secs =
+                                        (shift as i64) as f64 / crate::adt::TIMEBASE_HZ as f64,
                                     "shifted vtimer_offset for seamless CNTVCT_EL0 continuity"
                                 );
                             }
@@ -765,21 +769,43 @@ fn sign_extend(val: u64, size_bytes: u8, to_64bit: bool) -> u64 {
     }
 }
 
-/// Read the host ARM64 virtual/physical generic counter (`CNTVCT_EL0`, 24 MHz on Apple Silicon).
+/// Read the host clock domain used by Apple Hypervisor.framework as the base of
+/// `hv_vcpu_set_vtimer_offset`:
+///
+///   guest CNTVCT_EL0 = mach_absolute_time() - vtimer_offset
+///
+/// On macOS / Apple Silicon, reading `CNTVCT_EL0` (`mrs _, cntvct_el0`) returns
+/// `mach_continuous_time()`, which continues ticking while the host is asleep,
+/// whereas `mach_absolute_time()` pauses across host sleep. Computing the
+/// snapshot restore shift from `CNTVCT_EL0` over-shifts `vtimer_offset` by the
+/// intervening host sleep duration (`mct - mat`), causing guest `CNTVCT_EL0` to
+/// jump backwards on resume and triggering XNU `Non-monotonic time @sched_prim.c`.
 #[inline]
-pub(crate) fn host_cntpct() -> u64 {
-    #[cfg(target_arch = "aarch64")]
+pub(crate) fn host_vtimer_reference() -> u64 {
+    #[cfg(target_os = "macos")]
     {
-        let cnt: u64;
-        unsafe {
-            core::arch::asm!("mrs {}, cntvct_el0", out(reg) cnt, options(nomem, nostack, preserves_flags));
+        extern "C" {
+            fn mach_absolute_time() -> u64;
         }
-        cnt
+        unsafe { mach_absolute_time() }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(target_os = "macos"))]
     {
         0
     }
+}
+
+/// Compute the wrapping `vtimer_offset` shift so guest `CNTVCT_EL0` resumes seamlessly:
+/// `now_ref - (saved_offset + shift) == saved_ref - saved_offset` (mod 2^64).
+///
+/// Works across both host sleep/wake (same clock domain as HVF) and host reboots
+/// (`now_ref < saved_ref`, handled by 64-bit modular subtraction in HVF).
+/// For legacy snapshots whose `saved_host_cntpct` was captured with `CNTVCT_EL0`
+/// (`mach_continuous_time() = M_1 + S_1`, `S_1 >= 0`), this resumes guest
+/// `CNTVCT_EL0` at `G_1 + S_1 >= G_1` — strictly monotonic, never backward.
+#[inline]
+pub(crate) fn compute_vtimer_shift(saved_ref: u64, now_ref: u64) -> u64 {
+    now_ref.wrapping_sub(saved_ref)
 }
 
 #[cfg(test)]
@@ -826,5 +852,95 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(failed_count.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn vtimer_shift_preserves_guest_cntvct_across_host_sleep() {
+        // Snapshot taken at M_1 with vtimer_offset O_1 = 0 -> guest CNTVCT_EL0 == G_1.
+        let m1: u64 = 195_722_544_230;
+        let o1: u64 = 0;
+        let g1 = m1.wrapping_sub(o1);
+
+        // Host sleeps for ~1043s (25_036_928_219 ticks at 24 MHz) and runs ~100s active.
+        let sleep_ticks: u64 = 25_036_928_219;
+        let active_ticks: u64 = 2_400_000_000;
+        let m2 = m1 + active_ticks;
+
+        // Using mach_absolute_time() (HVF clock domain) restores G_1 with zero backward jump.
+        let shift = compute_vtimer_shift(m1, m2);
+        let o2 = o1.wrapping_add(shift);
+        let g2 = m2.wrapping_sub(o2);
+        assert_eq!(g2, g1);
+
+        // Contrast: old CNTVCT_EL0 (mach_continuous_time) shift over-shifted by sleep_ticks,
+        // driving guest CNTVCT_EL0 backwards by exactly sleep_ticks.
+        let buggy_mct_shift = (m2 + sleep_ticks).wrapping_sub(m1);
+        let buggy_g2 = m2.wrapping_sub(o1.wrapping_add(buggy_mct_shift));
+        assert_eq!(g1.wrapping_sub(buggy_g2), sleep_ticks);
+    }
+
+    #[test]
+    fn vtimer_shift_preserves_guest_cntvct_across_host_reboot() {
+        // Snapshot saved when host uptime was ~3 hours; restored after host reboot (~10s uptime).
+        let m1: u64 = 259_200_000_000;
+        let o1: u64 = 12_000_000_000;
+        let g1 = m1.wrapping_sub(o1);
+
+        let m2: u64 = 240_000_000;
+        assert!(m2 < m1);
+
+        let shift = compute_vtimer_shift(m1, m2);
+        let o2 = o1.wrapping_add(shift);
+        let g2 = m2.wrapping_sub(o2);
+        assert_eq!(g2, g1);
+    }
+
+    #[test]
+    fn vtimer_shift_preserves_guest_cntvct_across_chained_snapshots() {
+        // Snap 1 -> Fork 1 (with sleep) -> guest runs delta_run -> Snap 2 -> Fork 2 (after reboot).
+        let m1: u64 = 100_000_000_000;
+        let o1: u64 = 0;
+
+        let m2: u64 = 150_000_000_000;
+        let o2 = o1.wrapping_add(compute_vtimer_shift(m1, m2));
+
+        let delta_run: u64 = 720_000_000; // 30s of guest execution
+        let m3 = m2 + delta_run;
+        let g3 = m3.wrapping_sub(o2);
+        assert_eq!(g3, m1 + delta_run);
+
+        // Host reboots before Fork 2.
+        let m4: u64 = 500_000_000;
+        let o4 = o2.wrapping_add(compute_vtimer_shift(m3, m4));
+        let g4 = m4.wrapping_sub(o4);
+        assert_eq!(g4, g3);
+    }
+
+    #[test]
+    fn vtimer_shift_is_monotonic_for_legacy_cntvct_snapshots() {
+        // Legacy snapshot stored CNTVCT_EL0 (mach_continuous_time = M_1 + S_1, S_1 >= 0).
+        let m1: u64 = 200_000_000_000;
+        let s1: u64 = 10_000_000_000;
+        let o1: u64 = 0;
+        let g1 = m1.wrapping_sub(o1);
+        let legacy_saved_cntpct = m1 + s1;
+
+        // Restored after additional host sleep (M_2 > M_1) or after host reboot (M_2 < M_1).
+        for m2 in [m1 + 5_000_000_000, 120_000_000] {
+            let shift = compute_vtimer_shift(legacy_saved_cntpct, m2);
+            let o2 = o1.wrapping_add(shift);
+            let g2 = m2.wrapping_sub(o2);
+            assert_eq!(g2, g1 + s1);
+            assert!(g2 >= g1);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn host_vtimer_reference_is_nonzero_and_monotonic() {
+        let t1 = host_vtimer_reference();
+        let t2 = host_vtimer_reference();
+        assert!(t1 > 0);
+        assert!(t2 >= t1);
     }
 }

@@ -1,6 +1,6 @@
 //! Live snapshot save and device state restore routines for `VmMachine`.
 
-use crate::vcpu::host_cntpct;
+use crate::vcpu::host_vtimer_reference;
 use crate::VmMachine;
 use anyhow::{ensure, Context, Result};
 use nai_devices::DeviceStates;
@@ -159,7 +159,7 @@ impl<M: crate::Machine> VmMachine<M> {
         mode: SnapshotCommitMode,
         vcpus: Vec<VcpuState>,
     ) -> Result<SnapshotManifest> {
-        let saved_host_cntpct = host_cntpct();
+        let saved_host_cntpct = host_vtimer_reference();
         let dir = store.snapshot_dir(snapshot_id);
 
         let machine = self
