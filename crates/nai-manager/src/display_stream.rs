@@ -135,9 +135,10 @@ struct MacVtFrameEncoder {
 #[cfg(target_os = "macos")]
 impl MacVtFrameEncoder {
     fn new() -> Result<Self> {
-        Ok(Self {
-            inner: nai_gpu::streamer::VtScreenEncoder::new()?,
-        })
+        let mut inner = nai_gpu::streamer::VtScreenEncoder::new()?;
+        let slots = std::env::var("NAI_H264_FALLBACK_SLOTS").ok();
+        inner.allow_h264_fallback(h264_fallback_slots(slots.as_deref()));
+        Ok(Self { inner })
     }
 }
 
@@ -213,6 +214,14 @@ impl FrameEncoder for UnavailableEncoder {
     fn encode(&mut self, _frame: &FrameHandle, _req: StreamEncodeRequest) -> Result<EncodeOutput> {
         anyhow::bail!("no hardware FrameEncoder compiled for this host platform yet")
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn h264_fallback_slots(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| (1..=4).contains(v))
+        .unwrap_or(0)
 }
 
 fn create_platform_encoder() -> Result<Box<dyn FrameEncoder>> {
@@ -989,6 +998,15 @@ async fn run_control_sock_input_writer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn h264_fallback_is_opt_in_and_bounded() {
+        for value in [None, Some("0"), Some("-2"), Some("5"), Some("invalid")] {
+            assert_eq!(h264_fallback_slots(value), 0);
+        }
+        assert_eq!(h264_fallback_slots(Some("1")), 1);
+        assert_eq!(h264_fallback_slots(Some("4")), 4);
+    }
 
     #[test]
     fn pace_only_compensates_small_delays() {

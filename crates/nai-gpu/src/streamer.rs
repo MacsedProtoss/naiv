@@ -45,6 +45,7 @@ impl Drop for EncodeOutGuard {
 
 unsafe extern "C" {
     fn nai_vt_encoder_create() -> *mut NaiVtScreenEncoder;
+    fn nai_vt_encoder_allow_h264_fallback(e: *mut NaiVtScreenEncoder, slots: u32);
     fn nai_vt_encoder_destroy(e: *mut NaiVtScreenEncoder);
     fn nai_vt_encode_out_free(out: *mut NaiVtEncodeOut);
     fn nai_vt_encoder_encode_surface(
@@ -158,6 +159,12 @@ impl VtScreenEncoder {
             bail!("nai_vt_encoder_create returned NULL");
         }
         Ok(Self { raw })
+    }
+
+    /// Permit a software retry on a hardware H.264 failure. Count active
+    /// software sessions across encoders in this process. Disabled by default.
+    pub fn allow_h264_fallback(&mut self, slots: u32) {
+        unsafe { nai_vt_encoder_allow_h264_fallback(self.raw, slots) }
     }
 
     pub fn encode_iosurface(

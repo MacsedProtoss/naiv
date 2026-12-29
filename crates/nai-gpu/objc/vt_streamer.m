@@ -8,6 +8,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <dispatch/dispatch.h>
 #import <mach/mach_time.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +33,8 @@ struct nai_vt_screen_encoder {
     uint32_t last_surface_id;
     uint64_t last_surface_seed;
     bool sent_record;
+    bool software;
+    uint32_t software_limit;
 };
 
 static uint64_t vt_ticks_to_us(uint64_t ticks) {
@@ -72,6 +75,46 @@ static void vt_compute_output_dims(
     *out_h = h;
 }
 
+// Hardware sessions can start successfully and fail on their first frame.
+// Reserve a CPU slot only on failure. Keep it until the stream closes or
+// changes codec, avoiding repeated hardware probes and extra keyframes.
+static _Atomic uint32_t vt_software_sessions;
+
+void nai_vt_encoder_allow_h264_fallback(nai_vt_screen_encoder_t *e, uint32_t slots) {
+    e->software_limit = slots;
+}
+
+static void vt_release_software(nai_vt_screen_encoder_t *e) {
+    if (e->software) {
+        atomic_fetch_sub_explicit(&vt_software_sessions, 1, memory_order_relaxed);
+        e->software = false;
+    }
+}
+
+static bool vt_hardware_failure(OSStatus failure) {
+    return failure == kVTSessionMalfunctionErr || failure == kVTVideoEncoderMalfunctionErr
+        || failure == kVTVideoEncoderNotAvailableNowErr;
+}
+
+static bool vt_session_broken(OSStatus failure) {
+    return failure == kVTInvalidSessionErr || vt_hardware_failure(failure);
+}
+
+static bool vt_reserve_software(nai_vt_screen_encoder_t *e, uint32_t codec, OSStatus failure) {
+    if (codec != 0 || !e->software_limit || e->software || !vt_hardware_failure(failure)) return false;
+    uint32_t used = atomic_load_explicit(&vt_software_sessions, memory_order_relaxed);
+    while (used < e->software_limit) {
+        if (atomic_compare_exchange_weak_explicit(&vt_software_sessions, &used, used + 1,
+                                                 memory_order_relaxed, memory_order_relaxed)) {
+            fprintf(stderr, "nai-vt: trying H.264 software after hardware error %d (slot %u/%u)\n",
+                    (int)failure, used + 1, e->software_limit);
+            e->software = true;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void vt_encoder_reset_session(nai_vt_screen_encoder_t *e) {
     if (e->vt) {
         VTCompressionSessionInvalidate(e->vt);
@@ -94,6 +137,7 @@ nai_vt_screen_encoder_t *nai_vt_encoder_create(void) {
 void nai_vt_encoder_destroy(nai_vt_screen_encoder_t *e) {
     if (!e) return;
     vt_encoder_reset_session(e);
+    vt_release_software(e);
     free(e);
 }
 
@@ -105,7 +149,7 @@ void nai_vt_encode_out_free(nai_vt_encode_out_t *out) {
     out->record_ptr = NULL;
 }
 
-static int vt_encoder_ensure_session(
+static int vt_try_session(
     nai_vt_screen_encoder_t *e,
     uint32_t src_w,
     uint32_t src_h,
@@ -151,7 +195,9 @@ static int vt_encoder_ensure_session(
     }
     VTSessionSetProperty(e->transfer, kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_Normal);
 
-    NSDictionary *spec = @{
+    NSDictionary *spec = e->software ? @{
+        (__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @NO,
+    } : @{
         (__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl: @YES,
         (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES,
     };
@@ -177,7 +223,7 @@ static int vt_encoder_ensure_session(
     if (vrc != noErr || !e->vt) {
         vt_encoder_reset_session(e);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "VTCompressionSessionCreate failed: %d", (int)vrc);
-        return -1;
+        return vrc ? vrc : -1;
     }
     VTSessionSetProperty(e->vt, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     VTSessionSetProperty(e->vt, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
@@ -196,7 +242,12 @@ static int vt_encoder_ensure_session(
     CFRelease(mkf);
     CFRelease(fpsNum);
     CFRelease(brNum);
-    VTCompressionSessionPrepareToEncodeFrames(e->vt);
+    vrc = VTCompressionSessionPrepareToEncodeFrames(e->vt);
+    if (vrc != noErr) {
+        vt_encoder_reset_session(e);
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "VTCompressionSessionPrepare failed: %d", (int)vrc);
+        return vrc;
+    }
 
     e->codec_tag = codec_tag;
     e->src_w = src_w;
@@ -213,7 +264,27 @@ static int vt_encoder_ensure_session(
     return 0;
 }
 
-static int vt_encoder_encode_pixel_buffer(
+static int vt_encoder_ensure_session(
+    nai_vt_screen_encoder_t *e,
+    uint32_t src_w, uint32_t src_h, uint32_t codec_tag,
+    uint32_t box_w, uint32_t box_h, uint32_t fps, uint32_t bitrate,
+    char *err_buf, size_t err_cap
+) {
+    if (codec_tag != 0 && e->software) {
+        vt_encoder_reset_session(e);
+        vt_release_software(e);
+    }
+    int rc = vt_try_session(e, src_w, src_h, codec_tag, box_w, box_h, fps, bitrate, err_buf, err_cap);
+    if (rc && vt_reserve_software(e, codec_tag, rc)) {
+        vt_encoder_reset_session(e);
+        if (err_buf && err_cap) err_buf[0] = '\0';
+        rc = vt_try_session(e, src_w, src_h, codec_tag, box_w, box_h, fps, bitrate, err_buf, err_cap);
+    }
+    if (rc) vt_release_software(e);
+    return rc ? -1 : 0;
+}
+
+static int vt_try_pixel_buffer(
     nai_vt_screen_encoder_t *e,
     CVPixelBufferRef src_pb,
     uint32_t src_w,
@@ -237,6 +308,9 @@ static int vt_encoder_encode_pixel_buffer(
     OSStatus xfer = VTPixelTransferSessionTransferImage(e->transfer, src_pb, dst_pb);
     if (xfer != noErr) {
         CFRelease(dst_pb);
+        if (vt_session_broken(xfer)) {
+            vt_encoder_reset_session(e);
+        }
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "VTPixelTransferSessionTransferImage failed: %d", (int)xfer);
         return -1;
     }
@@ -245,9 +319,10 @@ static int vt_encoder_encode_pixel_buffer(
     NSDictionary *frameProps = req_key ? @{ (__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES } : nil;
     CMTime pts = CMTimeMake(e->frame_idx++, (int32_t)(e->fps > 0 ? e->fps : 30));
 
+    // VT can finish after a failed flush or the deadline. Keep any late
+    // sample owned by the block and only read its data after a signal.
     __block OSStatus cb_status = noErr;
-    __block CMSampleBufferRef sample = NULL;
-    __block bool done = false;
+    __block id buffer = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
     OSStatus enc_rc = VTCompressionSessionEncodeFrameWithOutputHandler(
@@ -260,25 +335,24 @@ static int vt_encoder_encode_pixel_buffer(
         ^(OSStatus status, VTEncodeInfoFlags infoFlags, CMSampleBufferRef sbuf) {
             (void)infoFlags;
             cb_status = status;
-            if (status == noErr && sbuf) {
-                sample = (CMSampleBufferRef)CFRetain(sbuf);
-            }
-            done = true;
+            if (status == noErr && sbuf) buffer = (__bridge id)sbuf;
             dispatch_semaphore_signal(sem);
         }
     );
     CFRelease(dst_pb);
-    if (enc_rc == noErr) {
-        enc_rc = VTCompressionSessionCompleteFrames(e->vt, pts);
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC));
+    if (enc_rc == noErr) enc_rc = VTCompressionSessionCompleteFrames(e->vt, pts);
+    if (enc_rc != noErr) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "VT encode failed: enc=%d", (int)enc_rc);
+        return enc_rc;
     }
-
-    if (enc_rc != noErr || cb_status != noErr) {
-        if (sample) CFRelease(sample);
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "VT encode failed: enc=%d cb=%d", (int)enc_rc, (int)cb_status);
-        return -1;
+    bool done = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0;
+    if (done && cb_status != noErr) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "VT encode failed: cb=%d", (int)cb_status);
+        return cb_status;
     }
-    if (!done || !sample) {
+    if (!done || !buffer) {
+        // A late frame may be a reference for the next one.
+        if (!done) e->sent_record = false;
         out->status = 2; /* dropped */
         out->session_seq = e->session_seq;
         out->out_w = e->out_w;
@@ -287,6 +361,7 @@ static int vt_encoder_encode_pixel_buffer(
         out->src_h = src_h;
         return 0;
     }
+    CMSampleBufferRef sample = (__bridge_retained CMSampleBufferRef)buffer;
 
     CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
     if (!block) {
@@ -356,6 +431,35 @@ static int vt_encoder_encode_pixel_buffer(
     out->record_ptr = rec_buf;
     out->record_len = rec_len;
     return 0;
+}
+
+static int vt_encoder_encode_pixel_buffer(
+    nai_vt_screen_encoder_t *e, CVPixelBufferRef src_pb,
+    uint32_t src_w, uint32_t src_h, uint32_t codec_tag, bool force_key,
+    uint32_t surface_id, uint64_t combined_seq,
+    nai_vt_encode_out_t *out, char *err_buf, size_t err_cap
+) {
+    int rc = vt_try_pixel_buffer(e, src_pb, src_w, src_h, codec_tag, force_key, surface_id,
+                                 combined_seq, out, err_buf, err_cap);
+    if (rc && vt_reserve_software(e, codec_tag, rc)) {
+        // Re-encode the same input with a fresh session, codec record and IDR.
+        vt_encoder_reset_session(e);
+        if (err_buf && err_cap) err_buf[0] = '\0';
+        if (vt_encoder_ensure_session(e, src_w, src_h, codec_tag, e->box_w, e->box_h,
+                                      e->fps, e->bitrate, err_buf, err_cap) != 0) return -1;
+        rc = vt_try_pixel_buffer(e, src_pb, src_w, src_h, codec_tag, true, surface_id,
+                                  combined_seq, out, err_buf, err_cap);
+    }
+    if (rc) {
+        e->sent_record = false;
+        if (e->software) {
+            vt_encoder_reset_session(e);
+            vt_release_software(e);
+        } else if (vt_session_broken((OSStatus)rc)) {
+            vt_encoder_reset_session(e);
+        }
+    }
+    return rc ? -1 : 0;
 }
 
 int nai_vt_encoder_encode_surface(

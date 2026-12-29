@@ -30,6 +30,8 @@ typedef struct nai_vt_encode_out {
 } nai_vt_encode_out_t;
 
 nai_vt_screen_encoder_t *nai_vt_encoder_create(void);
+/* Opt-in fallback for H.264 hardware failures, bounded across this process. */
+void nai_vt_encoder_allow_h264_fallback(nai_vt_screen_encoder_t *e, uint32_t slots);
 void nai_vt_encoder_destroy(nai_vt_screen_encoder_t *e);
 void nai_vt_encode_out_free(nai_vt_encode_out_t *out);
 
