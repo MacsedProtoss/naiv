@@ -676,4 +676,73 @@ mod tests {
 
         nat.notify_shutdown();
     }
+
+    #[tokio::test]
+    async fn ipv6_unsolicited_ra_emitted_after_first_ipv4_guest_frame() {
+        use smoltcp::wire::{Icmpv6Message, Icmpv6Packet, Ipv6Address, Ipv6Packet};
+
+        let dir = tempfile::tempdir().unwrap();
+        let dial_sock = dir.path().join("vm-unsolicited-ra.dial.sock");
+        let nat = VmUserspaceNat::with_snapshot(&dial_sock, VmNetworkRoutingSnapshot::default())
+            .unwrap();
+        nat.set_ipv6_override(Some(true));
+        let _task = nat.spawn().unwrap();
+
+        // No unsolicited RA before the guest NIC transmits any frame.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            nat.recv_for_guest().is_none(),
+            "must not emit unsolicited RA before guest NIC activity"
+        );
+
+        // Simulate a resumed guest sending only an IPv4 frame (no Router Solicitation).
+        let gw_mac = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x02, 0x02]);
+        let guest_mac = EthernetAddress(nai_protocol::GUEST_FIXED_MAC);
+        let mut frame = vec![0u8; 64];
+        EthernetRepr {
+            src_addr: guest_mac,
+            dst_addr: gw_mac,
+            ethertype: EthernetProtocol::Arp,
+        }
+        .emit(&mut EthernetFrame::new_unchecked(&mut frame));
+        nat.send_from_guest(&frame);
+
+        let ra = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(f) = nat.recv_for_guest() {
+                    if let Ok(eth) = EthernetFrame::new_checked(&f) {
+                        if eth.ethertype() == EthernetProtocol::Ipv6 {
+                            break f;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("must emit unsolicited NDP RA after first guest frame");
+
+        let ra_eth = EthernetFrame::new_checked(&ra).unwrap();
+        assert_eq!(ra_eth.dst_addr(), EthernetAddress([0x33, 0x33, 0x00, 0x00, 0x00, 0x01]));
+        let ra_ip = Ipv6Packet::new_checked(ra_eth.payload()).unwrap();
+        assert_eq!(ra_ip.dst_addr(), Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 0, 1));
+        assert_eq!(ra_ip.hop_limit(), 255);
+        let ra_icmp = Icmpv6Packet::new_checked(ra_ip.payload()).unwrap();
+        assert_eq!(ra_icmp.msg_type(), Icmpv6Message::RouterAdvert);
+
+        // Subsequent guest frames within the renewal window must not spam extra RAs.
+        nat.send_from_guest(&frame);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        while let Some(f) = nat.recv_for_guest() {
+            if let Ok(eth) = EthernetFrame::new_checked(&f) {
+                assert_ne!(
+                    eth.ethertype(),
+                    EthernetProtocol::Ipv6,
+                    "must not repeat unsolicited RA before renewal interval"
+                );
+            }
+        }
+
+        nat.notify_shutdown();
+    }
 }
