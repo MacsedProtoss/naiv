@@ -96,32 +96,78 @@ pub fn spawn_dgram_nat_bridge(host_fd: OwnedFd, nat: Arc<VmUserspaceNat>) -> Res
         .name("vphone-net-rx-pump".to_string())
         .spawn(move || {
             let _keep = tx_keep;
-            loop {
-                let mut sent_any = false;
-                while let Some(frame) = tx_nat.recv_for_guest() {
-                    sent_any = true;
-                    let rc = unsafe {
-                        libc::send(
-                            tx_raw_fd,
-                            frame.as_ptr() as *const c_void,
-                            frame.len(),
-                            libc::MSG_DONTWAIT,
-                        )
-                    };
-                    if rc < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.raw_os_error() == Some(libc::EBADF)
-                            || err.raw_os_error() == Some(libc::EPIPE)
-                        {
-                            return;
-                        }
+            while let Some(frame) = tx_nat.recv_for_guest_blocking() {
+                let rc = unsafe {
+                    libc::send(
+                        tx_raw_fd,
+                        frame.as_ptr() as *const c_void,
+                        frame.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EBADF)
+                        || err.raw_os_error() == Some(libc::EPIPE)
+                    {
+                        return;
                     }
-                }
-                if !sent_any {
-                    tx_nat.wait_for_guest(std::time::Duration::from_millis(50));
                 }
             }
         })
         .context("spawn vphone-net-rx-pump")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixDatagram;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn idle_bridge_forwards_a_guest_frame_and_its_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let nat = VmUserspaceNat::new(dir.path().join("dial"));
+        let (host, guest) = create_dgram_socketpair_4mb().unwrap();
+        let guest = UnixDatagram::from(guest);
+        guest.set_nonblocking(true).unwrap();
+        let guest = tokio::net::UnixDatagram::from_std(guest).unwrap();
+        let reactor = nat.spawn().unwrap();
+        spawn_dgram_nat_bridge(host, Arc::clone(&nat)).unwrap();
+
+        // Ask for the virtual gateway's MAC address inside the socket pair.
+        let mac = nai_protocol::GUEST_FIXED_MAC;
+        let mut request = vec![0xff; 6];
+        request.extend(mac);
+        request.extend([8, 6, 0, 1, 8, 0, 6, 4, 0, 1]);
+        request.extend(mac);
+        request.extend([10, 0, 2, 15]);
+        request.extend([0; 6]);
+        request.extend([10, 0, 2, 2]);
+        let result = timeout(Duration::from_secs(3), async {
+            for _ in 0..8 {
+                assert_eq!(guest.send(&request).await.unwrap(), request.len());
+                let mut buf = [0; 1500];
+                let n = loop {
+                    let n = guest.recv(&mut buf).await.unwrap();
+                    if n >= 14 && buf[12..14] == [0x08, 0x06] {
+                        break n;
+                    }
+                };
+                assert!(n >= 42);
+                assert_eq!(buf[..6], mac);
+                assert_eq!(buf[20..22], [0, 2]);
+                assert_eq!(buf[28..32], [10, 0, 2, 2]);
+            }
+        })
+        .await;
+        nat.notify_shutdown();
+        timeout(Duration::from_secs(3), reactor)
+            .await
+            .unwrap()
+            .unwrap();
+        result.unwrap();
+    }
 }

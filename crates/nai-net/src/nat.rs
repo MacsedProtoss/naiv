@@ -134,7 +134,7 @@ pub struct VmUserspaceNat {
     queues: Arc<Mutex<SharedQueues>>,
     frame_pool: FramePool,
     tx_notify: Arc<Notify>,
-    rx_ready: Arc<(Mutex<()>, Condvar)>,
+    rx_ready: Condvar,
     dial_sock_path: PathBuf,
     loopback_override: Arc<Mutex<HashMap<u16, LocalTarget>>>,
     on_dial_activity: DialActivityHook,
@@ -175,7 +175,7 @@ impl VmUserspaceNat {
             queues: Arc::new(Mutex::new(SharedQueues::default())),
             frame_pool: FramePool::new(),
             tx_notify: Arc::new(Notify::new()),
-            rx_ready: Arc::new((Mutex::new(()), Condvar::new())),
+            rx_ready: Condvar::new(),
             dial_sock_path: dial_sock_path.as_ref().to_path_buf(),
             loopback_override: Arc::new(Mutex::new(HashMap::new())),
             on_dial_activity: Arc::new(Mutex::new(None)),
@@ -416,9 +416,23 @@ impl VmUserspaceNat {
             self.frame_pool.release(old);
         }
         self.counters.rx_frames.fetch_add(1, Ordering::Relaxed);
-        let (lock, cv) = &*self.rx_ready;
-        let _g = lock.lock();
-        cv.notify_one();
+        self.rx_ready.notify_one();
+    }
+
+    /// A dedicated frame pump can wait without a polling timeout. The queue
+    /// and shutdown flag use the same lock as both kinds of receiver.
+    /// Drain already queued frames before reporting shutdown.
+    pub fn recv_for_guest_blocking(&self) -> Option<Vec<u8>> {
+        let mut q = self.queues.lock();
+        loop {
+            if let Some((_, frame)) = q.to_guest.pop_front() {
+                return Some(frame);
+            }
+            if q.shutdown {
+                return None;
+            }
+            self.rx_ready.wait(&mut q);
+        }
     }
 
     pub fn spawn(self: &Arc<Self>) -> Result<tokio::task::JoinHandle<()>> {
@@ -555,30 +569,6 @@ impl VmUserspaceNat {
                         Ordering::Relaxed,
                     );
                     last_reap = std::time::Instant::now();
-                }
-
-                // Emit an initial unsolicited NDP RA once the guest NIC is active (e.g. after a
-                // warm-snapshot resume where wall-clock jumps can expire cached SLAAC router
-                // lifetimes) and renew every 10m (< 30m router_lifetime) so long-lived guests
-                // never lose their default IPv6 route. Skip unsolicited RA when airgapped.
-                let cur_airgapped = nat.active_state.read().policy.airgapped;
-                if guest_seen_frame
-                    && !cur_airgapped
-                    && last_ra_sent
-                        .map(|t| t.elapsed() >= NDP_RA_RENEWAL_INTERVAL)
-                        .unwrap_or(true)
-                    && nat.ipv6_enabled()
-                {
-                    let mtu = nat.guest_mtu_atomic.load(Ordering::Relaxed).max(1500) as u32;
-                    let ra = build_ndp_router_advertisement(
-                        GW_MAC,
-                        ALL_NODES_MCAST_MAC,
-                        GUEST_GATEWAY_LL_IPV6,
-                        ALL_NODES_IPV6,
-                        mtu,
-                    );
-                    (sink)(ra);
-                    last_ra_sent = Some(std::time::Instant::now());
                 }
 
                 // Process synchronous policy-switch barriers FIRST.
@@ -905,6 +895,31 @@ impl VmUserspaceNat {
                     .udp_active_flows
                     .store(udp_conntrack.active_flows() as u64, Ordering::Relaxed);
 
+                // Emit an initial unsolicited NDP RA once the guest NIC is active (e.g. after a
+                // warm-snapshot resume where wall-clock jumps can expire cached SLAAC router
+                // lifetimes) and renew every 10m (< 30m router_lifetime) so long-lived guests
+                // never lose their default IPv6 route. Skip unsolicited RA when airgapped.
+                // Checked after guest TX processing so the first frame emits immediately instead
+                // of waiting for an idle poll_delay interval.
+                if guest_seen_frame
+                    && !latest_policy.airgapped
+                    && last_ra_sent
+                        .map(|t| t.elapsed() >= NDP_RA_RENEWAL_INTERVAL)
+                        .unwrap_or(true)
+                    && nat.ipv6_enabled()
+                {
+                    let mtu = nat.guest_mtu_atomic.load(Ordering::Relaxed).max(1500) as u32;
+                    let ra = build_ndp_router_advertisement(
+                        GW_MAC,
+                        ALL_NODES_MCAST_MAC,
+                        GUEST_GATEWAY_LL_IPV6,
+                        ALL_NODES_IPV6,
+                        mtu,
+                    );
+                    (sink)(ra);
+                    last_ra_sent = Some(std::time::Instant::now());
+                }
+
                 // 5. Event-driven wait until next guest TX, host I/O event, or `smoltcp` timer.
                 if !nat.queues.lock().from_guest.is_empty() {
                     continue;
@@ -1057,30 +1072,19 @@ impl NetFrameChannel for VmUserspaceNat {
     }
 
     fn wait_for_guest(&self, timeout: Duration) {
-        {
-            let q = self.queues.lock();
-            if !q.to_guest.is_empty() || q.shutdown {
-                return;
-            }
+        let mut q = self.queues.lock();
+        if q.to_guest.is_empty() && !q.shutdown {
+            self.rx_ready.wait_for(&mut q, timeout);
         }
-        let (lock, cv) = &*self.rx_ready;
-        let mut g = lock.lock();
-        {
-            let q = self.queues.lock();
-            if !q.to_guest.is_empty() || q.shutdown {
-                return;
-            }
-        }
-        cv.wait_for(&mut g, timeout);
     }
 
     fn notify_shutdown(&self) {
         self.queues.lock().shutdown = true;
         self.active_state.read().outbound_cancel.cancel();
-        self.tx_notify.notify_waiters();
-        let (lock, cv) = &*self.rx_ready;
-        let _g = lock.lock();
-        cv.notify_all();
+        // Retain a permit if the sole reactor is between checking shutdown
+        // and registering its waiter.
+        self.tx_notify.notify_one();
+        self.rx_ready.notify_all();
     }
 
     fn on_negotiated_offloads(&self, caps: NetOffloadCaps) {
@@ -2023,6 +2027,42 @@ mod unix_override_tests {
         assert!(matches!(read, Err(_) | Ok(0)));
     }
 
+    #[test]
+    fn blocking_guest_receive_drains_in_order_and_stops_on_shutdown() {
+        use std::sync::mpsc::sync_channel;
+
+        let nat = VmUserspaceNat::new("unused");
+        nat.push_frame_to_guest(vec![0]);
+        let rx = Arc::clone(&nat);
+        let (sent, received) = sync_channel(1);
+        let thread = std::thread::spawn(move || {
+            while let Some(frame) = rx.recv_for_guest_blocking() {
+                sent.send(Some(frame)).unwrap();
+            }
+            sent.send(None).unwrap();
+        });
+        let next = || received.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(next(), Some(vec![0]));
+        // Race arrivals with the reader going back to sleep.
+        for i in 1..=128 {
+            nat.push_frame_to_guest(vec![i]);
+            assert_eq!(next(), Some(vec![i]));
+        }
+        nat.notify_shutdown();
+        assert_eq!(next(), None);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn shutdown_before_wait_does_not_lose_a_queued_guest_frame() {
+        let nat = VmUserspaceNat::new("unused");
+        nat.push_frame_to_guest(vec![1]);
+        nat.notify_shutdown();
+        assert_eq!(nat.recv_for_guest_blocking(), Some(vec![1]));
+        assert_eq!(nat.recv_for_guest_blocking(), None);
+        nat.wait_for_guest(Duration::from_secs(1));
+    }
+
     #[tokio::test]
     async fn unix_override_preserves_request_bytes_and_half_close() {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2063,5 +2103,41 @@ mod unix_override_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsolicited_ipv6_ra_arrives_immediately_under_idle_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let nat = VmUserspaceNat::new(dir.path().join("dial.sock"));
+        nat.set_ipv6_override(Some(true));
+        let task = nat.spawn().unwrap();
+        // Let the reactor enter its 500ms idle poll_delay wait with no active TCP bridges.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Send a minimal non-IPv6 guest TX frame (ARP-like ethertype 0x0806) to mark the NIC active.
+        let mut frame = vec![0u8; 60];
+        frame[0..6].copy_from_slice(&[0xff; 6]);
+        frame[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        frame[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        let sent_at = std::time::Instant::now();
+        nat.send_from_guest_with_hdr([0u8; 12], &frame);
+        let received = tokio::task::spawn_blocking({
+            let nat = Arc::clone(&nat);
+            move || nat.recv_for_guest_blocking()
+        });
+        let ra = tokio::time::timeout(Duration::from_millis(100), received)
+            .await
+            .expect("unsolicited IPv6 RA must arrive well before 500ms idle poll_delay")
+            .unwrap()
+            .expect("expected unsolicited IPv6 RA frame");
+        assert!(
+            sent_at.elapsed() < Duration::from_millis(100),
+            "RA took {:?}",
+            sent_at.elapsed()
+        );
+        // Ethernet type 0x86DD (IPv6) + ICMPv6 next header (58) + Router Advertisement (134)
+        assert_eq!(&ra[12..14], &0x86DDu16.to_be_bytes());
+        assert_eq!(ra[20], 58);
+        assert_eq!(ra[54], 134);
+        task.abort();
     }
 }
