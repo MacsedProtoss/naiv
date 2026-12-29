@@ -2124,8 +2124,11 @@ mod unix_override_tests {
             let nat = Arc::clone(&nat);
             move || nat.recv_for_guest_blocking()
         });
-        let ra = tokio::time::timeout(Duration::from_millis(100), received)
-            .await
+        let result = tokio::time::timeout(Duration::from_millis(100), received).await;
+        // A timeout cannot cancel a running blocking receiver. Wake it before any assertion.
+        nat.notify_shutdown();
+        task.abort();
+        let ra = result
             .expect("unsolicited IPv6 RA must arrive well before 500ms idle poll_delay")
             .unwrap()
             .expect("expected unsolicited IPv6 RA frame");
@@ -2138,6 +2141,5 @@ mod unix_override_tests {
         assert_eq!(&ra[12..14], &0x86DDu16.to_be_bytes());
         assert_eq!(ra[20], 58);
         assert_eq!(ra[54], 134);
-        task.abort();
     }
 }
