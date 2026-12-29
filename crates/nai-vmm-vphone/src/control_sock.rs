@@ -74,7 +74,19 @@ fn build_status_json(state: &RuntimeState) -> Value {
     })
 }
 
+/// Probe whether the peer has closed its read side without writing any bytes.
+/// Tolerates clients that only half-close their request/write side after
+/// sending `display_subscribe`.
+fn subscriber_disconnected(wr: &tokio::net::unix::OwnedWriteHalf) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        wr.try_write(&[]).map_err(|err| err.kind()),
+        Err(BrokenPipe | NotConnected | ConnectionReset | ConnectionAborted)
+    )
+}
+
 async fn stream_display_subscribe(
+    mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
     mut wr: tokio::net::unix::OwnedWriteHalf,
     state: Arc<RuntimeState>,
     req: RpcRequest,
@@ -107,8 +119,28 @@ async fn stream_display_subscribe(
         }
     }
 
+    let mut rd_closed = false;
     loop {
-        tokio::time::sleep(tick).await;
+        tokio::select! {
+            _ = tokio::time::sleep(tick) => {
+                if rd_closed && subscriber_disconnected(&wr) {
+                    break;
+                }
+            }
+            res = lines.next_line(), if !rd_closed => {
+                match res {
+                    Ok(None) | Err(_) => {
+                        if subscriber_disconnected(&wr) {
+                            break;
+                        }
+                        // Peer half-closed its write side but may still be reading frames.
+                        rd_closed = true;
+                        continue;
+                    }
+                    Ok(Some(_)) => continue,
+                }
+            }
+        }
         let info = build_display_frame_info(&state);
         let seq = info.get("frame_seq").and_then(Value::as_u64).unwrap_or(0);
         if seq == 0 || seq == last_seq {
@@ -148,7 +180,7 @@ pub async fn serve_nai_control_sock(listener: UnixListener, state: Arc<RuntimeSt
                     continue;
                 };
                 if req.method == "display_subscribe" {
-                    stream_display_subscribe(wr, st, req).await;
+                    stream_display_subscribe(lines, wr, st, req).await;
                     return;
                 }
                 let resp = handle_nai_rpc(&st, req).await;
@@ -464,5 +496,76 @@ async fn handle_nai_rpc(state: &Arc<RuntimeState>, req: RpcRequest) -> RpcRespon
             RpcResponse::ok(req.id, json!({ "shutting_down": true }))
         }
         other => RpcResponse::err(req.id, -32601, format!("method not found: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixStream;
+
+    #[tokio::test]
+    async fn display_subscribe_exits_promptly_on_client_close_with_static_screen() {
+        use nai_net::VmUserspaceNat;
+        use nai_protocol::MachineType;
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let (rd, wr) = server.into_split();
+        let lines = BufReader::new(rd).lines();
+        let state = Arc::new(RuntimeState {
+            vm_id: "test-vm-sub".to_string(),
+            machine_type: MachineType::Vphone600apV1,
+            session: Mutex::new(None),
+            nbd_disk: Mutex::new(None),
+            root_disk: None,
+            snapshot_ctx: None,
+            memory_mib: 6144,
+            storaged_sock: None,
+            run_dir: dir.path().to_path_buf(),
+            vsock_sock: dir.path().join("vsock.sock"),
+            control_sock: dir.path().join("control.sock"),
+            disk_path: dir.path().join("disk.obd"),
+            cpus: 2,
+            screen_width: 360,
+            screen_height: 640,
+            screen_scale: 2,
+            screen_ppi: 326,
+            vmm_init_ms: 1.0,
+            started_at: Instant::now(),
+            mouse_dragging: AtomicBool::new(false),
+            mock_surface_id: AtomicU32::new(0),
+            mock_frame_seq: AtomicU64::new(0),
+            nat: VmUserspaceNat::new(dir.path().join("dial.sock")),
+        });
+        let req = RpcRequest {
+            id: 1,
+            method: "display_subscribe".to_string(),
+            // Use 1 fps (1000ms tick) so exiting in <100ms proves 0 extra poll ticks.
+            params: json!({ "max_fps": 1 }),
+        };
+
+        let task = tokio::spawn(stream_display_subscribe(lines, wr, state, req));
+
+        // Read the initial ack line while frame_seq remains 0 (static screen).
+        let (client_rd, _client_wr) = client.split();
+        let mut client_lines = BufReader::new(client_rd).lines();
+        let ack = tokio::time::timeout(Duration::from_millis(200), client_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(ack.contains("\"frame_seq\":0"), "unexpected ack: {ack}");
+
+        // Drop the client completely; stream_display_subscribe must exit well before the 1s tick.
+        drop(client_lines);
+        drop(client);
+        tokio::time::timeout(Duration::from_millis(100), task)
+            .await
+            .expect("stream_display_subscribe must exit promptly on peer close")
+            .unwrap();
     }
 }
