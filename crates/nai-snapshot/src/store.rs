@@ -2,7 +2,7 @@
 //! durability state machine, and crash-safe GC.
 
 use crate::lease::{GcExclusiveLock, SnapshotLeaseSet, LEASE_FILENAME};
-use crate::mach_mem::{CanonicalMemory, GuestFreeBitmap, MemoryLayerSpec};
+use crate::mach_mem::{CanonicalMemory, ComposeOptions, GuestFreeBitmap, MemoryLayerSpec};
 use anyhow::{bail, ensure, Context, Result};
 use nai_devices::DeviceStates;
 use nai_hvf::VcpuState;
@@ -407,12 +407,10 @@ impl SnapshotStore {
         Ok((chain, leases))
     }
 
-    /// Compose canonical HVA RAM from a snapshot chain's `ram.base` + `ram.delta`/`ram.ranges` files.
-    pub fn compose_memory(
+    fn collect_layer_specs(
         &self,
-        guest_base: u64,
         chain: &[SnapshotManifest],
-    ) -> Result<CanonicalMemory> {
+    ) -> Result<(u64, Vec<MemoryLayerSpec>)> {
         ensure!(!chain.is_empty(), "empty snapshot chain");
         // A cold restart keeps the disk parent but starts a new RAM base.
         let base = chain
@@ -420,8 +418,15 @@ impl SnapshotStore {
             .rposition(|m| m.ram_file == "ram.base")
             .context("missing RAM base")?;
         let ram_size = chain[base].memory_bytes;
-        let mut specs = Vec::new();
+        let mut specs = Vec::with_capacity(chain.len() - base);
         for m in &chain[base..] {
+            ensure!(
+                m.memory_bytes == ram_size,
+                "snapshot '{}' memory_bytes {} != base {}",
+                m.snapshot_id,
+                m.memory_bytes,
+                ram_size
+            );
             let dir = self.snapshot_dir(&m.snapshot_id);
             let ranges = dir.join("ram.ranges");
             ensure!(
@@ -445,7 +450,34 @@ impl SnapshotStore {
                 ranges_path: ranges,
             });
         }
-        CanonicalMemory::compose_from_layers(guest_base, ram_size, &specs)
+        Ok((ram_size, specs))
+    }
+
+    /// Validate all manifests, range tables, and backing RAM files in `chain` without
+    /// allocating a Mach VM arena or remapping pages, returning the chain's `memory_bytes`.
+    pub fn validate_memory_chain(&self, chain: &[SnapshotManifest]) -> Result<u64> {
+        let (ram_size, specs) = self.collect_layer_specs(chain)?;
+        CanonicalMemory::validate_layers(ram_size, &specs)?;
+        Ok(ram_size)
+    }
+
+    /// Compose canonical HVA RAM from a snapshot chain's `ram.base` + `ram.delta`/`ram.ranges` files.
+    pub fn compose_memory(
+        &self,
+        guest_base: u64,
+        chain: &[SnapshotManifest],
+    ) -> Result<CanonicalMemory> {
+        self.compose_memory_with_options(guest_base, chain, ComposeOptions::default())
+    }
+
+    pub fn compose_memory_with_options(
+        &self,
+        guest_base: u64,
+        chain: &[SnapshotManifest],
+        options: ComposeOptions,
+    ) -> Result<CanonicalMemory> {
+        let (ram_size, specs) = self.collect_layer_specs(chain)?;
+        CanonicalMemory::compose_from_layers_with_options(guest_base, ram_size, &specs, options)
     }
 
     /// Compute total on-disk bytes of a snapshot directory (0 if missing).

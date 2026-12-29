@@ -78,24 +78,23 @@ mod mach_ffi {
     }
 }
 
-/// A read-only `MAP_PRIVATE` mapping of a snapshot RAM file (`ram.base` or `ram.delta`).
+/// A `MAP_PRIVATE` mapping of a snapshot RAM file (`ram.base` or `ram.delta`).
+/// Once `mmap` succeeds, XNU retains the underlying vnode pager reference independently,
+/// so the file descriptor is closed immediately instead of keeping 1 FD per snapshot layer.
 struct MmapLayer {
     ptr: *mut libc::c_void,
     len: usize,
-    _file: File,
 }
 
 unsafe impl Send for MmapLayer {}
 unsafe impl Sync for MmapLayer {}
 
 impl MmapLayer {
-    fn open(path: &Path) -> Result<Self> {
-        let file =
-            File::open(path).with_context(|| format!("open ram layer {}", path.display()))?;
-        let len = file.metadata()?.len() as usize;
+    fn from_file(file: File, file_len: u64) -> Result<Self> {
+        let len = usize::try_from(file_len).context("ram layer size exceeds usize")?;
         ensure!(
-            len > 0 && len.is_multiple_of(PAGE_SIZE as usize),
-            "ram layer size invalid: {len}"
+            len > 0 && file_len.is_multiple_of(PAGE_SIZE),
+            "ram layer size invalid: {file_len}"
         );
         let ptr = unsafe {
             libc::mmap(
@@ -107,15 +106,12 @@ impl MmapLayer {
                 0,
             )
         };
+        drop(file);
         if ptr == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("mmap MAP_PRIVATE failed for {}", path.display()));
+                .with_context(|| format!("mmap MAP_PRIVATE ({len} bytes) failed"));
         }
-        Ok(Self {
-            ptr,
-            len,
-            _file: file,
-        })
+        Ok(Self { ptr, len })
     }
 
     fn base_addr(&self) -> u64 {
@@ -131,6 +127,32 @@ impl Drop for MmapLayer {
             }
         }
     }
+}
+
+struct ValidatedLayer {
+    file: Option<File>,
+    file_len: u64,
+    table: RamRangeTable,
+}
+
+/// Controls how snapshot RAM ranges are remapped into a VM's canonical arena.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CowMappingStrategy {
+    /// Split remaps on [`COW_CHUNK_BYTES`] (64 KiB) boundaries and skip APFS holes on
+    /// full sparse bases so fine-grained guest free-page discard can release shadow
+    /// `vm_object` pages without pinning a monolithic object.
+    #[default]
+    Chunked,
+    /// Remap each recorded [`RamRange`] as a single contiguous `mach_vm_remap(copy=TRUE)`
+    /// entry without 64 KiB splitting, minimizing kernel `vm_map_entry` fragmentation
+    /// for guests that do not use fine-grained discard.
+    Contiguous,
+}
+
+/// Options for composing guest memory from a snapshot chain.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ComposeOptions {
+    pub cow_mapping: CowMappingStrategy,
 }
 
 /// Layer descriptor ordered from oldest (base) to newest (topmost delta).
@@ -493,12 +515,54 @@ impl CanonicalMemory {
         ram_size: u64,
         specs: &[MemoryLayerSpec],
     ) -> Result<Self> {
+        Self::compose_from_layers_with_options(
+            guest_base,
+            ram_size,
+            specs,
+            ComposeOptions::default(),
+        )
+    }
+
+    /// Validate all range tables and backing RAM files in `specs` one layer at a time
+    /// without allocating a Mach VM arena or retaining multi-layer range tables in memory.
+    pub fn validate_layers(ram_size: u64, specs: &[MemoryLayerSpec]) -> Result<()> {
         ensure!(
             specs.len() <= nai_protocol::MAX_SNAPSHOT_LAYERS,
             "snapshot chain depth {} exceeds max {}",
             specs.len(),
             nai_protocol::MAX_SNAPSHOT_LAYERS
         );
+        for spec in specs {
+            let _ = Self::validate_layer(ram_size, spec)?;
+        }
+        Ok(())
+    }
+
+    pub fn compose_from_layers_with_options(
+        guest_base: u64,
+        ram_size: u64,
+        specs: &[MemoryLayerSpec],
+        options: ComposeOptions,
+    ) -> Result<Self> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = options;
+        ensure!(
+            specs.len() <= nai_protocol::MAX_SNAPSHOT_LAYERS,
+            "snapshot chain depth {} exceeds max {}",
+            specs.len(),
+            nai_protocol::MAX_SNAPSHOT_LAYERS
+        );
+        let mut first_unmasked = 0usize;
+        for idx in (1..specs.len()).rev() {
+            if RamRangeTable::probe_full_ram_file(&specs[idx].ranges_path, ram_size)? {
+                first_unmasked = idx;
+                break;
+            }
+        }
+        for spec in &specs[..first_unmasked] {
+            let _ = Self::validate_layer(ram_size, spec)?;
+        }
+
         let mut mem = Self::allocate(guest_base, ram_size)?;
         if !specs.is_empty() {
             let num_words = ((ram_size / PAGE_SIZE) as usize).div_ceil(64);
@@ -508,36 +572,23 @@ impl CanonicalMemory {
             mem.chunk_partial = (0..num_chunk_words).map(|_| AtomicU64::new(0)).collect();
         }
         #[cfg(target_os = "macos")]
-        {
+        if !specs.is_empty() {
             let task = unsafe { mach_ffi::mach_task_self() };
-            let mut start_idx = 0usize;
-            if let Some(first) = specs.first() {
-                let first_table = RamRangeTable::read_from_file(&first.ranges_path)?;
-                ensure!(
-                    first_table.ram_size == ram_size,
-                    "range table ram_size {} != expected {}",
-                    first_table.ram_size,
-                    ram_size
-                );
-                let is_full_single_mmap = first_table.ranges.len() == 1
-                    && first_table.ranges[0].guest_offset == 0
-                    && first_table.ranges[0].file_offset == 0
-                    && first_table.ranges[0].len == ram_size;
-
-                if is_full_single_mmap {
+            for (idx, spec) in specs.iter().enumerate().skip(first_unmasked) {
+                let layer = Self::validate_layer(ram_size, spec)?;
+                let Some(file) = layer.file else {
+                    continue;
+                };
+                if idx == 0
+                    && options.cow_mapping == CowMappingStrategy::Chunked
+                    && matches!(
+                        &layer.table.ranges[..],
+                        [r] if r.guest_offset == 0 && r.file_offset == 0 && r.len == ram_size
+                    )
+                {
                     let t0 = std::time::Instant::now();
-                    let base_layer = MmapLayer::open(&first.data_path).with_context(|| {
-                        format!("open full sparse base {}", first.data_path.display())
-                    })?;
-                    ensure!(
-                        (base_layer.len as u64) >= ram_size,
-                        "full sparse base {} length {} < ram_size {}",
-                        first.data_path.display(),
-                        base_layer.len,
-                        ram_size
-                    );
-                    let fd = base_layer._file.as_raw_fd();
-                    let data_runs = Self::collect_sparse_data_runs(fd, ram_size);
+                    let data_runs = Self::collect_sparse_data_runs(file.as_raw_fd(), ram_size);
+                    let base_layer = MmapLayer::from_file(file, layer.file_len)?;
                     let mut cow_chunks = 0usize;
                     let mut mapped_bytes = 0u64;
                     for &(run_start, run_end) in &data_runs {
@@ -566,40 +617,71 @@ impl CanonicalMemory {
                         elapsed_ms = t0.elapsed().as_millis() as u64,
                         "composed hole-aware chunked COW snapshot base"
                     );
-                    start_idx = 1;
-                }
-            }
-
-            for spec in &specs[start_idx..] {
-                let table = RamRangeTable::read_from_file(&spec.ranges_path)?;
-                ensure!(
-                    table.ram_size == ram_size,
-                    "range table ram_size {} != expected {}",
-                    table.ram_size,
-                    ram_size
-                );
-                if table.ranges.is_empty() {
                     continue;
                 }
-                let layer = MmapLayer::open(&spec.data_path)?;
-                for r in &table.ranges {
-                    ensure!(
-                        r.file_offset + r.len <= layer.len as u64,
-                        "range exceeds ram layer file length"
-                    );
-                    Self::remap_range_chunked(
-                        task,
-                        mem.hva_base,
-                        r.guest_offset,
-                        layer.base_addr() + r.file_offset,
-                        r.len,
-                    )?;
+
+                let mmap = MmapLayer::from_file(file, layer.file_len)?;
+                for r in &layer.table.ranges {
+                    match options.cow_mapping {
+                        CowMappingStrategy::Chunked => Self::remap_range_chunked(
+                            task,
+                            mem.hva_base,
+                            r.guest_offset,
+                            mmap.base_addr() + r.file_offset,
+                            r.len,
+                        )?,
+                        CowMappingStrategy::Contiguous => Self::remap_range(
+                            task,
+                            mem.hva_base + r.guest_offset,
+                            mmap.base_addr() + r.file_offset,
+                            r.len,
+                        )?,
+                    }
                     mem.set_cow_bits(r.guest_offset, r.len);
                 }
-                mem._layers.push(layer);
+                if options.cow_mapping == CowMappingStrategy::Chunked {
+                    mem._layers.push(mmap);
+                }
             }
         }
         Ok(mem)
+    }
+
+    fn validate_layer(ram_size: u64, spec: &MemoryLayerSpec) -> Result<ValidatedLayer> {
+        let table = RamRangeTable::read_from_file(&spec.ranges_path)?;
+        ensure!(
+            table.ram_size == ram_size,
+            "range table ram_size {} != expected {}",
+            table.ram_size,
+            ram_size
+        );
+        if table.ranges.is_empty() {
+            return Ok(ValidatedLayer {
+                file: None,
+                file_len: 0,
+                table,
+            });
+        }
+        let file = File::open(&spec.data_path)
+            .with_context(|| format!("open ram layer {}", spec.data_path.display()))?;
+        let file_len = file.metadata()?.len();
+        ensure!(
+            file_len > 0 && file_len.is_multiple_of(PAGE_SIZE),
+            "ram layer size invalid: {file_len}"
+        );
+        for r in &table.ranges {
+            ensure!(
+                r.file_offset
+                    .checked_add(r.len)
+                    .is_some_and(|end| end <= file_len),
+                "range exceeds ram layer file length"
+            );
+        }
+        Ok(ValidatedLayer {
+            file: Some(file),
+            file_len,
+            table,
+        })
     }
 
     #[cfg(target_os = "macos")]

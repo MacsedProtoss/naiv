@@ -53,6 +53,25 @@ impl RamRangeTable {
         self.ranges.iter().map(|r| r.len).sum()
     }
 
+    /// True when this table consists of a single `[0, ram_size)` range masking all older layers.
+    pub fn is_full_ram_layer(&self) -> bool {
+        matches!(
+            &self.ranges[..],
+            [r] if r.guest_offset == 0 && r.len == self.ram_size
+        )
+    }
+
+    /// Check whether `path` is a single-range full-RAM `VMACRNG1` table without reading
+    /// multi-range sparse delta tables into memory.
+    pub fn probe_full_ram_file(path: &Path, ram_size: u64) -> Result<bool> {
+        let meta = std::fs::metadata(path)?;
+        if meta.len() != 32 + 24 {
+            return Ok(false);
+        }
+        let table = Self::read_from_file(path)?;
+        Ok(table.ram_size == ram_size && table.is_full_ram_layer())
+    }
+
     pub fn write_to_file(&self, path: &Path) -> Result<()> {
         let mut f = File::create(path)?;
         // Header (32 bytes):
@@ -87,6 +106,15 @@ impl RamRangeTable {
         );
         let count = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
         let ram_size = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+        let file_len = f.metadata()?.len();
+        let expected_len = (count as u64)
+            .checked_mul(24)
+            .and_then(|body| body.checked_add(32))
+            .ok_or_else(|| anyhow::anyhow!("range table count overflow: {count}"))?;
+        ensure!(
+            file_len == expected_len,
+            "range table file size {file_len} != expected {expected_len} for {count} ranges"
+        );
 
         let mut ranges = Vec::with_capacity(count);
         let mut entry = [0u8; 24];
