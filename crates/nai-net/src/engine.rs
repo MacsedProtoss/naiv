@@ -638,10 +638,19 @@ impl TcpNatEngine for SmoltcpEngine {
     }
 
     fn poll_delay(&mut self) -> Duration {
+        // Even a completely idle VM used to wake 20 times per second.
+        // New packets, policy changes, dials and connection completions
+        // notify the reactor. Preserve smoltcp deadlines and the shorter
+        // fallback while any TCP bridge exists.
+        let limit = if self.bridges.is_empty() {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(50)
+        };
         self.iface
             .poll_delay(Instant::now(), &self.sockets)
-            .map(|d| Duration::from_micros(d.total_micros()).min(Duration::from_millis(50)))
-            .unwrap_or(Duration::from_millis(50))
+            .map(|d| Duration::from_micros(d.total_micros()).min(limit))
+            .unwrap_or(limit)
     }
 
     fn active_counts(&self) -> (u64, u64) {
@@ -848,6 +857,18 @@ mod tests {
             sockets.get::<smol_tcp::Socket>(handle).state(),
             smol_tcp::State::Closed
         );
+    }
+
+    #[test]
+    fn idle_poll_backoff_ends_with_the_first_tcp_bridge() {
+        let mac = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x02, 0x02]);
+        let sink: GuestOffloadSink = Arc::new(|_, _| {});
+        let mut engine = SmoltcpEngine::new(mac, sink, FramePool::new(), 1500, 256 * 1024);
+        assert_eq!(engine.poll_delay(), Duration::from_millis(500));
+        let _io = engine
+            .connect_inbound(8080, Arc::new(Notify::new()))
+            .unwrap();
+        assert!(engine.poll_delay() <= Duration::from_millis(50));
     }
 
     #[tokio::test]
