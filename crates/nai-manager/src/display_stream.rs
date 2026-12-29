@@ -2,7 +2,7 @@
 //!
 //! Architecture:
 //! 1. **Layer 1 (`FrameHandle` / `FrameSource`)**: Platform-agnostic frame delivery covering
-//!    macOS `IOSurfaceID` (`nai-vmm` / `nai-vmm-vphone`), future Linux `DmaBuf`, cross-platform
+//!    macOS `IOSurfaceID`, future Linux `DmaBuf`, cross-platform
 //!    `Shm` (HarmonyOS / QEMU / software renderers), and `Encoded` pass-through.
 //! 2. **Layer 2 (`FrameEncoder`)**: Host hardware encoder (`nai-gpu::VtScreenEncoder` on macOS,
 //!    pluggable VA-API/NVENC on future Linux hosts); `FrameHandle::Encoded` bypasses encoding.
@@ -36,7 +36,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 const DEFAULT_NODE_MAX_STREAM_MBPS: u64 = 20;
 const MIN_ADAPTIVE_BITRATE_BPS: u32 = 500_000;
-const MAX_IN_FLIGHT_FRAMES: u64 = 2;
+const DEFAULT_STREAM_CREDITS: u64 = 2;
 
 /// Host-level zero-copy / low-copy frame handle decoupled from both Guest OS and Host OS.
 #[derive(Clone, Debug)]
@@ -236,7 +236,7 @@ fn node_max_stream_bps() -> u32 {
 }
 
 /// KISS 3-rule stream flow & adaptive bitrate controller:
-/// 1. Credit window (`max_in_flight = 2`) prevents TCP Bufferbloat.
+/// 1. Credit window (default two frames) prevents TCP Bufferbloat.
 /// 2. Server hard ceiling clamps client bitrate (`min(client_bps, node_cap_bps)`).
 /// 3. Simple AIMD: drops / RTT spike -> `x 0.75`; 3s clear -> `+15%`.
 #[derive(Debug)]
@@ -257,7 +257,7 @@ pub(crate) struct StreamFlowController {
     clean_secs: u32,
     baseline_rtt_ms: Option<f64>,
     smooth_rtt_ms: Option<f64>,
-    last_sent_at: Instant,
+    pacing_anchor: Instant,
 }
 
 impl StreamFlowController {
@@ -275,13 +275,13 @@ impl StreamFlowController {
             force_key: true,
             sent_seq: 0,
             acked_seq: 0,
-            credit_ceiling: MAX_IN_FLIGHT_FRAMES,
+            credit_ceiling: DEFAULT_STREAM_CREDITS,
             drops_in_window: 0,
             window_start: now,
             clean_secs: 0,
             baseline_rtt_ms: None,
             smooth_rtt_ms: None,
-            last_sent_at: now - Duration::from_secs(1),
+            pacing_anchor: now - Duration::from_secs(1),
         }
     }
 
@@ -308,11 +308,7 @@ impl StreamFlowController {
     }
 
     pub(crate) fn can_send(&self) -> bool {
-        let window = if self.credit_ceiling > MAX_IN_FLIGHT_FRAMES {
-            vphone_window(self.credit_ceiling, self.fps, self.baseline_rtt_ms)
-        } else {
-            MAX_IN_FLIGHT_FRAMES
-        };
+        let window = adaptive_credit_window(self.credit_ceiling, self.fps, self.baseline_rtt_ms);
         self.sent_seq.saturating_sub(self.acked_seq) < window
     }
 
@@ -321,7 +317,7 @@ impl StreamFlowController {
     }
 
     pub(crate) fn next_allowed_send_at(&self) -> Instant {
-        self.last_sent_at + self.min_frame_interval()
+        self.pacing_anchor + self.min_frame_interval()
     }
 
     pub(crate) fn record_credit_drop(&mut self, now: Instant) {
@@ -363,7 +359,7 @@ impl StreamFlowController {
 
     pub(crate) fn on_frame_sent(&mut self, now: Instant) -> u64 {
         self.sent_seq = self.sent_seq.saturating_add(1);
-        self.last_sent_at = now;
+        self.pacing_anchor = now;
         self.sent_seq
     }
 
@@ -393,22 +389,25 @@ impl StreamFlowController {
 }
 
 /// Local and low-latency streams retain the two-frame window. An opt-in
-/// vPhone link with a steady RTT above one frame may need more credits:
+/// link with a steady RTT above one frame may need more credits:
 /// use the minimum observed RTT so queueing can't inflate the window.
-fn vphone_window(ceiling: u64, fps: u32, baseline_ms: Option<f64>) -> u64 {
+fn adaptive_credit_window(ceiling: u64, fps: u32, baseline_ms: Option<f64>) -> u64 {
+    if ceiling == DEFAULT_STREAM_CREDITS {
+        return ceiling;
+    }
     let link_frames = (baseline_ms.unwrap_or(0.0) * fps as f64 / 1000.0).ceil() as u64;
     link_frames
         .saturating_add(1)
-        .max(MAX_IN_FLIGHT_FRAMES)
+        .max(DEFAULT_STREAM_CREDITS)
         .min(ceiling)
 }
 
-fn vphone_max_in_flight() -> u64 {
-    std::env::var("NAI_VPHONE_STREAM_CREDITS")
+fn stream_credit_ceiling() -> u64 {
+    std::env::var("NAI_STREAM_CREDITS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .filter(|v| (MAX_IN_FLIGHT_FRAMES..=4).contains(v))
-        .unwrap_or(MAX_IN_FLIGHT_FRAMES)
+        .filter(|v| (DEFAULT_STREAM_CREDITS..=4).contains(v))
+        .unwrap_or(DEFAULT_STREAM_CREDITS)
 }
 
 /// Keep the target cadence relative to the start of encoding. Compensate for
@@ -429,13 +428,10 @@ pub(crate) async fn vm_display_stream_ws(
     ws: WebSocketUpgrade,
 ) -> ApiResult<axum::response::Response> {
     let ctrl_sock = state.vm_control_sock(&id)?;
-    let vphone = state.vms.lock().get(&id).is_some_and(|e| {
-        e.config.vm.machine.machine_type() == nai_protocol::MachineType::Vphone600apV1
-    });
     Ok(ws
         .on_upgrade(move |socket| async move {
             if let Err(e) =
-                run_display_stream_session(state, id.clone(), ctrl_sock, socket, vphone).await
+                run_display_stream_session(&state.shutdown, &id, ctrl_sock, socket).await
             {
                 tracing::debug!(vm_id = %id, error = %e, "display stream session ended");
             }
@@ -444,11 +440,10 @@ pub(crate) async fn vm_display_stream_ws(
 }
 
 async fn run_display_stream_session(
-    state: Arc<ManagerState>,
-    vm_id: String,
+    shutdown: &tokio::sync::Notify,
+    vm_id: &str,
     ctrl_sock: PathBuf,
     socket: WebSocket,
-    vphone: bool,
 ) -> Result<()> {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
@@ -461,71 +456,46 @@ async fn run_display_stream_session(
     let (cursor_tx, mut cursor_rx) = mpsc::channel::<CursorFrame>(4);
     let (input_tx, input_rx) = mpsc::channel::<DisplayInputEvent>(64);
 
-    // A vPhone subscription can wake the GPU and raise guest priority. Start
-    // only after Config, and sample the surface at the requested cadence.
-    let (rate_tx, mut rate_rx) = watch::channel::<u32>(0);
-    let source_sock = ctrl_sock.clone();
-    let _source = AbortOnDropHandle::new(tokio::spawn(async move {
-        if !vphone {
-            run_control_sock_frame_source(source_sock, frame_tx, cursor_tx, None).await;
-            return;
-        }
-        if rate_rx.changed().await.is_err() {
-            return;
-        }
-        loop {
-            let fps = *rate_rx.borrow_and_update();
-            tokio::select! {
-                _ = run_control_sock_frame_source(
-                    source_sock.clone(), frame_tx.clone(), cursor_tx.clone(), Some(fps)
-                ) => break,
-                changed = rate_rx.changed() => {
-                    if changed.is_err() { break; }
-                }
-            }
-        }
-    }));
+    // Subscribe only after Config. Replacing the handle cancels the previous subscription.
+    let mut source = None;
     // Spawn ONE persistent, strictly-FIFO input writer over `control.sock` (eliminates per-event
     // UDS connect storms and guarantees KeyDown/MouseBtn ordering while coalescing MouseMove).
     // Dropping a cancelled session must also stop all its tasks.
     let _input = AbortOnDropHandle::new(tokio::spawn(run_control_sock_input_writer(
-        ctrl_sock, input_rx,
+        ctrl_sock.clone(),
+        input_rx,
     )));
 
     let mut flow = StreamFlowController::new(node_max_stream_bps());
-    if vphone {
-        flow.credit_ceiling = vphone_max_in_flight();
-    }
-    let mut configured = false;
+    flow.credit_ceiling = stream_credit_ceiling();
     let mut sent_times: std::collections::HashMap<u64, Instant> = std::collections::HashMap::new();
     let mut pending_frame: Option<FrameHandle> = None;
 
     loop {
         // Pure event-driven pacing: NO timer is armed when idle, unconfigured, or waiting for ACK
         // (0 CPU wakeups at idle, and zero phantom drops while waiting on healthy WAN RTT!).
-        let send_deadline = if configured && pending_frame.is_some() && flow.can_send() {
+        let send_deadline = if pending_frame.is_some() && flow.can_send() {
             Some(tokio::time::Instant::from_std(flow.next_allowed_send_at()))
         } else {
             None
         };
 
         tokio::select! {
-            _ = state.shutdown.notified() => break,
+            _ = shutdown.notified() => break,
             ws_msg = ws_rx.next() => {
                 let Some(msg_res) = ws_msg else { break };
                 match msg_res {
                     Ok(Message::Text(txt)) => {
                         match serde_json::from_str::<DisplayStreamClientMsg>(&txt) {
                             Ok(DisplayStreamClientMsg::Config { codec, box_dims, fps, bitrate, key }) => {
+                                let previous_fps = flow.fps;
                                 flow.apply_config(codec, box_dims, fps, bitrate, key);
-                                if vphone {
-                                    rate_tx.send_if_modified(|rate| {
-                                        if *rate == flow.fps { return false; }
-                                        *rate = flow.fps;
-                                        true
-                                    });
+                                if source.is_none() || previous_fps != flow.fps {
+                                    let frames = run_control_sock_frame_source(
+                                        ctrl_sock.clone(), frame_tx.clone(), cursor_tx.clone(), flow.fps,
+                                    );
+                                    source = Some(AbortOnDropHandle::new(tokio::spawn(frames)));
                                 }
-                                configured = true;
                                 // Trigger immediate encode of latest frame if already available.
                                 if let Some(cur) = frame_rx.borrow().clone() {
                                     pending_frame = Some(cur);
@@ -568,16 +538,13 @@ async fn run_display_stream_session(
                 if let Some(frame) = frame_rx.borrow().clone() {
                     // Only count a real credit drop when a newer frame genuinely overwrites an
                     // unsent frame while the credit window is full.
-                    if configured && pending_frame.is_some() && !flow.can_send() {
+                    if pending_frame.is_some() && !flow.can_send() {
                         flow.record_credit_drop(Instant::now());
                     }
                     pending_frame = Some(frame);
                 }
             }
             Some(cur) = cursor_rx.recv() => {
-                if !configured {
-                    continue;
-                }
                 let hdr = DisplayStreamServerMsg::Cursor {
                     visible: cur.visible,
                     has_glyph: cur.has_glyph,
@@ -596,7 +563,7 @@ async fn run_display_stream_session(
             }
             _ = async {
                 let deadline = send_deadline.unwrap();
-                if !vphone || deadline > tokio::time::Instant::now() {
+                if deadline > tokio::time::Instant::now() {
                     tokio::time::sleep_until(deadline).await;
                 }
             }, if send_deadline.is_some() => {
@@ -665,11 +632,7 @@ async fn run_display_stream_session(
                         payload,
                     }) => {
                         let sent_now = Instant::now();
-                        let anchor = if vphone {
-                            pace_anchor(flow.last_sent_at, now, flow.min_frame_interval())
-                        } else {
-                            sent_now
-                        };
+                        let anchor = pace_anchor(flow.pacing_anchor, now, flow.min_frame_interval());
                         let seq = flow.on_frame_sent(anchor);
                         sent_times.insert(seq, sent_now);
                         if sent_times.len() > 64 {
@@ -721,15 +684,11 @@ async fn run_control_sock_frame_source(
     ctrl_sock: PathBuf,
     frame_tx: watch::Sender<Option<FrameHandle>>,
     cursor_tx: mpsc::Sender<CursorFrame>,
-    max_fps: Option<u32>,
+    max_fps: u32,
 ) {
-    let params = match max_fps {
-        Some(fps) => json!({"max_fps":fps}),
-        None => json!({}),
-    };
     let sub_req = format!(
         "{}\n",
-        json!({"id":1,"method":"display_subscribe","params":params})
+        json!({"id":1,"method":"display_subscribe","params":{"max_fps":max_fps}})
     );
     loop {
         let Ok(mut stream) = UnixStream::connect(&ctrl_sock).await else {
@@ -791,7 +750,7 @@ async fn run_control_sock_frame_source(
                     }
                     _ => break,
                 }
-                tokio::time::sleep(Duration::from_millis(16)).await;
+                tokio::time::sleep(Duration::from_secs_f64(1.0 / f64::from(max_fps))).await;
             }
         }
 
@@ -837,7 +796,7 @@ fn parse_display_frame_handle(val: &Value) -> Option<FrameHandle> {
             }
         }
 
-        // Shape B: direct `iosurface_id` in `display_info` (`nai-vmm-vphone`).
+        // Shape B: direct `iosurface_id` in `display_info`.
         if let Some(sid) = val.get("iosurface_id").and_then(|v| v.as_u64()) {
             if sid != 0 && width > 0 && height > 0 {
                 return Some(FrameHandle::Iosurface {
@@ -1032,54 +991,91 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vphone_pace_only_compensates_small_delays() {
+    fn pace_only_compensates_small_delays() {
         let start = Instant::now();
         let period = Duration::from_millis(16);
         let next = start + period;
         assert_eq!(pace_anchor(start, next + period / 4, period), next);
         assert_eq!(pace_anchor(start, next + period, period), next + period);
         assert_eq!(pace_anchor(start, start, period), start);
-        assert_eq!(vphone_window(4, 60, None), 2);
-        assert_eq!(vphone_window(4, 60, Some(3.5)), 2);
-        assert_eq!(vphone_window(4, 60, Some(22.0)), 3);
-        assert_eq!(vphone_window(4, 60, Some(42.0)), 4);
-        assert_eq!(vphone_window(4, 30, Some(42.0)), 3);
-        assert_eq!(vphone_window(2, 60, Some(250.0)), 2);
-        assert_eq!(vphone_window(4, 60, Some(250.0)), 4);
+    }
+
+    #[test]
+    fn credit_window_adapts_to_rtt_within_the_configured_limit() {
+        assert_eq!(adaptive_credit_window(4, 60, None), 2);
+        assert_eq!(adaptive_credit_window(4, 60, Some(3.5)), 2);
+        assert_eq!(adaptive_credit_window(4, 60, Some(22.0)), 3);
+        assert_eq!(adaptive_credit_window(4, 60, Some(42.0)), 4);
+        assert_eq!(adaptive_credit_window(4, 30, Some(42.0)), 3);
+        assert_eq!(adaptive_credit_window(2, 60, Some(250.0)), 2);
+        assert_eq!(adaptive_credit_window(4, 60, Some(250.0)), 4);
     }
 
     #[tokio::test]
-    async fn frame_source_passes_requested_fps_only_for_vphone() {
-        for fps in [None, Some(30u32)] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("source.sock");
-            let server = tokio::net::UnixListener::bind(&path).unwrap();
-            let (frame_tx, _frames) = watch::channel(None);
-            let (cursor_tx, _cursor) = mpsc::channel(1);
-            let source = AbortOnDropHandle::new(tokio::spawn(run_control_sock_frame_source(
-                path, frame_tx, cursor_tx, fps,
-            )));
-            let (stream, _) = tokio::time::timeout(Duration::from_secs(3), server.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            let mut lines = BufReader::new(stream).lines();
-            let value: Value =
-                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(value["method"], "display_subscribe");
-            assert_eq!(
-                value["params"].get("max_fps").and_then(Value::as_u64),
-                fps.map(u64::from)
-            );
-            drop(source);
-            assert!(
-                tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+    async fn subscription_follows_config_and_forwards_initial_cursor() {
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.sock");
+        let server = tokio::net::UnixListener::bind(&path).unwrap();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |socket| async move {
+                    run_display_stream_session(&tokio::sync::Notify::new(), "test", path, socket)
+                        .await
+                        .unwrap();
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let _http = AbortOnDropHandle::new(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let config = |fps: u32| WsMsg::Text(json!({"t":"config","fps":fps}).to_string().into());
+        let idle = Duration::from_millis(50);
+        assert!(tokio::time::timeout(idle, server.accept()).await.is_err());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            // The first Config must start the source even when clamped to the default 60 fps.
+            ws.send(config(120)).await.unwrap();
+            for (fps, next) in [(60, Some(15)), (15, Some(30)), (30, None)] {
+                let (stream, _) = server.accept().await.unwrap();
+                let (rd, mut wr) = stream.into_split();
+                let mut lines = BufReader::new(rd).lines();
+                let req: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(req["method"], "display_subscribe");
+                assert_eq!(req["params"]["max_fps"], fps);
+                wr.write_all(b"{\"cursor\":{\"visible\":true,\"glyph_hash\":42}}\n")
                     .await
-                    .unwrap()
-                    .unwrap()
-                    .is_none()
-            );
-        }
+                    .unwrap();
+                let WsMsg::Binary(packet) = ws.next().await.unwrap().unwrap() else {
+                    panic!("expected cursor")
+                };
+                let (header, _) =
+                    nai_protocol::unpack_display_binary_frame::<DisplayStreamServerMsg>(&packet)
+                        .unwrap();
+                assert!(matches!(
+                    header,
+                    DisplayStreamServerMsg::Cursor {
+                        visible: true,
+                        hash: 42,
+                        ..
+                    }
+                ));
+                ws.send(config(fps)).await.unwrap();
+                assert!(tokio::time::timeout(idle, server.accept()).await.is_err());
+                match next {
+                    Some(next_fps) => ws.send(config(next_fps)).await.unwrap(),
+                    None => ws.close(None).await.unwrap(),
+                }
+                // Changing FPS and ending the session both release the old viewer.
+                assert!(lines.next_line().await.unwrap().is_none());
+            }
+        })
+        .await
+        .expect("display subscription stalled");
     }
 
     #[test]
@@ -1129,7 +1125,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_display_frame_handle_accepts_both_nai_vmm_and_vphone_shapes() {
+    fn parse_display_frame_handle_accepts_ring_and_direct_surfaces() {
         #[cfg(target_os = "macos")]
         {
             let vmm_val = json!({
