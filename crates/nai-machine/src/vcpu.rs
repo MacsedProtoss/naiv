@@ -440,17 +440,31 @@ impl<M: crate::Machine> VmMachine<M> {
                                 *powered_on = false;
                                 vcpu.set_x(0, 0)?;
                             }
-                            PsciAction::SystemOff | PsciAction::SystemReset => {
+                            PsciAction::SystemOff => {
                                 let pc = vcpu.get_pc().unwrap_or(0);
                                 tracing::info!(
                                     vcpu = cpu_idx,
                                     pc = format_args!("{:#x}", pc),
                                     x0 = format_args!("{:#x}", x0),
-                                    "PSCI SYSTEM_OFF / SYSTEM_RESET"
+                                    "PSCI SYSTEM_OFF"
                                 );
                                 self.shutdown_flag.store(true, Ordering::SeqCst);
                                 self.control.request_shutdown();
                                 return Ok(false);
+                            }
+                            PsciAction::SystemReset => {
+                                let pc = vcpu.get_pc().unwrap_or(0);
+                                tracing::error!(
+                                    vcpu = cpu_idx,
+                                    pc = format_args!("{:#x}", pc),
+                                    x0 = format_args!("{:#x}", x0),
+                                    "PSCI SYSTEM_RESET (unexpected guest reboot or kernel panic)"
+                                );
+                                self.shutdown_flag.store(true, Ordering::SeqCst);
+                                self.control.request_shutdown();
+                                return Err(anyhow::anyhow!(
+                                    "guest triggered PSCI SYSTEM_RESET (vcpu={cpu_idx}, pc={pc:#x}, x0={x0:#x})"
+                                ));
                             }
                         }
                     }
