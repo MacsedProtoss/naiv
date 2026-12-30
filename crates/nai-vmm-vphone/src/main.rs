@@ -171,6 +171,14 @@ fn main() -> Result<()> {
     }
     let cli = CliArgs::parse();
     let (cfg, snapshot_store, held_leases) = ResolvedRuntimeConfig::resolve_with_store(cli)?;
+    let restore_boost = if cfg.restore_snapshot_id.is_some() {
+        let boost = nai_vmm_vphone::ffi::RestoreBoost::begin();
+        // SAFETY: dispatches a one-shot background Metal device warm-up with no VM pointers.
+        unsafe { nai_vmm_vphone::ffi::nai_vphone_prime_metal() };
+        boost
+    } else {
+        None
+    };
 
     let memory_bytes = cfg.memory_mb * 1024 * 1024;
     ensure!(
@@ -374,6 +382,7 @@ fn main() -> Result<()> {
             return Err(e);
         }
     };
+    drop(restore_boost);
     let vmm_init_ms = t_vmm.elapsed().as_secs_f64() * 1000.0;
 
     ensure!(

@@ -58,6 +58,8 @@ pub struct ExportedFrameInfo {
 
 extern "C" {
     pub fn nai_vphone_sep_worker_entry(argc: c_int, argv: *mut *mut c_char) -> c_int;
+    pub fn nai_vphone_prime_metal();
+    fn nai_vphone_hv_note_preview();
     pub fn nai_vphone_hv_create(
         params: *const NaiVphoneHvParams,
         err_buf: *mut c_char,
@@ -360,6 +362,44 @@ pub fn run_main_runloop() {
 
 pub fn stop_main_runloop() {
     unsafe { nai_vphone_stop_main_runloop() };
+}
+
+pub fn note_preview() {
+    unsafe { nai_vphone_hv_note_preview() };
+}
+
+/// Temporarily elevates the calling thread to QOS_CLASS_USER_INITIATED while restoring a warm snapshot.
+pub struct RestoreBoost {
+    prev_class: libc::qos_class_t,
+    prev_rel: c_int,
+}
+
+impl RestoreBoost {
+    pub fn begin() -> Option<Self> {
+        let mut prev_class = libc::qos_class_t::QOS_CLASS_DEFAULT;
+        let mut prev_rel: c_int = 0;
+        let get_rc = unsafe {
+            libc::pthread_get_qos_class_np(libc::pthread_self(), &mut prev_class, &mut prev_rel)
+        };
+        if get_rc != 0 {
+            return None;
+        }
+        let set_rc = unsafe {
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0)
+        };
+        (set_rc == 0).then_some(Self {
+            prev_class,
+            prev_rel,
+        })
+    }
+}
+
+impl Drop for RestoreBoost {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::pthread_set_qos_class_self_np(self.prev_class, self.prev_rel);
+        }
+    }
 }
 
 pub struct CapturedFrameBgra {

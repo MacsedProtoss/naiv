@@ -187,6 +187,9 @@ async fn stream_display_subscribe(
         return;
     }
 
+    // Only a live subscription renews the preview priority window. Quiet
+    // displays, stalled writers, and disconnected readers let it expire.
+    crate::ffi::note_preview();
     if first.frame_seq > 0 {
         let mut ev = serde_json::to_vec(&json!({
             "event": "frame",
@@ -246,6 +249,7 @@ async fn stream_display_subscribe(
         if wr.write_all(&ev).await.is_err() {
             break;
         }
+        crate::ffi::note_preview();
     }
 }
 

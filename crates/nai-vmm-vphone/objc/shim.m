@@ -3,6 +3,8 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <ImageIO/ImageIO.h>
+#import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -60,6 +62,7 @@ typedef struct nai_vphone_hv_wrap {
     vphone_hv_session_t *inner;
     pthread_mutex_t ring_mu;
     IOSurfaceRef ring_surfaces[NAI_VPHONE_RING_SLOTS];
+    CFTypeRef ring_textures[NAI_VPHONE_RING_SLOTS];
     uint32_t ring_ids[NAI_VPHONE_RING_SLOTS];
     uint32_t ring_w;
     uint32_t ring_h;
@@ -85,6 +88,10 @@ static IOSurfaceRef create_global_bgra_surface(uint32_t w, uint32_t h) {
 
 static void release_ring_locked(nai_vphone_hv_wrap_t *w) {
     for (int i = 0; i < NAI_VPHONE_RING_SLOTS; i++) {
+        if (w->ring_textures[i]) {
+            CFRelease(w->ring_textures[i]);
+            w->ring_textures[i] = NULL;
+        }
         if (w->ring_surfaces[i]) {
             CFRelease(w->ring_surfaces[i]);
             w->ring_surfaces[i] = NULL;
@@ -106,6 +113,24 @@ void nai_vphone_hv_release_frame_ring(nai_vphone_hv_wrap_t *w) {
 
 int nai_vphone_sep_worker_entry(int argc, char **argv) {
     return vphone_hv_sep_worker_main(argc, argv);
+}
+
+void nai_vphone_prime_metal(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+                (void)dev;
+            }
+        });
+    });
+}
+
+void nai_vphone_hv_note_preview(void) {
+#ifdef VPHONE_PREVIEW_QOS_API
+    vphone_hv_qos_note_preview();
+#endif
 }
 
 nai_vphone_hv_wrap_t *nai_vphone_hv_create(
@@ -333,7 +358,16 @@ static int export_frame_locked(nai_vphone_hv_wrap_t *w, nai_vphone_frame_info_t 
             bool rendered = false;
 #ifdef VPHONE_RENDER_IOSURFACE_API
             if (w->metal_ring && ensure_ring_locked(w, dw, dh)) {
-                rendered = vphone_hv_session_render_iosurface(w->inner, w->ring_surfaces[next_slot(w)]);
+                uint32_t idx = next_slot(w);
+#ifdef VPHONE_RENDER_SLOT_API
+                rendered = vphone_hv_session_render_slot(
+                    w->inner,
+                    w->ring_surfaces[idx],
+                    &w->ring_textures[idx]
+                );
+#else
+                rendered = vphone_hv_session_render_iosurface(w->inner, w->ring_surfaces[idx]);
+#endif
             }
 #endif
             if (!rendered && !copy_frame_locked(w)) {

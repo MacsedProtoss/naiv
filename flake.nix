@@ -12,7 +12,7 @@
       flake = false;
     };
     vphone-cli = {
-      url = "github:Lakr233/vphone-cli/2d415d26c4d5a6c1e9f92337199f2d61203869b2";
+      url = "github:Lakr233/vphone-cli/ee2d12b0161fd58b3745f762b7397e20505d1713";
       flake = false;
     };
   };
