@@ -289,6 +289,8 @@ async fn main() -> Result<()> {
     }
     tracing::info!(%proxy_addr, "nai-manager dynamic proxy ready (Mode A, rootless)");
 
+    display_stream::warm_h264_standby();
+
     // Start background child reaper (250ms) and per-VM metrics sampler (1Hz)
     let _reaper = state.spawn_child_reaper();
     let _sampler = state.spawn_metrics_sampler();

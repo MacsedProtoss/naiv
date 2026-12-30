@@ -224,6 +224,73 @@ fn h264_fallback_slots(value: Option<&str>) -> u32 {
         .unwrap_or(0)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn start_standby<E>(enabled: bool, create: impl FnOnce() -> Result<E>) -> Option<E> {
+    if !enabled {
+        return None;
+    }
+    match create() {
+        Ok(encoder) => Some(encoder),
+        Err(error) => {
+            tracing::warn!(%error, "H.264 hardware encoder standby init failed");
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct VtStandby(#[allow(dead_code)] nai_gpu::streamer::VtScreenEncoder);
+
+// unsafe impl Send: the standby encoder is warmed once on a dedicated background
+// thread and held read-only inside OnceLock until process exit without cross-thread mutation.
+#[cfg(target_os = "macos")]
+unsafe impl Send for VtStandby {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for VtStandby {}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn warm_h264_standby() {
+    static STANDBY: std::sync::OnceLock<Option<VtStandby>> = std::sync::OnceLock::new();
+    let enabled = std::env::var("NAI_H264_STANDBY").as_deref() == Ok("1");
+    if !enabled || STANDBY.get().is_some() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("nai-vt-standby".into())
+        .spawn(|| {
+            let _ = STANDBY.get_or_init(|| {
+                start_standby(true, || {
+                    use nai_gpu::streamer::{EncodeParams, VtScreenEncoder};
+                    let mut encoder = VtScreenEncoder::new()?;
+                    let (w, h) = (128u32, 128u32);
+                    let pixels = vec![0u8; (w * h * 4) as usize];
+                    let params = EncodeParams {
+                        codec: StreamVideoCodec::H264,
+                        box_w: w,
+                        box_h: h,
+                        fps: 1,
+                        bitrate: 200_000,
+                        force_key: true,
+                    };
+                    let _ = encoder.encode_shm(
+                        &pixels,
+                        w,
+                        h,
+                        w * 4,
+                        StreamPixelFormat::Bgra8,
+                        1,
+                        params,
+                    )?;
+                    tracing::info!("H.264 hardware encoder standby session ready");
+                    Ok(VtStandby(encoder))
+                })
+            });
+        });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn warm_h264_standby() {}
+
 fn create_platform_encoder() -> Result<Box<dyn FrameEncoder>> {
     #[cfg(target_os = "macos")]
     {
@@ -1006,6 +1073,16 @@ mod tests {
         }
         assert_eq!(h264_fallback_slots(Some("1")), 1);
         assert_eq!(h264_fallback_slots(Some("4")), 4);
+    }
+
+    #[test]
+    fn standby_encoder_is_opt_in_and_non_fatal_on_failure() {
+        assert_eq!(start_standby(false, || -> Result<u8> { panic!("disabled") }), None);
+        assert_eq!(start_standby(true, || Ok::<u8, anyhow::Error>(7)), Some(7));
+        assert_eq!(
+            start_standby::<u8>(true, || anyhow::bail!("vt unavailable")),
+            None
+        );
     }
 
     #[test]
