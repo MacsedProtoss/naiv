@@ -4,7 +4,7 @@
 use crate::state::RuntimeState;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -234,9 +234,13 @@ pub async fn dispatch_host_input(state: &RuntimeState, payload: &Value) -> Resul
                 };
             let steps = (dur / 16).clamp(4, 60);
             let step_wait = Duration::from_millis(dur / steps);
+            let started = Instant::now();
             touch_phase(state, "down", nx1, ny1).await?;
             for i in 1..=steps {
-                tokio::time::sleep(step_wait).await;
+                tokio::time::sleep_until(
+                    next_swipe_step(started, Instant::now(), step_wait, i as u32).into(),
+                )
+                .await;
                 let t = (i as f64) / (steps as f64);
                 touch_phase(state, "move", nx1 + (nx2 - nx1) * t, ny1 + (ny2 - ny1) * t).await?;
             }
@@ -287,5 +291,28 @@ pub async fn dispatch_host_input(state: &RuntimeState, payload: &Value) -> Resul
             }
         }
         other => bail!("unsupported input action type: '{other}'"),
+    }
+}
+
+/// Compute the target deadline for swipe step `step` (1-indexed) from `started`.
+/// Keeps at least half an interval after a slow RPC so intermediate points do not
+/// collapse into an instantaneous flick when the guest vsock is contended.
+fn next_swipe_step(started: Instant, now: Instant, interval: Duration, step: u32) -> Instant {
+    (started + interval.saturating_mul(step)).max(now + interval / 2)
+}
+
+#[cfg(test)]
+mod swipe_pacing_tests {
+    use super::*;
+
+    #[test]
+    fn swipe_step_tracks_deadline_without_bunching_after_stalls() {
+        let t0 = Instant::now();
+        let step = Duration::from_millis(16);
+        assert_eq!(next_swipe_step(t0, t0 + Duration::from_millis(3), step, 1), t0 + step);
+        let late = t0 + Duration::from_millis(24);
+        assert_eq!(next_swipe_step(t0, late, step, 1), late + Duration::from_millis(8));
+        assert_eq!(next_swipe_step(t0, t0 + Duration::from_millis(26), step, 2), t0 + Duration::from_millis(34));
+        assert_eq!(next_swipe_step(t0, t0 + Duration::from_millis(37), step, 3), t0 + step * 3);
     }
 }
