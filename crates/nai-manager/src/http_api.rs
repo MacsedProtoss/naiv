@@ -1,6 +1,7 @@
 //! Unified HTTP/1.1 + SSE + RFC 6455 WebSocket + Streaming Tar control-plane API server
 //! listening on `<data_dir>/nai.sock` (mode `0600`), powered by `axum` / `hyper` / `tokio-tungstenite`.
 
+use crate::services::LogSource;
 use crate::state::ManagerState;
 use anyhow::{anyhow, bail, Context, Result};
 use axum::body::Body;
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::io::{Read as _, Seek as _, SeekFrom};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,6 +62,9 @@ impl ApiErr {
 
     fn from_anyhow(err: anyhow::Error) -> Self {
         let msg = format!("{err:#}");
+        if err.is::<crate::state::VmFailure>() {
+            return Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", msg);
+        }
         let lower = msg.to_ascii_lowercase();
         let (status, code) = if lower.contains("unknown variant")
             || lower.contains("unknown field")
@@ -480,6 +484,8 @@ struct BatchMetricsQuery {
 
 #[derive(Deserialize, Default)]
 struct LogsQuery {
+    #[serde(default)]
+    source: LogSource,
     tail: Option<usize>,
     #[serde(default)]
     follow: bool,
@@ -1297,97 +1303,183 @@ async fn vm_mounts_sync(
     ))
 }
 
+fn open_vm_log(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+// Seek backwards in blocks so a short tail never needs the full log in memory.
+// A final newline terminates the last line, it doesn't start an extra one.
+async fn seek_log_tail(
+    file: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin),
+    tail: Option<usize>,
+) -> std::io::Result<u64> {
+    use tokio::io::AsyncSeekExt;
+    let Some(mut lines) = tail else { return Ok(0) };
+    let end = file.seek(SeekFrom::End(0)).await?;
+    if lines == 0 {
+        return Ok(end);
+    }
+    let mut pos = end;
+    let mut buf = [0; 8192];
+    while pos > 0 {
+        let n = pos.min(buf.len() as u64) as usize;
+        pos -= n as u64;
+        file.seek(SeekFrom::Start(pos)).await?;
+        file.read_exact(&mut buf[..n]).await?;
+        for i in (0..n).rev() {
+            let next = pos + i as u64 + 1;
+            if buf[i] == b'\n' && next < end {
+                lines -= 1;
+                if lines == 0 {
+                    return file.seek(SeekFrom::Start(next)).await;
+                }
+            }
+        }
+    }
+    file.seek(SeekFrom::Start(0)).await
+}
+
+// Only the last 1–3 bytes may be the start of a split UTF-8 character.
+// Invalid native bytes elsewhere are still displayed with replacement characters.
+fn complete_prefix(bytes: &[u8]) -> usize {
+    for n in 1..=bytes.len().min(3) {
+        let start = bytes.len() - n;
+        if std::str::from_utf8(&bytes[start..]).is_err_and(|e| e.error_len().is_none()) {
+            return start;
+        }
+    }
+    bytes.len()
+}
+
+async fn follow_log_file(
+    file: tokio::fs::File,
+    mut offset: u64,
+    tx: &mpsc::Sender<std::result::Result<Event, Infallible>>,
+    state: &ManagerState,
+    id: &str,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    const MAX_LINE: usize = 64 * 1024;
+    loop {
+        use tokio::io::AsyncSeekExt;
+        let n = (&mut reader)
+            .take((MAX_LINE - line.len()) as u64)
+            .read_until(b'\n', &mut line)
+            .await?;
+        offset += n as u64;
+        // A stopped VM may have left a final line without a newline.
+        let flush = n == 0
+            && !line.is_empty()
+            && complete_prefix(&line) == line.len()
+            && state.vms.lock().get(id).is_some_and(|vm| {
+                matches!(
+                    vm.record.state,
+                    nai_protocol::VmState::Stopped | nai_protocol::VmState::Failed
+                )
+            });
+        if n == 0 && !flush {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if reader.get_ref().metadata().await?.len() < offset {
+                reader.rewind().await?;
+                offset = 0;
+                line.clear();
+            }
+            continue;
+        }
+        // Keep a partial line (including incomplete UTF-8) across reads.
+        let end = if line.ends_with(b"\n") {
+            line.pop();
+            line.len()
+        } else if flush {
+            line.len()
+        } else if line.len() == MAX_LINE {
+            // Keep the last character for the next line fragment.
+            complete_prefix(&line[..MAX_LINE - 1])
+        } else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&line[..end]);
+        let event = Event::default()
+            .event("log")
+            .data(text.trim_end_matches('\r'));
+        if tx.send(Ok(event)).await.is_err() {
+            return Ok(());
+        }
+        line.drain(..end);
+    }
+}
+
 async fn vm_logs(
     State(state): State<Arc<ManagerState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<LogsQuery>,
 ) -> ApiResult<Response> {
-    let log_path = state.vm_serial_log_path(&id)?;
-    if !q.follow {
-        if !log_path.exists() {
-            return Err(ApiErr::new(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                format!(
-                    "serial log for VM '{id}' not found at {}",
-                    log_path.display()
-                ),
-            ));
+    let (path, removed) = state.vm_log(&id, q.source)?;
+    let mut file = match open_vm_log(&path) {
+        Ok(f) => Some(tokio::fs::File::from_std(f)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(anyhow::Error::from(e).into()),
+    };
+    if removed.is_cancelled() || (!q.follow && file.is_none()) {
+        return Err(ApiErr::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("log for VM '{id}' not found at {}", path.display()),
+        ));
+    }
+    let mut offset = 0;
+    if let Some(f) = file.as_mut() {
+        offset = seek_log_tail(f, q.tail)
+            .await
+            .map_err(anyhow::Error::from)?;
+        if !q.follow {
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)
+                .await
+                .map_err(anyhow::Error::from)?;
+            return Ok((
+                StatusCode::OK,
+                [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )
+                .into_response());
         }
-        let text = std::fs::read_to_string(&log_path).map_err(anyhow::Error::from)?;
-        let out = if let Some(n) = q.tail {
-            let lines: Vec<&str> = text.lines().collect();
-            let start = lines.len().saturating_sub(n);
-            let mut joined = lines[start..].join("\n");
-            if text.ends_with('\n') && !joined.is_empty() {
-                joined.push('\n');
-            }
-            joined
-        } else {
-            text
-        };
-        return Ok((
-            StatusCode::OK,
-            [(CONTENT_TYPE, "text/plain; charset=utf-8")],
-            out,
-        )
-            .into_response());
     }
 
     let (tx, body_rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
-    let st = Arc::clone(&state);
-    let tail = q.tail;
     tokio::spawn(async move {
-        let mut offset: u64 = 0;
-        if let Ok(mut f) = std::fs::File::open(&log_path) {
-            let mut content = String::new();
-            if f.read_to_string(&mut content).is_ok() {
-                offset = content.len() as u64;
-                let lines: Vec<&str> = content.lines().collect();
-                let start = match tail {
-                    Some(n) => lines.len().saturating_sub(n),
-                    None => 0,
-                };
-                for line in &lines[start..] {
-                    let clean = line.trim_end_matches('\r');
-                    if tx
-                        .send(Ok(Event::default().event("log").data(clean)))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+        let follow = async {
+            // A subscription may precede the first launch. Once open, keep the
+            // descriptor across restarts, never switch to a replacement VM.
+            let file = loop {
+                if let Some(f) = file.take() {
+                    break f;
                 }
-            }
-        }
-        let mut poll_tick = tokio::time::interval(Duration::from_millis(150));
-        loop {
-            tokio::select! {
-                _ = st.shutdown.notified() => break,
-                _ = poll_tick.tick() => {
-                    if let Ok(mut f) = std::fs::File::open(&log_path) {
-                        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                        if len < offset {
-                            offset = 0;
-                        }
-                        if len > offset && f.seek(SeekFrom::Start(offset)).is_ok() {
-                            let mut chunk = String::new();
-                            if f.read_to_string(&mut chunk).is_ok() && !chunk.is_empty() {
-                                offset += chunk.len() as u64;
-                                for line in chunk.lines() {
-                                    let clean = line.trim_end_matches('\r');
-                                    if tx.send(Ok(Event::default().event("log").data(clean))).await.is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                match open_vm_log(&path) {
+                    Ok(f) if !removed.is_cancelled() => break tokio::fs::File::from_std(f),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Ok(_) => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            };
+            follow_log_file(file, offset, &tx, &state, &id).await
+        };
+        tokio::select! {
+            _ = tx.closed() => (),
+            _ = state.shutdown.notified() => (),
+            _ = removed.cancelled() => (),
+            result = follow => {
+                if let Err(e) = result {
+                    tracing::warn!(vm_id = %id, error = %e, "log follow ended");
                 }
             }
         }
     });
-
     Ok(sse_response(body_rx).into_response())
 }
 
@@ -1846,14 +1938,17 @@ async fn vm_ws_console(
     Query(q): Query<ConsoleQuery>,
     ws: WebSocketUpgrade,
 ) -> ApiResult<Response> {
-    let log_path = state.vm_serial_log_path(&id)?;
+    let (log_path, removed) = state.vm_log(&id, LogSource::Serial)?;
     let tail_bytes = q.tail_bytes.unwrap_or(64 * 1024);
     let st = Arc::clone(&state);
 
     Ok(ws
         .on_upgrade(move |mut socket| async move {
             let mut offset = 0u64;
-            if let Ok(mut f) = std::fs::File::open(&log_path) {
+            if let Ok(mut f) = open_vm_log(&log_path) {
+                if removed.is_cancelled() {
+                    return;
+                }
                 if let Ok(len) = f.metadata().map(|m| m.len()) {
                     let start = len.saturating_sub(tail_bytes);
                     if f.seek(SeekFrom::Start(start)).is_ok() {
@@ -1874,8 +1969,10 @@ async fn vm_ws_console(
             loop {
                 tokio::select! {
                     _ = st.shutdown.notified() => break,
+                    _ = removed.cancelled() => break,
                     _ = tick.tick() => {
-                        if let Ok(mut f) = std::fs::File::open(&log_path) {
+                        if let Ok(mut f) = open_vm_log(&log_path) {
+                            if removed.is_cancelled() { break; }
                             let len = f.metadata().map(|m| m.len()).unwrap_or(0);
                             if len < offset {
                                 offset = 0;
@@ -2819,6 +2916,113 @@ mod tests {
         .unwrap()
     }
 
+    fn log_test_vm(tmp: &tempfile::TempDir, id: &str) -> Value {
+        json!({"config": {
+            "vm_id":id, "name":id, "machine":{"kind":"vmapple-v1"},
+            "cpus":2, "memory_mib":1024, "disk_backend":"overlay-bd",
+            "root_disk":tmp.path().join("disk")
+        }})
+    }
+
+    #[tokio::test]
+    async fn log_tail_seeks_to_the_last_n_lines() -> Result<()> {
+        for (text, n, expected) in [
+            ("", 1, ""),
+            ("a\nb\n", 0, ""),
+            ("a\nb\n", 1, "b\n"),
+            ("a\nb", 1, "b"),
+            ("a\n\n", 1, "\n"),
+            ("a\nb", usize::MAX, "a\nb"),
+        ] {
+            let mut f = std::io::Cursor::new(text.as_bytes());
+            let start = seek_log_tail(&mut f, Some(n)).await?;
+            assert_eq!(f.position(), start);
+            assert_eq!(&text[start as usize..], expected);
+        }
+        // The delimiter can be on the other side of a read block.
+        let mut f =
+            std::io::Cursor::new(format!("skip\n{}\nlast\n", "a".repeat(8192)).into_bytes());
+        assert_eq!(seek_log_tail(&mut f, Some(2)).await?, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn log_chunks_keep_only_incomplete_utf8_suffixes() {
+        for text in ["é", "中", "🦀"] {
+            let mut bytes = vec![0xff, b' '];
+            for &byte in text.as_bytes() {
+                assert_eq!(complete_prefix(&bytes), 2);
+                bytes.push(byte);
+            }
+            assert_eq!(complete_prefix(&bytes), bytes.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn follow_buffers_split_utf8_and_ends_on_vm_replacement() -> Result<()> {
+        use std::io::Write;
+        use tokio::time::timeout;
+        let tmp = tempfile::tempdir()?;
+        let st = test_state(&tmp);
+        let create = log_test_vm(&tmp, "reuse");
+        st.dispatch_rpc("create_vm", create.clone()).await?;
+        let response = vm_logs(
+            State(st.clone()),
+            AxumPath("reuse".into()),
+            Query(LogsQuery {
+                source: LogSource::Vmm,
+                follow: true,
+                tail: Some(1),
+            }),
+        )
+        .await
+        .map_err(|e| anyhow!(e.body.message))?;
+        let mut events = response.into_body().into_data_stream();
+        let path = tmp.path().join("run/reuse/vmm.log");
+        let mut log = std::fs::File::create(&path)?;
+        log.write_all(b"first\nutf8 \xe4")?;
+        let wait = Duration::from_secs(3);
+        let first = timeout(wait, events.next()).await?.unwrap()?;
+        assert!(std::str::from_utf8(&first)?.contains("first"));
+        // Even a terminal VM can have a final write split across polls.
+        st.vms.lock().get_mut("reuse").unwrap().record.state = nai_protocol::VmState::Stopped;
+        assert!(timeout(Duration::from_millis(300), events.next())
+            .await
+            .is_err());
+        log.write_all(b"\xb8\xad\n")?;
+        let line = timeout(wait, events.next()).await?.unwrap()?;
+        assert!(std::str::from_utf8(&line)?.contains("utf8 中"));
+        log.write_all(b"final diagnostic")?;
+        let last = timeout(wait, events.next()).await?.unwrap()?;
+        assert!(std::str::from_utf8(&last)?.contains("final diagnostic"));
+        st.dispatch_rpc("delete_vm", json!({"vm_id":"reuse"}))
+            .await?;
+        st.dispatch_rpc("create_vm", create).await?;
+        std::fs::write(path, b"second VM should never reach the old subscriber\n")?;
+        assert!(timeout(wait, events.next()).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_stderr_does_not_classify_http_errors() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let vmm = tmp.path().join("vmm");
+        let st = test_state(&tmp).with_vmm_bin(vmm.clone());
+        st.dispatch_rpc("create_vm", log_test_vm(&tmp, "early"))
+            .await?;
+        for msg in ["missing config", "unknown option", "disk in use"] {
+            std::fs::write(&vmm, format!("#!/bin/sh\necho '{msg}' >&2\nexit 1\n"))?;
+            std::fs::set_permissions(&vmm, std::fs::Permissions::from_mode(0o700))?;
+            let err = vm_start(State(st.clone()), AxumPath("early".into()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(err.body.code, "internal_error");
+            assert!(err.body.message.contains(msg), "{}", err.body.message);
+        }
+        Ok(())
+    }
+
     /// Spawn a minimal mock guest dial UDS (`DIAL <port>\n` -> `OK\n` -> handler).
     fn spawn_mock_guest_dial_sock(
         sock_path: PathBuf,
@@ -3223,6 +3427,7 @@ mod tests {
                 crate::state::PersistedVm {
                     record: rec,
                     config: cfg,
+                    log_cancel: Default::default(),
                 },
             );
             state.metrics.record(
@@ -3482,6 +3687,7 @@ mod tests {
                 crate::state::PersistedVm {
                     record: rec,
                     config: cfg,
+                    log_cancel: Default::default(),
                 },
             );
             state

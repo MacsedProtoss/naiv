@@ -23,11 +23,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+// One session per process. The callback's reason pointer is borrowed from the session.
+static SESSION_EXIT: OnceLock<(i32, String)> = OnceLock::new();
 
 unsafe extern "C" fn on_vmm_exit(code: c_int, reason: *const c_char, _ctx: *mut c_void) {
     let r = if reason.is_null() {
@@ -36,8 +38,21 @@ unsafe extern "C" fn on_vmm_exit(code: c_int, reason: *const c_char, _ctx: *mut 
         CStr::from_ptr(reason).to_str().unwrap_or("unknown")
     };
     eprintln!("[nai-vmm-vphone] VMM session exited: code={code} reason={r}");
-    EXIT_CODE.store(code, Ordering::Release);
+    let _ = SESSION_EXIT.set((code, r.to_owned()));
     stop_main_runloop();
+}
+
+fn session_exit_code(code: i32, reason: &str, started: bool) -> Result<ExitCode> {
+    ensure!(
+        code == 0,
+        "vPhone session exited with code {code} ({reason})"
+    );
+    Ok(if reason == "reboot" {
+        ExitCode::from(nai_protocol::EXIT_GUEST_RESET)
+    } else {
+        ensure!(started, "vPhone session exited during startup");
+        ExitCode::SUCCESS
+    })
 }
 
 // The NBD disk geometry is independent of the registry cache block size.
@@ -136,7 +151,7 @@ fn reserve_file_descriptors() -> std::io::Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     // Intercept `--sep-worker` immediately before ObjC / Tokio / tracing initialization!
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Err(err) = reserve_file_descriptors() {
@@ -385,11 +400,6 @@ fn main() -> Result<()> {
     drop(restore_boost);
     let vmm_init_ms = t_vmm.elapsed().as_secs_f64() * 1000.0;
 
-    ensure!(
-        hv_session.is_running(),
-        "vPhone session exited during startup"
-    );
-
     let state = Arc::new(RuntimeState {
         vm_id: cfg.vm_id.clone(),
         machine_type: cfg.machine_type,
@@ -433,20 +443,29 @@ fn main() -> Result<()> {
         nat: Arc::clone(&nat),
     });
 
-    let _control = tokio_rt.spawn(serve_nai_control_sock(ctrl_listener, Arc::clone(&state)));
-    if let Some(mut socket) = manager {
-        use std::io::Write;
-        socket.write_all(b"STARTED")?;
-    }
-    tracing::info!(
-        vm_id = %state.vm_id,
-        boot_mode = if cfg.restore_snapshot_id.is_some() { "warm" } else { "cold" },
-        control_sock = %state.control_sock.display(),
-        "vPhone control ready"
-    );
+    // The engine can stop before the exit callback runs. Skip STARTED in
+    // that case, then join the engine before inspecting its exit reason.
+    let started = state
+        .session
+        .lock()
+        .as_ref()
+        .is_some_and(HvSession::is_running);
+    if started {
+        let _control = tokio_rt.spawn(serve_nai_control_sock(ctrl_listener, Arc::clone(&state)));
+        if let Some(mut socket) = manager {
+            use std::io::Write;
+            socket.write_all(b"STARTED")?;
+        }
+        tracing::info!(
+            vm_id = %state.vm_id,
+            boot_mode = if cfg.restore_snapshot_id.is_some() { "warm" } else { "cold" },
+            control_sock = %state.control_sock.display(),
+            "vPhone control ready"
+        );
 
-    // Run macOS CFRunLoop on Thread 0 (required by ParavirtualizedGraphics PGDisplay)
-    run_main_runloop();
+        // Run macOS CFRunLoop on Thread 0 (required by ParavirtualizedGraphics PGDisplay)
+        run_main_runloop();
+    }
 
     // Stop and destroy HvSession BEFORE dropping `composed_ram` / `nbd_disk`!
     let s_opt = state.session.lock().take();
@@ -455,11 +474,32 @@ fn main() -> Result<()> {
         rt_handle.block_on(nbd.close())?;
     }
     HvSession::check_disk_after_destroy()?;
-    let code = EXIT_CODE.load(Ordering::Acquire);
-    ensure!(code == 0, "vPhone session exited with code {code}");
+    let exit = match SESSION_EXIT.get() {
+        Some((code, reason)) => session_exit_code(*code, reason, started)?,
+        None => session_exit_code(0, "unknown", started)?,
+    };
     if cfg.export_aux_on_exit {
         export_updated_aux_bundle(&cfg.template_dir, &cfg.run_dir)
             .context("export updated aux.raw bundle on exit")?;
     }
-    Ok(())
+    Ok(exit)
+}
+
+#[test]
+fn reboot_is_distinct_from_normal_stop_and_native_errors() {
+    for started in [false, true] {
+        assert_eq!(
+            session_exit_code(0, "reboot", started).unwrap(),
+            ExitCode::from(nai_protocol::EXIT_GUEST_RESET)
+        );
+    }
+    for reason in ["stopped", "guest_exit"] {
+        assert_eq!(
+            session_exit_code(0, reason, true).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(session_exit_code(0, reason, false).is_err());
+    }
+    assert!(session_exit_code(1, "gic_restore_failed", true).is_err());
+    assert!(session_exit_code(10, "reboot", false).is_err());
 }

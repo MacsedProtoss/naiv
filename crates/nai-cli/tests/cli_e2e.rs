@@ -59,6 +59,8 @@ done
 if [ -n "$RUN_DIR" ]; then
   mkdir -p "$RUN_DIR"
   printf 'boot line 1\nboot line 2\nGuest ready on serial0\n' > "$RUN_DIR/serial.log"
+  printf 'native \377 output\n'
+  printf 'VMM stderr\n' >&2
 fi
 printf READY >&0
 dd bs=2 count=1 >/dev/null 2>/dev/null
@@ -868,6 +870,47 @@ fn full_milestone1_lifecycle_e2e() {
     assert!(!logs_str.contains("boot line 1"));
     assert!(logs_str.contains("boot line 2"));
     assert!(logs_str.contains("Guest ready on serial0"));
+    assert!(!logs_str.contains("VMM stderr"));
+    let vmm = run_nai(
+        &data_dir,
+        &["logs", "dev1", "--source", "vmm", "--tail", "2"],
+    );
+    assert!(vmm.status.success(), "{vmm:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&vmm.stdout),
+        "native \u{fffd} output\nVMM stderr\n"
+    );
+    assert!(
+        !run_nai(&data_dir, &["logs", "dev1", "--source", "../other"])
+            .status
+            .success()
+    );
+
+    // Follow starts at a byte offset even when the initial log is not UTF-8.
+    {
+        use std::io::{BufRead, BufReader, Write};
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(data_dir.join("nai.sock")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream.write_all(b"GET /v1/vms/dev1/logs?source=vmm&follow=true&tail=1 HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let mut next_data = || {
+            lines
+                .by_ref()
+                .map(Result::unwrap)
+                .find(|line| line.starts_with("data:"))
+                .unwrap()
+        };
+        assert!(next_data().contains("VMM stderr"));
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(data_dir.join("run/dev1/vmm.log"))
+            .unwrap();
+        log.write_all(b"live \xff output\n").unwrap();
+        assert!(next_data().contains("live \u{fffd} output"));
+    }
 
     // 7. `nai inspect dev1` returns pure JSON (no RPC envelope!)
     let insp_out = run_nai(&data_dir, &["inspect", "dev1"]);

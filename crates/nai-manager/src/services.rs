@@ -1,7 +1,7 @@
 //! High-level control-plane domain services on `ManagerState` powering the unified
 //! `~/.nai/nai.sock` OpenAPI v1 server (`http_api.rs`).
 
-use crate::state::{dir_size_recursive, ManagerState};
+use crate::state::{dir_size_recursive, log_tail, ManagerState, VmFailure};
 use crate::{now_unix_ms, send_uds_rpc};
 use anyhow::{bail, Context, Result};
 use nai_oci::{pull_oci_image_with_progress, LayerProgress, ProgressSink, PullArgs};
@@ -15,6 +15,14 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum LogSource {
+    #[default]
+    Serial,
+    Vmm,
+}
 
 /// Bridge `nai-oci` per-layer transfer events into `TaskManager` so the CLI can render
 /// Docker-style multi-line progress bars over SSE.
@@ -1229,8 +1237,7 @@ impl ManagerState {
                     }
                     if !self.is_child_alive(&warm_vm_id) {
                         bail!(
-                            "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited before ready_log marker '{marker}' appeared{}",
-                            serial_log_tail_hint(&run_dir)
+                            "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited before ready_log marker '{marker}' appeared"
                         );
                     }
                     if tokio::time::Instant::now() >= deadline {
@@ -1253,8 +1260,7 @@ impl ManagerState {
                     }
                     if !self.is_child_alive(&warm_vm_id) {
                         bail!(
-                            "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited before display frame became ready{}",
-                            serial_log_tail_hint(&run_dir)
+                            "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited before display frame became ready"
                         );
                     }
                     if tokio::time::Instant::now() >= deadline {
@@ -1277,8 +1283,7 @@ impl ManagerState {
                         Err(e) => {
                             if !self.is_child_alive(&warm_vm_id) {
                                 bail!(
-                                    "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited before nai-agent became ready{}",
-                                    serial_log_tail_hint(&run_dir)
+                                    "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited before nai-agent became ready"
                                 );
                             }
                             if tokio::time::Instant::now() >= deadline {
@@ -1303,8 +1308,7 @@ impl ManagerState {
                     loop {
                         if !self.is_child_alive(&warm_vm_id) {
                             bail!(
-                                "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited before WindowServer became ready{}",
-                                serial_log_tail_hint(&run_dir)
+                                "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited before WindowServer became ready"
                             );
                         }
                         let check = crate::mounts::push_agent_request(
@@ -1360,8 +1364,7 @@ impl ManagerState {
                             tokio::time::sleep(Duration::from_secs(1)).await;
                             if !self.is_child_alive(&warm_vm_id) {
                                 bail!(
-                                    "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited during quiescence settle{}",
-                                    serial_log_tail_hint(&run_dir)
+                                    "warm-up VM '{warm_vm_id}' for image '{canonical_name}' exited during quiescence settle"
                                 );
                             }
                             let now = tokio::time::Instant::now();
@@ -1503,7 +1506,26 @@ impl ManagerState {
                 "reused": false,
             }))
         }
-        .await;
+        .await
+        .map_err(|err| {
+            // The temporary VM and both log files disappear on cleanup. Startup
+            // errors already include the current attempt's VMM output.
+            if err.is::<VmFailure>() {
+                return err;
+            }
+            let mut diagnostics = String::new();
+            for name in ["serial.log", "vmm.log"] {
+                if let Ok(tail) = log_tail(&run_dir.join(name), 0) {
+                    if !tail.trim().is_empty() {
+                        diagnostics.push_str(&format!("{name} tail:\n{tail}\n"));
+                    }
+                }
+            }
+            if diagnostics.is_empty() {
+                return err;
+            }
+            VmFailure { summary: format!("{err:#}"), diagnostics }.into()
+        });
 
         let _ = self
             .dispatch_rpc("delete_vm", json!({ "vm_id": warm_vm_id, "force": true }))
@@ -1596,17 +1618,26 @@ impl ManagerState {
         Ok(entry.record.dial_sock.clone())
     }
 
-    pub(crate) fn vm_serial_log_path(&self, vm_id: &str) -> Result<PathBuf> {
+    pub(crate) fn vm_log(
+        &self,
+        vm_id: &str,
+        source: LogSource,
+    ) -> Result<(PathBuf, tokio_util::sync::CancellationToken)> {
         let vms = self.vms.lock();
         let entry = vms
             .get(vm_id)
             .with_context(|| format!("unknown vm '{vm_id}'"))?;
-        Ok(entry
-            .config
-            .runtime
-            .serial_log
-            .clone()
-            .unwrap_or_else(|| self.data_dir.join("run").join(vm_id).join("serial.log")))
+        let run_dir = self.data_dir.join("run").join(vm_id);
+        let path = match source {
+            LogSource::Serial => entry
+                .config
+                .runtime
+                .serial_log
+                .clone()
+                .unwrap_or_else(|| run_dir.join("serial.log")),
+            LogSource::Vmm => run_dir.join("vmm.log"),
+        };
+        Ok((path, entry.log_cancel.clone()))
     }
 
     pub(crate) async fn proxy_vmm_rpc(
@@ -1694,31 +1725,6 @@ const WARM_QUIESCE_STREAK_SECS: u32 = 3;
 const WARM_QUIESCE_CPU_PCT_MAX: f64 = 5.0;
 const WARM_QUIESCE_FOOTPRINT_DELTA_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const WARM_QUIESCE_MAX_SECS: u64 = 60;
-
-fn serial_log_tail_hint(run_dir: &Path) -> String {
-    let serial_hint = std::fs::read_to_string(run_dir.join("serial.log"))
-        .ok()
-        .and_then(|s| {
-            let mut tail: Vec<&str> = s
-                .lines()
-                .rev()
-                .filter(|l| !l.trim().is_empty())
-                .take(6)
-                .collect();
-            if tail.is_empty() {
-                None
-            } else {
-                tail.reverse();
-                Some(tail.join(" | "))
-            }
-        })
-        .unwrap_or_default();
-    if serial_hint.is_empty() {
-        String::new()
-    } else {
-        format!(" (serial tail: {serial_hint})")
-    }
-}
 
 fn serial_log_contains(run_dir: &Path, needle: &str) -> bool {
     std::fs::read(run_dir.join("serial.log"))

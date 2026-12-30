@@ -75,7 +75,10 @@ pub struct RmArgs {
 pub struct LogsArgs {
     /// Target VM ID.
     pub vm: String,
-    /// Follow log output continuously until Ctrl-C.
+    /// Read the guest serial console or this VM's VMM process output.
+    #[arg(long, value_parser = ["serial", "vmm"], default_value = "serial")]
+    pub source: String,
+    /// Follow log output until Ctrl-C or VM deletion.
     #[arg(short = 'f', long)]
     pub follow: bool,
     /// Number of lines to show from the end of the log.
@@ -469,6 +472,9 @@ pub async fn handle_rm(client: &NaiClient, args: RmArgs, out: OutputCtx) -> Resu
 
 pub async fn handle_logs(client: &NaiClient, args: LogsArgs) -> Result<()> {
     let mut params = Vec::new();
+    if args.source == "vmm" {
+        params.push("source=vmm".to_string());
+    }
     if let Some(n) = args.tail {
         params.push(format!("tail={n}"));
     }

@@ -149,7 +149,7 @@ enum Cmd {
     Cp(CpArgs),
     /// Open a native zero-copy Metal desktop window for a running GUI VM.
     View(ViewArgs),
-    /// Fetch serial console logs of a VM.
+    /// Fetch the serial console or VMM logs of a VM.
     Logs(LogsArgs),
     /// Return low-level JSON metadata for a VM, image, snapshot, or volume.
     Inspect(InspectArgs),

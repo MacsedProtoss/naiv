@@ -430,6 +430,7 @@ pub struct LiveControl {
     pause_cv: Condvar,
     vcpu_handles: Mutex<Vec<Option<hv_vcpu_t>>>,
     shutdown_flag: Arc<AtomicBool>,
+    guest_reset: AtomicBool,
 }
 
 impl LiveControl {
@@ -443,6 +444,7 @@ impl LiveControl {
             pause_cv: Condvar::new(),
             vcpu_handles: Mutex::new(vec![None; total_vcpus]),
             shutdown_flag,
+            guest_reset: AtomicBool::new(false),
         }
     }
 
@@ -491,6 +493,16 @@ impl LiveControl {
         self.pause_mu.lock().pause_requested
     }
 
+    pub(crate) fn request_guest_reset(&self) {
+        self.guest_reset.store(true, Ordering::Release);
+        self.request_shutdown();
+    }
+
+    /// Read after the vCPU threads have joined, including a reset on a secondary.
+    pub fn guest_reset_requested(&self) -> bool {
+        self.guest_reset.load(Ordering::Acquire)
+    }
+
     /// Request graceful VM shutdown and kick all vCPUs out of `hv_vcpu_run`.
     pub fn request_shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
@@ -534,6 +546,21 @@ impl LiveControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_reset_survives_shutdown_from_another_vcpu() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let control = LiveControl::new(2, shutdown.clone());
+        assert!(!control.guest_reset_requested());
+        control.request_guest_reset();
+        assert!(shutdown.load(Ordering::Acquire));
+        control.request_shutdown();
+        assert!(control.guest_reset_requested());
+
+        let control = LiveControl::new(2, Arc::new(AtomicBool::new(false)));
+        control.request_shutdown();
+        assert!(!control.guest_reset_requested());
+    }
 
     #[test]
     fn coalesce_merges_adjacent_overlapping_and_filters_invalid() {

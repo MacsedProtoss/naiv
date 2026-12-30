@@ -1,5 +1,9 @@
 //! Shared protocol, configuration, manifest, and JSON-RPC types for `nai`.
 
+/// VMM process status for a guest-requested reboot that ended this run.
+/// The request alone does not establish whether the guest panicked.
+pub const EXIT_GUEST_RESET: u8 = 10;
+
 /// Hand off execution permission through the inherited socketpair. A standalone
 /// invocation has no manager. Backends that need a start receipt retain the stream.
 #[cfg(unix)]

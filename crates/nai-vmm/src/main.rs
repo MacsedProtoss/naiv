@@ -24,6 +24,7 @@ use nai_storage::{is_remote_layer_uri, BlockBackend, OverlayBdBackend, RawApfsBa
 use std::fs::OpenOptions;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -162,7 +163,7 @@ struct Args {
     camera_stdin: bool,
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     // Raise RLIMIT_NOFILE above macOS default (256) so virtio-fs mounts (e.g. Electron .app
     // bundles opening hundreds of resources) never starve overlaybd upper-layer flush/open.
     #[cfg(unix)]
@@ -200,12 +201,13 @@ fn main() -> Result<()> {
 
     // Run native AppKit/Metal viewer directly on the OS main thread before initializing Tokio.
     if let Some(ctrl_sock) = args.viewer_for {
-        return nai_gpu::window::run_viewer_on_ctrl_sock(&ctrl_sock, args.viewer_title.as_deref());
+        nai_gpu::window::run_viewer_on_ctrl_sock(&ctrl_sock, args.viewer_title.as_deref())?;
+        return Ok(ExitCode::SUCCESS);
     }
 
     // Run standalone zero-copy Apple Silicon VideoToolbox hardware recorder (no Tokio needed).
     if let Some(ctrl_sock) = args.recorder_for {
-        return run_standalone_recorder(
+        run_standalone_recorder(
             &ctrl_sock,
             args.record.as_deref(),
             &args.record_codec,
@@ -216,17 +218,19 @@ fn main() -> Result<()> {
             args.record_max_duration,
             args.record_faststart,
             args.record_stats_json.as_deref(),
-        );
+        )?;
+        return Ok(ExitCode::SUCCESS);
     }
 
     if let Some(shm_path) = args.camera_producer {
-        return run_camera_producer(
+        run_camera_producer(
             &shm_path,
             args.camera_width,
             args.camera_height,
             args.camera_fps,
             args.camera_stdin,
-        );
+        )?;
+        return Ok(ExitCode::SUCCESS);
     }
 
     // Keep inherited ancestor `flock(LOCK_SH)` FDs open in `nai-vmm`, while preventing
@@ -239,7 +243,7 @@ fn main() -> Result<()> {
         .block_on(async_main(args))
 }
 
-async fn async_main(args: Args) -> Result<()> {
+async fn async_main(args: Args) -> Result<ExitCode> {
     if let Some(raw_path) = args.import_raw {
         let out_path = args
             .import_out
@@ -278,11 +282,12 @@ async fn async_main(args: Args) -> Result<()> {
                 t0.elapsed().as_secs_f64()
             );
         }
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     if args.self_test_hvf {
-        return selftest::run_real_hvf_cow_fork_selftest().await;
+        selftest::run_real_hvf_cow_fork_selftest().await?;
+        return Ok(ExitCode::SUCCESS);
     }
 
     let config_path = args.config.as_ref().context("--config is required")?;
@@ -296,7 +301,7 @@ async fn async_main(args: Args) -> Result<()> {
     }
 }
 
-async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<()> {
+async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<ExitCode> {
     config.validate_bindings().map_err(anyhow::Error::msg)?;
     let has_nic = !config.vm.network_interfaces.is_empty();
     let run_dir = args.run_dir.context("--run-dir is required")?;
@@ -1068,9 +1073,12 @@ async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<()> 
         let _ = child.wait();
     }
     run_res?;
+    if machine.control.guest_reset_requested() {
+        return Ok(ExitCode::from(nai_protocol::EXIT_GUEST_RESET));
+    }
 
     tracing::info!(vm_id = %config.vm_id, "nai-vmm exited cleanly");
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn set_cloexec_on_inherited_fds() {

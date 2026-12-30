@@ -20,9 +20,11 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -368,6 +370,32 @@ impl Drop for StartingVmGuard {
 pub(crate) struct PersistedVm {
     pub(crate) record: VmRecord,
     pub(crate) config: LaunchConfig,
+    // A name can be reused. Subscribers belong to this instance until removal.
+    #[serde(skip)]
+    pub(crate) log_cancel: tokio_util::sync::CancellationToken,
+}
+
+// A vPhone that closes the startup socket after GO may still be exiting.
+// Give waitpid a bounded chance to collect its real status before killing it.
+async fn reap_failed_start(child: &mut Child, early_eof: bool) -> std::io::Result<ExitStatus> {
+    if early_eof {
+        for _ in 0..10 {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Ok(status);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let _ = child.kill();
+    child.wait()
+}
+
+fn failed_exit_reason(status: Option<ExitStatus>) -> &'static str {
+    if status.and_then(|s| s.code()) == Some(i32::from(nai_protocol::EXIT_GUEST_RESET)) {
+        "guest_reset"
+    } else {
+        "vmm_error"
+    }
 }
 
 /// Default virtual capacity (10 GiB sparse) when `nai volume create` or auto-created named/anonymous
@@ -793,7 +821,7 @@ impl ManagerState {
 
     // Caller owns the VM reservation through persistence and notification.
     fn collect_exit(&self, vm_id: &str, forced: bool) -> Result<Option<VmRecord>> {
-        let status = {
+        let (pid, status) = {
             let mut children = self.children.lock();
             let Some(child) = children.get_mut(vm_id) else {
                 return Ok(None);
@@ -801,17 +829,13 @@ impl ManagerState {
             let Some(status) = child.try_wait()? else {
                 return Ok(None);
             };
+            let pid = child.id();
             children.remove(vm_id);
-            status
+            (pid, status)
         };
         let clean = status.success()
             || (forced
                 && std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL));
-        if clean {
-            tracing::info!(vm_id = %vm_id, exit_status = %status, forced, "nai-vmm exited cleanly");
-        } else {
-            tracing::warn!(vm_id = %vm_id, exit_status = %status, forced, "nai-vmm exited with error");
-        }
         if let Some(run_dir) = safe_child_path(&self.data_dir.join("run"), vm_id) {
             cleanup_short_socket_dirs(&run_dir);
         }
@@ -826,15 +850,20 @@ impl ManagerState {
             VmState::Stopped
         };
         entry.record.pid = None;
+        let backend = entry.config.vm.machine.machine_type();
         let out = Self::normalized_vm_record(entry);
         drop(vms);
+        let log_path = self.data_dir.join("run").join(vm_id).join("vmm.log");
+        let mut event = json!({ "vm_id": vm_id, "state": out.state });
+        if clean {
+            tracing::info!(vm_id = %vm_id, pid, ?backend, exit_status = %status, forced, log = %log_path.display(), "VMM stopped");
+        } else {
+            let reason = failed_exit_reason(Some(status));
+            event["reason"] = json!(reason);
+            tracing::warn!(vm_id = %vm_id, pid, ?backend, exit_status = %status, forced, reason, log = %log_path.display(), "VMM exited with error");
+        }
         self.persist_vms()?;
-        self.events.emit(
-            "vm.state_changed",
-            "vm",
-            vm_id,
-            json!({ "vm_id": vm_id, "state": out.state }),
-        );
+        self.events.emit("vm.state_changed", "vm", vm_id, event);
         Ok(Some(out))
     }
 
@@ -1138,7 +1167,7 @@ impl ManagerState {
                     }
                     self.stop_vm(vm_id, 5, true).await?;
                 }
-                let removed_vm = self.vms.lock().remove(vm_id);
+                let removed_vm = self.remove_vm(vm_id);
                 self.metrics.remove(vm_id);
                 self.persist_vms()?;
                 if let Some(run_dir) = safe_child_path(&self.data_dir.join("run"), vm_id) {
@@ -1300,6 +1329,7 @@ impl ManagerState {
                     PersistedVm {
                         record: rec.clone(),
                         config,
+                        log_cancel: Default::default(),
                     },
                 );
                 pending.names.clear();
@@ -1673,6 +1703,7 @@ impl ManagerState {
                     PersistedVm {
                         record: rec,
                         config: cfg,
+                        log_cancel: Default::default(),
                     },
                 );
                 self.persist_vms()?;
@@ -1691,7 +1722,7 @@ impl ManagerState {
                         Ok(serde_json::to_value(started)?)
                     }
                     Err(err) => {
-                        self.vms.lock().remove(&new_vm_id);
+                        self.remove_vm(&new_vm_id);
                         let _ = self.persist_vms();
                         if !existed {
                             std::fs::remove_dir_all(&run_dir)
@@ -2196,6 +2227,12 @@ impl ManagerState {
         Ok(())
     }
 
+    fn remove_vm(&self, vm_id: &str) -> Option<PersistedVm> {
+        let vm = self.vms.lock().remove(vm_id)?;
+        vm.log_cancel.cancel();
+        Some(vm)
+    }
+
     async fn start_vm(&self, vm_id: &str, resume_ctx: Option<ResumeContext>) -> Result<VmRecord> {
         let mut persisted = self
             .vms
@@ -2270,6 +2307,23 @@ impl ManagerState {
         } else {
             &self.vmm_bin
         };
+        // Both backends write diagnostics outside tracing, including before READY.
+        // Keep fd 0 for the manager handshake and the guest serial log separate.
+        let log_path = run_dir.join("vmm.log");
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&log_path)
+            .with_context(|| format!("open {}", log_path.display()))?;
+        let backend = persisted.config.vm.machine.machine_type();
+        writeln!(
+            log,
+            "\n--- start vm_id={vm_id} backend={backend:?} unix_ms={} ---",
+            now_unix_ms()
+        )?;
+        let log_start = log.metadata()?.len();
         let mut cmd = Command::new(vmm_exe);
         cmd.arg("--config")
             .arg(&cfg_path)
@@ -2277,8 +2331,8 @@ impl ManagerState {
             .arg(self.data_dir.join("snapshots"))
             .arg("--run-dir")
             .arg(&run_dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stdout(log.try_clone()?)
+            .stderr(log);
 
         if let Some(ref img) = resolved_img {
             cmd.arg("--root-disk").arg(&img.root_path);
@@ -2321,6 +2375,8 @@ impl ManagerState {
         tracing::info!(
             vm_id = %vm_id,
             pid,
+            ?backend,
+            log = %log_path.display(),
             vmm_bin = %vmm_exe.display(),
             tools_dir = ?persisted.config.runtime.tools_dir,
             "spawned nai-vmm"
@@ -2372,9 +2428,11 @@ impl ManagerState {
         let out = match handshake {
             Ok(record) => record,
             Err(e) => {
-                let _ = child.kill();
-                let exited = child.wait();
-                if vphone && exited.is_ok() {
+                let early_eof = released
+                    && e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::UnexpectedEof);
+                let exited = reap_failed_start(&mut child, early_eof).await.ok();
+                if vphone && exited.is_some() {
                     cleanup_short_socket_dirs(&run_dir);
                 }
                 let fresh = persisted.record.state == VmState::Created;
@@ -2386,9 +2444,21 @@ impl ManagerState {
                     }
                 }
                 let _ = self.persist_vms();
+                let mut summary = format!("{e:#} (VM {vm_id}, {})", log_path.display());
+                if released {
+                    let reason = failed_exit_reason(exited);
+                    self.events.emit(
+                        "vm.state_changed",
+                        "vm",
+                        vm_id,
+                        json!({"vm_id": vm_id, "state": VmState::Failed, "reason": reason}),
+                    );
+                    tracing::warn!(vm_id, pid, ?backend, reason, log = %log_path.display(), "VMM exited during startup");
+                    summary.push_str(&format!(": {reason}"));
+                }
                 // Before GO a fresh VM has no guest writes to preserve. Keep
                 // builder scratch files and all disks of restarted VMs.
-                if !released && fresh && exited.is_ok() {
+                if !released && fresh && exited.is_some() {
                     for name in PRIVATE_DISKS {
                         let path = run_dir.join(name);
                         let result = if path.is_dir() {
@@ -2403,7 +2473,13 @@ impl ManagerState {
                         }
                     }
                 }
-                return Err(e);
+                // A failed fork can remove the whole run directory on return.
+                let diagnostics = log_tail(&log_path, log_start).unwrap_or_default();
+                return Err(VmFailure {
+                    summary,
+                    diagnostics,
+                }
+                .into());
             }
         };
         self.children.lock().insert(vm_id.to_string(), child);
@@ -2807,7 +2883,7 @@ impl ManagerState {
                 Err(e) => {
                     tracing::warn!(
                         image = %image_name,
-                        error = %e,
+                        error = %VmFailure::summary(&e),
                         "background warm snapshot refresh failed"
                     );
                 }
@@ -2937,7 +3013,7 @@ impl ManagerState {
                     vm_id = %config.vm_id,
                     image = %img.name,
                     snapshot_id = %snap_id,
-                    error = %e,
+                    error = %VmFailure::summary(&e),
                     "image Warm Snapshot COW Fork failed; falling back to cold boot"
                 );
                 None
@@ -3484,7 +3560,7 @@ impl ManagerState {
                         Ok(Self::normalized_vm_record(&self.vms.lock()[vm_id]))
                     }
                     VmState::Failed => {
-                        anyhow::bail!("VMM previously failed; disk writeback was not confirmed")
+                        anyhow::bail!("VMM previously failed; disk writeback was not confirmed. Check nai logs {vm_id} --source vmm")
                     }
                     _ => {
                         anyhow::bail!("cannot confirm exit of VM {vm_id} without its child handle")
@@ -3514,7 +3590,7 @@ impl ManagerState {
                     "VM shutdown timed out after {timeout_secs}s; disk writeback was not confirmed"
                 );
             }
-            anyhow::bail!("VMM exited uncleanly; disk writeback was not confirmed");
+            anyhow::bail!("VMM exited uncleanly; disk writeback was not confirmed. Check nai logs {vm_id} --source vmm");
         }
         Ok(out)
     }
@@ -3765,6 +3841,44 @@ fn available_slots(manifest: &SnapshotManifest, mounts: &[MountSpec]) -> u8 {
         .count() as u8
 }
 
+/// Child output is for the caller. Keep it out of HTTP classification and manager logs.
+#[derive(Debug)]
+pub(crate) struct VmFailure {
+    pub(crate) summary: String,
+    pub(crate) diagnostics: String,
+}
+
+impl VmFailure {
+    fn summary(err: &anyhow::Error) -> String {
+        match err.downcast_ref::<Self>() {
+            Some(failure) => failure.summary.clone(),
+            None => err.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for VmFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}\n{}", self.summary, self.diagnostics)
+    }
+}
+
+impl std::error::Error for VmFailure {}
+
+/// Bound diagnostics to the current attempt, even after a restart.
+pub(crate) fn log_tail(path: &std::path::Path, start: u64) -> std::io::Result<String> {
+    const LIMIT: u64 = 8192;
+    let mut file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let offset = start.max(file.metadata()?.len().saturating_sub(LIMIT));
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn safe_child_path(base: &std::path::Path, name: &str) -> Option<PathBuf> {
     if name.is_empty() || name == "." || name == ".." {
         return None;
@@ -4004,12 +4118,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn both_backends_capture_stdout_and_stderr_per_vm() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let phone = tmp.path().join("phone");
+        let st = test_state(&tmp).with_vmm_vphone_bin(phone.clone());
+        let vmm = tmp.path().join("vmm");
+        std::fs::write(
+            &vmm,
+            r#"#!/bin/sh
+case "$0" in */phone) id=ios ;; *) id=mac ;; esac
+echo "stdout-$id"
+echo "stderr-$id" >&2
+printf READY >&0
+dd bs=2 count=1 >/dev/null 2>/dev/null
+if [ "$id" = ios ]; then printf STARTED >&0; fi
+exec /bin/sleep 30
+"#,
+        )?;
+        std::fs::copy(vmm, phone)?;
+        for id in ["mac", "ios"] {
+            let mut cfg = dummy_launch_config(tmp.path(), id, "demo");
+            if id == "ios" {
+                cfg.vm.machine = serde_json::from_value(
+                    json!({"kind":"vphone600ap-v1","template_dir":tmp.path()}),
+                )?;
+            }
+            st.dispatch_rpc("create_vm", json!({"config":cfg})).await?;
+        }
+        tokio::try_join!(
+            st.dispatch_rpc("start_vm", json!({"vm_id":"mac"})),
+            st.dispatch_rpc("start_vm", json!({"vm_id":"ios"})),
+        )?;
+        for (id, other) in [("mac", "ios"), ("ios", "mac")] {
+            st.dispatch_rpc("stop_vm", json!({"vm_id":id,"force":true}))
+                .await?;
+            let log = std::fs::read_to_string(tmp.path().join("run").join(id).join("vmm.log"))?;
+            for stream in ["stdout", "stderr"] {
+                assert!(log.contains(&format!("{stream}-{id}")), "{log}");
+                assert!(!log.contains(&format!("{stream}-{other}")), "{log}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn failed_first_start_can_retry_without_losing_builder_scratch() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let st = test_state(&tmp);
         let cfg = dummy_launch_config(tmp.path(), "retry", "demo");
         let dir = tmp.path().join("run/retry");
         std::fs::create_dir_all(dir.join("build-scratch"))?;
+        std::fs::write(dir.join("vmm.log"), b"previous attempt\n")?;
         st.dispatch_rpc("create_vm", json!({"config":cfg})).await?;
         let vmm = tmp.path().join("vmm");
         let working = std::fs::read(&vmm)?;
@@ -4017,15 +4176,25 @@ mod tests {
             &vmm,
             r#"#!/bin/sh
 mkdir "$(dirname "$0")/run/retry/root-upper"
+echo "before-ready diagnostic" >&2
 exit 1
 "#,
         )?;
         let params = json!({"vm_id":"retry"});
-        assert!(st.dispatch_rpc("start_vm", params.clone()).await.is_err());
+        let err = st
+            .dispatch_rpc("start_vm", params.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("before-ready diagnostic"), "{err}");
+        assert!(!err.contains("previous attempt"));
         assert!(!dir.join("root-upper").exists());
         assert!(dir.join("build-scratch").exists());
         std::fs::write(vmm, working)?;
         st.dispatch_rpc("start_vm", params).await?;
+        let log = std::fs::read_to_string(dir.join("vmm.log"))?;
+        assert!(log.contains("previous attempt") && log.contains("before-ready diagnostic"));
+        assert_eq!(log.matches("--- start vm_id=retry").count(), 2);
         st.dispatch_rpc("stop_vm", json!({"vm_id":"retry","force":true}))
             .await?;
         Ok(())
@@ -4853,6 +5022,21 @@ exit 1
             "error should mention host_abi"
         );
 
+        // A failed fork removes its run directory. The error must retain the child diagnostic.
+        let vmm = tmp.path().join("vmm");
+        let working = std::fs::read(&vmm).unwrap();
+        std::fs::write(&vmm, "#!/bin/sh\necho restore-failed >&2\nexit 1\n").unwrap();
+        let err = st
+            .dispatch_rpc(
+                "fork_vm",
+                json!({"snapshot_id":"snap-ok","vm_id":"failed-fork"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("restore-failed"), "{err:#}");
+        assert!(!tmp.path().join("run/failed-fork").exists());
+        std::fs::write(vmm, working).unwrap();
+
         // 2. Register an image pointing at the compatible warm snapshot -> default warm fork succeeds & keeps image_id!
         st.upsert_image(ImageRecord {
             content_version: None,
@@ -5469,13 +5653,86 @@ exit 1
     }
 
     #[tokio::test]
+    async fn vphone_reset_before_started_is_reported_without_running() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mock = tmp.path().join("vmm");
+        let st = test_state(&tmp).with_vmm_vphone_bin(mock.clone());
+        std::fs::write(&mock, format!(
+            "#!/bin/sh\nprintf READY >&0\ndd bs=2 count=1 >/dev/null 2>/dev/null\nexec 0>&-\nsleep 0.02\nexit {}\n",
+            nai_protocol::EXIT_GUEST_RESET
+        ))?;
+        let mut cfg = dummy_launch_config(tmp.path(), "early", "demo");
+        cfg.vm.machine =
+            serde_json::from_value(json!({"kind":"vphone600ap-v1","template_dir":tmp.path()}))?;
+        st.dispatch_rpc("create_vm", json!({"config":cfg})).await?;
+        let err = st
+            .dispatch_rpc("start_vm", json!({"vm_id":"early"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("guest_reset"), "{err:#}");
+        let (events, _) = st.events.subscribe(Some(0), Some("vm"));
+        let changes: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "vm.state_changed")
+            .collect();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].payload["state"], "failed");
+        assert_eq!(changes[0].payload["reason"], "guest_reset");
+        assert_eq!(st.vms.lock()["early"].record.state, VmState::Failed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_vphone_retains_diagnostics_after_removing_temporary_vm() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mock = tmp.path().join("vmm");
+        let st = test_state(&tmp).with_vmm_vphone_bin(mock.clone());
+        std::fs::write(
+            &mock,
+            r#"#!/bin/sh
+printf READY >&0
+dd bs=2 count=1 >/dev/null 2>/dev/null
+printf STARTED >&0
+sleep 0.1
+echo "unknown display failure" >&2
+exit 1
+"#,
+        )?;
+        let disk = tmp.path().join("base.obd");
+        let aux = tmp.path().join("aux.raw");
+        std::fs::write(&disk, [1u8; 4096])?;
+        std::fs::write(&aux, [2u8; 4096])?;
+        st.dispatch_rpc(
+            "register_image",
+            json!({"record":{
+                "name":"phone", "backend":"overlay-bd", "machine_type":"vphone600ap-v1",
+                "root_path":disk, "layers":[disk], "aux_path":aux, "ecid":123,
+                "virtual_size":4096, "created_at_unix_ms":0
+            }}),
+        )
+        .await?;
+        let err = st
+            .warm_image("phone", json!({"force":true,"timeout_secs":5}))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("before display frame") && msg.contains("unknown display failure"),
+            "{msg}"
+        );
+        assert!(st.vms.lock().is_empty());
+        assert!(std::fs::read_dir(tmp.path().join("run"))?.next().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn vphone_exit_after_go_preserves_private_state_and_fails_start() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let mock = tmp.path().join("vmm");
         let sep = tmp.path().join("run/vp-fail/SEPStorage");
         std::fs::write(&mock, format!(
-            "#!/bin/sh\nprintf READY >&0\ndd bs=2 count=1 >/dev/null 2>/dev/null\nprintf dirty > '{}'\nexit 1\n",
+            "#!/bin/sh\nprintf READY >&0\ndd bs=2 count=1 >/dev/null 2>/dev/null\nprintf dirty > '{}'\necho 'SEP failed'\nexit 1\n",
             sep.display()
         )).unwrap();
         std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -5500,6 +5757,7 @@ exit 1
             .await
             .unwrap_err();
         assert!(err.to_string().contains("before STARTED"), "{err:#}");
+        assert!(err.to_string().contains("SEP failed"), "{err:#}");
         let vm = st.vms.lock()["vp-fail"].clone();
         assert_eq!(
             vm.config.runtime.vsock_sock,
@@ -5719,15 +5977,20 @@ exit 1
         let tmp = tempfile::tempdir().unwrap();
         let st = test_state(&tmp);
 
-        for (vm_id, bin) in [
-            ("vm-clean-exit", "/usr/bin/true"),
-            ("vm-crash-exit", "/usr/bin/false"),
+        for (vm_id, code) in [
+            ("vm-clean-exit", 0),
+            ("vm-crash-exit", 1),
+            ("vm-reset", nai_protocol::EXIT_GUEST_RESET),
         ] {
             let cfg = dummy_launch_config(tmp.path(), vm_id, "img-test");
             st.dispatch_rpc("create_vm", json!({ "config": cfg }))
                 .await
                 .unwrap();
-            let child = std::process::Command::new(bin).spawn().unwrap();
+            let child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("exit {code}"))
+                .spawn()
+                .unwrap();
             let pid = child.id();
             {
                 let mut vms = st.vms.lock();
@@ -5754,6 +6017,14 @@ exit 1
         assert_eq!(clean.pid, None);
         assert_eq!(crash.state, VmState::Failed);
         assert_eq!(crash.pid, None);
+        assert_eq!(vms["vm-reset"].record.state, VmState::Failed);
+        let (events, _) = st.events.subscribe(Some(0), Some("vm"));
+        let resets: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "vm.state_changed" && e.payload["reason"] == "guest_reset")
+            .collect();
+        assert_eq!(resets.len(), 1);
+        assert_eq!(resets[0].resource_id, "vm-reset");
     }
 }
 

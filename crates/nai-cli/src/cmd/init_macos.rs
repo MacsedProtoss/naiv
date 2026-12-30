@@ -606,8 +606,7 @@ async fn run_in_builder_vm(
 const MAX_SERIAL_DISPLAY_BYTES: usize = 256 * 1024;
 const MAX_MANAGER_LOG_READ_BYTES: usize = 256 * 1024;
 const MAX_MANAGER_VM_LINES: usize = 15;
-const MAX_MANAGER_UNSCOPED_LINES_WITH_VM: usize = 5;
-const MAX_MANAGER_UNSCOPED_LINES_FALLBACK: usize = 15;
+const MAX_VMM_LOG_READ_BYTES: usize = 16 * 1024;
 
 fn is_terminal_vm_state(state: &str) -> bool {
     matches!(state, "stopped" | "error" | "failed")
@@ -710,136 +709,38 @@ fn format_serial_diagnostics(saved_path: Option<&Path>, content: &str) -> String
     out
 }
 
-fn is_vm_id_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
-}
-
-fn contains_vm_id_token(line: &str, vm_id: &str) -> bool {
-    if vm_id.is_empty() {
-        return false;
+fn format_vm_log_diagnostics(data_dir: &Path, vm_id: &str) -> String {
+    let vmm_log = data_dir.join("run").join(vm_id).join("vmm.log");
+    if let Ok((content, false)) = read_tail_lossy(&vmm_log, MAX_VMM_LOG_READ_BYTES) {
+        return format!("\nvmm.log tail for {vm_id}:\n{content}");
     }
-    let bytes = line.as_bytes();
-    let mut offset = 0;
-    while let Some(rel) = line[offset..].find(vm_id) {
-        let start = offset + rel;
-        let end = start + vm_id.len();
-        let left_ok = start == 0 || !is_vm_id_char(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_vm_id_char(bytes[end]);
-        if left_ok && right_ok {
-            return true;
-        }
-        offset = start + 1;
-    }
-    false
-}
 
-/// Extract VM IDs explicitly attributed on a `manager.log` line (e.g. `vm_id=...`, `vm=...`,
-/// `id=...` on VMM lines, or `/run/<vm_id>/` paths).
-fn line_attributed_vm_ids(line: &str) -> Vec<&str> {
-    let mut ids = Vec::new();
-    for prefix in ["vm_id=", "vm=", "id="] {
-        let mut rest = line;
-        while let Some(pos) = rest.find(prefix) {
-            let prefix_boundary_ok = pos == 0 || !is_vm_id_char(rest.as_bytes()[pos - 1]);
-            let after = &rest[pos + prefix.len()..];
-            if prefix_boundary_ok {
-                let trimmed = after
-                    .strip_prefix('"')
-                    .or_else(|| after.strip_prefix('\''))
-                    .unwrap_or(after);
-                let id_len = trimmed
-                    .bytes()
-                    .take_while(|&b| is_vm_id_char(b) || b == b'.')
-                    .count();
-                let candidate = trimmed[..id_len].trim_end_matches('.');
-                if !candidate.is_empty()
-                    && (prefix != "id="
-                        || line.contains("VMM")
-                        || line.contains("vmm")
-                        || line.contains("vm"))
-                {
-                    ids.push(candidate);
-                }
-            }
-            rest = after;
-        }
-    }
-    let mut rest = line;
-    while let Some(pos) = rest.find("/run/") {
-        let after = &rest[pos + "/run/".len()..];
-        if let Some(slash) = after.find('/') {
-            let candidate = &after[..slash];
-            if !candidate.is_empty() && candidate.bytes().all(is_vm_id_char) {
-                ids.push(candidate);
-            }
-        }
-        rest = after;
-    }
-    ids
-}
-
-fn is_high_signal_manager_line(line: &str) -> bool {
-    let low = line.to_ascii_lowercase();
-    low.contains("hv_denied")
-        || low.contains("hv_vm_create")
-        || low.contains("nai-vmm")
-        || low.contains("virtio-fs")
-        || low.contains(" error")
-        || low.contains(" warn")
-        || low.starts_with("error:")
-        || low.starts_with("warn:")
-}
-
-fn format_manager_log_diagnostics(data_dir: &Path, vm_id: &str) -> String {
+    // Older managers have no per-VM output. Only show explicitly attributed lines.
     let mgr_log = data_dir.join("manager.log");
     let Ok((content, _)) = read_tail_lossy(&mgr_log, MAX_MANAGER_LOG_READ_BYTES) else {
         return String::new();
     };
-    let mut vm_lines: Vec<&str> = Vec::new();
-    let mut unscoped_lines: Vec<&str> = Vec::new();
-    for line in content.lines().rev() {
-        if contains_vm_id_token(line, vm_id) {
-            if vm_lines.len() < MAX_MANAGER_VM_LINES {
-                vm_lines.push(line);
-            }
-            continue;
-        }
-        let attributed = line_attributed_vm_ids(line);
-        if !attributed.is_empty() {
-            // Strictly exclude lines attributed to other VMs.
-            continue;
-        }
-        if is_high_signal_manager_line(line)
-            && unscoped_lines.len() < MAX_MANAGER_UNSCOPED_LINES_FALLBACK
-        {
-            unscoped_lines.push(line);
-        }
-    }
-    vm_lines.reverse();
-    if !vm_lines.is_empty() && unscoped_lines.len() > MAX_MANAGER_UNSCOPED_LINES_WITH_VM {
-        unscoped_lines.truncate(MAX_MANAGER_UNSCOPED_LINES_WITH_VM);
-    }
-    unscoped_lines.reverse();
-
-    if vm_lines.is_empty() && unscoped_lines.is_empty() {
+    let mut lines: Vec<_> = content
+        .lines()
+        .rev()
+        .filter(|line| {
+            line.split_ascii_whitespace().any(|field| {
+                field
+                    .strip_prefix("vm_id=")
+                    .is_some_and(|id| id.trim_matches('"') == vm_id)
+            })
+        })
+        .take(MAX_MANAGER_VM_LINES)
+        .collect();
+    if lines.is_empty() {
         return String::new();
     }
-    let mut out = String::new();
-    if !vm_lines.is_empty() {
-        out.push_str(&format!(
-            "\nrecent manager.log lines for {vm_id} ({}):\n  ",
-            mgr_log.display()
-        ));
-        out.push_str(&vm_lines.join("\n  "));
-    }
-    if !unscoped_lines.is_empty() {
-        out.push_str(&format!(
-            "\nrecent unscoped manager.log fallback lines ({}):\n  ",
-            mgr_log.display()
-        ));
-        out.push_str(&unscoped_lines.join("\n  "));
-    }
-    out
+    lines.reverse();
+    format!(
+        "\nrecent manager.log lines for {vm_id} ({}):\n  {}",
+        mgr_log.display(),
+        lines.join("\n  ")
+    )
 }
 
 async fn wait_vm_agent_ready(
@@ -884,22 +785,18 @@ async fn wait_vm_agent_ready(
                             &preserved.excerpt,
                         );
                         if preserved.is_empty {
-                            let mgr_log = client.data_dir().join("manager.log");
-                            s.push_str(&format!(
-                                "\nserial.log is empty (VMM likely failed before booting; check {} — e.g. re-sign nai-vmm with ./scripts/sign-vmm.sh if HV_DENIED)",
-                                mgr_log.display()
-                            ));
+                            s.push_str("\nserial.log is empty (VMM likely failed before booting; re-sign nai-vmm with ./scripts/sign-vmm.sh if HV_DENIED)");
                         }
                         s
                     })
                     .unwrap_or_default();
-                let mgr_diag = format_manager_log_diagnostics(client.data_dir(), vm_id);
+                let vm_diag = format_vm_log_diagnostics(client.data_dir(), vm_id);
                 let rpc_hint = last_rpc_err
                     .as_deref()
                     .map(|e| format!("\nlast agent RPC error: {e}"))
                     .unwrap_or_default();
                 bail!(
-                    "temporary VM '{vm_id}' exited prematurely (state={state}){rpc_hint}{diag}{mgr_diag}"
+                    "temporary VM '{vm_id}' exited prematurely (state={state}){rpc_hint}{diag}{vm_diag}"
                 );
             }
         }
@@ -909,13 +806,13 @@ async fn wait_vm_agent_ready(
                     format_serial_diagnostics(preserved.saved_path.as_deref(), &preserved.excerpt)
                 })
                 .unwrap_or_default();
-            let mgr_diag = format_manager_log_diagnostics(client.data_dir(), vm_id);
+            let vm_diag = format_vm_log_diagnostics(client.data_dir(), vm_id);
             let rpc_hint = last_rpc_err
                 .as_deref()
                 .map(|e| format!("\nlast agent RPC error: {e}"))
                 .unwrap_or_default();
             bail!(
-                "VM '{vm_id}' did not reach nai-agent readiness within {timeout:?}{rpc_hint}{diag}{mgr_diag}"
+                "VM '{vm_id}' did not reach nai-agent readiness within {timeout:?}{rpc_hint}{diag}{vm_diag}"
             );
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2110,10 +2007,10 @@ normal boot line 2
     }
 
     #[test]
-    fn format_manager_log_diagnostics_filters_relevant_vmm_and_hv_errors() {
+    fn format_vm_log_diagnostics_prefers_private_output_and_excludes_unscoped_errors() {
         let tmp = tempfile::tempdir().unwrap();
         // Missing manager.log returns empty string
-        assert!(format_manager_log_diagnostics(tmp.path(), "init-stock-1234").is_empty());
+        assert!(format_vm_log_diagnostics(tmp.path(), "init-stock-1234").is_empty());
 
         let mgr_log = tmp.path().join("manager.log");
         fs::write(
@@ -2127,16 +2024,23 @@ Error: HVF call hv_vm_create failed: HV_DENIED (missing com.apple.security.hyper
         )
         .unwrap();
 
-        let out = format_manager_log_diagnostics(tmp.path(), "init-stock-1234");
+        let out = format_vm_log_diagnostics(tmp.path(), "init-stock-1234");
         assert!(out.contains("recent manager.log lines for init-stock-1234"));
-        assert!(out.contains("recent unscoped manager.log fallback lines"));
-        assert!(out.contains("HV_DENIED"));
+        assert!(!out.contains("HV_DENIED"));
         assert!(out.contains("init-stock-1234"));
         assert!(!out.contains("unrelated line"));
+
+        let dir = tmp.path().join("run/init-stock-1234");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("vmm.log"), b"\xffnative failure\n").unwrap();
+        let out = format_vm_log_diagnostics(tmp.path(), "init-stock-1234");
+        assert!(out.contains("native failure"));
+        assert!(!out.contains("manager.log"));
+        assert!(!out.contains("HV_DENIED"));
     }
 
     #[test]
-    fn format_manager_log_diagnostics_scopes_to_target_vm_when_other_vm_warns_follow() {
+    fn format_vm_log_diagnostics_scopes_to_target_vm_when_other_vm_warns_follow() {
         let tmp = tempfile::tempdir().unwrap();
         let mgr_log = tmp.path().join("manager.log");
         let mut log = String::from(
@@ -2157,7 +2061,7 @@ Error: HVF call hv_vm_create failed: HV_DENIED (missing com.apple.security.hyper
         );
         fs::write(&mgr_log, log).unwrap();
 
-        let out = format_manager_log_diagnostics(tmp.path(), "init-stock-target");
+        let out = format_vm_log_diagnostics(tmp.path(), "init-stock-target");
         assert!(out.contains("recent manager.log lines for init-stock-target"));
         assert!(out.contains("pid=1001"));
         assert!(out.contains("vm_id=init-stock-target exit_status=exit status: 1"));
@@ -2167,7 +2071,7 @@ Error: HVF call hv_vm_create failed: HV_DENIED (missing com.apple.security.hyper
     }
 
     #[test]
-    fn format_manager_log_diagnostics_bounds_bytes_read_from_large_log() {
+    fn format_vm_log_diagnostics_bounds_bytes_read_from_large_log() {
         let tmp = tempfile::tempdir().unwrap();
         let mgr_log = tmp.path().join("manager.log");
         let mut log = String::with_capacity(MAX_MANAGER_LOG_READ_BYTES + 64 * 1024);
@@ -2184,7 +2088,7 @@ Error: HVF call hv_vm_create failed: HV_DENIED (missing com.apple.security.hyper
         );
         fs::write(&mgr_log, log).unwrap();
 
-        let out = format_manager_log_diagnostics(tmp.path(), "init-stock-bound");
+        let out = format_vm_log_diagnostics(tmp.path(), "init-stock-bound");
         assert!(out.contains("RECENT_IN_WINDOW"));
         assert!(!out.contains("STALE_BEFORE_WINDOW"));
     }
