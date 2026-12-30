@@ -31,7 +31,16 @@ pub async fn handle(client: &NaiClient, sub: MountCmd, out: OutputCtx) -> Result
         MountCmd::Sync { vm_id } => {
             let url = format!("/v1/vms/{}/mounts/sync", percent_encode(&vm_id));
             let val = client.post_json(&url, &json!({})).await?;
-            out.print_value(&val)
+            out.print_value(&val)?;
+            if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                let err = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("guest mount reconciliation failed");
+                anyhow::bail!("{err}");
+            }
+            Ok(())
         }
     }
 }

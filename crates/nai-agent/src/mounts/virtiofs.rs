@@ -1,10 +1,10 @@
 //! `virtio-fs` mounting and macOS `.app` bundle wrapper + LaunchServices registration.
 
 use super::{
-    copy_up_if_volume_empty, current_mount_table, dir_has_user_entries, find_mount_source,
+    copy_up_if_volume_empty, current_mount_table, dir_has_user_entries, find_mount_entry,
     is_path_mounted, run_umount,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -28,6 +28,60 @@ fn app_backing_mountpoint(tag: &str, guest_path: &Path) -> PathBuf {
 
 fn is_virtiofs_source(src: &str, tag: &str) -> bool {
     src == "virtio-fs" || src == tag
+}
+
+/// Check whether an existing `/sbin/mount` option list matches the requested read-only mode.
+fn virtiofs_mount_opts_match(existing_opts: &str, read_only: bool) -> bool {
+    let mounted_ro = existing_opts.split(',').any(|o| o.trim() == "read-only");
+    mounted_ro == read_only
+}
+
+/// Return true only when an existing mount entry at the target mountpoint can be safely reused
+/// without unmounting first. Forced remounts (e.g. fork rebinds scheduled via `unmount_paths`),
+/// non-virtio-fs sources, and RO/RW mode mismatches must always unmount and remount.
+fn can_reuse_existing_virtiofs_mount(
+    existing_src: &str,
+    existing_opts: &str,
+    tag: &str,
+    read_only: bool,
+    force_remount: bool,
+) -> bool {
+    !force_remount
+        && is_virtiofs_source(existing_src, tag)
+        && virtiofs_mount_opts_match(existing_opts, read_only)
+}
+
+fn classify_live_access_error(tag: &str, mountpoint: &Path, err: &std::io::Error) -> anyhow::Error {
+    if err.raw_os_error() == Some(nix::libc::EPERM) {
+        anyhow!(
+            "virtio-fs share '{tag}' mounted at {} but live directory read was denied \
+             (EPERM / Operation not permitted). On SIP-enabled macOS guests this typically \
+             indicates macOS TCC kTCCServiceSystemPolicyNetworkVolumes denial for the \
+             LaunchDaemon agent (auid=0); verify guest TCC authorization or run within an \
+             authorized user session",
+            mountpoint.display()
+        )
+    } else {
+        anyhow!(
+            "virtio-fs share '{tag}' mounted at {} but live directory read probe failed: {err}",
+            mountpoint.display()
+        )
+    }
+}
+
+/// Non-mutating live readability probe executed after mounting a `virtio-fs` share.
+/// Works identically for `:ro` and `:rw` mounts and immediately surfaces macOS TCC
+/// `kTCCServiceSystemPolicyNetworkVolumes` `EPERM` denials instead of reporting a silent success.
+fn probe_virtiofs_live_access(mountpoint: &Path, tag: &str) -> Result<()> {
+    match std::fs::read_dir(mountpoint) {
+        Ok(mut entries) => {
+            if let Some(Err(e)) = entries.next() {
+                return Err(classify_live_access_error(tag, mountpoint, &e));
+            }
+            Ok(())
+        }
+        Err(e) => Err(classify_live_access_error(tag, mountpoint, &e)),
+    }
 }
 
 /// Returns true if `path` is a local `.app` wrapper directory backed by `APP_BACKING_ROOT`.
@@ -56,14 +110,27 @@ fn invoke_mount_virtiofs(
     read_only: bool,
     uid: Option<u32>,
     gid: Option<u32>,
+    force_remount: bool,
 ) -> Result<bool> {
     let table = current_mount_table();
-    if let Some(existing_src) = find_mount_source(&table, mountpoint) {
-        if is_virtiofs_source(&existing_src, tag) {
+    if let Some((existing_src, existing_opts)) = find_mount_entry(&table, mountpoint) {
+        if can_reuse_existing_virtiofs_mount(
+            &existing_src,
+            &existing_opts,
+            tag,
+            read_only,
+            force_remount,
+        ) {
             return Ok(false);
         }
-        // Different source mounted on same path (e.g. rebound fork slot): unmount first.
-        let _ = run_umount(mountpoint);
+        // Stale binding, different source, or access-mode mismatch at the same path: unmount
+        // first and fail loudly if the stale mount cannot be safely invalidated.
+        run_umount(mountpoint).with_context(|| {
+            format!(
+                "unmount stale mount at {} before mounting virtio-fs '{tag}'",
+                mountpoint.display()
+            )
+        })?;
     }
 
     std::fs::create_dir_all(mountpoint)
@@ -104,6 +171,7 @@ pub(super) fn mount_virtiofs(
     uid: Option<u32>,
     gid: Option<u32>,
     copy_up: bool,
+    force_remount: bool,
 ) -> Result<String> {
     // On macOS, mounting a filesystem directly on `/Applications/Foo.app` turns that path into a
     // volume root (`VV_ROOT` / `NSURLIsVolumeKey = true`), causing Finder to open it as a folder
@@ -113,14 +181,21 @@ pub(super) fn mount_virtiofs(
     // symlinked top-level entries (`Contents`, etc.) fixes Finder, Dock, `open`, and `lsregister`.
     if is_app_bundle(guest_path) {
         let backing = app_backing_mountpoint(tag, guest_path);
-        let freshly_mounted = invoke_mount_virtiofs(tag, &backing, read_only, uid, gid)?;
+        let freshly_mounted =
+            invoke_mount_virtiofs(tag, &backing, read_only, uid, gid, force_remount)?;
+        probe_virtiofs_live_access(&backing, tag)?;
         if is_path_mounted(guest_path) {
-            let _ = run_umount(guest_path);
+            run_umount(guest_path).with_context(|| {
+                format!(
+                    "unmount direct mount at {} before creating .app wrapper",
+                    guest_path.display()
+                )
+            })?;
         }
         std::fs::create_dir_all(guest_path)
             .with_context(|| format!("create .app wrapper {}", guest_path.display()))?;
         for entry in std::fs::read_dir(&backing)
-            .with_context(|| format!("read backing .app dir {}", backing.display()))?
+            .map_err(|e| classify_live_access_error(tag, &backing, &e))?
         {
             let entry = entry?;
             let name = entry.file_name();
@@ -165,14 +240,16 @@ pub(super) fn mount_virtiofs(
             tag.replace('/', "_")
         ));
         let _ = std::fs::remove_dir_all(&staging);
-        if invoke_mount_virtiofs(tag, &staging, false, uid, gid).is_ok() {
+        if invoke_mount_virtiofs(tag, &staging, false, uid, gid, true).is_ok() {
             copied_up = copy_up_if_volume_empty(guest_path, &staging).unwrap_or(false);
             let _ = run_umount(&staging);
             let _ = std::fs::remove_dir_all(&staging);
         }
     }
 
-    let freshly_mounted = invoke_mount_virtiofs(tag, guest_path, read_only, uid, gid)?;
+    let freshly_mounted =
+        invoke_mount_virtiofs(tag, guest_path, read_only, uid, gid, force_remount)?;
+    probe_virtiofs_live_access(guest_path, tag)?;
     if !freshly_mounted {
         return Ok(format!("already mounted ({tag})"));
     }
@@ -195,4 +272,92 @@ fn maybe_register_app_bundle(guest_path: &Path) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn can_reuse_existing_virtiofs_mount_rejects_force_remount_and_mode_mismatch() {
+        let rw_opts = "AppleVirtIOFS, nodev, nosuid";
+        let ro_opts = "AppleVirtIOFS, nodev, nosuid, read-only";
+
+        assert!(can_reuse_existing_virtiofs_mount(
+            "virtio-fs",
+            rw_opts,
+            "work",
+            false,
+            false
+        ));
+        assert!(can_reuse_existing_virtiofs_mount(
+            "work", ro_opts, "work", true, false
+        ));
+
+        // Rebound fork slot (`force_remount = true`) must NEVER accept an existing generic mount.
+        assert!(!can_reuse_existing_virtiofs_mount(
+            "virtio-fs",
+            rw_opts,
+            "work",
+            false,
+            true
+        ));
+        assert!(!can_reuse_existing_virtiofs_mount(
+            "work", ro_opts, "work", true, true
+        ));
+
+        // Read-only / read-write mode mismatch must force remount.
+        assert!(!can_reuse_existing_virtiofs_mount(
+            "virtio-fs",
+            rw_opts,
+            "work",
+            true,
+            false
+        ));
+        assert!(!can_reuse_existing_virtiofs_mount(
+            "virtio-fs",
+            ro_opts,
+            "work",
+            false,
+            false
+        ));
+
+        // Non-virtio-fs source must not be reused.
+        assert!(!can_reuse_existing_virtiofs_mount(
+            "/dev/disk3s1",
+            rw_opts,
+            "work",
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn probe_virtiofs_live_access_and_eperm_tcc_diagnostic() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("hello"), b"ok").unwrap();
+        probe_virtiofs_live_access(tmp.path(), "work").unwrap();
+
+        let eperm = std::io::Error::from_raw_os_error(nix::libc::EPERM);
+        let msg =
+            classify_live_access_error("work", Path::new("/private/tmp/work"), &eperm).to_string();
+        assert!(msg.contains("EPERM"), "{msg}");
+        assert!(
+            msg.contains("kTCCServiceSystemPolicyNetworkVolumes"),
+            "{msg}"
+        );
+        assert!(msg.contains("/private/tmp/work"), "{msg}");
+
+        let eio = std::io::Error::from_raw_os_error(nix::libc::EIO);
+        let eio_msg =
+            classify_live_access_error("work", Path::new("/private/tmp/work"), &eio).to_string();
+        assert!(
+            eio_msg.contains("live directory read probe failed"),
+            "{eio_msg}"
+        );
+        assert!(
+            !eio_msg.contains("kTCCServiceSystemPolicyNetworkVolumes"),
+            "{eio_msg}"
+        );
+    }
 }

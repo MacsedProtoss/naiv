@@ -1,6 +1,7 @@
 use super::{disk, virtiofs, MountResultItem};
 use anyhow::{bail, Context, Result};
 use nai_protocol::{AgentMountDirective, AgentMountKind};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -11,6 +12,11 @@ pub fn reconcile_mounts(
 ) -> (bool, Vec<MountResultItem>, Option<String>) {
     let mut items = Vec::new();
     let mut errors = Vec::new();
+    let unmount_set: HashSet<String> = unmount_paths
+        .iter()
+        .map(|p| normalize_guest_mount_key(p))
+        .collect();
+    let mut failed_unmounts: HashSet<String> = HashSet::new();
 
     // 1. Unmount stale paths from parent snapshot first (reverse depth order so nested paths unmount cleanly).
     let mut to_unmount = unmount_paths.to_vec();
@@ -39,6 +45,7 @@ pub fn reconcile_mounts(
                 }),
                 Err(e) => {
                     let msg = format!("{e:#}");
+                    failed_unmounts.insert(normalize_guest_mount_key(path));
                     errors.push(format!("unmount {}: {msg}", path.display()));
                     items.push(MountResultItem {
                         target: path.display().to_string(),
@@ -59,6 +66,21 @@ pub fn reconcile_mounts(
                     .guest_path
                     .clone()
                     .unwrap_or_else(|| PathBuf::from(format!("/Volumes/{tag}")));
+                let target_key = normalize_guest_mount_key(&target);
+                if failed_unmounts.contains(&target_key) {
+                    let msg =
+                        "skipped mount: previous unmount of stale binding at this path failed"
+                            .to_string();
+                    errors.push(format!("virtio-fs {tag} -> {}: {msg}", target.display()));
+                    items.push(MountResultItem {
+                        target: target.display().to_string(),
+                        kind: format!("virtio-fs:{tag}"),
+                        ok: false,
+                        detail: msg,
+                    });
+                    continue;
+                }
+                let force_remount = unmount_set.contains(&target_key);
                 match virtiofs::mount_virtiofs(
                     tag,
                     &target,
@@ -66,6 +88,7 @@ pub fn reconcile_mounts(
                     *uid,
                     *gid,
                     directive.copy_up,
+                    force_remount,
                 ) {
                     Ok(detail) => items.push(MountResultItem {
                         target: target.display().to_string(),
@@ -97,12 +120,34 @@ pub fn reconcile_mounts(
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| format!("serial:{serial}"));
+                let target_key = directive
+                    .guest_path
+                    .as_deref()
+                    .map(normalize_guest_mount_key);
+                if target_key
+                    .as_ref()
+                    .is_some_and(|k| failed_unmounts.contains(k))
+                {
+                    let msg =
+                        "skipped mount: previous unmount of stale binding at this path failed"
+                            .to_string();
+                    errors.push(format!("virtio-blk {serial}: {msg}"));
+                    items.push(MountResultItem {
+                        target: target_label,
+                        kind: format!("virtio-blk:{serial}"),
+                        ok: false,
+                        detail: msg,
+                    });
+                    continue;
+                }
+                let force_remount = target_key.as_ref().is_some_and(|k| unmount_set.contains(k));
                 match disk::mount_virtioblk(
                     serial,
                     directive.guest_path.as_deref(),
                     directive.read_only,
                     fs_type.as_deref(),
                     directive.copy_up,
+                    force_remount,
                     disk::DiskOwnerOptions {
                         uid: *uid,
                         gid: *gid,
@@ -158,15 +203,73 @@ pub(super) fn current_mount_table() -> String {
         .unwrap_or_default()
 }
 
+/// Normalize a macOS guest mount path for lexical comparison (strip trailing slashes except `/`
+/// and expand macOS root symlinks `/tmp`, `/var`, `/etc` -> `/private/{tmp,var,etc}`).
+fn normalize_guest_mount_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = if raw.len() > 1 {
+        raw.trim_end_matches('/')
+    } else {
+        raw.as_ref()
+    };
+    let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
+    for prefix in ["/tmp", "/var", "/etc"] {
+        if trimmed == prefix {
+            return format!("/private{prefix}");
+        }
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if rest.starts_with('/') {
+                return format!("/private{prefix}{rest}");
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn candidate_mount_paths(guest_path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |s: String| {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    let raw = guest_path.to_string_lossy();
+    let trimmed = if raw.len() > 1 {
+        raw.trim_end_matches('/')
+    } else {
+        raw.as_ref()
+    };
+    let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
+    push_unique(trimmed.to_string());
+    push_unique(normalize_guest_mount_key(guest_path));
+    if let Ok(canon) = std::fs::canonicalize(guest_path) {
+        let canon_s = canon.to_string_lossy();
+        let canon_trimmed = if canon_s.len() > 1 {
+            canon_s.trim_end_matches('/')
+        } else {
+            canon_s.as_ref()
+        };
+        push_unique(canon_trimmed.to_string());
+    }
+    out
+}
+
 /// Parse `/sbin/mount` output lines of the form `<source> on <mountpoint> (<opts>)`.
+/// Matches the given `guest_path` as well as trailing-slash-stripped, macOS `/private/...`
+/// symlink-expanded, and canonicalized forms so `/tmp/work` matches `/private/tmp/work`.
 pub(super) fn find_mount_entry(mount_table: &str, guest_path: &Path) -> Option<(String, String)> {
-    let needle = format!(" on {} (", guest_path.display());
+    let needles: Vec<String> = candidate_mount_paths(guest_path)
+        .into_iter()
+        .map(|p| format!(" on {p} ("))
+        .collect();
     for line in mount_table.lines() {
-        if let Some(idx) = line.find(&needle) {
-            let src = line[..idx].trim().to_string();
-            let rest = &line[idx + needle.len()..];
-            let opts = rest.strip_suffix(')').unwrap_or(rest).trim().to_string();
-            return Some((src, opts));
+        for needle in &needles {
+            if let Some(idx) = line.find(needle.as_str()) {
+                let src = line[..idx].trim().to_string();
+                let rest = &line[idx + needle.len()..];
+                let opts = rest.strip_suffix(')').unwrap_or(rest).trim().to_string();
+                return Some((src, opts));
+            }
         }
     }
     None
@@ -239,10 +342,13 @@ pub(super) fn run_umount(path: &Path) -> Result<String> {
 
 pub(super) fn run_umount_with_mode(path: &Path, force: bool) -> Result<String> {
     if let Some(backing) = virtiofs::unwrap_app_backing(path) {
+        // Unmount the backing virtio-fs mount FIRST so a failed unmount never orphans
+        // `/private/var/nai-mounts/<tag>/...` by deleting the wrapper symlink prematurely.
+        let res = run_umount_with_mode(&backing, force)?;
         if force {
             let _ = std::fs::remove_dir_all(path);
         }
-        return run_umount_with_mode(&backing, force);
+        return Ok(res);
     }
 
     let out = Command::new("/sbin/umount")
@@ -250,6 +356,12 @@ pub(super) fn run_umount_with_mode(path: &Path, force: bool) -> Result<String> {
         .output()
         .with_context(|| format!("invoke /sbin/umount {}", path.display()))?;
     if out.status.success() {
+        if is_path_mounted(path) {
+            bail!(
+                "umount {} exited 0 but path is still present in mount table",
+                path.display()
+            );
+        }
         return Ok("unmounted".into());
     }
     if !force {
@@ -264,6 +376,12 @@ pub(super) fn run_umount_with_mode(path: &Path, force: bool) -> Result<String> {
         .output()
         .with_context(|| format!("invoke /sbin/umount -f {}", path.display()))?;
     if forced.status.success() {
+        if is_path_mounted(path) {
+            bail!(
+                "umount -f {} exited 0 but path is still present in mount table",
+                path.display()
+            );
+        }
         return Ok("force-unmounted".into());
     }
     bail!(
@@ -297,6 +415,43 @@ mod tests {
             Some("workspace")
         );
         assert_eq!(find_mount_source(table, Path::new("/missing")), None);
+    }
+
+    #[test]
+    fn find_mount_source_matches_macos_symlink_prefixes_and_trailing_slashes() {
+        let table = "virtio-fs on /private/tmp/work (AppleVirtIOFS, nodev, nosuid)\n\
+                     virtio-fs on /private/var/data (AppleVirtIOFS, nodev, nosuid, read-only)\n\
+                     virtio-fs on /private/etc/cfg (AppleVirtIOFS, nodev, nosuid, read-only)\n";
+        assert_eq!(
+            find_mount_source(table, Path::new("/tmp/work")).as_deref(),
+            Some("virtio-fs")
+        );
+        assert_eq!(
+            find_mount_source(table, Path::new("/tmp/work/")).as_deref(),
+            Some("virtio-fs")
+        );
+        assert_eq!(
+            find_mount_source(table, Path::new("/private/tmp/work/")).as_deref(),
+            Some("virtio-fs")
+        );
+        assert_eq!(
+            find_mount_source(table, Path::new("/var/data")).as_deref(),
+            Some("virtio-fs")
+        );
+        assert_eq!(
+            find_mount_source(table, Path::new("/etc/cfg")).as_deref(),
+            Some("virtio-fs")
+        );
+        assert_eq!(
+            normalize_guest_mount_key(Path::new("/tmp/work/")),
+            "/private/tmp/work"
+        );
+        assert_eq!(
+            normalize_guest_mount_key(Path::new("/private/tmp/work")),
+            "/private/tmp/work"
+        );
+        // Must not corrupt non-prefix paths like `/tmpfs`.
+        assert_eq!(normalize_guest_mount_key(Path::new("/tmpfs")), "/tmpfs");
     }
 
     #[test]

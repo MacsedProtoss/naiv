@@ -141,6 +141,95 @@ pub(crate) fn verify_agent_mounts_response(resp: &Value, context_label: &str) ->
     Ok(())
 }
 
+/// Strictly validate an `apply_mounts` or `apply_resume` response, requiring positive
+/// acknowledgement (`ok == true`) for every requested mount and verifying that rebound
+/// mountpoints (present in both `expected_unmounts` and `expected_mounts`) were freshly
+/// mounted rather than accepted as stale `"already mounted"` entries.
+pub(crate) fn verify_agent_reconcile_response(
+    resp: &Value,
+    expected_mounts: &[AgentMountDirective],
+    expected_unmounts: &[PathBuf],
+    context_label: &str,
+) -> Result<()> {
+    verify_agent_mounts_response(resp, context_label)?;
+    if expected_mounts.is_empty() && expected_unmounts.is_empty() {
+        return Ok(());
+    }
+    let items = resp
+        .get("mounts")
+        .and_then(|v| v.as_array())
+        .with_context(|| {
+            format!("{context_label}: agent response missing `mounts` acknowledgement array")
+        })?;
+
+    for item in items {
+        if item.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            let target = item.get("target").and_then(|v| v.as_str()).unwrap_or("?");
+            let detail = item
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .unwrap_or("missing positive acknowledgement");
+            bail!("{context_label}: {target}: {detail}");
+        }
+    }
+
+    let rebound_targets: std::collections::HashSet<String> = expected_unmounts
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+
+    for directive in expected_mounts {
+        let (expected_target, expected_kind) = match &directive.kind {
+            nai_protocol::AgentMountKind::VirtioFs { tag, .. } => (
+                directive
+                    .guest_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| format!("/Volumes/{tag}")),
+                format!("virtio-fs:{tag}"),
+            ),
+            nai_protocol::AgentMountKind::VirtioBlk { serial, .. } => (
+                directive
+                    .guest_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| format!("serial:{serial}")),
+                format!("virtio-blk:{serial}"),
+            ),
+        };
+        let matched = items.iter().find(|item| {
+            item.get("kind").and_then(|v| v.as_str()) == Some(expected_kind.as_str())
+                && item.get("target").and_then(|v| v.as_str()) == Some(expected_target.as_str())
+                && item.get("ok").and_then(|v| v.as_bool()) == Some(true)
+        });
+        let Some(item) = matched else {
+            bail!(
+                "{context_label}: missing positive acknowledgement for {expected_kind} -> {expected_target}"
+            );
+        };
+        if rebound_targets.contains(&expected_target) {
+            let detail = item.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+            if detail.starts_with("already mounted") {
+                bail!(
+                    "{context_label}: rebound mount {expected_kind} -> {expected_target} was not freshly mounted (agent reported '{detail}')"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn paths_equal_canonical(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 pub(crate) fn build_agent_directives(mounts: &[MountSpec]) -> Vec<AgentMountDirective> {
     nai_protocol::mounts_to_agent_directives(mounts)
 }
@@ -156,7 +245,8 @@ pub(crate) fn build_agent_directives(mounts: &[MountSpec]) -> Vec<AgentMountDire
 /// - Existing `VirtioBlk` slots can be overridden by matching `id` (or inherited in `:ro`/`:cow`).
 ///   Adding brand-new `VirtioBlk` PCIe devices on fork is rejected with a clear error.
 /// - Returns `(effective_mounts, unmount_paths)` where `unmount_paths` lists stale parent
-///   mountpoints that changed guest path on a rebound slot.
+///   mountpoints that changed guest path, host path, access mode, ownership, or FUSE options
+///   on a rebound slot (including same-guest-path rebinds).
 pub(crate) fn reconcile_fork_mounts(
     parent_slots: &[SnapshotMountSlot],
     requested: &[MountSpec],
@@ -193,7 +283,26 @@ pub(crate) fn reconcile_fork_mounts(
                 if let Some(pos) = matched_pos {
                     let mut b = req_binds[pos].take().unwrap();
                     if let Some(ref old_gp) = slot.guest_path {
-                        if old_gp != &b.guest_path {
+                        let guest_path_changed = old_gp != &b.guest_path;
+                        let host_path_changed = slot
+                            .host_path
+                            .as_ref()
+                            .is_none_or(|old_hp| !paths_equal_canonical(old_hp, &b.host_path));
+                        let mode_changed = slot.read_only != b.read_only;
+                        let owner_changed = slot.uid != b.uid || slot.gid != b.gid;
+                        let old_cache = slot.cache.unwrap_or(if slot.read_only {
+                            nai_protocol::FsCacheMode::Always
+                        } else {
+                            nai_protocol::FsCacheMode::Auto
+                        });
+                        let fs_opts_changed =
+                            old_cache != b.effective_cache_mode() || slot.xattr != b.xattr;
+                        if guest_path_changed
+                            || host_path_changed
+                            || mode_changed
+                            || owner_changed
+                            || fs_opts_changed
+                        {
                             unmount_paths.push(old_gp.clone());
                         }
                     }
@@ -214,7 +323,16 @@ pub(crate) fn reconcile_fork_mounts(
                 if let Some(pos) = matched_pos {
                     let mut d = req_disks[pos].take().unwrap();
                     if let Some(ref old_gp) = slot.guest_path {
-                        if d.guest_path.as_ref() != Some(old_gp) {
+                        let guest_path_changed = d.guest_path.as_ref() != Some(old_gp);
+                        let host_path_changed = slot
+                            .host_path
+                            .as_ref()
+                            .is_none_or(|old_hp| !paths_equal_canonical(old_hp, &d.source_path));
+                        let mode_changed = slot.read_only != (d.mode == DiskMountMode::ReadOnly);
+                        let owner_changed =
+                            slot.uid != d.uid || slot.gid != d.gid || slot.no_owners != d.no_owners;
+                        if guest_path_changed || host_path_changed || mode_changed || owner_changed
+                        {
                             unmount_paths.push(old_gp.clone());
                         }
                     }
@@ -225,15 +343,34 @@ pub(crate) fn reconcile_fork_mounts(
         }
     }
 
-    // Pass 2: assign remaining requested Bind mounts into free reserved VirtioFs slots
+    // Pass 2: assign remaining requested Bind mounts into free reserved VirtioFs slots.
+    // Prefer truly unbound reserved slots first; only reuse a previously-bound reserved slot
+    // (unmounting its prior guest_path) if no unbound reserved slots remain.
     for req_opt in &mut req_binds {
         let Some(mut b) = req_opt.take() else {
             continue;
         };
-        let free_reserved = parent_slots.iter().enumerate().position(|(idx, slot)| {
-            slot.kind == MountSlotKind::VirtioFs && slot.reserved && slot_binds[idx].is_none()
-        });
+        let free_reserved = parent_slots
+            .iter()
+            .enumerate()
+            .position(|(idx, slot)| {
+                slot.kind == MountSlotKind::VirtioFs
+                    && slot.reserved
+                    && slot.guest_path.is_none()
+                    && slot.host_path.is_none()
+                    && slot_binds[idx].is_none()
+            })
+            .or_else(|| {
+                parent_slots.iter().enumerate().position(|(idx, slot)| {
+                    slot.kind == MountSlotKind::VirtioFs
+                        && slot.reserved
+                        && slot_binds[idx].is_none()
+                })
+            });
         if let Some(idx) = free_reserved {
+            if let Some(ref old_gp) = parent_slots[idx].guest_path {
+                unmount_paths.push(old_gp.clone());
+            }
             b.tag = parent_slots[idx].tag_or_id.clone();
             slot_binds[idx] = Some(b);
         } else {
@@ -270,21 +407,25 @@ pub(crate) fn reconcile_fork_mounts(
                 }
                 if let Some(b) = slot_binds[idx].take() {
                     effective.push(MountSpec::Bind(b));
-                } else if !slot.reserved {
-                    if let (Some(hp), Some(gp)) = (&slot.host_path, &slot.guest_path) {
-                        effective.push(MountSpec::Bind(BindMountSpec {
-                            tag: slot.tag_or_id.clone(),
-                            volume_name: None,
-                            host_path: hp.clone(),
-                            guest_path: gp.clone(),
-                            read_only: slot.read_only,
-                            uid: slot.uid,
-                            gid: slot.gid,
-                            cache: slot.cache,
-                            xattr: slot.xattr,
-                            copy_up: false,
-                        }));
+                } else if slot.reserved {
+                    // Previously bound reserved slot is now unbound on this fork: schedule an
+                    // unmount so the guest does not retain a dead `-ENODEV` mountpoint.
+                    if let Some(ref old_gp) = slot.guest_path {
+                        unmount_paths.push(old_gp.clone());
                     }
+                } else if let (Some(hp), Some(gp)) = (&slot.host_path, &slot.guest_path) {
+                    effective.push(MountSpec::Bind(BindMountSpec {
+                        tag: slot.tag_or_id.clone(),
+                        volume_name: None,
+                        host_path: hp.clone(),
+                        guest_path: gp.clone(),
+                        read_only: slot.read_only,
+                        uid: slot.uid,
+                        gid: slot.gid,
+                        cache: slot.cache,
+                        xattr: slot.xattr,
+                        copy_up: false,
+                    }));
                 }
             }
             MountSlotKind::VirtioBlk => {
@@ -618,5 +759,231 @@ mod tests {
             "mounts": [{"target": "/private/var/ws-a", "kind": "virtio-blk:ws-a", "ok": true, "detail": "mounted"}]
         });
         assert!(verify_agent_mounts_response(&good_remount, "remount").is_ok());
+    }
+
+    #[test]
+    fn reconcile_fork_mounts_schedules_unmount_on_same_guest_path_host_or_mode_change() {
+        let mut work_slot = make_fs_slot(
+            6,
+            "work",
+            Some("/tmp/base/a"),
+            Some("/private/tmp/work"),
+            false,
+        );
+        work_slot.read_only = false;
+        work_slot.cache = Some(nai_protocol::FsCacheMode::Auto);
+        work_slot.xattr = FsXattrMode::On;
+
+        let tools_slot = make_fs_slot(
+            5,
+            nai_protocol::NAI_TOOLS_VIRTIOFS_TAG,
+            Some("/var/lib/nai/tools/sha256"),
+            Some(nai_protocol::NAI_TOOLS_GUEST_MOUNT_PATH),
+            false,
+        );
+        let parent_slots = vec![tools_slot, work_slot];
+
+        // 1. Same guest_path, different host_path (a -> b): MUST schedule unmount!
+        let req_host_change = vec![MountSpec::Bind(BindMountSpec {
+            tag: "work-new".into(),
+            volume_name: None,
+            host_path: PathBuf::from("/tmp/base/b"),
+            guest_path: PathBuf::from("/private/tmp/work"),
+            read_only: false,
+            uid: None,
+            gid: None,
+            cache: None,
+            xattr: FsXattrMode::On,
+            copy_up: false,
+        })];
+        let (eff, unmounts) = reconcile_fork_mounts(&parent_slots, &req_host_change).unwrap();
+        assert_eq!(unmounts, vec![PathBuf::from("/private/tmp/work")]);
+        assert_eq!(eff.len(), 1); // immutable nai-tools stays untouched/excluded
+        match &eff[0] {
+            MountSpec::Bind(b) => {
+                assert_eq!(b.tag, "work");
+                assert_eq!(b.host_path, PathBuf::from("/tmp/base/b"));
+            }
+            _ => panic!("expected bind"),
+        }
+
+        // 2. Same guest_path, same host_path, access mode flips RW -> RO: MUST schedule unmount!
+        let req_mode_change = vec![MountSpec::Bind(BindMountSpec {
+            tag: "work".into(),
+            volume_name: None,
+            host_path: PathBuf::from("/tmp/base/a"),
+            guest_path: PathBuf::from("/private/tmp/work"),
+            read_only: true,
+            uid: None,
+            gid: None,
+            cache: None,
+            xattr: FsXattrMode::On,
+            copy_up: false,
+        })];
+        let (_, unmounts_ro) = reconcile_fork_mounts(&parent_slots, &req_mode_change).unwrap();
+        assert_eq!(unmounts_ro, vec![PathBuf::from("/private/tmp/work")]);
+
+        // 3. Same guest_path, same host_path, same mode, uid changes: MUST schedule unmount!
+        let req_uid_change = vec![MountSpec::Bind(BindMountSpec {
+            tag: "work".into(),
+            volume_name: None,
+            host_path: PathBuf::from("/tmp/base/a"),
+            guest_path: PathBuf::from("/private/tmp/work"),
+            read_only: false,
+            uid: Some(501),
+            gid: None,
+            cache: None,
+            xattr: FsXattrMode::On,
+            copy_up: false,
+        })];
+        let (_, unmounts_uid) = reconcile_fork_mounts(&parent_slots, &req_uid_change).unwrap();
+        assert_eq!(unmounts_uid, vec![PathBuf::from("/private/tmp/work")]);
+
+        // 4. Completely unchanged binding: no unmount scheduled.
+        let req_same = vec![MountSpec::Bind(BindMountSpec {
+            tag: "work".into(),
+            volume_name: None,
+            host_path: PathBuf::from("/tmp/base/a"),
+            guest_path: PathBuf::from("/private/tmp/work"),
+            read_only: false,
+            uid: None,
+            gid: None,
+            cache: None,
+            xattr: FsXattrMode::On,
+            copy_up: false,
+        })];
+        let (_, unmounts_same) = reconcile_fork_mounts(&parent_slots, &req_same).unwrap();
+        assert!(unmounts_same.is_empty());
+    }
+
+    #[test]
+    fn verify_agent_reconcile_response_requires_positive_ack_and_fresh_rebind_mount() {
+        let mount_spec = MountSpec::Bind(BindMountSpec {
+            tag: "work".into(),
+            volume_name: None,
+            host_path: PathBuf::from("/tmp/base/b"),
+            guest_path: PathBuf::from("/private/tmp/work"),
+            read_only: false,
+            uid: None,
+            gid: None,
+            cache: None,
+            xattr: FsXattrMode::On,
+            copy_up: false,
+        });
+        let directives = build_agent_directives(&[mount_spec]);
+        let rebound_unmounts = vec![PathBuf::from("/private/tmp/work")];
+
+        // Negative acknowledgement rejected.
+        let neg = serde_json::json!({
+            "ok": false,
+            "error": "unmount /private/tmp/work: Operation not permitted",
+            "mounts": [
+                {"target": "/private/tmp/work", "kind": "unmount", "ok": false, "detail": "Operation not permitted"}
+            ]
+        });
+        assert!(
+            verify_agent_reconcile_response(&neg, &directives, &rebound_unmounts, "fork").is_err()
+        );
+
+        // Missing `mounts` array rejected.
+        let missing = serde_json::json!({"ok": true});
+        assert!(
+            verify_agent_reconcile_response(&missing, &directives, &rebound_unmounts, "fork")
+                .is_err()
+        );
+
+        // Rebound path reporting `already mounted` MUST be rejected.
+        let stale_reuse = serde_json::json!({
+            "ok": true,
+            "mounts": [
+                {"target": "/private/tmp/work", "kind": "virtio-fs:work", "ok": true, "detail": "already mounted (work)"}
+            ]
+        });
+        assert!(verify_agent_reconcile_response(
+            &stale_reuse,
+            &directives,
+            &rebound_unmounts,
+            "fork"
+        )
+        .is_err());
+
+        // Unchanged inherited mount (`unmounts` empty) MAY report `already mounted`.
+        assert!(verify_agent_reconcile_response(&stale_reuse, &directives, &[], "fork").is_ok());
+
+        // Freshly remounted rebound path with positive ACK succeeds.
+        let fresh = serde_json::json!({
+            "ok": true,
+            "mounts": [
+                {"target": "/private/tmp/work", "kind": "unmount", "ok": true, "detail": "unmounted"},
+                {"target": "/private/tmp/work", "kind": "virtio-fs:work", "ok": true, "detail": "mounted (work)"}
+            ]
+        });
+        assert!(
+            verify_agent_reconcile_response(&fresh, &directives, &rebound_unmounts, "fork").is_ok()
+        );
+
+        // Unmount-only reconciliation with an empty `mounts` array (already unmounted) succeeds.
+        let unmount_only_ok = serde_json::json!({"ok": true, "mounts": []});
+        assert!(
+            verify_agent_reconcile_response(&unmount_only_ok, &[], &rebound_unmounts, "fork")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn reconcile_fork_mounts_handles_previously_bound_reserved_slots_in_gen2_forks() {
+        // Warm-forked VM snapshot where `nai-slot-0` was bound to `/private/tmp/work` (`reserved: true`)
+        // and `nai-slot-1` is still truly unbound (`reserved: true, host_path: None, guest_path: None`).
+        let mut bound_reserved = make_fs_slot(
+            6,
+            "nai-slot-0",
+            Some("/tmp/base/a"),
+            Some("/private/tmp/work"),
+            true,
+        );
+        bound_reserved.read_only = false;
+        let free_reserved = make_fs_slot(7, "nai-slot-1", None, None, true);
+        let parent_slots = vec![bound_reserved.clone(), free_reserved];
+
+        // Case A: Requesting a different guest path MUST prefer truly unbound `nai-slot-1` AND
+        // schedule unmount of dropped bound reserved slot `nai-slot-0` (`/private/tmp/work`).
+        let req_other = vec![MountSpec::Bind(BindMountSpec {
+            tag: "other".into(),
+            volume_name: None,
+            host_path: PathBuf::from("/tmp/base/b"),
+            guest_path: PathBuf::from("/private/tmp/other"),
+            read_only: false,
+            uid: None,
+            gid: None,
+            cache: None,
+            xattr: FsXattrMode::On,
+            copy_up: false,
+        })];
+        let (eff_a, unmounts_a) = reconcile_fork_mounts(&parent_slots, &req_other).unwrap();
+        assert_eq!(eff_a.len(), 1);
+        match &eff_a[0] {
+            MountSpec::Bind(b) => {
+                assert_eq!(b.tag, "nai-slot-1");
+                assert_eq!(b.guest_path, PathBuf::from("/private/tmp/other"));
+            }
+            _ => panic!("expected bind"),
+        }
+        assert_eq!(unmounts_a, vec![PathBuf::from("/private/tmp/work")]);
+
+        // Case B: When NO truly unbound reserved slot remains, reusing `nai-slot-0` MUST still
+        // schedule unmount of its prior guest_path (`/private/tmp/work`).
+        let single_slot = vec![bound_reserved.clone()];
+        let (eff_b, unmounts_b) = reconcile_fork_mounts(&single_slot, &req_other).unwrap();
+        assert_eq!(eff_b.len(), 1);
+        match &eff_b[0] {
+            MountSpec::Bind(b) => assert_eq!(b.tag, "nai-slot-0"),
+            _ => panic!("expected bind"),
+        }
+        assert_eq!(unmounts_b, vec![PathBuf::from("/private/tmp/work")]);
+
+        // Case C: Forking with NO `-v` drops the previously-bound reserved slot and schedules unmount.
+        let (eff_c, unmounts_c) = reconcile_fork_mounts(&parent_slots, &[]).unwrap();
+        assert!(eff_c.is_empty());
+        assert_eq!(unmounts_c, vec![PathBuf::from("/private/tmp/work")]);
     }
 }

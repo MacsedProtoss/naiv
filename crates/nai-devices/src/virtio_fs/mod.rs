@@ -441,4 +441,339 @@ mod tests {
         let (bsize_64k, blocks_64k, _, _) = normalize_statfs_geometry(65536, 500, 200, 100);
         assert_eq!((bsize_64k, blocks_64k), (65536, 500));
     }
+
+    #[test]
+    fn snapshot_restore_rebind_fences_stale_session_and_isolates_siblings_and_gen2() {
+        let base =
+            std::env::temp_dir().join(format!("nai-virtiofs-fork-rebind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let dir_c = base.join("c");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+
+        std::fs::write(dir_a.join("only-a"), b"old\n").unwrap();
+        std::fs::write(dir_b.join("only-b"), b"new\n").unwrap();
+        std::fs::write(dir_c.join("only-c"), b"gen2\n").unwrap();
+        std::fs::write(dir_a.join("same"), b"AAA\n").unwrap();
+        std::fs::write(dir_b.join("same"), b"BBB\n").unwrap();
+        std::fs::write(dir_c.join("same"), b"CCC\n").unwrap();
+
+        let mem = VecMem::new(1024 * 1024);
+        let init_in = FuseInitIn {
+            major: FUSE_KERNEL_VERSION,
+            minor: FUSE_KERNEL_MINOR_VERSION,
+            max_readahead: 131072,
+            flags: FUSE_ASYNC_READ | FUSE_BIG_WRITES,
+        };
+
+        // 1. Parent VM bound to dir_a: lookup files, hold an open handle, write parent file, snapshot.
+        let parent = VirtioFsBackend::new(
+            "work",
+            Some(dir_a.clone()),
+            false,
+            FsCacheMode::Auto,
+            FsXattrMode::On,
+        )
+        .unwrap();
+        let (hdr, _) = send_fuse(&parent, &mem, FUSE_INIT, 0, struct_as_bytes(&init_in), 256);
+        assert_eq!(hdr.error, 0);
+
+        let (hdr, body) = send_fuse(&parent, &mem, FUSE_LOOKUP, FUSE_ROOT_ID, b"only-a\0", 256);
+        assert_eq!(hdr.error, 0);
+        let parent_only_a = read_struct::<FuseEntryOut>(&body).unwrap();
+
+        let (hdr, body) = send_fuse(&parent, &mem, FUSE_LOOKUP, FUSE_ROOT_ID, b"same\0", 256);
+        assert_eq!(hdr.error, 0);
+        let parent_same = read_struct::<FuseEntryOut>(&body).unwrap();
+
+        let open_ro = FuseOpenIn {
+            flags: LINUX_O_RDONLY,
+            open_flags: 0,
+        };
+        let (hdr, body) = send_fuse(
+            &parent,
+            &mem,
+            FUSE_OPEN,
+            parent_same.nodeid,
+            struct_as_bytes(&open_ro),
+            256,
+        );
+        assert_eq!(hdr.error, 0);
+        let parent_fh = read_struct::<FuseOpenOut>(&body).unwrap().fh;
+
+        let read_in = FuseReadIn {
+            fh: parent_fh,
+            offset: 0,
+            size: 64,
+            read_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        };
+        let (hdr, body) = send_fuse(
+            &parent,
+            &mem,
+            FUSE_READ,
+            parent_same.nodeid,
+            struct_as_bytes(&read_in),
+            256,
+        );
+        assert_eq!(hdr.error, 0);
+        assert_eq!(body, b"AAA\n");
+
+        let snap_gen1 = parent.snapshot();
+
+        // 2. Sibling 1 forks onto dir_b at the same slot.
+        let sibling1 = VirtioFsBackend::new(
+            "work",
+            Some(dir_b.clone()),
+            false,
+            FsCacheMode::Auto,
+            FsXattrMode::On,
+        )
+        .unwrap();
+        sibling1.restore_snapshot(&snap_gen1);
+
+        // Before guest unmounts & remounts (FUSE_INIT), stale session ops MUST be fenced with -ESTALE,
+        // while teardown/mountpoint resolution ops (GETATTR on root, STATFS, RELEASE, DESTROY) work.
+        let (hdr, _) = send_fuse(&sibling1, &mem, FUSE_LOOKUP, FUSE_ROOT_ID, b"only-a\0", 256);
+        assert_eq!(hdr.error, -LINUX_ESTALE);
+        let (hdr, _) = send_fuse(&sibling1, &mem, FUSE_LOOKUP, FUSE_ROOT_ID, b"only-b\0", 256);
+        assert_eq!(hdr.error, -LINUX_ESTALE);
+        let (hdr, _) = send_fuse(
+            &sibling1,
+            &mem,
+            FUSE_READ,
+            parent_same.nodeid,
+            struct_as_bytes(&read_in),
+            256,
+        );
+        assert_eq!(hdr.error, -LINUX_ESTALE);
+        let (hdr, _) = send_fuse(&sibling1, &mem, FUSE_OPENDIR, FUSE_ROOT_ID, &[], 256);
+        assert_eq!(hdr.error, -LINUX_ESTALE);
+
+        let ga_in = FuseGetattrIn {
+            getattr_flags: 0,
+            dummy: 0,
+            fh: 0,
+        };
+        let (hdr, _) = send_fuse(
+            &sibling1,
+            &mem,
+            FUSE_GETATTR,
+            parent_only_a.nodeid,
+            struct_as_bytes(&ga_in),
+            256,
+        );
+        assert_eq!(hdr.error, -LINUX_ESTALE);
+        let (hdr, body) = send_fuse(
+            &sibling1,
+            &mem,
+            FUSE_GETATTR,
+            FUSE_ROOT_ID,
+            struct_as_bytes(&ga_in),
+            256,
+        );
+        assert_eq!(hdr.error, 0);
+        assert_eq!(read_struct::<FuseAttrOut>(&body).unwrap().attr_valid, 0);
+        let (hdr, _) = send_fuse(&sibling1, &mem, FUSE_STATFS, FUSE_ROOT_ID, &[], 256);
+        assert_eq!(hdr.error, 0);
+
+        // Guest unmounts (DESTROY) -> stale session MUST remain fenced until FUSE_INIT arrives.
+        let (hdr, _) = send_fuse(&sibling1, &mem, FUSE_DESTROY, 0, &[], 64);
+        assert_eq!(hdr.error, 0);
+        let (hdr, _) = send_fuse(&sibling1, &mem, FUSE_LOOKUP, FUSE_ROOT_ID, b"only-b\0", 256);
+        assert_eq!(hdr.error, -LINUX_ESTALE);
+        let (hdr, _) = send_fuse(
+            &sibling1,
+            &mem,
+            FUSE_INIT,
+            0,
+            struct_as_bytes(&init_in),
+            256,
+        );
+        assert_eq!(hdr.error, 0);
+
+        let (hdr, _) = send_fuse(&sibling1, &mem, FUSE_LOOKUP, FUSE_ROOT_ID, b"only-a\0", 256);
+        assert_eq!(hdr.error, -LINUX_ENOENT);
+        let (hdr, body) = send_fuse(&sibling1, &mem, FUSE_LOOKUP, FUSE_ROOT_ID, b"only-b\0", 256);
+        assert_eq!(hdr.error, 0);
+        let sib1_only_b = read_struct::<FuseEntryOut>(&body).unwrap();
+        assert!(sib1_only_b.nodeid >= snap_gen1.next_inode);
+        assert!(sib1_only_b.generation > snap_gen1.generation);
+
+        let (hdr, body) = send_fuse(&sibling1, &mem, FUSE_LOOKUP, FUSE_ROOT_ID, b"same\0", 256);
+        assert_eq!(hdr.error, 0);
+        let sib1_same = read_struct::<FuseEntryOut>(&body).unwrap();
+        let (hdr, body) = send_fuse(
+            &sibling1,
+            &mem,
+            FUSE_OPEN,
+            sib1_same.nodeid,
+            struct_as_bytes(&open_ro),
+            256,
+        );
+        assert_eq!(hdr.error, 0);
+        let sib1_fh = read_struct::<FuseOpenOut>(&body).unwrap().fh;
+        let (hdr, body) = send_fuse(
+            &sibling1,
+            &mem,
+            FUSE_READ,
+            sib1_same.nodeid,
+            struct_as_bytes(&FuseReadIn {
+                fh: sib1_fh,
+                ..read_in
+            }),
+            256,
+        );
+        assert_eq!(hdr.error, 0);
+        assert_eq!(body, b"BBB\n");
+
+        // Write from sibling 1 lands strictly in dir_b (parent dir_a stays untouched).
+        let mut create_payload = struct_as_bytes(&FuseCreateIn {
+            flags: LINUX_O_RDWR | LINUX_O_CREAT | LINUX_O_TRUNC,
+            mode: 0o644,
+            umask: 0,
+            open_flags: 0,
+        })
+        .to_vec();
+        create_payload.extend_from_slice(b"result\0");
+        let (hdr, body) = send_fuse(
+            &sibling1,
+            &mem,
+            FUSE_CREATE,
+            FUSE_ROOT_ID,
+            &create_payload,
+            512,
+        );
+        assert_eq!(hdr.error, 0);
+        let create_open =
+            read_struct::<FuseOpenOut>(&body[std::mem::size_of::<FuseEntryOut>()..]).unwrap();
+        let mut wr_payload = struct_as_bytes(&FuseWriteIn {
+            fh: create_open.fh,
+            offset: 0,
+            size: 6,
+            write_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        })
+        .to_vec();
+        wr_payload.extend_from_slice(b"child1");
+        let (hdr, _) = send_fuse(&sibling1, &mem, FUSE_WRITE, FUSE_ROOT_ID, &wr_payload, 256);
+        assert_eq!(hdr.error, 0);
+        assert!(!dir_a.join("result").exists());
+        assert_eq!(std::fs::read(dir_b.join("result")).unwrap(), b"child1");
+
+        // 3. Sibling 2 forks from snap_gen1 onto dir_c (isolated from both dir_a and dir_b).
+        let sibling2 = VirtioFsBackend::new(
+            "work",
+            Some(dir_c.clone()),
+            false,
+            FsCacheMode::Auto,
+            FsXattrMode::On,
+        )
+        .unwrap();
+        sibling2.restore_snapshot(&snap_gen1);
+        let (hdr, _) = send_fuse(&sibling2, &mem, FUSE_DESTROY, 0, &[], 64);
+        assert_eq!(hdr.error, 0);
+        let (hdr, _) = send_fuse(
+            &sibling2,
+            &mem,
+            FUSE_INIT,
+            0,
+            struct_as_bytes(&init_in),
+            256,
+        );
+        assert_eq!(hdr.error, 0);
+        let (hdr, _) = send_fuse(&sibling2, &mem, FUSE_LOOKUP, FUSE_ROOT_ID, b"only-b\0", 256);
+        assert_eq!(hdr.error, -LINUX_ENOENT);
+        let (hdr, _) = send_fuse(&sibling2, &mem, FUSE_LOOKUP, FUSE_ROOT_ID, b"only-c\0", 256);
+        assert_eq!(hdr.error, 0);
+
+        // 4. Second-generation fork from sibling1, rebinding dir_b -> dir_c as read-only.
+        let snap_gen2 = sibling1.snapshot();
+        let gen2 = VirtioFsBackend::new(
+            "work",
+            Some(dir_c.clone()),
+            true,
+            FsCacheMode::Always,
+            FsXattrMode::On,
+        )
+        .unwrap();
+        gen2.restore_snapshot(&snap_gen2);
+        let (hdr, _) = send_fuse(&gen2, &mem, FUSE_LOOKUP, FUSE_ROOT_ID, b"only-c\0", 256);
+        assert_eq!(hdr.error, -LINUX_ESTALE);
+        let (hdr, _) = send_fuse(&gen2, &mem, FUSE_INIT, 0, struct_as_bytes(&init_in), 256);
+        assert_eq!(hdr.error, 0);
+        let (hdr, body) = send_fuse(&gen2, &mem, FUSE_LOOKUP, FUSE_ROOT_ID, b"only-c\0", 256);
+        assert_eq!(hdr.error, 0);
+        assert!(read_struct::<FuseEntryOut>(&body).unwrap().generation > snap_gen2.generation);
+        let (hdr, _) = send_fuse(&gen2, &mem, FUSE_CREATE, FUSE_ROOT_ID, &create_payload, 512);
+        assert_eq!(hdr.error, -LINUX_EROFS);
+
+        // 5. Same host_path but access-mode change (RW -> RO) must also fence until remount.
+        let ro_same_dir = VirtioFsBackend::new(
+            "work",
+            Some(dir_a.clone()),
+            true,
+            FsCacheMode::Auto,
+            FsXattrMode::On,
+        )
+        .unwrap();
+        ro_same_dir.restore_snapshot(&snap_gen1);
+        let (hdr, _) = send_fuse(
+            &ro_same_dir,
+            &mem,
+            FUSE_LOOKUP,
+            FUSE_ROOT_ID,
+            b"only-a\0",
+            256,
+        );
+        assert_eq!(hdr.error, -LINUX_ESTALE);
+        let (hdr, _) = send_fuse(
+            &ro_same_dir,
+            &mem,
+            FUSE_INIT,
+            0,
+            struct_as_bytes(&init_in),
+            256,
+        );
+        assert_eq!(hdr.error, 0);
+        let (hdr, _) = send_fuse(
+            &ro_same_dir,
+            &mem,
+            FUSE_CREATE,
+            FUSE_ROOT_ID,
+            &create_payload,
+            512,
+        );
+        assert_eq!(hdr.error, -LINUX_EROFS);
+
+        // 6. Unchanged binding preserves open handles seamlessly (e.g. immutable nai-tools).
+        let unchanged = VirtioFsBackend::new(
+            "work",
+            Some(dir_a.clone()),
+            false,
+            FsCacheMode::Auto,
+            FsXattrMode::On,
+        )
+        .unwrap();
+        unchanged.restore_snapshot(&snap_gen1);
+        let (hdr, body) = send_fuse(
+            &unchanged,
+            &mem,
+            FUSE_READ,
+            parent_same.nodeid,
+            struct_as_bytes(&read_in),
+            256,
+        );
+        assert_eq!(hdr.error, 0);
+        assert_eq!(body, b"AAA\n");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

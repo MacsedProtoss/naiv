@@ -950,10 +950,11 @@ impl VmRuntimeProvider for ManagerVmProvider {
     }
 
     async fn sync_build_vm_mounts(&self, vm_id: &str) -> Result<()> {
-        let _ = self
+        let resp = self
             .state
             .dispatch_rpc("sync_mounts", json!({ "vm_id": vm_id }))
             .await?;
+        crate::mounts::verify_agent_mounts_response(&resp, "sync build VM mounts")?;
         Ok(())
     }
 

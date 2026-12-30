@@ -33,7 +33,7 @@ impl PassthroughFs {
         nodeid: u64,
         payload: &[u8],
     ) -> std::result::Result<Vec<u8>, i32> {
-        self.require_bound_ro_check(false)?;
+        let stale_root = self.require_bound_for_getattr(nodeid)?;
         let arg = read_struct::<FuseGetattrIn>(payload);
         let (fd, cache_mode) = {
             let g = self.state.read();
@@ -52,7 +52,11 @@ impl PassthroughFs {
             (fd.ok_or(-LINUX_ENOENT)?, g.cache_mode)
         };
         let st = fstat_fd(fd.as_raw_fd())?;
-        let (_, attr_valid) = Self::timeouts(cache_mode);
+        let attr_valid = if stale_root {
+            0
+        } else {
+            Self::timeouts(cache_mode).1
+        };
         let out = FuseAttrOut {
             attr_valid,
             attr_valid_nsec: 0,

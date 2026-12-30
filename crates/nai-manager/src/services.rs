@@ -851,7 +851,7 @@ impl ManagerState {
     }
 
     pub(crate) async fn fork_from_snapshot(
-        &self,
+        self: &Arc<Self>,
         snapshot_id: &str,
         params: Value,
     ) -> Result<Value> {
@@ -1041,7 +1041,11 @@ impl ManagerState {
     /// `current_host_abi()`), bind `warm_snapshot_id` onto the image record, and destroy the
     /// ephemeral VM. Returns immediately when a compatible local warm snapshot already exists
     /// (unless `force == true`).
-    pub(crate) async fn warm_image(&self, image_id: &str, params: Value) -> Result<Value> {
+    pub(crate) async fn warm_image(
+        self: &Arc<Self>,
+        image_id: &str,
+        params: Value,
+    ) -> Result<Value> {
         let rec = self
             .find_image_record(image_id)
             .ok_or_else(|| anyhow::anyhow!("image '{image_id}' not found"))?;
@@ -1534,7 +1538,11 @@ impl ManagerState {
         warm_result
     }
 
-    pub(crate) async fn fork_running_vm(&self, vm_id: &str, params: Value) -> Result<Value> {
+    pub(crate) async fn fork_running_vm(
+        self: &Arc<Self>,
+        vm_id: &str,
+        params: Value,
+    ) -> Result<Value> {
         let snap_id = params
             .get("snapshot_id")
             .and_then(|v| v.as_str())

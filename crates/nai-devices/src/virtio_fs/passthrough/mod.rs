@@ -108,6 +108,8 @@ pub struct VirtioFsSnapshot {
     pub file_handles: Vec<SnapshotFileHandle>,
     #[serde(default)]
     pub dir_handles: Vec<SnapshotDirHandle>,
+    #[serde(default)]
+    pub generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -153,7 +155,9 @@ struct FsState {
     cache_mode: FsCacheMode,
     xattr_mode: FsXattrMode,
     initialized: bool,
+    stale_session: bool,
     logged_statfs: bool,
+    generation: u64,
     active_minor: u32,
     negotiated_flags: u32,
     inodes: HashMap<u64, InodeData>,
@@ -187,7 +191,9 @@ impl PassthroughFs {
                 cache_mode,
                 xattr_mode,
                 initialized: false,
+                stale_session: false,
                 logged_statfs: false,
+                generation: 0,
                 active_minor: FUSE_KERNEL_MINOR_VERSION,
                 negotiated_flags: 0,
                 inodes: HashMap::new(),
@@ -261,7 +267,9 @@ impl PassthroughFs {
         g.cache_mode = cache_mode;
         g.xattr_mode = xattr_mode;
         g.initialized = false;
+        g.stale_session = false;
         g.logged_statfs = false;
+        g.generation = g.generation.saturating_add(1);
 
         if let Some((canon, fd, key)) = opened {
             g.host_path = Some(canon);
@@ -283,14 +291,28 @@ impl PassthroughFs {
             g.host_path = None;
             g.root_fd = None;
         }
-        self.next_inode.store(FUSE_ROOT_ID + 1, Ordering::Relaxed);
+        self.next_inode
+            .fetch_max(FUSE_ROOT_ID + 1, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Reset FUSE session state (called on VirtIO device reset or `FUSE_DESTROY`).
+    /// Reset FUSE session state (called on VirtIO device reset).
     pub fn reset_session(&self) {
+        self.reset_session_inner(true);
+    }
+
+    /// Reset FUSE session state on `FUSE_DESTROY`, keeping `stale_session` fenced until a fresh
+    /// `FUSE_INIT` arrives so concurrent requests on another virtqueue cannot race past the fence.
+    fn reset_session_for_destroy(&self) {
+        self.reset_session_inner(false);
+    }
+
+    fn reset_session_inner(&self, clear_stale: bool) {
         let mut g = self.state.write();
         g.initialized = false;
+        if clear_stale {
+            g.stale_session = false;
+        }
         g.logged_statfs = false;
         g.file_handles.clear();
         g.dir_handles.clear();
@@ -351,37 +373,68 @@ impl PassthroughFs {
             next_fh: self.next_fh.load(Ordering::Relaxed),
             file_handles,
             dir_handles,
+            generation: g.generation,
         }
     }
 
-    /// Restore snapshot state. If `self.host_path()` matches `snap.host_path`, preserve the inode
-    /// table, open file/dir handles, and FUSE session flags so an already-mounted guest continues
-    /// working seamlessly (including demand-paged mmap binaries on VirtIO-FS); otherwise keep the
-    /// freshly bound directory (fork rebind).
+    /// Restore snapshot state. If the current binding matches `snap` (`host_path`, `read_only`,
+    /// `cache_mode`, `xattr_mode`), preserve the inode table, open file/dir handles, and FUSE
+    /// session flags so an already-mounted guest continues working seamlessly (including
+    /// demand-paged mmap binaries on VirtIO-FS). Otherwise, keep the freshly bound directory,
+    /// advance inode/handle/generation counters past `snap` to prevent ID reuse collisions, and
+    /// fence the stale FUSE session with `-ESTALE` until the guest unmounts/remounts (`FUSE_INIT`).
     pub fn restore_snapshot(&self, snap: &VirtioFsSnapshot) {
-        let current_path = self.host_path();
-        if current_path.is_none() || current_path != snap.host_path {
-            // Rebound to a different host directory (or unbound slot): keep fresh root state
-            return;
-        }
         let mut g = self.state.write();
-        let Some(root_fd) = g.root_fd.clone() else {
-            return;
-        };
-        g.initialized = snap.initialized;
-        g.active_minor = snap.active_minor;
-        g.negotiated_flags = snap.negotiated_flags;
-        self.next_inode
-            .store(snap.next_inode.max(FUSE_ROOT_ID + 1), Ordering::Relaxed);
-        let max_restored_fh = snap
+        let max_snap_fh = snap
             .file_handles
             .iter()
             .map(|h| h.fh)
             .chain(snap.dir_handles.iter().map(|d| d.fh))
             .max()
             .unwrap_or(0);
+        let same_binding = g.host_path.is_some()
+            && g.host_path == snap.host_path
+            && g.read_only == snap.read_only
+            && g.cache_mode == snap.cache_mode
+            && g.xattr_mode == snap.xattr_mode;
+        if !same_binding {
+            // Rebound to a different host directory, unbound slot, or changed access/cache mode:
+            // keep fresh root state, advance inode/fh/generation past the parent snapshot, and
+            // fence stale FUSE session ops until guest sends a fresh FUSE_INIT.
+            self.next_inode
+                .fetch_max(snap.next_inode.max(FUSE_ROOT_ID + 1), Ordering::Relaxed);
+            self.next_fh.fetch_max(
+                snap.next_fh.max(max_snap_fh.saturating_add(1)).max(1),
+                Ordering::Relaxed,
+            );
+            g.generation = g.generation.max(snap.generation).saturating_add(1);
+            g.initialized = false;
+            g.stale_session = snap.initialized;
+            if g.stale_session {
+                tracing::info!(
+                    tag = %self.tag,
+                    old_host_path = ?snap.host_path,
+                    new_host_path = ?g.host_path,
+                    old_ro = snap.read_only,
+                    new_ro = g.read_only,
+                    generation = g.generation,
+                    "virtio-fs rebound across snapshot restore; fencing stale FUSE session until remount"
+                );
+            }
+            return;
+        }
+        let Some(root_fd) = g.root_fd.clone() else {
+            return;
+        };
+        g.initialized = snap.initialized;
+        g.stale_session = false;
+        g.generation = snap.generation;
+        g.active_minor = snap.active_minor;
+        g.negotiated_flags = snap.negotiated_flags;
+        self.next_inode
+            .store(snap.next_inode.max(FUSE_ROOT_ID + 1), Ordering::Relaxed);
         self.next_fh.store(
-            snap.next_fh.max(max_restored_fh.saturating_add(1)).max(1),
+            snap.next_fh.max(max_snap_fh.saturating_add(1)).max(1),
             Ordering::Relaxed,
         );
 
@@ -486,7 +539,7 @@ impl PassthroughFs {
         let res: std::result::Result<Vec<u8>, i32> = match in_hdr.opcode {
             FUSE_INIT => self.op_init(&payload),
             FUSE_DESTROY => {
-                self.reset_session();
+                self.reset_session_for_destroy();
                 Ok(Vec::new())
             }
             FUSE_LOOKUP => self.op_lookup(in_hdr.nodeid, &payload),
@@ -565,10 +618,31 @@ impl PassthroughFs {
         if g.root_fd.is_none() {
             return Err(-LINUX_ENODEV);
         }
+        if g.stale_session {
+            return Err(-LINUX_ESTALE);
+        }
         if mutating && g.read_only {
             return Err(-LINUX_EROFS);
         }
         Ok(())
+    }
+
+    /// Check bound/session state for `FUSE_GETATTR`.
+    /// When a rebound slot's previous FUSE session is fenced (`stale_session`), still allow
+    /// `GETATTR` on `FUSE_ROOT_ID` (with zero attr TTL) so guest `umount` can resolve the
+    /// mountpoint path cleanly, while rejecting all child nodeids with `-ESTALE`.
+    pub(super) fn require_bound_for_getattr(&self, nodeid: u64) -> std::result::Result<bool, i32> {
+        let g = self.state.read();
+        if g.root_fd.is_none() {
+            return Err(-LINUX_ENODEV);
+        }
+        if g.stale_session {
+            if nodeid == FUSE_ROOT_ID {
+                return Ok(true);
+            }
+            return Err(-LINUX_ESTALE);
+        }
+        Ok(false)
     }
 
     fn lookup_or_insert_child(
@@ -577,13 +651,13 @@ impl PassthroughFs {
         name: &CStr,
     ) -> std::result::Result<FuseEntryOut, i32> {
         validate_single_component(name.to_bytes())?;
-        let (parent_fd, parent_rel, cache_mode) = {
+        let (parent_fd, parent_rel, cache_mode, generation) = {
             let g = self.state.read();
             let p = g.inodes.get(&parent_ino).ok_or(-LINUX_ENOENT)?;
             if !p.is_dir {
                 return Err(-LINUX_ENOTDIR);
             }
-            (p.fd.clone(), p.rel_path.clone(), g.cache_mode)
+            (p.fd.clone(), p.rel_path.clone(), g.cache_mode, g.generation)
         };
 
         let st = fstatat_nofollow(parent_fd.as_raw_fd(), name)?;
@@ -621,7 +695,7 @@ impl PassthroughFs {
         let (entry_valid, attr_valid) = Self::timeouts(cache_mode);
         Ok(FuseEntryOut {
             nodeid,
-            generation: 0,
+            generation,
             entry_valid,
             attr_valid,
             entry_valid_nsec: 0,
@@ -684,6 +758,7 @@ impl PassthroughFs {
         {
             let mut g = self.state.write();
             g.initialized = true;
+            g.stale_session = false;
             g.logged_statfs = false;
             g.active_minor = minor;
             g.negotiated_flags = negotiated;

@@ -303,6 +303,7 @@ pub(super) fn mount_virtioblk(
     read_only: bool,
     fs_type: Option<&str>,
     copy_up: bool,
+    force_remount: bool,
     owner: DiskOwnerOptions,
 ) -> Result<String> {
     let matched = find_bsd_disk_for_serial(serial)?;
@@ -320,12 +321,14 @@ pub(super) fn mount_virtioblk(
         .or_else(|| find_mountable_slice(&bsd));
 
     let table = current_mount_table();
-    if let Some((existing_src, existing_opts)) = find_mount_entry(&table, target) {
-        if (existing_src.starts_with(&whole_dev)
-            || apfs_vol_dev.as_deref().is_some_and(|v| existing_src == v))
-            && mount_opts_satisfy_owner(&existing_opts, read_only, owner)
-        {
-            return Ok(format!("already mounted ({existing_src})"));
+    if !force_remount {
+        if let Some((existing_src, existing_opts)) = find_mount_entry(&table, target) {
+            if (existing_src.starts_with(&whole_dev)
+                || apfs_vol_dev.as_deref().is_some_and(|v| existing_src == v))
+                && mount_opts_satisfy_owner(&existing_opts, read_only, owner)
+            {
+                return Ok(format!("already mounted ({existing_src})"));
+            }
         }
     }
 

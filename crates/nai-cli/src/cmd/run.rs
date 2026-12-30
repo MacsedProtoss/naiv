@@ -1115,11 +1115,17 @@ async fn wait_and_sync_mounts(client: &NaiClient, vm_id: &str, timeout: Duration
                 if val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                     return Ok(());
                 }
-                last_err = val
+                let err_msg = val
                     .get("error")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
                     .or_else(|| Some(val.to_string()));
+                if let Some(ref msg) = err_msg {
+                    if msg.contains("kTCCServiceSystemPolicyNetworkVolumes") {
+                        bail!("guest mount access denied on VM '{vm_id}': {msg}");
+                    }
+                }
+                last_err = err_msg;
             }
             Err(e) => {
                 last_err = Some(format!("{e:#}"));

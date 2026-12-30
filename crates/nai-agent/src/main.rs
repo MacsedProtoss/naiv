@@ -540,7 +540,7 @@ fn apply_resume_context(ctx: &ResumeContext) -> AgentResp {
         ok: mounts_ok,
         output: Some(notes.join(",")),
         error: mount_err,
-        mounts: if mount_items.is_empty() {
+        mounts: if ctx.mounts.is_empty() && ctx.unmount_paths.is_empty() && mount_items.is_empty() {
             None
         } else {
             Some(mount_items)
@@ -1276,5 +1276,21 @@ mod apply_mounts_req_tests {
             AgentReq::ApplyMounts { force_unmount, .. } => assert!(!force_unmount),
             _ => panic!("expected ApplyMounts"),
         }
+    }
+
+    #[test]
+    fn apply_resume_unmount_only_emits_mounts_array_even_when_already_unmounted() {
+        let ctx = ResumeContext {
+            sandbox_id: "test-unmount-only".into(),
+            epoch: 2,
+            host_time_ns: 0,
+            env: std::collections::BTreeMap::new(),
+            mounts: Vec::new(),
+            unmount_paths: vec![PathBuf::from("/nonexistent/nai-already-unmounted")],
+        };
+        let resp = apply_resume_context(&ctx);
+        assert!(resp.ok);
+        let serialized = serde_json::to_value(&resp).unwrap();
+        assert_eq!(serialized.get("mounts"), Some(&serde_json::json!([])));
     }
 }

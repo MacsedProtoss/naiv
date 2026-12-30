@@ -2,7 +2,7 @@ use crate::events::EventBus;
 use crate::metrics::MetricsStore;
 use crate::mounts::{
     build_agent_directives, create_host_data_disk, push_agent_request, push_agent_with_retry,
-    reconcile_fork_mounts,
+    reconcile_fork_mounts, verify_agent_mounts_response, verify_agent_reconcile_response,
 };
 use crate::tasks::TaskManager;
 use crate::{load_json_map, now_unix_ms, now_unix_ns, req_str, save_json_map, send_uds_rpc};
@@ -912,7 +912,7 @@ impl ManagerState {
         rec
     }
 
-    pub(crate) async fn handle_rpc(&self, req: RpcRequest) -> RpcResponse {
+    pub(crate) async fn handle_rpc(self: &Arc<Self>, req: RpcRequest) -> RpcResponse {
         let id = req.id;
         match self.dispatch_rpc(&req.method, req.params).await {
             Ok(val) => RpcResponse::ok(id, val),
@@ -928,7 +928,22 @@ impl ManagerState {
         Ok(VmOperation(&self.vm_operations, id))
     }
 
-    pub(crate) async fn dispatch_rpc(&self, method: &str, params: Value) -> Result<Value> {
+    pub(crate) async fn dispatch_rpc(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        if method == "fork_vm" {
+            // Keep the reservation, child and rollback together even if the caller disconnects.
+            let state = Arc::clone(self);
+            return tokio::spawn(async move { state.run_rpc("fork_vm", params).await })
+                .await
+                .context("fork task failed")?;
+        }
+        self.run_rpc(method, params).await
+    }
+
+    async fn run_rpc(&self, method: &str, params: Value) -> Result<Value> {
         match method {
             "ping" => Ok(json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -2270,6 +2285,16 @@ impl ManagerState {
             persisted.config.vm.machine,
             MachineConfig::Vphone600apV1 { .. }
         );
+        let has_nic = !persisted.config.vm.network_interfaces.is_empty();
+        // A block device without a guest mountpoint is attached by the VMM alone.
+        let resume_with_mounts = resume_ctx.as_ref().filter(|ctx| {
+            !ctx.unmount_paths.is_empty() || ctx.mounts.iter().any(|m| m.guest_path.is_some())
+        });
+        anyhow::ensure!(
+            has_nic || resume_with_mounts.is_none(),
+            "guest mount operations require a NIC for nai-agent"
+        );
+        let retry_budget = Duration::from_secs(if vphone { 5 } else { 20 });
         if !vphone && persisted.config.runtime.tools_dir.is_none() {
             if let Some(resolved) = self.resolve_tools() {
                 persisted.config.runtime.tools_dir = Some(resolved.dir);
@@ -2392,7 +2417,7 @@ impl ManagerState {
             // Persist ownership before GO. vPhone initializes SEP and starts the
             // AP after GO, so it must confirm that its engine actually started.
             let mut out = persisted.record.clone();
-            out.state = if vphone {
+            out.state = if vphone || resume_with_mounts.is_some() {
                 VmState::Starting
             } else {
                 VmState::Running
@@ -2414,6 +2439,25 @@ impl ManagerState {
                     .context("vPhone exited before STARTED")?;
                 anyhow::ensure!(&ack == b"STARTED", "invalid vPhone startup receipt");
                 anyhow::ensure!(child.try_wait()?.is_none(), "vPhone exited during startup");
+            }
+            if let Some(ctx) = resume_with_mounts {
+                let _guard = StartingVmGuard::enter(&self.vm_starting_count);
+                let payload = json!({ "op": "apply_resume", "ctx": ctx });
+                let resp = push_agent_with_retry(&out.dial_sock, payload, retry_budget)
+                    .await
+                    .context("post-fork nai-agent apply_resume RPC failed")?;
+                verify_agent_reconcile_response(
+                    &resp,
+                    &ctx.mounts,
+                    &ctx.unmount_paths,
+                    "post-fork mount reconciliation",
+                )?;
+                anyhow::ensure!(
+                    child.try_wait()?.is_none(),
+                    "VMM exited during mount reconciliation"
+                );
+            }
+            if out.state == VmState::Starting {
                 out.state = VmState::Running;
                 self.vms
                     .lock()
@@ -2483,7 +2527,6 @@ impl ManagerState {
             }
         };
         self.children.lock().insert(vm_id.to_string(), child);
-        let has_nic = !persisted.config.vm.network_interfaces.is_empty();
         if has_nic {
             self.dial_registry.register_with_access(
                 vm_id.to_string(),
@@ -2492,11 +2535,8 @@ impl ManagerState {
             );
         }
 
-        // Asynchronously push mounts / ResumeContext to in-guest `nai-agent` once reachable,
-        // track `vm_starting_count` for cluster boot-storm throttling, and notify `nai-storaged`
-        // when the guest agent comes up (or after the boot-settle timeout fallback for images
-        // without `nai-agent`) so QoS background prefetch resumes cleanly.
-        if !has_nic {
+        // A synchronous resume already applied all directives. Never replay them.
+        if !has_nic || resume_with_mounts.is_some() {
             if let Some(sock) = effective_storaged_sock {
                 let id = vm_id.to_owned();
                 tokio::spawn(async move {
@@ -2508,25 +2548,33 @@ impl ManagerState {
             let vm_id_owned = vm_id.to_string();
             let storaged = effective_storaged_sock.clone();
             let starting_guard = StartingVmGuard::enter(&self.vm_starting_count);
-            let retry_budget = if vphone {
-                Duration::from_secs(5)
-            } else {
-                Duration::from_secs(20)
-            };
             tokio::spawn(async move {
                 let _guard = starting_guard;
                 let payload = json!({ "op": "apply_resume", "ctx": ctx });
-                if let Err(e) = push_agent_with_retry(&dial_sock, payload, retry_budget).await {
-                    tracing::warn!(
-                        vm_id = %vm_id_owned,
-                        error = %e,
-                        "post-fork nai-agent resume push did not complete (releasing storaged boot gate via timeout fallback)"
-                    );
-                } else {
-                    tracing::info!(
-                        vm_id = %vm_id_owned,
-                        "post-fork ResumeContext & mounts applied via nai-agent"
-                    );
+                match push_agent_with_retry(&dial_sock, payload, retry_budget).await {
+                    Ok(resp) => {
+                        if let Err(e) =
+                            verify_agent_mounts_response(&resp, "post-fork apply_resume")
+                        {
+                            tracing::warn!(
+                                vm_id = %vm_id_owned,
+                                error = %e,
+                                "post-fork nai-agent resume returned negative acknowledgement"
+                            );
+                        } else {
+                            tracing::info!(
+                                vm_id = %vm_id_owned,
+                                "post-fork ResumeContext applied via nai-agent"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            vm_id = %vm_id_owned,
+                            error = %e,
+                            "post-fork nai-agent resume push did not complete (releasing storaged boot gate via timeout fallback)"
+                        );
+                    }
                 }
                 if let Some(sock) = storaged {
                     crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
@@ -2549,22 +2597,36 @@ impl ManagerState {
                 let _guard = starting_guard;
                 let payload = json!({
                     "op": "apply_mounts",
-                    "mounts": directives,
+                    "mounts": &directives,
                     "unmount_paths": Vec::<PathBuf>::new(),
                 });
-                if let Err(e) =
-                    push_agent_with_retry(&dial_sock, payload, Duration::from_secs(90)).await
-                {
-                    tracing::debug!(
-                        vm_id = %vm_id_owned,
-                        error = %e,
-                        "auto-mount via nai-agent timed out (run `nai mount sync {vm_id_owned}` once guest boots; releasing storaged boot gate via fallback)"
-                    );
-                } else {
-                    tracing::info!(
-                        vm_id = %vm_id_owned,
-                        "auto-mounted configured volumes via nai-agent"
-                    );
+                match push_agent_with_retry(&dial_sock, payload, Duration::from_secs(90)).await {
+                    Ok(resp) => {
+                        if let Err(e) = verify_agent_reconcile_response(
+                            &resp,
+                            &directives,
+                            &[],
+                            "auto-mount volumes",
+                        ) {
+                            tracing::warn!(
+                                vm_id = %vm_id_owned,
+                                error = %e,
+                                "auto-mount via nai-agent reported mount/access failure"
+                            );
+                        } else {
+                            tracing::info!(
+                                vm_id = %vm_id_owned,
+                                "auto-mounted configured volumes via nai-agent"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            vm_id = %vm_id_owned,
+                            error = %e,
+                            "auto-mount via nai-agent timed out (run `nai mount sync {vm_id_owned}` once guest boots; releasing storaged boot gate via fallback)"
+                        );
+                    }
                 }
                 if let Some(sock) = storaged {
                     crate::cluster::notify_storaged_vm_ready(&sock, &vm_id_owned).await;
@@ -4018,7 +4080,7 @@ mod tests {
         .with_vmm_bin(vmm)
     }
 
-    async fn call(st: &ManagerState, method: &str, params: Value) -> RpcResponse {
+    async fn call(st: &Arc<ManagerState>, method: &str, params: Value) -> RpcResponse {
         st.handle_rpc(RpcRequest {
             id: 1,
             method: method.to_string(),
@@ -5576,7 +5638,7 @@ exit 1
     }
 
     async fn mock_shutdown(
-        st: &ManagerState,
+        st: &Arc<ManagerState>,
         cfg: LaunchConfig,
         ack_delay: Duration,
         exit_after: u64,
@@ -6025,6 +6087,395 @@ exit 1
             .collect();
         assert_eq!(resets.len(), 1);
         assert_eq!(resets[0].resource_id, "vm-reset");
+    }
+
+    fn fork_fixture() -> (tempfile::TempDir, Arc<ManagerState>, SnapshotManifest) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::Builder::new()
+            .prefix("nai-f-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let dir_a = tmp.path().join("host-a");
+        std::fs::create_dir_all(&dir_a).unwrap();
+
+        // Mock `nai-vmm` that performs READY/GO handshake and sleeps until killed.
+        let mock_vmm = tmp.path().join("mock-nai-vmm.sh");
+        std::fs::write(
+            &mock_vmm,
+            "#!/bin/sh\nprintf READY >&0\ndd bs=2 count=1 >/dev/null 2>/dev/null\nexec /bin/sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_vmm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let st = ManagerState::new(
+            tmp.path().to_path_buf(),
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+        )
+        .unwrap()
+        .with_vmm_bin(mock_vmm);
+
+        // Parent snapshot with `work` mounted at `/private/tmp/work` + immutable `nai-tools`.
+        let snap_id = "fs-seed";
+        let snap_dir = st.snapshots.snapshot_dir(snap_id);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("ram.base"), vec![0u8; 4096]).unwrap();
+        std::fs::write(snap_dir.join("disk.obd"), b"mock-disk").unwrap();
+        std::fs::write(snap_dir.join("vmstate.bin"), b"NAIVMS01mock").unwrap();
+        let manifest = SnapshotManifest {
+            image: None,
+            balloon: true,
+            machine: MachineConfig::VmappleV1 {
+                firmware_path: Default::default(),
+                boot_args: None,
+                ecid: None,
+                assets: Default::default(),
+            },
+            warm_version: None,
+            schema_version: nai_protocol::SNAPSHOT_SCHEMA_VERSION,
+            network_interfaces: nai_protocol::default_network_interfaces(),
+            snapshot_id: snap_id.to_string(),
+            name: snap_id.to_string(),
+            parent_id: None,
+            layer_depth: 0,
+            commit_state: SnapshotCommitMode::Sealed,
+            published: true,
+            durable: false,
+            boot_session_uuid: "boot-fs-seed".to_string(),
+            created_at_unix_ms: 1,
+            devices: Devices::default(),
+            cpus: 4,
+            memory_bytes: 4096 * 1024 * 1024,
+            page_size: 16384,
+            ram_file: "ram.base".to_string(),
+            ranges_file: None,
+            aux_file: None,
+            vmstate_file: "vmstate.bin".to_string(),
+            disk_artifact: DiskSnapshotArtifact {
+                backend: DiskBackendKind::OverlayBd,
+                relative_path: "disk.obd".to_string(),
+                virtual_size: 4096,
+                logical_block_size: 4096,
+                sha256: None,
+                base_lower_layers: vec![],
+            },
+            sha256_digests: BTreeMap::new(),
+            data_disks: vec![],
+            mount_slots: vec![
+                nai_protocol::SnapshotMountSlot {
+                    dev_index: 5,
+                    kind: MountSlotKind::VirtioFs,
+                    tag_or_id: nai_protocol::NAI_TOOLS_VIRTIOFS_TAG.to_string(),
+                    host_path: Some(tmp.path().join("tools")),
+                    guest_path: Some(PathBuf::from(nai_protocol::NAI_TOOLS_GUEST_MOUNT_PATH)),
+                    capacity_bytes: None,
+                    read_only: true,
+                    reserved: false,
+                    mode: None,
+                    snapshot_disk: false,
+                    backend: None,
+                    fs_type: None,
+                    uid: None,
+                    gid: None,
+                    no_owners: false,
+                    cache: Some(nai_protocol::FsCacheMode::Always),
+                    xattr: nai_protocol::FsXattrMode::NoQuarantine,
+                },
+                nai_protocol::SnapshotMountSlot {
+                    dev_index: 6,
+                    kind: MountSlotKind::VirtioFs,
+                    tag_or_id: "work".to_string(),
+                    host_path: Some(dir_a.clone()),
+                    guest_path: Some(PathBuf::from("/private/tmp/work")),
+                    capacity_bytes: None,
+                    read_only: false,
+                    reserved: false,
+                    mode: None,
+                    snapshot_disk: false,
+                    backend: None,
+                    fs_type: None,
+                    uid: None,
+                    gid: None,
+                    no_owners: false,
+                    cache: Some(nai_protocol::FsCacheMode::Auto),
+                    xattr: nai_protocol::FsXattrMode::On,
+                },
+            ],
+            host_abi: Some(nai_protocol::current_host_abi()),
+            kernel_digest: None,
+            tools_digest: None,
+            dax: None,
+            machine_type: Default::default(),
+        };
+        (tmp, st, manifest)
+    }
+
+    #[tokio::test]
+    async fn fork_without_nic_allows_an_attached_disk_without_a_mountpoint() {
+        let (tmp, st, mut manifest) = fork_fixture();
+        manifest.network_interfaces.clear();
+        let disk = tmp.path().join("attached.img");
+        std::fs::write(&disk, [0u8; 4096]).unwrap();
+        let slot = &mut manifest.mount_slots[1];
+        slot.kind = MountSlotKind::VirtioBlk;
+        slot.host_path = Some(disk.clone());
+        slot.guest_path = None;
+        slot.read_only = true;
+        slot.mode = Some(nai_protocol::DiskMountMode::ReadOnly);
+        slot.backend = Some(DiskBackendKind::RawApfs);
+        slot.capacity_bytes = Some(4096);
+        slot.cache = None;
+        st.snapshots
+            .publish_snapshot(&manifest, SnapshotCommitMode::Sealed)
+            .unwrap();
+
+        let vm = st
+            .fork_from_snapshot(&manifest.snapshot_id, json!({"vm_id": "disk-only"}))
+            .await
+            .unwrap();
+        assert_eq!(vm["vms"][0]["state"], "running");
+        assert_eq!(
+            st.vms.lock()["disk-only"].config.vm.storage.data[0].source_path,
+            disk
+        );
+        st.dispatch_rpc("delete_vm", json!({"vm_id": "disk-only", "force": true}))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_without_nic_rejects_guest_mounts() {
+        let (tmp, st, mut manifest) = fork_fixture();
+        manifest.network_interfaces.clear();
+        st.snapshots
+            .publish_snapshot(&manifest, SnapshotCommitMode::Sealed)
+            .unwrap();
+        let err = st
+            .fork_from_snapshot(&manifest.snapshot_id, json!({"vm_id": "needs-agent"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("require a NIC"), "{err:#}");
+        assert!(!tmp.path().join("run/needs-agent").exists());
+    }
+
+    async fn accept_resume(
+        data_dir: &std::path::Path,
+        vm_id: &str,
+    ) -> (Value, tokio::net::unix::OwnedWriteHalf) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let run_dir = data_dir.join("run").join(vm_id);
+        let dial_sock = default_dial_sock_path(&run_dir, vm_id);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !run_dir.exists() {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("run_dir never created for {vm_id}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = std::fs::remove_file(&dial_sock);
+        let listener = tokio::net::UnixListener::bind(&dial_sock).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        let mut dial_line = String::new();
+        reader.read_line(&mut dial_line).await.unwrap();
+        assert!(dial_line.starts_with("DIAL tcp 9900"), "{dial_line}");
+        w.write_all(b"OK\n").await.unwrap();
+        w.flush().await.unwrap();
+
+        let mut req_line = String::new();
+        reader.read_line(&mut req_line).await.unwrap();
+        let req_val: Value = serde_json::from_str(req_line.trim()).unwrap();
+
+        (req_val, w)
+    }
+
+    #[tokio::test]
+    async fn fork_request_cancelled_before_mount_ack_still_rolls_back_on_failure() {
+        use tokio::io::AsyncWriteExt;
+        let (tmp, st, manifest) = fork_fixture();
+        st.snapshots
+            .publish_snapshot(&manifest, SnapshotCommitMode::Sealed)
+            .unwrap();
+
+        let id = "pending";
+        let mut fork = Box::pin(st.fork_from_snapshot(&manifest.snapshot_id, json!({"vm_id": id})));
+        let (req, mut agent) = tokio::select! {
+            res = &mut fork => panic!("fork completed before mount ack: {res:?}"),
+            request = accept_resume(tmp.path(), id) => request,
+        };
+        assert_eq!(req["op"], "apply_resume");
+        let vms = st.dispatch_rpc("list_vms", json!({})).await.unwrap();
+        drop(fork);
+        // The manager must retain the VM reservation until the agent replies.
+        assert_eq!(vms[0]["state"], "starting");
+        assert!(st.reserve_vm(id).is_err());
+        agent
+            .write_all(b"{\"ok\":false,\"error\":\"mount failed\"}\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while st.reserve_vm(id).is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!st.children.lock().contains_key(id));
+        assert!(!st.vms.lock().contains_key(id));
+        assert!(!tmp.path().join("run").join(id).exists());
+    }
+
+    #[tokio::test]
+    async fn fork_vm_requires_positive_mount_ack_and_cleans_up_on_unmount_denial_or_stale_reuse() {
+        use tokio::io::AsyncWriteExt;
+        let (tmp, st, manifest) = fork_fixture();
+        let snap_id = &manifest.snapshot_id;
+        let dir_b = tmp.path().join("host-b");
+        let dir_c = tmp.path().join("host-c");
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+        st.snapshots
+            .publish_snapshot(&manifest, SnapshotCommitMode::Sealed)
+            .unwrap();
+
+        let spawn_mock_agent = |data_dir: PathBuf, vm_id: String, agent_response: Value| {
+            tokio::spawn(async move {
+                let (req_val, mut w) = accept_resume(&data_dir, &vm_id).await;
+                let mut resp_bytes = serde_json::to_vec(&agent_response).unwrap();
+                resp_bytes.push(b'\n');
+                w.write_all(&resp_bytes).await.unwrap();
+                w.flush().await.unwrap();
+                req_val
+            })
+        };
+
+        let make_bind_req = |host: &std::path::Path| {
+            json!([{
+                "type": "bind",
+                "tag": "work",
+                "host_path": host,
+                "guest_path": "/private/tmp/work",
+                "read_only": false,
+                "xattr": "on",
+            }])
+        };
+
+        // 1. Busy mount / EPERM unmount denial -> fork_vm MUST fail and clean up child, record, and run_dir.
+        let deny_task = spawn_mock_agent(
+            tmp.path().to_path_buf(),
+            "fs-child-deny".to_string(),
+            json!({
+                "ok": false,
+                "error": "unmount /private/tmp/work: umount failed: Operation not permitted",
+                "mounts": [
+                    {"target": "/private/tmp/work", "kind": "unmount", "ok": false, "detail": "umount failed: Operation not permitted"},
+                    {"target": "/private/tmp/work", "kind": "virtio-fs:work", "ok": false, "detail": "skipped mount: previous unmount of stale binding at this path failed"}
+                ]
+            }),
+        );
+        let deny_err = st
+            .dispatch_rpc(
+                "fork_vm",
+                json!({
+                    "snapshot_id": snap_id,
+                    "vm_id": "fs-child-deny",
+                    "mounts": make_bind_req(&dir_b),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            deny_err.to_string().contains("Operation not permitted"),
+            "{deny_err:#}"
+        );
+        let deny_req = deny_task.await.unwrap();
+        assert_eq!(deny_req["op"], "apply_resume");
+        assert_eq!(
+            deny_req["ctx"]["unmount_paths"],
+            json!(["/private/tmp/work"])
+        );
+        assert!(!st.children.lock().contains_key("fs-child-deny"));
+        assert!(!st.vms.lock().contains_key("fs-child-deny"));
+        assert!(!tmp.path().join("run/fs-child-deny").exists());
+
+        // 2. Stale reuse (`already mounted`) on rebound path -> fork_vm MUST reject and clean up.
+        let stale_task = spawn_mock_agent(
+            tmp.path().to_path_buf(),
+            "fs-child-stale".to_string(),
+            json!({
+                "ok": true,
+                "mounts": [
+                    {"target": "/private/tmp/work", "kind": "virtio-fs:work", "ok": true, "detail": "already mounted (work)"}
+                ]
+            }),
+        );
+        let stale_err = st
+            .dispatch_rpc(
+                "fork_vm",
+                json!({
+                    "snapshot_id": snap_id,
+                    "vm_id": "fs-child-stale",
+                    "mounts": make_bind_req(&dir_b),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            stale_err.to_string().contains("not freshly mounted"),
+            "{stale_err:#}"
+        );
+        let _ = stale_task.await.unwrap();
+        assert!(!st.children.lock().contains_key("fs-child-stale"));
+        assert!(!st.vms.lock().contains_key("fs-child-stale"));
+        assert!(!tmp.path().join("run/fs-child-stale").exists());
+
+        // 3. Two sibling forks with positive ACK (`dir_b` and `dir_c`) succeed cleanly with
+        //    independent host bindings and keep immutable `nai-tools` untouched.
+        for (vm_id, host_dir) in [("fs-sib-1", &dir_b), ("fs-sib-2", &dir_c)] {
+            let ok_task = spawn_mock_agent(
+                tmp.path().to_path_buf(),
+                vm_id.to_string(),
+                json!({
+                    "ok": true,
+                    "mounts": [
+                        {"target": "/private/tmp/work", "kind": "unmount", "ok": true, "detail": "unmounted"},
+                        {"target": "/private/tmp/work", "kind": "virtio-fs:work", "ok": true, "detail": "mounted (work)"}
+                    ]
+                }),
+            );
+            let res = st
+                .dispatch_rpc(
+                    "fork_vm",
+                    json!({
+                        "snapshot_id": snap_id,
+                        "vm_id": vm_id,
+                        "mounts": make_bind_req(host_dir),
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res["vm_id"], vm_id);
+            assert_eq!(res["state"], "running");
+            let req = ok_task.await.unwrap();
+            assert_eq!(req["ctx"]["unmount_paths"], json!(["/private/tmp/work"]));
+            let mounts = req["ctx"]["mounts"].as_array().unwrap();
+            assert_eq!(mounts.len(), 1);
+            assert_eq!(mounts[0]["tag"], "work");
+            assert_eq!(mounts[0]["guest_path"], "/private/tmp/work");
+
+            {
+                let vms = st.vms.lock();
+                let shares = &vms[vm_id].config.vm.storage.shares;
+                assert_eq!(shares.len(), 1);
+                assert_eq!(shares[0].host_path, *host_dir);
+            }
+            st.dispatch_rpc("delete_vm", json!({"vm_id": vm_id, "force": true}))
+                .await
+                .unwrap();
+        }
     }
 }
 

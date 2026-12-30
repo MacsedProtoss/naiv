@@ -25,11 +25,14 @@ pub(crate) fn build_machine_attachments(
             match slot.kind {
                 MountSlotKind::VirtioFs => {
                     if slot.tag_or_id == NAI_TOOLS_VIRTIOFS_TAG {
-                        let host_path = config
-                            .runtime
-                            .tools_dir
-                            .clone()
-                            .or_else(|| slot.host_path.clone());
+                        // Prefer the snapshot's original immutable content-addressed tools dir
+                        // whenever it still exists on disk so the running `/opt/nai/bin/nai-agent`
+                        // binary keeps its exact FUSE backing across `nai` upgrades (preserving
+                        // demand-paged mmap and avoiding a stale-session fence on `/opt/nai`).
+                        let host_path = resolve_restored_tools_host_path(
+                            slot.host_path.as_deref(),
+                            config.runtime.tools_dir.as_deref(),
+                        );
                         slots.push(MountSlotAttach::VirtioFs {
                             tag: NAI_TOOLS_VIRTIOFS_TAG.to_string(),
                             guest_path: Some(PathBuf::from(NAI_TOOLS_GUEST_MOUNT_PATH)),
@@ -238,6 +241,16 @@ pub(crate) fn build_machine_attachments(
     Ok(MachineAttachments { slots })
 }
 
+fn resolve_restored_tools_host_path(
+    slot_host_path: Option<&Path>,
+    runtime_tools_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    slot_host_path
+        .filter(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(|| runtime_tools_dir.map(Path::to_path_buf))
+}
+
 fn cold_mount_order(mounts: &[MountSpec]) -> Vec<&MountSpec> {
     let mut slots: Vec<_> = mounts.iter().collect();
     slots.sort_by_key(|mount| match mount {
@@ -265,5 +278,30 @@ mod tests {
             cold_mount_order(&mounts),
             [&mounts[1], &mounts[2], &mounts[0]]
         );
+    }
+
+    #[test]
+    fn restored_tools_prefers_existing_snapshot_dir_over_upgraded_runtime_dir() {
+        let base =
+            std::env::temp_dir().join(format!("nai-vmm-tools-restore-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let old_tools = base.join("tools-old");
+        let new_tools = base.join("tools-new");
+        std::fs::create_dir_all(&old_tools).unwrap();
+        std::fs::create_dir_all(&new_tools).unwrap();
+
+        // Snapshot's immutable tools dir still exists on disk -> keep it to preserve mmap & avoid -ESTALE.
+        assert_eq!(
+            resolve_restored_tools_host_path(Some(&old_tools), Some(&new_tools)),
+            Some(old_tools.clone())
+        );
+
+        // If snapshot's old tools dir was pruned/missing, fall back to current runtime tools dir.
+        let missing = base.join("tools-pruned");
+        assert_eq!(
+            resolve_restored_tools_host_path(Some(&missing), Some(&new_tools)),
+            Some(new_tools)
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
