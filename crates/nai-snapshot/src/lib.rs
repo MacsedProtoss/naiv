@@ -9,7 +9,8 @@ pub mod store;
 
 pub use lease::{seal_inherited_fds_cloexec, GcExclusiveLock, SnapshotLeaseSet, LEASE_FILENAME};
 pub use mach_mem::{
-    CanonicalMemory, DiscardFastOutcome, GuestFreeBitmap, MemoryLayerSpec, COW_CHUNK_BYTES,
+    CanonicalMemory, ComposeOptions, CowMappingStrategy, DiscardFastOutcome, GuestFreeBitmap,
+    MemoryLayerSpec, COW_CHUNK_BYTES,
 };
 pub use ranges::{RamRange, RamRangeTable, PAGE_SIZE, RANGES_MAGIC};
 pub use store::{SnapshotPublishState, SnapshotStore, VmStateBlob};
@@ -431,5 +432,334 @@ mod tests {
             fork.cow_segment_completes_chunk(guest_base, COW_CHUNK_BYTES),
             (false, false)
         );
+    }
+
+    #[test]
+    fn vmacrng1_rejects_oversized_declared_count_without_oom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bogus.ranges");
+        let mut hdr = Vec::with_capacity(32);
+        hdr.extend_from_slice(b"VMACRNG1");
+        hdr.extend_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+        hdr.extend_from_slice(&u32::MAX.to_le_bytes());
+        hdr.extend_from_slice(&(16 * PAGE_SIZE).to_le_bytes());
+        hdr.extend_from_slice(&0u64.to_le_bytes());
+        std::fs::write(&path, &hdr).unwrap();
+
+        let err = RamRangeTable::read_from_file(&path).unwrap_err();
+        assert!(
+            err.to_string().contains("range table file size"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn contiguous_and_chunked_strategies_match_validate_ancestors_and_reclaim_via_madvise() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(td.path()).unwrap();
+        let page = PAGE_SIZE as usize;
+        let ram_bytes = 32 * PAGE_SIZE; // 512 KiB (spans multiple 64 KiB chunks)
+
+        let make_manifest =
+            |id: &str, parent: Option<&str>, depth: u32, ram_file: &str| SnapshotManifest {
+                image: None,
+                balloon: true,
+                machine: nai_protocol::MachineConfig::VmappleV1 {
+                    firmware_path: Default::default(),
+                    boot_args: None,
+                    ecid: None,
+                    assets: Default::default(),
+                },
+                warm_version: None,
+                schema_version: nai_protocol::SNAPSHOT_SCHEMA_VERSION,
+                network_interfaces: nai_protocol::default_network_interfaces(),
+                snapshot_id: id.to_string(),
+                name: id.to_string(),
+                parent_id: parent.map(str::to_string),
+                layer_depth: depth,
+                commit_state: SnapshotCommitMode::Sealed,
+                published: true,
+                durable: false,
+                boot_session_uuid: "00000000-0000-0000-0000-000000000001".to_string(),
+                created_at_unix_ms: 1,
+                devices: nai_protocol::Devices::default(),
+                cpus: 2,
+                memory_bytes: ram_bytes,
+                page_size: PAGE_SIZE,
+                ram_file: ram_file.to_string(),
+                ranges_file: Some("ram.ranges".to_string()),
+                aux_file: None,
+                vmstate_file: "vmstate.bin".to_string(),
+                disk_artifact: DiskSnapshotArtifact {
+                    backend: DiskBackendKind::OverlayBd,
+                    relative_path: "root.img".to_string(),
+                    virtual_size: 16 * 1024 * 1024,
+                    logical_block_size: 512,
+                    sha256: None,
+                    base_lower_layers: Vec::new(),
+                },
+                sha256_digests: Default::default(),
+                data_disks: Vec::new(),
+                mount_slots: Vec::new(),
+                host_abi: Some(nai_protocol::current_host_abi()),
+                kernel_digest: None,
+                tools_digest: None,
+                dax: None,
+                machine_type: Default::default(),
+            };
+
+        // Layer 0 (root): pages 0..8 = 0x11, page 20 = 0x22
+        let root_dir = store.snapshot_dir("root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let mut root_buf = vec![0u8; ram_bytes as usize];
+        root_buf[..8 * page].fill(0x11);
+        root_buf[20 * page..21 * page].fill(0x22);
+        std::fs::write(root_dir.join("ram.base"), &root_buf).unwrap();
+        std::fs::write(root_dir.join("vmstate.bin"), b"s").unwrap();
+        std::fs::write(root_dir.join("root.img"), b"d").unwrap();
+        RamRangeTable::new(
+            ram_bytes,
+            vec![
+                RamRange {
+                    guest_offset: 0,
+                    file_offset: 0,
+                    len: 8 * PAGE_SIZE,
+                },
+                RamRange {
+                    guest_offset: 20 * PAGE_SIZE,
+                    file_offset: 20 * PAGE_SIZE,
+                    len: PAGE_SIZE,
+                },
+            ],
+        )
+        .unwrap()
+        .write_to_file(&root_dir.join("ram.ranges"))
+        .unwrap();
+        store
+            .publish_snapshot(
+                &make_manifest("root", None, 0, "ram.base"),
+                SnapshotCommitMode::Sealed,
+            )
+            .unwrap();
+
+        // Layer 1 (sparse delta): overwrite page 4..6 with 0x33
+        let d1_dir = store.snapshot_dir("d1");
+        std::fs::create_dir_all(&d1_dir).unwrap();
+        std::fs::write(d1_dir.join("ram.delta"), vec![0x33u8; 2 * page]).unwrap();
+        std::fs::write(d1_dir.join("vmstate.bin"), b"s").unwrap();
+        std::fs::write(d1_dir.join("root.img"), b"d").unwrap();
+        RamRangeTable::new(
+            ram_bytes,
+            vec![RamRange {
+                guest_offset: 4 * PAGE_SIZE,
+                file_offset: 0,
+                len: 2 * PAGE_SIZE,
+            }],
+        )
+        .unwrap()
+        .write_to_file(&d1_dir.join("ram.ranges"))
+        .unwrap();
+        store
+            .publish_snapshot(
+                &make_manifest("d1", Some("root"), 1, "ram.delta"),
+                SnapshotCommitMode::Sealed,
+            )
+            .unwrap();
+
+        // Layer 2 (full-coverage delta): replaces all 32 pages (including zeroing page 20)
+        let d2_dir = store.snapshot_dir("d2");
+        std::fs::create_dir_all(&d2_dir).unwrap();
+        let mut d2_buf = vec![0u8; ram_bytes as usize];
+        d2_buf[..2 * page].fill(0x44);
+        d2_buf[31 * page..].fill(0x55);
+        std::fs::write(d2_dir.join("ram.delta"), &d2_buf).unwrap();
+        std::fs::write(d2_dir.join("vmstate.bin"), b"s").unwrap();
+        std::fs::write(d2_dir.join("root.img"), b"d").unwrap();
+        RamRangeTable::new(
+            ram_bytes,
+            vec![RamRange {
+                guest_offset: 0,
+                file_offset: 0,
+                len: ram_bytes,
+            }],
+        )
+        .unwrap()
+        .write_to_file(&d2_dir.join("ram.ranges"))
+        .unwrap();
+        store
+            .publish_snapshot(
+                &make_manifest("d2", Some("d1"), 2, "ram.delta"),
+                SnapshotCommitMode::Sealed,
+            )
+            .unwrap();
+
+        // Layer 3 (sparse leaf delta on top of full delta): page 5 = 0x66
+        let d3_dir = store.snapshot_dir("d3");
+        std::fs::create_dir_all(&d3_dir).unwrap();
+        std::fs::write(d3_dir.join("ram.delta"), vec![0x66u8; page]).unwrap();
+        std::fs::write(d3_dir.join("vmstate.bin"), b"s").unwrap();
+        std::fs::write(d3_dir.join("root.img"), b"d").unwrap();
+        RamRangeTable::new(
+            ram_bytes,
+            vec![RamRange {
+                guest_offset: 5 * PAGE_SIZE,
+                file_offset: 0,
+                len: PAGE_SIZE,
+            }],
+        )
+        .unwrap()
+        .write_to_file(&d3_dir.join("ram.ranges"))
+        .unwrap();
+        store
+            .publish_snapshot(
+                &make_manifest("d3", Some("d2"), 3, "ram.delta"),
+                SnapshotCommitMode::Sealed,
+            )
+            .unwrap();
+
+        let mut expected = d2_buf.clone();
+        expected[5 * page..6 * page].fill(0x66);
+
+        let chain = store.resolve_ancestor_chain("d3").unwrap();
+        assert_eq!(store.validate_memory_chain(&chain).unwrap(), ram_bytes);
+
+        let chunked = store.compose_memory(0, &chain).unwrap();
+        let contig_a = store
+            .compose_memory_with_options(
+                0,
+                &chain,
+                ComposeOptions {
+                    cow_mapping: CowMappingStrategy::Contiguous,
+                },
+            )
+            .unwrap();
+        let contig_b = store
+            .compose_memory_with_options(
+                0,
+                &chain,
+                ComposeOptions {
+                    cow_mapping: CowMappingStrategy::Contiguous,
+                },
+            )
+            .unwrap();
+
+        let s_chunked =
+            unsafe { std::slice::from_raw_parts(chunked.hva_ptr(), ram_bytes as usize) };
+        let s_contig_a =
+            unsafe { std::slice::from_raw_parts(contig_a.hva_ptr(), ram_bytes as usize) };
+        assert_eq!(s_chunked, expected.as_slice());
+        assert_eq!(s_contig_a, expected.as_slice());
+
+        // Private COW isolation across 64 KiB boundary and last byte, plus MADV_FREE_REUSABLE
+        // balloon inflate/deflate compatibility on Contiguous COW arenas.
+        for offset in [0usize, 65535, 65536, ram_bytes as usize - 1] {
+            unsafe {
+                contig_a.hva_ptr().add(offset).write(0x9a);
+                assert_eq!(contig_b.hva_ptr().add(offset).read(), expected[offset]);
+            }
+        }
+        unsafe {
+            assert_eq!(
+                libc::madvise(
+                    contig_a.hva_ptr() as *mut libc::c_void,
+                    4 * page,
+                    libc::MADV_FREE_REUSABLE
+                ),
+                0
+            );
+            assert_eq!(
+                libc::madvise(
+                    contig_a.hva_ptr() as *mut libc::c_void,
+                    4 * page,
+                    libc::MADV_FREE_REUSE
+                ),
+                0
+            );
+            // Re-writing after balloon deflate remains private and never mutates sibling or file.
+            std::ptr::write_bytes(contig_a.hva_ptr(), 0x7c, 4 * page);
+            assert_eq!(contig_b.hva_ptr().read(), expected[0]);
+        }
+        drop((chunked, contig_a, contig_b));
+        assert_eq!(std::fs::read(d2_dir.join("ram.delta")).unwrap(), d2_buf);
+
+        // Masked ancestor (d1) must still pass range/file-offset validation (including u64 overflow)
+        // in both validate_memory_chain and compose_memory_with_options.
+        RamRangeTable::new(
+            ram_bytes,
+            vec![RamRange {
+                guest_offset: 0,
+                file_offset: u64::MAX - PAGE_SIZE + 1,
+                len: PAGE_SIZE,
+            }],
+        )
+        .unwrap()
+        .write_to_file(&d1_dir.join("ram.ranges"))
+        .unwrap();
+        assert!(store.validate_memory_chain(&chain).is_err());
+        for strategy in [CowMappingStrategy::Chunked, CowMappingStrategy::Contiguous] {
+            assert!(store
+                .compose_memory_with_options(
+                    0,
+                    &chain,
+                    ComposeOptions {
+                        cow_mapping: strategy,
+                    },
+                )
+                .is_err());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn streaming_validation_and_compose_across_max_sparse_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let guest_base = 0x1_0000_0000u64;
+        let num_layers = nai_protocol::MAX_SNAPSHOT_LAYERS;
+        let ram_size = (num_layers as u64) * PAGE_SIZE;
+        let mut specs = Vec::with_capacity(num_layers);
+
+        for i in 0..num_layers {
+            let data_path = dir.path().join(format!("layer-{i}.delta"));
+            let ranges_path = dir.path().join(format!("layer-{i}.ranges"));
+            std::fs::write(
+                &data_path,
+                vec![(i as u8).wrapping_add(1); PAGE_SIZE as usize],
+            )
+            .unwrap();
+            let tbl = RamRangeTable::new(
+                ram_size,
+                vec![RamRange {
+                    guest_offset: (i as u64) * PAGE_SIZE,
+                    file_offset: 0,
+                    len: PAGE_SIZE,
+                }],
+            )
+            .unwrap();
+            tbl.write_to_file(&ranges_path).unwrap();
+            specs.push(MemoryLayerSpec {
+                data_path,
+                ranges_path,
+            });
+        }
+
+        CanonicalMemory::validate_layers(ram_size, &specs).unwrap();
+        for strategy in [CowMappingStrategy::Chunked, CowMappingStrategy::Contiguous] {
+            let mem = CanonicalMemory::compose_from_layers_with_options(
+                guest_base,
+                ram_size,
+                &specs,
+                ComposeOptions {
+                    cow_mapping: strategy,
+                },
+            )
+            .unwrap();
+            let mut b = [0u8; 1];
+            for i in 0..num_layers {
+                mem.read_bytes(guest_base + (i as u64) * PAGE_SIZE, &mut b)
+                    .unwrap();
+                assert_eq!(b[0], (i as u8).wrapping_add(1));
+            }
+        }
     }
 }
