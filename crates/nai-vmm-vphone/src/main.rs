@@ -189,7 +189,13 @@ fn main() -> Result<()> {
         .as_deref()
         .map(|id| snapshot_store.snapshot_dir(id).join("platform"));
     let (composed_ram, snapshot_platform_dir) = if let Some(ref snap_id) = cfg.restore_snapshot_id {
-        let ram = snapshot_store.compose_memory(0, &cfg.restore_chain)?;
+        let ram = snapshot_store.compose_memory_with_options(
+            0,
+            &cfg.restore_chain,
+            nai_snapshot::ComposeOptions {
+                cow_mapping: nai_snapshot::CowMappingStrategy::Contiguous,
+            },
+        )?;
         ensure!(
             ram.size() == memory_bytes,
             "snapshot '{snap_id}' composed RAM {} != expected {memory_bytes}",

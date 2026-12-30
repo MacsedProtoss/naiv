@@ -9,7 +9,9 @@ use nai_protocol::{
     SnapshotCommitMode, SnapshotManifest, APPLE_SILICON_PAGE_SIZE, MAX_SNAPSHOT_LAYERS,
     SNAPSHOT_SCHEMA_VERSION,
 };
-use nai_snapshot::{RamRange, RamRangeTable, SnapshotStore, PAGE_SIZE};
+use nai_snapshot::{
+    ComposeOptions, CowMappingStrategy, RamRange, RamRangeTable, SnapshotStore, PAGE_SIZE,
+};
 use nai_storage::{apfs_clonefile, BlockBackend};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -115,7 +117,10 @@ fn collect_nonzero_base_ranges(file: &File, slice: &[u8], ram_bytes: u64) -> Res
     let mut ranges = Vec::new();
     scan_page_runs(
         &extents,
-        |off| slice[off..off + page_sz].iter().any(|&b| b != 0),
+        |off| {
+            static ZERO_PAGE: [u8; PAGE_SIZE as usize] = [0; PAGE_SIZE as usize];
+            &slice[off..off + page_sz] != ZERO_PAGE.as_slice()
+        },
         |start, end| {
             ranges.push(RamRange {
                 guest_offset: start as u64,
@@ -126,6 +131,25 @@ fn collect_nonzero_base_ranges(file: &File, slice: &[u8], ram_bytes: u64) -> Res
         },
     )?;
     Ok(ranges)
+}
+
+/// Only valid for an unmodified full-length root dump, where file offsets
+/// equal guest offsets and every gap is known to read as zero. A warm iOS
+/// image can be >97% nonzero yet fragmented into thousands of runs. Avoid a
+/// Mach remap per run in both the VM and the device mappings. Bound the extra
+/// mapped zeros to 1/16 of RAM and retain sparse tables for sparse roots.
+fn compact_dense_root(ranges: Vec<RamRange>, ram_bytes: u64) -> Vec<RamRange> {
+    if ranges.len() >= 1024
+        && ranges.iter().map(|r| r.len).sum::<u64>() >= ram_bytes - ram_bytes / 16
+    {
+        vec![RamRange {
+            guest_offset: 0,
+            file_offset: 0,
+            len: ram_bytes,
+        }]
+    } else {
+        ranges
+    }
 }
 
 struct ReadOnlyMmap {
@@ -174,8 +198,7 @@ impl Drop for ReadOnlyMmap {
 }
 
 /// Converts a quiesced `platform/ram.base` dump into `SnapshotStore` format:
-/// - Root snapshot (`parent_id == None`): O(1) `rename` to `snap_dir/ram.base` + exact non-zero
-///   sparse `ram.ranges`.
+/// - Root: O(1) rename to `snap_dir/ram.base` with sparse or contiguous ranges.
 /// - Child snapshot (`parent_id == Some(pid)`): compares 16 KiB pages against the parent chain's
 ///   composed `CanonicalMemory`, writes dirty runs into `ram.delta` + `ram.ranges`, and unlinks
 ///   `platform/ram.base`.
@@ -185,6 +208,24 @@ pub fn export_ram_artifact(
     snap_dir: &Path,
     ram_bytes: u64,
     parent_id: Option<&str>,
+) -> Result<(String, u32)> {
+    export_ram_layer(
+        store,
+        quiesced_ram_base,
+        snap_dir,
+        ram_bytes,
+        parent_id,
+        false,
+    )
+}
+
+fn export_ram_layer(
+    store: &SnapshotStore,
+    quiesced_ram_base: &Path,
+    snap_dir: &Path,
+    ram_bytes: u64,
+    parent_id: Option<&str>,
+    full_delta: bool,
 ) -> Result<(String, u32)> {
     ensure!(
         ram_bytes.is_multiple_of(PAGE_SIZE),
@@ -213,7 +254,8 @@ pub fn export_ram_artifact(
         let mmap = ReadOnlyMmap::open(&dst_base, map_len)?;
         let ranges = collect_nonzero_base_ranges(&mmap.file, mmap.as_slice(), ram_bytes)?;
         drop(mmap);
-        RamRangeTable::new(ram_bytes, ranges)?.write_to_file(&snap_dir.join("ram.ranges"))?;
+        RamRangeTable::new(ram_bytes, compact_dense_root(ranges, ram_bytes))?
+            .write_to_file(&snap_dir.join("ram.ranges"))?;
         return Ok(("ram.base".to_string(), 0));
     };
 
@@ -223,7 +265,37 @@ pub fn export_ram_artifact(
         (layer_depth as usize) < MAX_SNAPSHOT_LAYERS,
         "snapshot chain depth {layer_depth} reaches limit ({MAX_SNAPSHOT_LAYERS})"
     );
-    let parent_mem = store.compose_memory(0, &parent_chain)?;
+    // A template forked hundreds of times may justify a larger delta on disk.
+    // Validate the parent chain without allocating/remapping parent RAM, since
+    // the quiesced dump is complete (including zero pages masking the parent).
+    if full_delta {
+        let parent_ram_bytes = store.validate_memory_chain(&parent_chain)?;
+        ensure!(
+            parent_ram_bytes == ram_bytes,
+            "parent snapshot '{}' RAM size {} != {}",
+            pid,
+            parent_ram_bytes,
+            ram_bytes
+        );
+        let table = RamRangeTable::new(
+            ram_bytes,
+            vec![RamRange {
+                guest_offset: 0,
+                file_offset: 0,
+                len: ram_bytes,
+            }],
+        )?;
+        std::fs::rename(quiesced_ram_base, snap_dir.join("ram.delta"))?;
+        table.write_to_file(&snap_dir.join("ram.ranges"))?;
+        return Ok(("ram.delta".to_string(), layer_depth));
+    }
+    let parent_mem = store.compose_memory_with_options(
+        0,
+        &parent_chain,
+        ComposeOptions {
+            cow_mapping: CowMappingStrategy::Contiguous,
+        },
+    )?;
     ensure!(
         parent_mem.size() == ram_bytes,
         "parent snapshot '{}' RAM size {} != {}",
@@ -358,6 +430,11 @@ fn save_vphone_snapshot_with_session(
     params: &Value,
     capture_quiesced: impl FnOnce(&Path, &Path) -> Result<Option<u16>>,
 ) -> Result<SnapshotManifest> {
+    let full_delta = match std::env::var("NAI_VPHONE_RAM_LAYER").as_deref() {
+        Ok("delta") | Err(std::env::VarError::NotPresent) => false,
+        Ok("full") => true,
+        _ => anyhow::bail!("NAI_VPHONE_RAM_LAYER must be delta or full"),
+    };
     let snap_id = params
         .get("snapshot_id")
         .and_then(Value::as_str)
@@ -404,12 +481,13 @@ fn save_vphone_snapshot_with_session(
         }
 
         let ram_bytes = memory_mib * 1024 * 1024;
-        let (ram_file, layer_depth) = export_ram_artifact(
+        let (ram_file, layer_depth) = export_ram_layer(
             &ctx.store,
             &platform_dir.join("ram.base"),
             snap_dir,
             ram_bytes,
             parent_id.as_deref(),
+            full_delta,
         )?;
 
         let aux_file = match ctx.aux_source.as_ref().filter(|p| p.is_file()) {
@@ -549,6 +627,85 @@ mod tests {
     }
 
     #[test]
+    fn only_dense_fragmented_roots_use_a_contiguous_mapping() {
+        let runs = |count: u64, pages: u64| {
+            (0..count)
+                .map(|i| RamRange {
+                    guest_offset: i * 16 * PAGE_SIZE,
+                    file_offset: i * 16 * PAGE_SIZE,
+                    len: pages * PAGE_SIZE,
+                })
+                .collect::<Vec<_>>()
+        };
+        let size = 1024 * 16 * PAGE_SIZE;
+        let dense = compact_dense_root(runs(1024, 15), size);
+        assert_eq!(dense.len(), 1);
+        assert_eq!(dense[0].len, size);
+        assert_eq!(dense[0].file_offset, 0);
+        assert_eq!(dense[0].guest_offset, 0);
+        assert_eq!(compact_dense_root(runs(1024, 14), size).len(), 1024);
+        assert_eq!(compact_dense_root(runs(512, 15), size / 2).len(), 512);
+    }
+
+    fn check_private_mappings(mut root: SnapshotManifest) {
+        let td = tempdir().unwrap();
+        let store = SnapshotStore::new(td.path()).unwrap();
+        let dir = store.snapshot_dir("root");
+        std::fs::create_dir_all(&dir).unwrap();
+        let size = 16 * PAGE_SIZE;
+        let data = dir.join("ram.base");
+        let file = File::create(&data).unwrap();
+        file.set_len(size).unwrap();
+        drop(file);
+        let write_ranges = |file_offset| {
+            RamRangeTable::new(
+                size,
+                vec![RamRange {
+                    guest_offset: 0,
+                    file_offset,
+                    len: size,
+                }],
+            )
+            .unwrap()
+            .write_to_file(&dir.join("ram.ranges"))
+            .unwrap();
+        };
+        write_ranges(0);
+        root.memory_bytes = size;
+        store
+            .publish_snapshot(&root, SnapshotCommitMode::Sealed)
+            .unwrap();
+        let compose = || {
+            store.compose_memory_with_options(
+                0,
+                std::slice::from_ref(&root),
+                ComposeOptions {
+                    cow_mapping: CowMappingStrategy::Contiguous,
+                },
+            )
+        };
+        let first = compose().unwrap();
+        let second = compose().unwrap();
+        // Both private mappings outlive the source mapping. Touch both sides of
+        // a 64 KiB boundary and the last byte of the sparse file.
+        for offset in [0, 65535, 65536, size as usize - 1] {
+            // SAFETY: both arenas cover size bytes, with no other writers.
+            unsafe {
+                first.hva_ptr().add(offset).write(0x42);
+                assert_eq!(second.hva_ptr().add(offset).read(), 0);
+                second.hva_ptr().add(offset).write(0x91);
+                assert_eq!(first.hva_ptr().add(offset).read(), 0x42);
+            }
+        }
+        drop((first, second));
+        assert_eq!(std::fs::read(&data).unwrap(), vec![0; size as usize]);
+        for offset in [PAGE_SIZE, u64::MAX - PAGE_SIZE + 1] {
+            write_ranges(offset);
+            assert!(compose().is_err());
+        }
+    }
+
+    #[test]
     fn sparse_base_and_multilayer_delta_compose_memory_exact() {
         let td = tempdir().unwrap();
         let ctx = make_test_ctx(td.path(), None, None);
@@ -619,6 +776,7 @@ mod tests {
             .publish_snapshot(&m0, SnapshotCommitMode::Sealed)
             .unwrap();
 
+        check_private_mappings(m0.clone());
         let d1_dir = store.snapshot_dir("d1");
         std::fs::create_dir_all(d1_dir.join("platform")).unwrap();
         let mut d1_buf = root_buf.clone();
@@ -640,9 +798,114 @@ mod tests {
             .unwrap();
 
         let chain1 = store.resolve_ancestor_chain("d1").unwrap();
-        let mem1 = store.compose_memory(0, &chain1).unwrap();
+        let mem1 = store
+            .compose_memory_with_options(
+                0,
+                &chain1,
+                ComposeOptions {
+                    cow_mapping: CowMappingStrategy::Contiguous,
+                },
+            )
+            .unwrap();
         let slice1 = unsafe { std::slice::from_raw_parts(mem1.hva_ptr(), mem1.size() as usize) };
         assert_eq!(slice1, d1_buf.as_slice());
+
+        let fast = store.snapshot_dir("fast");
+        std::fs::create_dir_all(&fast).unwrap();
+        let dump = fast.join("quiesced.bin");
+        // Replace the entire delta with the original bytes. This also
+        // exercises formerly dirty pages that have since been zeroed.
+        std::fs::write(&dump, &root_buf).unwrap();
+        let (file, depth) =
+            export_ram_layer(store, &dump, &fast, ram_bytes, Some("d1"), true).unwrap();
+        assert_eq!(file, "ram.delta");
+        assert_eq!(depth, 2);
+        assert!(!dump.exists());
+        let table = RamRangeTable::read_from_file(&fast.join("ram.ranges")).unwrap();
+        assert_eq!(table.ranges.len(), 1);
+        assert_eq!(table.total_delta_bytes(), ram_bytes);
+        m0.snapshot_id = "fast".to_string();
+        m0.name = m0.snapshot_id.clone();
+        m0.parent_id = Some("d1".to_string());
+        m0.layer_depth = depth;
+        m0.ram_file = file;
+        store
+            .publish_snapshot(&m0, SnapshotCommitMode::Sealed)
+            .unwrap();
+        let chain = store.resolve_ancestor_chain("fast").unwrap();
+        let mem = store
+            .compose_memory_with_options(
+                0,
+                &chain,
+                ComposeOptions {
+                    cow_mapping: CowMappingStrategy::Contiguous,
+                },
+            )
+            .unwrap();
+        let bytes = unsafe { std::slice::from_raw_parts(mem.hva_ptr(), mem.size() as usize) };
+        assert_eq!(bytes, root_buf.as_slice());
+        assert_eq!(slice1, d1_buf.as_slice());
+
+        // A complete intermediate layer still accepts subsequent sparse deltas.
+        let leaf = store.snapshot_dir("leaf");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let dump = leaf.join("quiesced.bin");
+        let mut expected = root_buf.clone();
+        expected[page * 4] = 0x5a;
+        std::fs::write(&dump, &expected).unwrap();
+        let (file, depth) =
+            export_ram_artifact(store, &dump, &leaf, ram_bytes, Some("fast")).unwrap();
+        m0.snapshot_id = "leaf".to_string();
+        m0.name = m0.snapshot_id.clone();
+        m0.parent_id = Some("fast".to_string());
+        m0.layer_depth = depth;
+        m0.ram_file = file;
+        store
+            .publish_snapshot(&m0, SnapshotCommitMode::Sealed)
+            .unwrap();
+        let chain = store.resolve_ancestor_chain("leaf").unwrap();
+        let mixed = store
+            .compose_memory_with_options(
+                0,
+                &chain,
+                ComposeOptions {
+                    cow_mapping: CowMappingStrategy::Contiguous,
+                },
+            )
+            .unwrap();
+        let actual = unsafe { std::slice::from_raw_parts(mixed.hva_ptr(), mixed.size() as usize) };
+        assert_eq!(actual, expected);
+        assert_eq!(bytes, root_buf.as_slice());
+
+        // A masked ancestor must still pass file-offset validation.
+        RamRangeTable::new(
+            ram_bytes,
+            vec![RamRange {
+                guest_offset: 0,
+                file_offset: u64::MAX - PAGE_SIZE + 1,
+                len: PAGE_SIZE,
+            }],
+        )
+        .unwrap()
+        .write_to_file(&d1_dir.join("ram.ranges"))
+        .unwrap();
+        assert!(store
+            .compose_memory_with_options(
+                0,
+                &chain,
+                ComposeOptions {
+                    cow_mapping: CowMappingStrategy::Contiguous
+                }
+            )
+            .is_err());
+        // Full-delta export must also reject a corrupted ancestor range table without mapping parent RAM.
+        let bad_full = store.snapshot_dir("bad-full");
+        std::fs::create_dir_all(&bad_full).unwrap();
+        let bad_dump = bad_full.join("quiesced.bin");
+        std::fs::write(&bad_dump, &expected).unwrap();
+        assert!(
+            export_ram_layer(store, &bad_dump, &bad_full, ram_bytes, Some("leaf"), true).is_err()
+        );
     }
 
     #[test]
