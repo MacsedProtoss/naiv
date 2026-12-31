@@ -1,0 +1,12 @@
+# Default Minimal Headless Core profile (Layer 1, ~106 MiB compressed delta over Layer 0 preboot).
+# Shared across headless sandboxes, apfs-builder VMs, and all minimal GUI distributions.
+inherits = "builtin:core"
+strip_rosetta = true
+features = []
+drop_features = []
+
+[extra]
+include_paths = []
+exclude_globs = []
+launchd_enable = []
+launchd_disable = []

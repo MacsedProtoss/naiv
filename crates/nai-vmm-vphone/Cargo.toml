@@ -1,0 +1,42 @@
+[package]
+name = "nai-vmm-vphone"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Apple Silicon iOS / iPadOS VMM for naiv (Hypervisor.framework + OpenSEP + nbd+unix OverlayBD + control.sock)"
+default-run = "nai-vmm-vphone"
+
+[lib]
+name = "nai_vmm_vphone"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nai-vmm-vphone"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+libc.workspace = true
+nai-devices.workspace = true
+nai-nbd.workspace = true
+nai-net.workspace = true
+nai-protocol.workspace = true
+nai-snapshot.workspace = true
+nai-storage.workspace = true
+parking_lot.workspace = true
+plist = "1"
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[build-dependencies]
+cc = "1"

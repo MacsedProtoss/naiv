@@ -1,0 +1,55 @@
+[package]
+name = "nai-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "naiv"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+crossterm.workspace = true
+eventsource-stream.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+libc.workspace = true
+nai-build = { path = "../nai-build", default-features = false }
+nai-oci.workspace = true
+nai-protocol.workspace = true
+hex.workspace = true
+indicatif.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+rpassword.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tabled.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nai-gpu.workspace = true
+nai-mkrootfs.workspace = true
+nai-net.workspace = true
+nai-storage.workspace = true

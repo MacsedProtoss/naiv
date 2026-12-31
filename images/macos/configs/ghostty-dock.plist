@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>version</key>
+  <integer>1</integer>
+  <key>loc</key>
+  <string>en_US:US</string>
+  <key>persistent-apps</key>
+  <array>
+    <dict>
+      <key>tile-data</key>
+      <dict>
+        <key>file-data</key>
+        <dict>
+          <key>_CFURLString</key>
+          <string>file:///Applications/Ghostty.app/</string>
+          <key>_CFURLStringType</key>
+          <integer>15</integer>
+        </dict>
+        <key>file-label</key>
+        <string>Ghostty</string>
+        <key>file-type</key>
+        <integer>41</integer>
+      </dict>
+      <key>tile-type</key>
+      <string>file-tile</string>
+    </dict>
+  </array>
+  <key>persistent-others</key>
+  <array/>
+  <key>recent-apps</key>
+  <array/>
+  <key>show-recents</key>
+  <false/>
+  <key>mod-count</key>
+  <integer>99</integer>
+</dict>
+</plist>

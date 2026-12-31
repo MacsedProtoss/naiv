@@ -1,0 +1,25 @@
+# Interactive Minimal macOS Desktop (`desktop-minimal`, analogous to `ubuntu-desktop-minimal`).
+#
+# Includes WindowServer, Metal (PVG), HID, Finder, Dock, and Terminal.app for interactive
+# desktop sessions while still stripping Rosetta x86_64, bare-metal GPU bundles, Siri/ML,
+# and unused system apps.
+inherits = "builtin:gui"
+strip_rosetta = true
+features = []
+drop_features = ["spotlight", "wallpaper"]
+
+[extra]
+include_paths = []
+exclude_globs = [
+  "AGXMetal*.bundle",
+  "AMDRadeon*.bundle",
+  "AppleIntel*.bundle",
+]
+launchd_enable = []
+launchd_disable = []
+
+[provision]
+user = "nai"
+autologin = true
+system_apps = ["System/Applications/Utilities/Terminal.app"]
+dock_apps = ["/System/Applications/Utilities/Terminal.app"]

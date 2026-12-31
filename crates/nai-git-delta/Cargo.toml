@@ -1,0 +1,25 @@
+[package]
+name = "nai-git-delta"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0 OR MIT"
+description = "Pure-Rust Git incremental change-set producer (`naiv git-delta`) emitting standard JSONL FsOp streams (worktree diff + append-only packs) to pipe into `naiv pack --apply -`."
+
+[lib]
+name = "nai_git_delta"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nai-git-delta"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+serde.workspace = true
+serde_json.workspace = true
+tar = "0.4"
+tempfile = "3"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"

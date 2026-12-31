@@ -1,0 +1,25 @@
+[package]
+name = "nai-machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+apfs-ring = []
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+nai-devices.workspace = true
+nai-gpu.workspace = true
+nai-hvf.workspace = true
+nai-net.workspace = true
+nai-protocol.workspace = true
+nai-snapshot.workspace = true
+nai-storage.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

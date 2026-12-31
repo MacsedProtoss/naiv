@@ -1,0 +1,45 @@
+name: Linux Remote CLI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/nai-cli/**'
+      - 'crates/nai-protocol/**'
+      - 'crates/nai-oci/**'
+      - 'crates/nai-build/**'
+      - 'scripts/check-linux-cli.sh'
+      - '.github/workflows/linux-cli.yml'
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/nai-cli/**'
+      - 'crates/nai-protocol/**'
+      - 'crates/nai-oci/**'
+      - 'crates/nai-build/**'
+      - 'scripts/check-linux-cli.sh'
+      - '.github/workflows/linux-cli.yml'
+
+jobs:
+  linux-cli:
+    name: Build & Test naiv CLI on Linux (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Linux remote CLI build, tests, and zero macOS linkage
+        run: ./scripts/check-linux-cli.sh

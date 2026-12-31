@@ -1,0 +1,42 @@
+[package]
+name = "nai-pack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-userspace APFS and ext4 OverlayBD disk primitives (`nai-pack` and `nai-unpack`, rootless, no KVM)."
+
+[lib]
+name = "nai_pack"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nai-pack"
+path = "src/bin/nai-pack.rs"
+
+[[bin]]
+name = "nai-unpack"
+path = "src/bin/nai-unpack.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytesize = "1"
+clap = { version = "4", features = ["derive", "env"] }
+globset = "0.4"
+gptman = "1"
+libc = "0.2"
+nai-oci = { path = "../nai-oci" }
+nai-protocol = { path = "../nai-protocol" }
+nai-storage = { path = "../nai-storage" }
+serde.workspace = true
+serde_json.workspace = true
+tar = "0.4"
+tempfile = "3"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

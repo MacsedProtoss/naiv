@@ -1,0 +1,50 @@
+name = "apfs-tools"
+description = "APFS formatting, mounting, fsck, and disk-image attach utilities for ultra-fast headless builder VMs"
+requires = ["core"]
+min_macos = "26.0"
+
+[files]
+binaries = [
+  "sbin/newfs_apfs",
+  "sbin/fsck_apfs",
+  "sbin/mount_apfs",
+  "usr/bin/hdiutil",
+  "usr/sbin/diskutil",
+  "usr/libexec/diskimagesiod",
+  "usr/libexec/diskarbitrationd",
+]
+frameworks = [
+  "System/Library/PrivateFrameworks/APFS.framework",
+  "System/Library/PrivateFrameworks/DiskImages.framework",
+  "System/Library/PrivateFrameworks/DiskImages2.framework",
+  "System/Library/PrivateFrameworks/MediaKit.framework",
+]
+paths = [
+  "System/Library/Filesystems/hfs.fs",
+  "System/Library/LaunchDaemons/com.apple.diskimagesiod.plist",
+  "System/Library/LaunchDaemons/com.apple.diskimagesiod.ram.plist",
+  "System/Library/LaunchDaemons/com.apple.diskimagesiod.spb.plist",
+  "System/Library/LaunchDaemons/com.apple.diskarbitrationd.plist",
+  "System/Library/LaunchDaemons/com.apple.hdiejectd.plist",
+]
+optional = [
+  "System/Library/PrivateFrameworks/StorageKit.framework",
+  "System/Library/LaunchDaemons/com.apple.storagekitd.plist",
+  "System/Library/PrivateFrameworks/DiskManagement.framework",
+  "System/Library/Filesystems/apfs.fs",
+  "usr/libexec/diskmanagementd",
+]
+
+[launchd]
+enable = [
+  "com.apple.diskimagesiod",
+  "com.apple.diskimagesiod.ram",
+  "com.apple.diskimagesiod.spb",
+  "com.apple.diskarbitrationd",
+  "com.apple.hdiejectd",
+  "com.apple.storagekitd",
+]
+
+[smoke]
+script = "smoke.sh"
+timeout_secs = 60
