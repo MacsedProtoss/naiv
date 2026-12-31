@@ -1,8 +1,8 @@
-//! `nai-git-delta` CLI (`nai git-delta ...`).
+//! `nai-git-delta` CLI (`naiv git-delta ...`).
 //!
 //! Default output format is a standard PAX/USTAR `tar` stream with OCI `.wh.` whiteouts
-//! (zero `/tmp` worktree staging, pipes directly into `nai pack --tar -`). Pass `--format jsonl`
-//! to emit a JSONL `FsOp` manifest for debugging or `nai pack --apply -`.
+//! (zero `/tmp` worktree staging, pipes directly into `naiv pack --tar -`). Pass `--format jsonl`
+//! to emit a JSONL `FsOp` manifest for debugging or `naiv pack --apply -`.
 
 use anyhow::{bail, Result};
 use clap::{Parser, ValueEnum};
@@ -23,7 +23,7 @@ enum OutputFormat {
 #[derive(Parser)]
 #[command(
     name = "nai-git-delta",
-    about = "Emit a minimal Git delta stream (default: standard tar with OCI .wh. whiteouts) to pipe into `nai pack --tar -`"
+    about = "Emit a minimal Git delta stream (default: standard tar with OCI .wh. whiteouts) to pipe into `naiv pack --tar -`"
 )]
 struct Cli {
     /// Local Git repository path (default `.`).

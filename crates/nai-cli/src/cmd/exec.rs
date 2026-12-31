@@ -1,4 +1,4 @@
-//! `nai exec` and `nai connect`: full-duplex streaming command execution & interactive PTY shell
+//! `naiv exec` and `naiv connect`: full-duplex streaming command execution & interactive PTY shell
 //! over RFC 6455 WebSocket `GET /v1/vms/{id}/exec` on `~/.nai/nai.sock`.
 
 use crate::client::{percent_encode, NaiClient};

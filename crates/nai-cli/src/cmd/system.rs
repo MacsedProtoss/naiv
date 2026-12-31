@@ -91,7 +91,7 @@ pub async fn handle(client: &NaiClient, sub: SystemCmd, out: OutputCtx) -> Resul
                     println!("Cluster      : UNREACHABLE");
                 }
             } else if !cfg!(target_os = "macos") {
-                println!("Mode         : remote-only (no active cluster context; run `nai context set <name> <url> --use` or set `NAI_ENDPOINT`)");
+                println!("Mode         : remote-only (no active cluster context; run `naiv context set <name> <url> --use` or set `NAI_ENDPOINT`)");
             } else {
                 println!("Data Dir     : {}", client.data_dir().display());
                 println!("API Socket   : {}", client.api_sock().display());
@@ -185,7 +185,7 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
         return out.print_value(&report);
     }
 
-    println!("=== nai doctor (remote client mode) ===");
+    println!("=== naiv doctor (remote client mode) ===");
     println!("Architecture     : {}", std::env::consts::ARCH);
     println!("OS               : {}", std::env::consts::OS);
     println!("Page size        : {page_size} bytes");
@@ -312,7 +312,7 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
         return out.print_value(&report);
     }
 
-    println!("=== nai doctor ===");
+    println!("=== naiv doctor ===");
     println!("Architecture     : {}", std::env::consts::ARCH);
     println!("OS               : {}", std::env::consts::OS);
     println!("Data directory   : {}", client.data_dir().display());
@@ -345,7 +345,7 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
             }
         );
     } else {
-        println!("nai-vmm binary   : not found beside nai CLI or in ../libexec/nai/");
+        println!("nai-vmm binary   : not found beside naiv CLI or in ../libexec/nai/");
     }
     if vmm_vphone_exists {
         println!(
@@ -358,7 +358,7 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
             }
         );
     } else {
-        println!("nai-vmm-vphone   : not found beside nai CLI or in ../libexec/nai/");
+        println!("nai-vmm-vphone   : not found beside naiv CLI or in ../libexec/nai/");
     }
     if helper_exists {
         println!(
@@ -372,7 +372,7 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
         );
     } else {
         println!(
-            "nai-ipsw-helper  : not found (run scripts/build-ipsw-helper.sh for `nai image init`)"
+            "nai-ipsw-helper  : not found (run scripts/build-ipsw-helper.sh for `naiv image init`)"
         );
     }
     println!(
@@ -405,7 +405,7 @@ pub async fn run_doctor(client: &NaiClient, out: OutputCtx) -> Result<()> {
             res["proxy_addr"].as_str().unwrap_or("?"),
         ),
         None => println!(
-            "nai-manager      : NOT RUNNING (auto-starts on next `nai` command, or run `nai daemon install`)"
+            "nai-manager      : NOT RUNNING (auto-starts on next `naiv` command, or run `naiv daemon install`)"
         ),
     }
     Ok(())

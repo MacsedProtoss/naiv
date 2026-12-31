@@ -1548,6 +1548,12 @@ async fn build_inherits_lineage_and_detached_kernel_layer_across_from() {
     )
     .unwrap();
     let manifest_json: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    assert_eq!(manifest_json["annotations"]["org.naios.os.version"], "26.5");
+    let config: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(data_dir.path().join("images/derived_lineage/config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["os.version"], "26.5");
     assert_eq!(manifest_json["annotations"]["org.naios.os.build"], "25F71");
     assert_eq!(
         manifest_json["annotations"]["org.naios.dyld.uuid"],
@@ -2506,10 +2512,13 @@ LABEL org.nai-vm.devices='[{\"type\":\"display\",\"width\":1920,\"height\":1080,
 async fn run_cache_tracks_boot_inputs_on_an_unchanged_disk() {
     let data = tempfile::tempdir().unwrap();
     let mut base = hybrid_base_image();
-    for (i, expected) in [1, 0, 1, 1, 0].into_iter().enumerate() {
+    for (i, expected) in [1, 0, 1, 1, 0, 1, 0, 0].into_iter().enumerate() {
         match i {
             2 => base.lineage.kernel_digest = Some(format!("sha256:{}", "a".repeat(64))),
             3 => base.boot_args = Some("-v serial=3".into()),
+            // An unknown version and an explicit 26.5 must have separate cache entries.
+            5 => base.os_version = None,
+            7 => base.os_version = Some("26.5".into()),
             _ => {}
         }
         let (executor, _) = MockBuildExecutor::new();
@@ -2695,6 +2704,17 @@ LABEL org.naios.boot_args="serial=3 -nogzalloc_mode no_interrupt_masked_debug=1"
     assert!(out.primary_image.aux_path.is_none());
     assert!(out.primary_image.ecid.is_none());
     assert!(out.primary_image.kernel_path.is_some());
+    assert!(out.primary_image.lineage.os_version.is_none());
+    let image_dir = data_dir.path().join("images/puredarwin_minimal");
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(image_dir.join("config.json")).unwrap()).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(image_dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(config["os"], "darwin");
+    assert!(config.get("os.version").is_none());
+    assert!(manifest["annotations"]
+        .get("org.naios.os.version")
+        .is_none());
     assert_eq!(out.primary_image.layer_refs.len(), 1);
     assert_eq!(
         out.primary_image.boot_args.as_deref(),

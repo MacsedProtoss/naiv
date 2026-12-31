@@ -1,6 +1,6 @@
 #!/usr/bin/env swift
 // Optional helper: install a stock macOS IPSW into raw root/aux images via Virtualization.framework.
-// nai itself is image-agnostic; this script is only one optional way to produce a Layer 0 image.
+// This optional script produces a Layer 0 image for naiv.
 
 import Foundation
 import Virtualization

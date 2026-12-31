@@ -1,5 +1,5 @@
-//! CLI argument definitions and platform dispatch for `nai image init`, `nai image ipsw`, and
-//! hidden `nai __internal-mkrootfs` (macOS Apple Silicon host-only implementation lives in
+//! CLI argument definitions and platform dispatch for `naiv image init`, `naiv image ipsw`, and
+//! hidden `naiv __internal-mkrootfs` (macOS Apple Silicon host-only implementation lives in
 //! `init_macos.rs`).
 
 use crate::client::NaiClient;
@@ -18,11 +18,11 @@ pub struct InitArgs {
     ///
     /// Bootstraps an unmodified Apple SSV Stock base image (`macos:<ver>-base`) via Virtualization.framework.
     /// Build minimal variants (`headless`, `apfs-builder`, `gui-base`, `desktop-minimal`) and custom
-    /// distros afterwards with `nai build -f images/macos/layered.Dockerfile --target <target>`.
+    /// distros afterwards with `naiv build -f images/macos/layered.Dockerfile --target <target>`.
     #[arg(default_value = "macos:latest")]
     pub target: String,
 
-    /// Optional custom kernel registered via `nai kernel` (e.g. `naios`) or path to a local `.im4p` file.
+    /// Registered kernel name or local `.im4p` path matching the target macOS build.
     #[arg(long)]
     pub kernel: Option<String>,
 
@@ -74,7 +74,7 @@ pub enum IpswCmd {
     },
 }
 
-/// Hidden internal worker subcommand (`nai __internal-mkrootfs`) invoked either under `sudo` on
+/// Hidden internal worker subcommand (`naiv __internal-mkrootfs`) invoked either under `sudo` on
 /// host or mounted read-only via `virtio-fs` inside a rootless `--builder-image` VM.
 #[derive(Subcommand, Debug)]
 pub enum InternalMkrootfsCmd {
@@ -109,7 +109,7 @@ pub fn handle_internal_mkrootfs(cmd: InternalMkrootfsCmd) -> Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = cmd;
-        anyhow::bail!("`nai __internal-mkrootfs` is only supported on Apple Silicon macOS hosts")
+        anyhow::bail!("`naiv __internal-mkrootfs` is only supported on Apple Silicon macOS hosts")
     }
 }
 
@@ -118,7 +118,7 @@ pub async fn handle_init(client: &NaiClient, args: InitArgs, out: OutputCtx) -> 
     {
         if client.is_remote() {
             anyhow::bail!(
-                "`nai image init` builds local macOS APFS base images and is only supported on a local macOS host (not over `--endpoint`)"
+                "`naiv image init` builds local macOS APFS base images and is only supported on a local macOS host (not over `--endpoint`)"
             );
         }
         host::handle_init(client, args, out).await
@@ -127,7 +127,7 @@ pub async fn handle_init(client: &NaiClient, args: InitArgs, out: OutputCtx) -> 
     {
         let _ = (client, args, out);
         anyhow::bail!(
-            "`nai image init` builds local macOS APFS base images and is only supported on Apple Silicon macOS hosts"
+            "`naiv image init` builds local macOS APFS base images and is only supported on Apple Silicon macOS hosts"
         )
     }
 }
@@ -141,7 +141,7 @@ pub async fn handle_ipsw(client: &NaiClient, sub: IpswCmd, out: OutputCtx) -> Re
     {
         let _ = (client, sub, out);
         anyhow::bail!(
-            "`nai image ipsw` manages local macOS IPSW caches and is only supported on Apple Silicon macOS hosts"
+            "`naiv image ipsw` manages local macOS IPSW caches and is only supported on Apple Silicon macOS hosts"
         )
     }
 }

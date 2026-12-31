@@ -1,9 +1,44 @@
+Subject: [PATCH] PureDarwin: port naiOS HVC page reporting and file-cache trimming
+SPDX-License-Identifier: APSL-2.0
+Author: maniacata (ManiaciaChao)
+Ported: 2026-12-21
+Source: https://github.com/nai-virt/xnu/compare/c703e9454503c23c1d34f470deed9db2837bd41d...bf92395e8506d919b0b6c6f70b89225ca14ab743
+Target: https://github.com/PureDarwin/PureDarwin/tree/111aea1a549e8a7df05f2bad6e38790393281016
+
+Apply the changes from osfmk/vm/{naios_vm_opt.h,vm_pageout.c,vm_resident.c}
+to the PureDarwin guest and enable the VM options on QEMUVIRT.
+See APSL-2.0.txt alongside this patch for the license terms.
+
 diff --git a/src/Kernel/xnu/osfmk/vm/naios_vm_opt.h b/src/Kernel/xnu/osfmk/vm/naios_vm_opt.h
 new file mode 100644
-index 0000000..6731ca6
+index 0000000..a74d291
 --- /dev/null
 +++ b/src/Kernel/xnu/osfmk/vm/naios_vm_opt.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,65 @@
++/*
++ * SPDX-License-Identifier: APSL-2.0
++ * naiOS changes by maniacata (ManiaciaChao)
++ * 2026-12-19  Added the naiOS VM optimization switches.
++ * 2026-12-21  Enabled the switches on PureDarwin QEMUVIRT builds.
++ *
++ * Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights
++ * Reserved.
++ *
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ *
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ */
 +#ifndef _VM_NAIOS_VM_OPT_H_
 +#define _VM_NAIOS_VM_OPT_H_
 +
@@ -46,10 +81,20 @@ index 0000000..6731ca6
 +
 +#endif /* _VM_NAIOS_VM_OPT_H_ */
 diff --git a/src/Kernel/xnu/osfmk/vm/vm_pageout.c b/src/Kernel/xnu/osfmk/vm/vm_pageout.c
-index c082d1a..f18975b 100644
+index c082d1a..8913052 100644
 --- a/src/Kernel/xnu/osfmk/vm/vm_pageout.c
 +++ b/src/Kernel/xnu/osfmk/vm/vm_pageout.c
-@@ -110,6 +110,7 @@
+@@ -1,3 +1,9 @@
++/*
++ * SPDX-License-Identifier: APSL-2.0
++ * naiOS changes by maniacata (ManiaciaChao)
++ * 2026-12-14  Added file-cache trimming and HVC page reporting.
++ * 2026-12-19  Added the naiOS VM optimization switch.
++ */
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *
+@@ -110,6 +116,7 @@
  #include <vm/vm_purgeable_internal.h>
  #include <vm/vm_shared_region.h>
  #include <vm/vm_compressor_internal.h>
@@ -57,7 +102,7 @@ index c082d1a..f18975b 100644
  #include <vm/vm_kern_xnu.h>
  #include <vm/vm_iokit.h>
  #include <vm/vm_ubc.h>
-@@ -344,7 +345,9 @@ struct vm_pageout_debug vm_pageout_debug;
+@@ -344,7 +351,9 @@ struct vm_pageout_debug vm_pageout_debug;
  struct vm_pageout_vminfo vm_pageout_vminfo;
  struct vm_pageout_state  vm_pageout_state;
  
@@ -68,7 +113,7 @@ index c082d1a..f18975b 100644
  #define VM_COMPRESSOR_CONFIG_DEFAULT VM_PAGER_COMPRESSOR_WITH_SWAP
  #elif CONFIG_FREEZE
  #define VM_COMPRESSOR_CONFIG_DEFAULT VM_PAGER_FREEZER_WITH_SWAP
-@@ -5666,6 +5669,15 @@ vm_config_init(void)
+@@ -5666,6 +5675,15 @@ vm_config_init(void)
  {
  	bzero(&vm_config, sizeof(vm_config));
  
@@ -84,7 +129,7 @@ index c082d1a..f18975b 100644
  	vm_log("\"vm_compressor_mode\" is %d\n", vm_compressor_mode);
  
  	if (osenvironment_is_diagnostics() || osenvironment_is_device_recovery()) {
-@@ -5744,6 +5756,335 @@ vm_pageout_create_gc_thread(void)
+@@ -5744,6 +5762,335 @@ vm_pageout_create_gc_thread(void)
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, vm_pageout_create_gc_thread);
  
@@ -420,7 +465,7 @@ index c082d1a..f18975b 100644
  void
  vm_pageout(void)
  {
-@@ -5976,6 +6317,8 @@ vm_pageout(void)
+@@ -5976,6 +6323,8 @@ vm_pageout(void)
  //	vm_tests();
  #endif /* __arm64__ */
  
@@ -430,10 +475,21 @@ index c082d1a..f18975b 100644
  
  	/*
 diff --git a/src/Kernel/xnu/osfmk/vm/vm_resident.c b/src/Kernel/xnu/osfmk/vm/vm_resident.c
-index 8bebebb..653dad0 100644
+index 7b9584c..f116e7b 100644
 --- a/src/Kernel/xnu/osfmk/vm/vm_resident.c
 +++ b/src/Kernel/xnu/osfmk/vm/vm_resident.c
-@@ -103,6 +103,7 @@
+@@ -1,3 +1,10 @@
++/*
++ * SPDX-License-Identifier: APSL-2.0
++ * naiOS changes by maniacata (ManiaciaChao)
++ * 2026-12-14  Added HVC free-page reporting.
++ * 2026-12-19  Added LIFO reuse of free pages.
++ * 2026-12-20  Added free-page bitmap registration.
++ */
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *
+@@ -103,6 +110,7 @@
  #include <vm/memory_object.h>
  #include <vm/vm_purgeable_internal.h>
  #include <vm/vm_compressor_internal.h>
@@ -441,7 +497,7 @@ index 8bebebb..653dad0 100644
  #include <vm/vm_iokit.h>
  #include <vm/vm_object_internal.h>
  #if HAS_MTE
-@@ -389,7 +390,13 @@ SECURITY_READ_ONLY_LATE(ppnum_t)   vm_pages_first_pnum;
+@@ -391,7 +399,13 @@ SECURITY_READ_ONLY_LATE(ppnum_t)   vm_pages_first_pnum;
  SECURITY_READ_ONLY_LATE(vm_page_t) vm_pages_tag_storage;
  SECURITY_READ_ONLY_LATE(vm_page_t) vm_pages_tag_storage_end;
  #endif /* HAS_MTE */
@@ -456,7 +512,7 @@ index 8bebebb..653dad0 100644
  /*
   * When used, these 128bit (MAX_COLORS bits) masks represent a "cluster"
   * of contiguous free physical pages.
-@@ -404,9 +411,20 @@ SECURITY_READ_ONLY_LATE(vm_page_t) vm_pages_tag_storage_end;
+@@ -406,9 +420,20 @@ SECURITY_READ_ONLY_LATE(vm_page_t) vm_pages_tag_storage_end;
   * pages naturally.
   */
  static_assert(XNU_VM_HAS_LINEAR_PAGES_ARRAY);
@@ -477,7 +533,7 @@ index 8bebebb..653dad0 100644
  
  
  /*
-@@ -854,13 +872,16 @@ vm_page_free_queue_foreach(vm_page_free_queue_t queue, void (^block)(vm_page_t))
+@@ -856,13 +881,16 @@ vm_page_free_queue_foreach(vm_page_free_queue_t queue, void (^block)(vm_page_t))
  }
  
  #endif /* HIBERNATION */
@@ -495,7 +551,7 @@ index 8bebebb..653dad0 100644
  	uint64_t pnums = atop(real_avail_end) - pmap_first_pnum;
  	static_assert(8 * sizeof(__uint128_t) == MAX_COLORS);
  	return (uint32_t)((pnums + MAX_COLORS - 1) / MAX_COLORS);
-@@ -878,14 +899,18 @@ vm_pages_free_mask_index(ppnum_t pnum)
+@@ -880,14 +908,18 @@ vm_pages_free_mask_index(ppnum_t pnum)
  	return (pnum - pmap_first_pnum) / MAX_COLORS;
  }
  
@@ -514,7 +570,7 @@ index 8bebebb..653dad0 100644
  static inline bitmap_t *
  vm_pages_free_masks_as_bitmap(uint32_t index)
  {
-@@ -901,7 +926,9 @@ vm_pages_free_masks_as_bitmap(uint32_t index)
+@@ -903,7 +935,9 @@ vm_pages_free_masks_as_bitmap(uint32_t index)
  	return (bitmap_t *)(_vm_pages_free_masks + index);
  }
  
@@ -524,7 +580,7 @@ index 8bebebb..653dad0 100644
  static inline int8_t *
  vm_pages_free_enqueue_idx(uint32_t index)
  {
-@@ -952,7 +979,17 @@ vm_pages_free_mask_clear(uint32_t index, int8_t bit)
+@@ -954,7 +988,17 @@ vm_pages_free_mask_clear(uint32_t index, int8_t bit)
  	bitmap_clear(vm_pages_free_masks_as_bitmap(index), bit);
  }
  
@@ -543,7 +599,7 @@ index 8bebebb..653dad0 100644
  
  __attribute__((always_inline))
  void
-@@ -1031,18 +1068,28 @@ vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
+@@ -1033,18 +1077,28 @@ vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
  
  	color = VM_PAGE_GET_COLOR_PNUM(pnum);
  	queue = vm_page_free_queue_for_class(class, color);
@@ -575,7 +631,7 @@ index 8bebebb..653dad0 100644
  	if (enter_first) {
  		vm_page_queue_enter_first(queue, mem, vmp_pageq);
  	} else {
-@@ -1595,12 +1642,15 @@ vm_page_free_queue_remove(
+@@ -1597,12 +1651,15 @@ vm_page_free_queue_remove(
  
  	color = VM_PAGE_GET_COLOR_PNUM(pnum);
  	queue = vm_page_free_queue_for_class(class, color);
@@ -592,7 +648,7 @@ index 8bebebb..653dad0 100644
  		if (*vm_pages_free_enqueue_idx(index) == bit) {
  			vm_page_queue_remove(queue, mem, vmp_pageq);
  			bit = vm_pages_free_mask_next_bit(index, bit);
-@@ -1616,7 +1666,7 @@ vm_page_free_queue_remove(
+@@ -1618,7 +1675,7 @@ vm_page_free_queue_remove(
  			}
  		}
  	} else
@@ -601,7 +657,7 @@ index 8bebebb..653dad0 100644
  	{
  		vm_page_queue_remove(queue, mem, vmp_pageq);
  	}
-@@ -1718,8 +1768,8 @@ vm_page_free_queue_grab(
+@@ -1720,8 +1777,8 @@ vm_page_free_queue_grab(
  			vm_page_queue_remove_first(queue, mem, vmp_pageq);
  		}
  
@@ -612,7 +668,7 @@ index 8bebebb..653dad0 100644
  			ppnum_t   pnum       = VM_PAGE_GET_PHYS_PAGE(mem);
  			ppnum_t   first_pnum = pnum & -MAX_COLORS;
  			uint32_t  index      = vm_pages_free_mask_index(pnum);
-@@ -1727,6 +1777,9 @@ vm_page_free_queue_grab(
+@@ -1729,6 +1786,9 @@ vm_page_free_queue_grab(
  
  			for (;;) {
  				vm_pages_free_mask_clear(index, bit);
@@ -622,7 +678,7 @@ index 8bebebb..653dad0 100644
  				mem->vmp_q_state = q_state;
  				vm_page_list_push(&list, mem);
  
-@@ -1752,7 +1805,7 @@ vm_page_free_queue_grab(
+@@ -1754,7 +1814,7 @@ vm_page_free_queue_grab(
  				vm_page_queue_enter_first(queue, mem, vmp_pageq);
  			}
  		} else
@@ -631,7 +687,7 @@ index 8bebebb..653dad0 100644
  		{
  			/* Set the page to the client's desired queue state. */
  			mem->vmp_q_state = q_state;
-@@ -2649,17 +2702,47 @@ pmap_startup(
+@@ -2651,17 +2711,47 @@ pmap_startup(
  #if HAS_MTE
  	if (!mte_enabled())
  #endif /* HAS_MTE */
@@ -688,7 +744,7 @@ index 8bebebb..653dad0 100644
  #else
  	mem_sz  = ptoa(pmap_free_pages());
  #endif
-@@ -5908,6 +5991,10 @@ vm_page_free_prepare_object(vm_page_t mem)
+@@ -5910,6 +6000,10 @@ vm_page_free_prepare_object(vm_page_t mem)
   *	Keep in sync with vm_page_free_list().
   */
  
@@ -699,7 +755,7 @@ index 8bebebb..653dad0 100644
  void
  vm_page_release(vm_page_t mem, vmp_release_options_t options)
  {
-@@ -5927,6 +6014,11 @@ vm_page_release(vm_page_t mem, vmp_release_options_t options)
+@@ -5929,6 +6023,11 @@ vm_page_release(vm_page_t mem, vmp_release_options_t options)
  	pmap_clear_noencrypt(VM_PAGE_GET_PHYS_PAGE(mem));
  
  
@@ -711,7 +767,7 @@ index 8bebebb..653dad0 100644
  	vm_page_free_queue_enter_list(vm_page_list_for_page(mem), options);
  }
  
-@@ -6007,6 +6099,570 @@ vm_page_free_unlocked(vm_page_t mem)
+@@ -6009,6 +6108,570 @@ vm_page_free_unlocked(vm_page_t mem)
   *
   * Keep in sync with vm_page_release().
   */
@@ -1282,7 +1338,7 @@ index 8bebebb..653dad0 100644
  void
  vm_page_free_list(vm_page_t freeq, bool prepare_object)
  {
-@@ -6052,6 +6708,22 @@ vm_page_free_list(vm_page_t freeq, bool prepare_object)
+@@ -6054,6 +6717,22 @@ vm_page_free_list(vm_page_t freeq, bool prepare_object)
  		}
  
  		if (list.vmpl_count) {
@@ -1305,7 +1361,7 @@ index 8bebebb..653dad0 100644
  			vm_page_free_queue_enter_list(list, VMP_RELEASE_NONE);
  		}
  	}
-@@ -7333,6 +8005,11 @@ vm_page_verify_free_lists( void )
+@@ -7335,6 +8014,11 @@ vm_page_verify_free_lists( void )
  	if (!vm_page_verify_all_free_lists_enabled) {
  		return;
  	}
@@ -1317,7 +1373,7 @@ index 8bebebb..653dad0 100644
  
  	npages = 0;
  	nlopages = 0;
-@@ -9628,7 +10305,7 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+@@ -9630,7 +10314,7 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
  		}
  	}
  
@@ -1326,7 +1382,7 @@ index 8bebebb..653dad0 100644
  	if (vm_pages_free_masks()) {
  		uint32_t  bits = vm_pages_free_mask_len() * MAX_COLORS;
  		bitmap_t *map  = vm_pages_free_masks_as_bitmap(0);
-@@ -9641,7 +10318,7 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+@@ -9643,7 +10327,7 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
  			hib_free_boilerplate(mem);
  		}
  	} else

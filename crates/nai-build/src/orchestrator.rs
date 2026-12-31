@@ -769,7 +769,7 @@ impl BuildOrchestrator {
                 .unwrap_or_else(|| "/".to_string());
             let mut cur_user = runtime_cfg.user.clone();
             let mut parent_key = execution_base_key(&base)?;
-            let os_ver = base.os_version.as_deref().unwrap_or("26.5");
+            let os_ver = base.os_version.as_deref().unwrap_or_default();
             let stage_capture_aux = job
                 .request
                 .capture_aux

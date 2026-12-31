@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/naios/nai/services/pkg/model"
-	"github.com/naios/nai/services/pkg/prom"
-	sched "github.com/naios/nai/services/scheduler"
+	"github.com/nai-virt/naiv/services/pkg/model"
+	"github.com/nai-virt/naiv/services/pkg/prom"
+	sched "github.com/nai-virt/naiv/services/scheduler"
 )
 
 type routeSource string

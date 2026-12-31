@@ -30,7 +30,7 @@ fn find_libapfsrw_dir(manifest_dir: &Path) -> PathBuf {
     }
 
     panic!(
-        "Could not locate PureDarwin libapfsrw sources. Set NAI_LIBAPFSRW_DIR=/path/to/projects/libapfsrw"
+        "Could not locate PureDarwin libapfsrw sources. Run nix develop or set NAI_LIBAPFSRW_DIR=/path/to/projects/libapfsrw"
     );
 }
 
@@ -129,7 +129,7 @@ fn compile_obd_ext2fs(manifest_dir: &Path) {
     }
 
     if !found {
-        println!("cargo:warning=libext2fs not found; building nai-repo-sync without ext4 backend");
+        println!("cargo:warning=libext2fs not found; building nai-pack without the ext4 backend");
         return;
     }
 

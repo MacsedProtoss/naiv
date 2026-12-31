@@ -1,4 +1,4 @@
-//! `nai login` and `nai logout`: OCI registry credential verification & persistence
+//! `naiv login` and `naiv logout`: OCI registry credential verification & persistence
 //! in `<data_dir>/config.json` (mode `0600`).
 
 use crate::client::NaiClient;

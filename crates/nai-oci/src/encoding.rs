@@ -72,7 +72,7 @@ pub(crate) async fn prepare_upload(path: &Path, data_dir: &Path) -> Result<Optio
     #[cfg(not(target_os = "macos"))]
     {
         let _ = data_dir;
-        bail!("Raw layer export requires a macOS builder; use nai build --push")
+        bail!("Raw layer export requires a macOS builder; use naiv build --push")
     }
 }
 

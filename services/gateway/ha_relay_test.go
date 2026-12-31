@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/naios/nai/services/pkg/model"
-	"github.com/naios/nai/services/relay"
-	sched "github.com/naios/nai/services/scheduler"
+	"github.com/nai-virt/naiv/services/pkg/model"
+	"github.com/nai-virt/naiv/services/relay"
+	sched "github.com/nai-virt/naiv/services/scheduler"
 )
 
 func TestMultiReplicaTLBStatelessBuildAffinityAndDynamicIPRefreshOverRedis(t *testing.T) {

@@ -22,7 +22,7 @@ pub const MACOS_SAFE_SUN_PATH_LEN: usize = 98;
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "nai-vmm-vphone",
-    about = "Apple Silicon iOS / iPadOS per-VM Hypervisor.framework child VMM for nai"
+    about = "Apple Silicon iOS / iPadOS per-VM Hypervisor.framework child VMM for naiv"
 )]
 pub struct CliArgs {
     /// Path to JSON-serialized `nai_protocol::LaunchConfig` written by `nai-manager`.

@@ -1,4 +1,4 @@
-//! Local TCP port forwarder (`nai tunnel <vm_id> <guest_port>` and Docker `-p` style `LaunchConfig.ports`).
+//! Local TCP port forwarder (`naiv tunnel <vm_id> <guest_port>` and Docker `-p` style `LaunchConfig.ports`).
 //! Bridges standard host/LAN TCP clients (`curl`, browsers, CDP, `ssh`, `psql`) into the guest via
 //! either `nai-agent` (`op: "tunnel"`, reaching both `127.0.0.1` and `0.0.0.0` listeners) or direct
 //! `smoltcp` (`vm-<id>.dial.sock`).

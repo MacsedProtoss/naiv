@@ -5,13 +5,13 @@
       "locked": {
         "lastModified": 1797930452,
         "narHash": "sha256-+hfJ8UNZqECdhBECPmTGqLPdpWbTodxWgAxRU7a+IUo=",
-        "owner": "nai-vm",
+        "owner": "nai-virt",
         "repo": "ambrosia",
         "rev": "ae3790ad7de461ca9632ed5557c090ff19a8cec3",
         "type": "github"
       },
       "original": {
-        "owner": "nai-vm",
+        "owner": "nai-virt",
         "repo": "ambrosia",
         "rev": "ae3790ad7de461ca9632ed5557c090ff19a8cec3",
         "type": "github"

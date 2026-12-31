@@ -657,15 +657,15 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
                 }
                 Instruction::Onbuild(i) => {
                     let line_no = line_of_offset(input, i.onbuild.span.start);
-                    bail!("Dockerfile line {line_no}: instruction 'ONBUILD' is not supported by nai build");
+                    bail!("Dockerfile line {line_no}: instruction 'ONBUILD' is not supported by naiv build");
                 }
                 Instruction::Healthcheck(i) => {
                     let line_no = line_of_offset(input, i.healthcheck.span.start);
-                    bail!("Dockerfile line {line_no}: instruction 'HEALTHCHECK' is not supported by nai build");
+                    bail!("Dockerfile line {line_no}: instruction 'HEALTHCHECK' is not supported by naiv build");
                 }
                 Instruction::Stopsignal(i) => {
                     let line_no = line_of_offset(input, i.stopsignal.span.start);
-                    bail!("Dockerfile line {line_no}: instruction 'STOPSIGNAL' is not supported by nai build");
+                    bail!("Dockerfile line {line_no}: instruction 'STOPSIGNAL' is not supported by naiv build");
                 }
                 Instruction::Volume(vol_inst) => {
                     let line_no = line_of_offset(input, vol_inst.volume.span.start);
@@ -692,7 +692,7 @@ pub fn parse_dockerfile(input: &str, opts: &ParseOptions) -> Result<BuildPlan> {
                 }
                 Instruction::Maintainer(i) => {
                     let line_no = line_of_offset(input, i.maintainer.span.start);
-                    bail!("Dockerfile line {line_no}: instruction 'MAINTAINER' is not supported by nai build");
+                    bail!("Dockerfile line {line_no}: instruction 'MAINTAINER' is not supported by naiv build");
                 }
                 Instruction::From(_) => unreachable!("nested FROM inside stage"),
                 other => {

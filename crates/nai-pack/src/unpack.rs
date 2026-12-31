@@ -104,7 +104,7 @@ fn open_ro_backend(
     }
 }
 
-/// Stream a single file (`subpath`) directly to `stdout` (`nai unpack <ref> --subpath <p> -o -`).
+/// Stream a single file (`subpath`) directly to `stdout` (`naiv unpack <ref> --subpath <p> -o -`).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_unpack_stdout(
     data_dir: &Path,
@@ -168,7 +168,7 @@ pub async fn run_unpack_list(
     .context("join unpack list worker")?
 }
 
-/// Materialize all layers into a sparse raw disk image (`nai unpack <ref> --raw -o disk.raw`).
+/// Materialize all layers into a sparse raw disk image (`naiv unpack <ref> --raw -o disk.raw`).
 pub async fn run_unpack_raw(
     data_dir: &Path,
     reference: &str,

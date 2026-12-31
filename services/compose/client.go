@@ -29,7 +29,7 @@ type ClientConfig struct {
 	Token    string
 }
 
-// Client is a lightweight Go HTTP/1.1 + SSE client for the `nai` OpenAPI v1 control plane.
+// Client is a lightweight Go HTTP/1.1 + SSE client for the `naiv` OpenAPI v1 control plane.
 type Client struct {
 	cfg      ClientConfig
 	baseURL  string

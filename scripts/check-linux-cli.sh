@@ -14,10 +14,11 @@ cargo test -p nai-oci --lib
 echo "==> [3/4] Testing nai-cli (unit + remote_cli_e2e)"
 cargo test -p nai-cli
 
-echo "==> [4/4] Building release nai binary"
-cargo build --release -p nai-cli
+echo "==> [4/4] Building release naiv binary"
+cargo build --release -p nai-cli --bin naiv
 
-BIN="$ROOT_DIR/target/release/nai"
+BIN="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/release/naiv"
+"$BIN" --version | grep -E '^naiv '
 ls -lh "$BIN"
 file "$BIN"
 if command -v ldd >/dev/null 2>&1; then

@@ -1395,8 +1395,8 @@ pub async fn pull_oci_image_with_progress(
 
     // When `--lazy` is requested but every OverlayBD disk layer blob is already materialized in
     // `<data-dir>/blobs/sha256/`, keep the image local (`LayerRef::Local`) instead of downgrading
-    // it to a remote `oci://` lazy stack (avoiding unnecessary remote Range reads on `nai run --lazy`
-    // or a subsequent `nai pull --lazy`). Note: only promote when *all* disk layers are cached so
+    // it to a remote `oci://` lazy stack (avoiding unnecessary remote Range reads on `naiv run --lazy`
+    // or a subsequent `naiv pull --lazy`). Note: only promote when *all* disk layers are cached so
     // we never mix `Local(layer0)` with an `oci://` URI that expands the entire manifest again.
     let all_disk_layers_cached_locally = if args.lazy {
         let mut has_disk_layer = false;

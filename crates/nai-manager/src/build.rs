@@ -95,7 +95,7 @@ impl BaseImageResolver for ManagerBaseImageResolver {
         }
 
         // 2. If `reference` is a local `macos:*` base tag (no registry host/repo slash) that isn't
-        // registered locally yet, fail fast with a copy-pasteable `nai image init` hint instead of
+        // registered locally yet, fail fast with a copy-pasteable `naiv image init` hint instead of
         // attempting an invalid remote pull.
         if let Some(hint_cmd) = suggest_image_init_command(reference) {
             if !reference.contains('/') {
@@ -129,7 +129,7 @@ impl BaseImageResolver for ManagerBaseImageResolver {
     }
 }
 
-/// Format an exact copy-pasteable `nai image init` or `nai build` command for uninitialized `macos:*` tags.
+/// Format an exact copy-pasteable `naiv image init` or `naiv build` command for uninitialized `macos:*` tags.
 pub(crate) fn suggest_image_init_command(reference: &str) -> Option<String> {
     let tag_part = reference.strip_prefix("macos:")?;
     for (suffix, target) in [
@@ -141,14 +141,14 @@ pub(crate) fn suggest_image_init_command(reference: &str) -> Option<String> {
     ] {
         if let Some(ver) = tag_part.strip_suffix(suffix) {
             return Some(format!(
-                "nai build -f images/macos/layered.Dockerfile --target {target} --build-arg BASE_IMAGE=macos:{ver}-base -t {reference} images/macos"
+                "naiv build -f images/macos/layered.Dockerfile --target {target} --build-arg BASE_IMAGE=macos:{ver}-base -t {reference} images/macos"
             ));
         }
     }
     if let Some(ver) = tag_part.strip_suffix("-base") {
-        Some(format!("nai image init macos:{ver}"))
+        Some(format!("naiv image init macos:{ver}"))
     } else {
-        Some(format!("nai image init macos:{tag_part}"))
+        Some(format!("naiv image init macos:{tag_part}"))
     }
 }
 
@@ -169,17 +169,12 @@ fn image_record_to_resolved_base(rec: nai_protocol::ImageRecord) -> ResolvedBase
         format!("sha256:{}", hex::encode(hasher.finalize()))
     });
 
-    let os_version = rec
-        .lineage
-        .os_version
-        .clone()
-        .or_else(|| {
-            rec.runtime_config
-                .labels
-                .get("org.naios.os.version")
-                .cloned()
-        })
-        .or_else(|| Some("26.5".to_string()));
+    let os_version = rec.lineage.os_version.clone().or_else(|| {
+        rec.runtime_config
+            .labels
+            .get(nai_oci::NAI_ANNOTATION_OS_VERSION)
+            .cloned()
+    });
 
     ResolvedBaseImage {
         base_digest,
@@ -812,7 +807,7 @@ impl VmRuntimeProvider for ManagerVmProvider {
 
         let root_disk = lower_layers[0].clone();
         // Reserve up to 4 empty `virtio-fs` slots on build VMs so Warm Snapshots captured at
-        // build completion can immediately accept `-v host:guest` bind mounts on `nai run` COW forks!
+        // build completion can immediately accept `-v host:guest` bind mounts on `naiv run` COW forks!
         let machine = match req.machine_type {
             nai_protocol::MachineType::NaiVirtArm64V1 => {
                 let kernel_path = req.kernel_path.clone().ok_or_else(|| {
@@ -1240,7 +1235,7 @@ async fn build_context_upload_inner(
 }
 
 /// Drop guard that cancels an in-flight build automatically when the SSE response stream is dropped
-/// (e.g., user presses `Ctrl-C` in `nai build`).
+/// (e.g., user presses `Ctrl-C` in `naiv build`).
 struct CancelOnDropStream {
     rx: mpsc::UnboundedReceiver<BuildEvent>,
     cancel: CancellationToken,
@@ -2007,22 +2002,52 @@ mod tests {
     }
 
     #[test]
+    fn puredarwin_base_uses_only_declared_os_versions() {
+        let mut base: nai_protocol::ImageRecord = serde_json::from_value(serde_json::json!({
+            "name": "puredarwin:minimal",
+            "machine_type": "nai-virt-arm64-v1",
+            "rootfs_fs": "ext4",
+            "backend": "overlay-bd",
+            "root_path": "/tmp/base.obd",
+            "virtual_size": 1344274432,
+            "created_at_unix_ms": 0
+        }))
+        .unwrap();
+        assert_eq!(image_record_to_resolved_base(base.clone()).os_version, None);
+
+        base.runtime_config
+            .labels
+            .insert(nai_oci::NAI_ANNOTATION_OS_VERSION.into(), "2026.12".into());
+        assert_eq!(
+            image_record_to_resolved_base(base.clone())
+                .os_version
+                .as_deref(),
+            Some("2026.12")
+        );
+        base.lineage.os_version = Some("2026.12.1".into());
+        assert_eq!(
+            image_record_to_resolved_base(base).os_version.as_deref(),
+            Some("2026.12.1")
+        );
+    }
+
+    #[test]
     fn suggest_image_init_command_maps_macos_base_tags() {
         assert_eq!(
             suggest_image_init_command("macos:26.5-base").as_deref(),
-            Some("nai image init macos:26.5")
+            Some("naiv image init macos:26.5")
         );
         assert_eq!(
             suggest_image_init_command("macos:26.5-headless").as_deref(),
-            Some("nai build -f images/macos/layered.Dockerfile --target headless --build-arg BASE_IMAGE=macos:26.5-base -t macos:26.5-headless images/macos")
+            Some("naiv build -f images/macos/layered.Dockerfile --target headless --build-arg BASE_IMAGE=macos:26.5-base -t macos:26.5-headless images/macos")
         );
         assert_eq!(
             suggest_image_init_command("macos:26.5-gui-base").as_deref(),
-            Some("nai build -f images/macos/layered.Dockerfile --target gui-base --build-arg BASE_IMAGE=macos:26.5-base -t macos:26.5-gui-base images/macos")
+            Some("naiv build -f images/macos/layered.Dockerfile --target gui-base --build-arg BASE_IMAGE=macos:26.5-base -t macos:26.5-gui-base images/macos")
         );
         assert_eq!(
             suggest_image_init_command("macos:26.5-desktop-minimal").as_deref(),
-            Some("nai build -f images/macos/layered.Dockerfile --target desktop-minimal --build-arg BASE_IMAGE=macos:26.5-base -t macos:26.5-desktop-minimal images/macos")
+            Some("naiv build -f images/macos/layered.Dockerfile --target desktop-minimal --build-arg BASE_IMAGE=macos:26.5-base -t macos:26.5-desktop-minimal images/macos")
         );
         assert_eq!(suggest_image_init_command("ubuntu:24.04"), None);
     }
@@ -2170,7 +2195,7 @@ mod tests {
         }];
         assert!(
             snapshot_has_unchained_disk_delta(&store, snap_id, &base_only),
-            "warm snapshot with un-chained non-empty disk.obd must not be forked by nai build"
+            "warm snapshot with un-chained non-empty disk.obd must not be forked by naiv build"
         );
 
         let with_snap_disk = vec![

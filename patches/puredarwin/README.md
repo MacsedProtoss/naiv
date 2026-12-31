@@ -6,6 +6,23 @@ NaiVirt boots the upstream PureDarwin arm64-virt minimal kernel without any patc
 
 `0002-naios-hvc-reclaim.patch` adds free-page reporting and file-cache trimming to the guest. Build a separate kernel with this patch to use the naiOS memory reclaim protocol. Stock-kernel smoke tests do not verify HVC reclaim.
 
+## Origin and license
+
+On 2026-12-21, maniacata ([ManiaciaChao](https://github.com/ManiaciaChao)) ported the naiOS VM changes to PureDarwin and enabled the optimization switches for `QEMUVIRT`. Keeping this as an optional patch lets the stock image track upstream PureDarwin independently.
+
+The port takes only `osfmk/vm/naios_vm_opt.h`, `vm_pageout.c` and `vm_resident.c` from the changes to the [XNU 12377.121.6 baseline](https://github.com/nai-virt/xnu/commit/c703e9454503c23c1d34f470deed9db2837bd41d).
+
+| Date | Source commit | Change |
+|---|---|---|
+| 2026-12-14 | [0d1bc80](https://github.com/nai-virt/xnu/commit/0d1bc808e6b645d6360f39f4303e09e39835bf92) | Limit the file cache |
+| 2026-12-14 | [dd52458](https://github.com/nai-virt/xnu/commit/dd5245847d4552696bf3f1e81cc749c5deab4344) | Report free pages over HVC |
+| 2026-12-19 | [6cb21bf](https://github.com/nai-virt/xnu/commit/6cb21bf7a40b7c3e8e2a2bb791355f30ec28aff4) | Add LIFO reuse and the VM optimization switch |
+| 2026-12-20 | [bf92395](https://github.com/nai-virt/xnu/commit/bf92395e8506d919b0b6c6f70b89225ca14ab743) | Register the free-page bitmap |
+
+The [patch](0002-naios-hvc-reclaim.patch) and its XNU modifications are distributed under the [Apple Public Source License 2.0](APSL-2.0.txt). Retain the upstream copyright and license notices and the dated change notices in the patched files.
+
+## Check the patch
+
 ```sh
 git -C /path/to/PureDarwin apply --check /path/to/nai/patches/puredarwin/0002-naios-hvc-reclaim.patch
 ```

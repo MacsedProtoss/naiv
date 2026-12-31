@@ -1,7 +1,7 @@
 # syntax=ghcr.io/nai-vm/syntax:1
 # Build a standalone read-only APFS data disk OCI image (e.g. iOS Simulator Runtime or shared SDK)
 # using the ultra-fast `apfs-builder` VM, then mount zero-copy into any VM via:
-#   nai run --mount type=image,src=ios-sim:26.5,dst=/Library/Developer/CoreSimulator/Volumes,ro <vm>
+#   naiv run --mount type=image,src=ios-sim:26.5,dst=/Library/Developer/CoreSimulator/Volumes,ro <vm>
 ARG BUILDER_IMAGE=macos:26.5-apfs-builder
 ARG DISK_SIZE=32G
 ARG VOLUME_NAME=Simulators

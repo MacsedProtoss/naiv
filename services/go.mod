@@ -1,4 +1,4 @@
-module github.com/naios/nai/services
+module github.com/nai-virt/naiv/services
 
 go 1.27.4
 

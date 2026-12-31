@@ -372,7 +372,7 @@ pub struct MemoryReclaimConfig {
     pub idle_threshold_secs: Option<u64>,
 }
 
-/// Live memory reclaim telemetry summary exposed by `nai-vmm` `"status"`, `nai inspect`, and `nai-manager`.
+/// Live memory reclaim telemetry summary exposed by `nai-vmm` `"status"`, `naiv inspect`, and `nai-manager`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryReclaimSummary {
     pub configured_mode: MemoryReclaimMode,
@@ -1085,7 +1085,7 @@ pub struct ImageBoot {
 
 /// Single OverlayBD read-only layer reference in an image stack (bottom-to-top).
 /// Supports hybrid stacks combining remote lazy OCI layers (`External`) with newly built local
-/// OverlayBD delta layers (`Local`) so builds never full-pull remote bases and `nai image push`
+/// OverlayBD delta layers (`Local`) so builds never full-pull remote bases and `naiv image push`
 /// avoids re-uploading base layers already present in the registry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
@@ -1224,7 +1224,7 @@ impl ImageRuntimeConfig {
 }
 
 /// Recommended runtime VM hardware defaults embedded in OCI `config.json`'s `nai` extension
-/// (populated from `LABEL org.nai-vm.recommend.*` during `nai build` and consumed by `nai run`).
+/// (populated from `LABEL org.nai-vm.recommend.*` during `naiv build` and consumed by `naiv run`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageRecommendConfig {
@@ -1253,7 +1253,7 @@ impl ImageRecommendConfig {
     }
 }
 
-/// Provenance recorded when an image is produced by `nai build`.
+/// Provenance recorded when an image is produced by `naiv build`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageBuildProvenance {
     pub built_at_unix_ms: u64,
@@ -1267,7 +1267,7 @@ pub struct ImageBuildProvenance {
 }
 
 /// Read-only OS & kernel lineage metadata persisted in `ImageRecord` and OCI Manifest annotations,
-/// automatically inherited across `FROM` during `nai build` (`image-init-and-distribution-design.md` §3.2).
+/// automatically inherited across `FROM` during `naiv build` (`image-init-and-distribution-design.md` §3.2).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageLineage {
     /// macOS marketing version (e.g. `"26.5"` — `org.naios.os.version`).
@@ -1363,7 +1363,7 @@ pub struct ImageRecord {
     /// Optional recommended runtime VM hardware defaults (`LABEL org.nai-vm.recommend.*`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommend: Option<ImageRecommendConfig>,
-    /// Optional warm snapshot id for instant fork-based startup (`--snapshot` during `nai build`).
+    /// Optional warm snapshot id for instant fork-based startup (`--snapshot` during `naiv build`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_snapshot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -17,7 +17,7 @@ const NAI_AGENT_GUEST_PORT: u16 = 9900;
 /// image while the parent retains its own COW writes (`snapshot == true` carries parent writes
 /// into the child snapshot instead). Unmounting `snapshot == false` external volumes non-forcibly
 /// before pausing vCPUs prevents APFS checkpoint XID drift between frozen guest RAM and the clean
-/// base disk attached on `nai fork`.
+/// base disk attached on `naiv fork`.
 pub(crate) fn external_disks_to_unmount_for_snapshot(
     mounts: &[MountSpec],
 ) -> (Vec<PathBuf>, Vec<MountSpec>) {

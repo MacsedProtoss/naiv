@@ -3,7 +3,7 @@ name = "nai-git-delta"
 version.workspace = true
 edition.workspace = true
 license = "Apache-2.0 OR MIT"
-description = "Pure-Rust Git incremental change-set producer (`nai git-delta`) emitting standard JSONL FsOp streams (worktree diff + append-only packs) to pipe into `nai pack --apply -`."
+description = "Pure-Rust Git incremental change-set producer (`naiv git-delta`) emitting standard JSONL FsOp streams (worktree diff + append-only packs) to pipe into `naiv pack --apply -`."
 
 [lib]
 name = "nai_git_delta"

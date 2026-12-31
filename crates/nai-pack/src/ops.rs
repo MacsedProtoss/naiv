@@ -63,7 +63,7 @@ pub enum FsOp {
         path: String,
     },
     /// Producer-emitted cleanup marker: `nai-pack --apply` removes this temporary scratch directory
-    /// after committing all operations (enables race-free `producer | nai pack --apply -` pipes).
+    /// after committing all operations (enables race-free `producer | naiv pack --apply -` pipes).
     CleanupDir {
         path: PathBuf,
     },

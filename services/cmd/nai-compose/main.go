@@ -9,7 +9,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/naios/nai/services/compose"
+	"github.com/nai-virt/naiv/services/compose"
 )
 
 type multiStringFlag []string
@@ -21,10 +21,10 @@ func (m *multiStringFlag) Set(v string) error {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, `nai-compose: Docker Compose CLI plugin for nai macOS VMs (powered by compose-go/v2)
+	fmt.Fprintf(os.Stderr, `nai-compose runs Docker Compose services in Darwin microVMs on Apple Silicon.
 
 Usage:
-  nai compose [GLOBAL OPTIONS] <COMMAND> [ARGS...]
+  naiv compose [GLOBAL OPTIONS] <COMMAND> [ARGS...]
 
 Global Options:
   -f, --file <PATH>            Compose configuration file (repeatable)
@@ -32,14 +32,14 @@ Global Options:
   --project-directory <DIR>    Specify an alternate working directory
   --env-file <PATH>            Specify an alternate environment file (repeatable)
   --profile <NAME>             Specify a profile to enable (repeatable)
-  --data-dir <DIR>             Override nai data directory (env: NAI_DATA_DIR)
+  --data-dir <DIR>             Override naiv data directory (env: NAI_DATA_DIR)
   --socket <PATH>              Override nai.sock path (env: NAI_SOCKET)
   --endpoint <URL>             Remote nai-gateway HTTP endpoint (env: NAI_ENDPOINT)
   --token <TOKEN>              API bearer token for remote endpoint (env: NAI_API_TOKEN)
 
 Commands:
   config    Render the merged and variable-interpolated compose configuration
-  build     Build or rebuild service images via nai build
+  build     Build or rebuild service images via naiv build
   up        Create and start services (volumes, builds, VMs in depends_on order)
   down      Stop and remove project VMs (pass -v to also remove volumes)
   ps        List VMs belonging to this compose project

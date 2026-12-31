@@ -445,7 +445,7 @@ async fn handle_hyper_proxy_req(
         Err(e) => {
             return text_resp(
                 StatusCode::BAD_REQUEST,
-                format!("nai proxy routing error: {e}\n"),
+                format!("naiv proxy routing error: {e}\n"),
             );
         }
     };

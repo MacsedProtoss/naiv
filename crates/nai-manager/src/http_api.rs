@@ -706,7 +706,7 @@ async fn images_import_ipsw() -> ApiErr {
     ApiErr::new(
         StatusCode::NOT_IMPLEMENTED,
         "not_implemented",
-        "IPSW import runs via `nai image import-ipsw` and registers via POST /v1/images/register",
+        "Use `naiv image init <target> --from <path.ipsw>` on the host to import and register the image.",
     )
 }
 

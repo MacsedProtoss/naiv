@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/naios/nai/services/pkg/model"
+	"github.com/nai-virt/naiv/services/pkg/model"
 )
 
 var (

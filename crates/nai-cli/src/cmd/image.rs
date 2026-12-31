@@ -113,7 +113,7 @@ pub struct TagArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ImageCmd {
-    /// Initialize a macOS base image (`stock`, `headless`, or `gui`) from Apple IPSW or a local base.
+    /// Initialize a stock macOS image from an IPSW or a local base image.
     Init(InitArgs),
     /// Manage cached Apple macOS IPSW downloads (`ls`, `prune`).
     Ipsw {
@@ -176,7 +176,7 @@ pub enum ImageCmd {
         #[arg(long)]
         inject_agent: bool,
     },
-    /// Deprecated hidden compatibility alias for `nai image init --from <IPSW>`.
+    /// Deprecated compatibility alias for `naiv image init <target> --from <path.ipsw>`.
     #[command(hide = true)]
     ImportIpsw {
         image_id: String,
@@ -252,7 +252,7 @@ pub async fn handle_pull(client: &NaiClient, args: PullCmdArgs, out: OutputCtx) 
 pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) -> Result<()> {
     if client.is_remote() && args.layers.is_empty() {
         bail!(
-            "remote cluster images are pushed directly from the builder node via `nai build -t <registry/repo:tag> --push <context>` (or pass `--layer <PATH>` to push local `.obd` files directly)"
+            "remote cluster images are pushed directly from the builder node via `naiv build -t <registry/repo:tag> --push <context>` (or pass `--layer <PATH>` to push local `.obd` files directly)"
         );
     }
     let (
@@ -289,7 +289,7 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             .target
             .or(detail.oci_reference.clone())
             .or_else(|| {
-                // Allow `nai push registry.example.com/repo/app:v1` when the local tag itself is an OCI ref.
+                // Allow `naiv push registry.example.com/repo/app:v1` when the local tag itself is an OCI ref.
                 if local_name.contains('/') {
                     Some(local_name.clone())
                 } else {
@@ -298,7 +298,7 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
             })
             .with_context(|| {
                 format!(
-                    "no remote OCI reference known for local image '{local_name}'; pass `nai push {local_name} <registry/repo:tag>`"
+                    "no remote OCI reference known for local image '{local_name}'; pass `naiv push {local_name} <registry/repo:tag>`"
                 )
             })?;
         let layers: Vec<PathBuf> = if detail.layers.is_empty() {
@@ -616,7 +616,7 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = (aux, ecid, boot_args, profile, inject_agent);
-                bail!("local rich `nai image import-raw` (--aux/--ecid/--inject-agent) is only supported on Apple Silicon macOS hosts");
+                bail!("local rich `naiv image import-raw` (--aux/--ecid/--inject-agent) is only supported on Apple Silicon macOS hosts");
             }
             #[cfg(target_os = "macos")]
             {
@@ -726,7 +726,7 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
             disk_gb,
         } => {
             eprintln!(
-                "note: `nai image import-ipsw` is deprecated; delegating to `nai image init`"
+                "`naiv image import-ipsw` is deprecated. Use `naiv image init <target> --from <path.ipsw>` instead."
             );
             let init_args = InitArgs {
                 target: image_id.clone(),

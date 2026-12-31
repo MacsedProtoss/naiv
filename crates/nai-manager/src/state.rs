@@ -398,7 +398,7 @@ fn failed_exit_reason(status: Option<ExitStatus>) -> &'static str {
     }
 }
 
-/// Default virtual capacity (10 GiB sparse) when `nai volume create` or auto-created named/anonymous
+/// Default virtual capacity (10 GiB sparse) when `naiv volume create` or auto-created named/anonymous
 /// volumes omit `--size`.
 const DEFAULT_VOLUME_SIZE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
@@ -1192,7 +1192,7 @@ impl ManagerState {
                     }
                 }
 
-                // `nai rm -v`: delete unreferenced anonymous volumes that were attached to this VM
+                // `naiv rm -v`: delete unreferenced anonymous volumes that were attached to this VM
                 // (named volumes are always preserved, matching `docker rm -v`).
                 let mut removed_anon_volumes: Vec<String> = Vec::new();
                 if remove_volumes {
@@ -2624,7 +2624,7 @@ impl ManagerState {
                         tracing::debug!(
                             vm_id = %vm_id_owned,
                             error = %e,
-                            "auto-mount via nai-agent timed out (run `nai mount sync {vm_id_owned}` once guest boots; releasing storaged boot gate via fallback)"
+                            "auto-mount via nai-agent timed out (run `naiv mount sync {vm_id_owned}` once guest boots; releasing storaged boot gate via fallback)"
                         );
                     }
                 }
@@ -2726,7 +2726,7 @@ impl ManagerState {
         protected
     }
 
-    /// Register or replace an `ImageRecord` atomically (used by `nai build`).
+    /// Register or replace an `ImageRecord` atomically (used by `naiv build`).
     ///
     /// Bind only a locally verified snapshot of this exact image version.
     pub(crate) fn upsert_image(&self, mut rec: ImageRecord) -> Result<()> {
@@ -3622,7 +3622,7 @@ impl ManagerState {
                         Ok(Self::normalized_vm_record(&self.vms.lock()[vm_id]))
                     }
                     VmState::Failed => {
-                        anyhow::bail!("VMM previously failed; disk writeback was not confirmed. Check nai logs {vm_id} --source vmm")
+                        anyhow::bail!("VMM previously failed; disk writeback was not confirmed. Check naiv logs {vm_id} --source vmm")
                     }
                     _ => {
                         anyhow::bail!("cannot confirm exit of VM {vm_id} without its child handle")
@@ -3652,7 +3652,7 @@ impl ManagerState {
                     "VM shutdown timed out after {timeout_secs}s; disk writeback was not confirmed"
                 );
             }
-            anyhow::bail!("VMM exited uncleanly; disk writeback was not confirmed. Check nai logs {vm_id} --source vmm");
+            anyhow::bail!("VMM exited uncleanly; disk writeback was not confirmed. Check naiv logs {vm_id} --source vmm");
         }
         Ok(out)
     }

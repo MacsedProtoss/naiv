@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/naios/nai/services/pkg/model"
+	"github.com/nai-virt/naiv/services/pkg/model"
 )
 
 func TestCounterAndHistogramExposition(t *testing.T) {

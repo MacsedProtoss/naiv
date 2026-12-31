@@ -282,7 +282,7 @@ pub fn run_view(
     title: Option<&str>,
 ) -> Result<()> {
     let sock_path = resolve_ctrl_sock(data_dir, vm_id, ctrl_sock);
-    let default_title = format!("nai — {vm_id}");
+    let default_title = format!("naiv — {vm_id}");
     nai_gpu::window::run_viewer_on_ctrl_sock(&sock_path, Some(title.unwrap_or(&default_title)))
 }
 
@@ -293,7 +293,7 @@ pub fn run_view(
     _ctrl_sock: Option<&Path>,
     _title: Option<&str>,
 ) -> Result<()> {
-    bail!("`nai view` uses native macOS AppKit/Metal rendering and is only supported on macOS clients (use `nai gui screenshot` or `nai gui record -d` on Linux)")
+    bail!("`naiv view` uses native macOS AppKit/Metal rendering and is only supported on macOS clients (use `naiv gui screenshot` or `naiv gui record -d` on Linux)")
 }
 
 /// Remote (or `--stream`) display viewer over `WS /v1/vms/{id}/display/stream` using Apple Silicon
@@ -319,7 +319,7 @@ pub fn run_view_remote(client: NaiClient, args: &ViewArgs) -> Result<()> {
     let title = args
         .title
         .clone()
-        .unwrap_or_else(|| format!("nai remote — {vm_id} ({})", codec.as_str()));
+        .unwrap_or_else(|| format!("naiv remote — {vm_id} ({})", codec.as_str()));
 
     let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<WindowInputEvent>();
     let window = MetalWindow::create(&title, 1280, 800, 1, move |ev| {
@@ -417,7 +417,7 @@ pub fn run_view_remote(client: NaiClient, args: &ViewArgs) -> Result<()> {
                                             Ok(info) => handle_bg.update_frame(&info),
                                             Err(e) => {
                                                 // Self-heal on decode glitch: request fresh IDR keyframe instead of killing window!
-                                                eprintln!("[nai view] decode error (requesting keyframe): {e}");
+                                                eprintln!("[naiv view] decode error (requesting keyframe): {e}");
                                                 let recover = DisplayStreamClientMsg::Config {
                                                     codec,
                                                     box_dims: cur_box,
@@ -454,7 +454,7 @@ pub fn run_view_remote(client: NaiClient, args: &ViewArgs) -> Result<()> {
                                         );
                                     }
                                     DisplayStreamServerMsg::Error { code, message } => {
-                                        eprintln!("[nai view] server error ({code}): {message}");
+                                        eprintln!("[naiv view] server error ({code}): {message}");
                                     }
                                 }
                             }
@@ -462,7 +462,7 @@ pub fn run_view_remote(client: NaiClient, args: &ViewArgs) -> Result<()> {
                                 if let Ok(DisplayStreamServerMsg::Error { code, message }) =
                                     serde_json::from_str(&txt)
                                 {
-                                    eprintln!("[nai view] server error ({code}): {message}");
+                                    eprintln!("[naiv view] server error ({code}): {message}");
                                 }
                             }
                             WsMsg::Close(_) => break,
@@ -569,18 +569,17 @@ pub fn run_view_remote(client: NaiClient, args: &ViewArgs) -> Result<()> {
 
 #[cfg(not(target_os = "macos"))]
 pub fn run_view_remote(_client: NaiClient, _args: &ViewArgs) -> Result<()> {
-    bail!("`nai view` uses native macOS AppKit/Metal rendering and is only supported on macOS clients (use `nai gui screenshot`, `nai gui record -d`, or a WebCodecs browser client on Linux)")
+    bail!("`naiv view` uses native macOS AppKit/Metal rendering and is only supported on macOS clients (use `naiv gui screenshot`, `naiv gui record -d`, or a WebCodecs browser client on Linux)")
 }
 
 /// Foreground VideoToolbox recorder — runs before Tokio starts for clean SIGINT/SIGTERM handling.
 #[cfg(target_os = "macos")]
 pub fn run_record_foreground(data_dir: &Path, args: &RecordArgs, out: OutputCtx) -> Result<()> {
-    let vm_id = args
-        .vm_id
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("missing <VM_ID>; usage: nai gui record <VM> <PATH.mp4>"))?;
+    let vm_id = args.vm_id.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("missing <VM_ID>; usage: naiv gui record <VM> <PATH.mp4>")
+    })?;
     let output = args.path.as_deref().ok_or_else(|| {
-        anyhow::anyhow!("missing <PATH.mp4>; usage: nai gui record <VM> <PATH.mp4>")
+        anyhow::anyhow!("missing <PATH.mp4>; usage: naiv gui record <VM> <PATH.mp4>")
     })?;
 
     if (args.width == 0) != (args.height == 0) {
@@ -654,7 +653,7 @@ pub fn run_record_foreground(data_dir: &Path, args: &RecordArgs, out: OutputCtx)
 
 #[cfg(not(target_os = "macos"))]
 pub fn run_record_foreground(_data_dir: &Path, _args: &RecordArgs, _out: OutputCtx) -> Result<()> {
-    bail!("foreground `nai gui record` requires local macOS VideoToolbox; pass `-d`/`--detach` to record on a remote macOS cluster node")
+    bail!("foreground `naiv gui record` requires local macOS VideoToolbox; pass `-d`/`--detach` to record on a remote macOS cluster node")
 }
 
 pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<()> {
@@ -741,10 +740,10 @@ pub async fn handle(client: &NaiClient, sub: GuiCmd, out: OutputCtx) -> Result<(
             None => {
                 // Detached mode (`-d`); foreground mode is handled before Tokio starts in `main.rs`.
                 let vm_id = args.vm_id.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!("missing <VM_ID>; usage: nai gui record -d <VM> <PATH.mp4>")
+                    anyhow::anyhow!("missing <VM_ID>; usage: naiv gui record -d <VM> <PATH.mp4>")
                 })?;
                 let output = args.path.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!("missing <PATH.mp4>; usage: nai gui record -d <VM> <PATH.mp4>")
+                    anyhow::anyhow!("missing <PATH.mp4>; usage: naiv gui record -d <VM> <PATH.mp4>")
                 })?;
                 if (args.width == 0) != (args.height == 0) {
                     bail!(

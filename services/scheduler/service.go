@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/naios/nai/services/pkg/model"
-	"github.com/naios/nai/services/pkg/prom"
+	"github.com/nai-virt/naiv/services/pkg/model"
+	"github.com/nai-virt/naiv/services/pkg/prom"
 )
 
 // Service exposes the nai-scheduler HTTP/JSON control API.

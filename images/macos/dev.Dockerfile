@@ -3,10 +3,10 @@
 # or `MINIMAL_BASE_IMAGE=macos:26.5-gui-base` for GUI dev (`macos:26.5-gui-dev`).
 #
 # Build:
-#   nai build -f images/macos/dev.Dockerfile -t macos:26.5-dev .
-#   nai build -f images/macos/dev.Dockerfile --build-arg MINIMAL_BASE_IMAGE=macos:26.5-gui-base -t macos:26.5-gui-dev .
-#   nai build -f images/macos/dev.Dockerfile --build-arg VARIANT=stock -t macos:26.5-dev-stock .
-#   nai build -f images/macos/dev.Dockerfile --target clt-minimal -t macos:26.5-clt .
+#   naiv build -f images/macos/dev.Dockerfile -t macos:26.5-dev .
+#   naiv build -f images/macos/dev.Dockerfile --build-arg MINIMAL_BASE_IMAGE=macos:26.5-gui-base -t macos:26.5-gui-dev .
+#   naiv build -f images/macos/dev.Dockerfile --build-arg VARIANT=stock -t macos:26.5-dev-stock .
+#   naiv build -f images/macos/dev.Dockerfile --target clt-minimal -t macos:26.5-clt .
 ARG BASE_IMAGE=macos:26.5-base
 ARG MINIMAL_BASE_IMAGE=macos:26.5-headless
 ARG VARIANT=minimal

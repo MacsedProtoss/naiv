@@ -7,7 +7,7 @@ use nai_protocol::{
     VmNetworkPolicy, VmNetworkPolicyUpdate,
 };
 
-/// Shared network & AgentENV security policy flags flattened into `nai run`, `nai create`, and `nai fork`.
+/// Shared network & AgentENV security policy flags flattened into `naiv run`, `naiv create`, and `naiv fork`.
 #[derive(Args, Debug, Clone, Default)]
 pub struct NetworkCliArgs {
     /// Network attachment (`default` or `none`; repeatable for custom networks in Milestone 2).

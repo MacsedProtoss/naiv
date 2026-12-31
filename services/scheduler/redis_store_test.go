@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/naios/nai/services/pkg/model"
+	"github.com/nai-virt/naiv/services/pkg/model"
 )
 
 func newTestRedisStore(t *testing.T) (*RedisStore, *miniredis.Miniredis) {

@@ -24,7 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 #[derive(Parser, Debug)]
 #[command(
     name = "nai-agent",
-    about = "Lightweight guest agent for nai macOS, iOS, and Linux VMs"
+    about = "Guest agent for Darwin and Linux VMs running under naiv"
 )]
 struct Args {
     /// TCP listen address inside the guest (reached via `nai-manager` DIAL / dynamic proxy).

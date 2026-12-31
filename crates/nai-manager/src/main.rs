@@ -37,7 +37,7 @@ use tokio::net::{TcpListener, UnixListener, UnixStream};
 #[derive(Parser, Debug)]
 #[command(
     name = "nai-manager",
-    about = "Control-plane daemon and dynamic proxy for nai"
+    about = "Control-plane daemon and dynamic proxy for naiv"
 )]
 struct Args {
     /// Persistent data directory (images, snapshots, metadata, sockets).

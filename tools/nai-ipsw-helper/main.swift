@@ -1,7 +1,7 @@
 import Foundation
 import Virtualization
 
-// Native signed Virtualization.framework IPSW helper for `nai image init`.
+// Native signed Virtualization.framework IPSW helper for `naiv image init`.
 // Replaces the unsigned prototype `scripts/import-ipsw-vz.swift`.
 //
 // Subcommands:

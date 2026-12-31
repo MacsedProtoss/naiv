@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	sched "github.com/naios/nai/services/scheduler"
+	sched "github.com/nai-virt/naiv/services/scheduler"
 )
 
 func main() {

@@ -109,7 +109,7 @@ func (e *Engine) Up(ctx context.Context, plan *Plan, opts UpOptions) error {
 	for _, vp := range plan.Volumes {
 		if vp.External {
 			if !volExists[vp.ActualName] {
-				return fmt.Errorf("external volume %q not found; create it first with `nai volume create %s`", vp.ActualName, vp.ActualName)
+				return fmt.Errorf("external volume %q not found; create it first with `naiv volume create %s`", vp.ActualName, vp.ActualName)
 			}
 			continue
 		}
@@ -472,12 +472,12 @@ func (e *Engine) launchServiceCommand(ctx context.Context, sp ServicePlan) error
 	}
 	naiBin := strings.TrimSpace(os.Getenv("NAI_BIN"))
 	if naiBin == "" {
-		if p, err := exec.LookPath("nai"); err == nil {
+		if p, err := exec.LookPath("naiv"); err == nil {
 			naiBin = p
 		}
 	}
 	if naiBin == "" {
-		_, _ = fmt.Fprintf(e.Stderr, "warning: service %s declares command %v, but `nai` binary was not found on PATH to run `nai exec -d`\n", sp.Name, argv)
+		_, _ = fmt.Fprintf(e.Stderr, "warning: service %s declares command %v, but `naiv` binary was not found on PATH to run `naiv exec -d`\n", sp.Name, argv)
 		return nil
 	}
 	args := []string{"--data-dir", e.Client.DataDir()}

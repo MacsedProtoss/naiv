@@ -1,4 +1,4 @@
-//! `nai`: Command-line interface for lightweight COW-forkable macOS VMs.
+//! `naiv` runs parallel Darwin workloads in lightweight VMs on Apple Silicon.
 
 mod client;
 mod cmd;
@@ -42,12 +42,12 @@ use std::time::{Duration, Instant};
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "nai",
+    name = env!("CARGO_BIN_NAME"),
     version,
-    about = "Lightweight COW-forkable macOS VM runtime (Hypervisor.framework + OverlayBD + Mach VM COW)"
+    about = "Lightweight virtualization for parallel Darwin workloads on Apple Silicon"
 )]
 struct Cli {
-    /// Persistent nai data directory (defaults to `~/.nai` or `$NAI_DATA_DIR`).
+    /// Persistent naiv data directory (defaults to `~/.nai` or `$NAI_DATA_DIR`).
     #[arg(
         long,
         env = "NAI_DATA_DIR",
@@ -157,7 +157,7 @@ enum Cmd {
     Tunnel(TunnelArgs),
 
     // --- Build, Images & Registry ---
-    /// Build a macOS or PureDarwin VM image from a Dockerfile.
+    /// Build a Darwin VM image from a Dockerfile (PureDarwin or macOS).
     Build(BuildArgs),
     /// Manage the build cache (prune unused layers and builder snapshots).
     Builder {
@@ -337,7 +337,7 @@ fn run_cli() -> Result<()> {
         cli.socket.as_deref(),
     )?;
 
-    // External plugin dispatch: `nai <plugin> ...` -> `nai-<plugin> ...` (automatically inherits
+    // External plugin dispatch: `naiv <plugin> ...` -> `nai-<plugin> ...` (automatically inherits
     // resolved active cluster context endpoint, token, and TLS settings).
     if let Cmd::External(ref args) = cli.cmd {
         return dispatch_external_plugin(&cli, &data_dir, &resolved_conn, args);
@@ -373,7 +373,7 @@ fn run_cli() -> Result<()> {
         if args.action.is_none() && !args.detach {
             if resolved_conn.is_remote() {
                 bail!(
-                    "foreground `nai gui record` requires local macOS IOSurface access; pass `-d`/`--detach` to record on a remote cluster node"
+                    "foreground `naiv gui record` requires local macOS IOSurface access; pass `-d`/`--detach` to record on a remote cluster node"
                 );
             }
             return cmd::gui::run_record_foreground(&data_dir, args, out);
@@ -393,14 +393,14 @@ fn run_cli() -> Result<()> {
         ResolvedConnection::Local { socket: None, .. } => NaiClient::new(data_dir.clone()),
     };
 
-    // Handle `nai run --view` and `nai fork --view`: start VM via Tokio, then run AppKit viewer on OS main thread.
+    // Handle `naiv run --view` and `naiv fork --view`: start VM via Tokio, then run AppKit viewer on OS main thread.
     match cli.cmd {
         Cmd::Run(args) => {
             let open_view = args.view;
             let verbose_boot = args.verbose;
             if open_view && (client.is_remote() || !cfg!(target_os = "macos")) {
                 bail!(
-                    "`nai run --view` requires a local Apple Silicon macOS host (not supported on Linux or over remote `--endpoint`)"
+                    "`naiv run --view` requires a local Apple Silicon macOS host (not supported on Linux or over remote `--endpoint`)"
                 );
             }
             let auto_rm = args.rm;
@@ -438,7 +438,7 @@ fn run_cli() -> Result<()> {
             let open_view = args.view;
             if open_view && (client.is_remote() || !cfg!(target_os = "macos")) {
                 bail!(
-                    "`nai fork --view` requires a local Apple Silicon macOS host (not supported on Linux or over remote `--endpoint`)"
+                    "`naiv fork --view` requires a local Apple Silicon macOS host (not supported on Linux or over remote `--endpoint`)"
                 );
             }
             let recs = rt.block_on(cmd::run::handle_fork(&client, args, out))?;
@@ -522,12 +522,12 @@ fn dispatch_external_plugin(
     args: &[OsString],
 ) -> Result<()> {
     let Some(first) = args.first() else {
-        bail!("missing subcommand (run `nai --help`)");
+        bail!("missing subcommand (run `naiv --help`)");
     };
     let sub = first.to_string_lossy();
     let plugin_name = format!("nai-{sub}");
 
-    // Prefer a sibling binary next to `nai` (e.g. `target/release/nai-compose` or Homebrew bin),
+    // Prefer a sibling binary next to `naiv` (e.g. `target/release/nai-compose` or Homebrew bin),
     // falling back to searching `$PATH`.
     let program: PathBuf = current_exe()
         .and_then(|exe| exe.parent().map(|dir| dir.join(&plugin_name)))
@@ -608,7 +608,7 @@ fn dispatch_external_plugin(
                 2,
                 format!("unknown command '{sub}' (no built-in command and `{plugin_name}` not found in $PATH)"),
             )
-            .with_hint("run `nai --help` to see available commands.")
+            .with_hint("run `naiv --help` to see available commands.")
             .into())
         }
         Err(e) => Err(e.into()),
@@ -623,27 +623,29 @@ mod tests {
     #[test]
     fn clap_command_tree_invariants_hold() {
         // Catches duplicate short/long flags, conflicting defaults, and broken subcommands.
-        Cli::command().debug_assert();
+        let command = Cli::command();
+        assert_eq!(command.get_name(), "naiv");
+        command.debug_assert();
     }
 
     #[test]
     fn parse_top_level_and_aliases() {
         // Global flags before or after subcommands
-        let c = Cli::try_parse_from(["nai", "ps", "-a", "-o", "json", "-q"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "ps", "-a", "-o", "json", "-q"]).unwrap();
         assert_eq!(c.output, OutputMode::Json);
         assert!(c.quiet);
         assert!(matches!(c.cmd, Cmd::Ps(PsArgs { all: true, .. })));
 
         // Alias `ls` -> `ps`
-        let c = Cli::try_parse_from(["nai", "ls"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "ls"]).unwrap();
         assert!(matches!(c.cmd, Cmd::Ps(_)));
 
         // Alias `delete` -> `rm`
-        let c = Cli::try_parse_from(["nai", "delete", "-f", "vm-1", "vm-2"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "delete", "-f", "vm-1", "vm-2"]).unwrap();
         assert!(matches!(c.cmd, Cmd::Rm(RmArgs { force: true, .. })));
 
         // Alias `snap` -> `snapshot`
-        let c = Cli::try_parse_from(["nai", "snap", "prune", "--dry-run"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "snap", "prune", "--dry-run"]).unwrap();
         assert!(matches!(
             c.cmd,
             Cmd::Snapshot {
@@ -655,7 +657,7 @@ mod tests {
     #[test]
     fn parse_build_and_builder_flags() {
         let c = Cli::try_parse_from([
-            "nai",
+            "naiv",
             "build",
             ".",
             "-f",
@@ -689,7 +691,7 @@ mod tests {
         assert_eq!(args.secrets, vec!["id=gh,src=/tmp/gh.tok"]);
 
         let bp = Cli::try_parse_from([
-            "nai",
+            "naiv",
             "builder",
             "prune",
             "--all",
@@ -716,10 +718,10 @@ mod tests {
             "gui camera dev attach test-pattern",
             "gui camera dev --index 2 status",
         ] {
-            Cli::try_parse_from(std::iter::once("nai").chain(cmd.split_whitespace())).unwrap();
+            Cli::try_parse_from(std::iter::once("naiv").chain(cmd.split_whitespace())).unwrap();
         }
         assert!(
-            Cli::try_parse_from(["nai", "device", "camera", "status", "dev", "--index", "8"])
+            Cli::try_parse_from(["naiv", "device", "camera", "status", "dev", "--index", "8"])
                 .is_err()
         );
     }
@@ -727,7 +729,7 @@ mod tests {
     #[test]
     fn parse_gui_record_all_modes() {
         // Foreground record
-        let c = Cli::try_parse_from(["nai", "gui", "record", "dev1", "out.mp4", "--fps", "60"])
+        let c = Cli::try_parse_from(["naiv", "gui", "record", "dev1", "out.mp4", "--fps", "60"])
             .unwrap();
         let Cmd::Gui {
             sub: GuiCmd::Record(r),
@@ -743,7 +745,7 @@ mod tests {
 
         // Detached record + global -o json
         let c = Cli::try_parse_from([
-            "nai", "gui", "record", "-d", "dev1", "out.mp4", "-o", "json",
+            "naiv", "gui", "record", "-d", "dev1", "out.mp4", "-o", "json",
         ])
         .unwrap();
         assert_eq!(c.output, OutputMode::Json);
@@ -757,7 +759,7 @@ mod tests {
         assert_eq!(r.vm_id.as_deref(), Some("dev1"));
 
         // Stop subcommand
-        let c = Cli::try_parse_from(["nai", "gui", "record", "stop", "dev1"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "gui", "record", "stop", "dev1"]).unwrap();
         assert!(matches!(
             c.cmd,
             Cmd::Gui {
@@ -769,7 +771,7 @@ mod tests {
         ));
 
         // Status subcommand
-        let c = Cli::try_parse_from(["nai", "gui", "record", "status", "dev1"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "gui", "record", "status", "dev1"]).unwrap();
         assert!(matches!(
             c.cmd,
             Cmd::Gui {
@@ -784,7 +786,7 @@ mod tests {
     #[test]
     fn parse_run_and_external_plugin() {
         let c = Cli::try_parse_from([
-            "nai",
+            "naiv",
             "run",
             "-d",
             "--name",
@@ -808,16 +810,16 @@ mod tests {
         assert_eq!(r.memory.as_deref(), Some("8G"));
         assert_eq!(r.target, "naios:26.5-core");
 
-        // Legacy `nai vm` is no longer a built-in command (falls through to External).
-        let c = Cli::try_parse_from(["nai", "vm", "list"]).unwrap();
+        // Legacy `naiv vm` is no longer a built-in command (falls through to External).
+        let c = Cli::try_parse_from(["naiv", "vm", "list"]).unwrap();
         assert!(matches!(c.cmd, Cmd::External(_)));
     }
 
     #[test]
     fn parse_milestone2_commands() {
-        // `nai exec -it -u admin -w /tmp -e FOO=bar dev1 -- /bin/sh -c 'echo hi'`
+        // `naiv exec -it -u admin -w /tmp -e FOO=bar dev1 -- /bin/sh -c 'echo hi'`
         let c = Cli::try_parse_from([
-            "nai", "exec", "-it", "-u", "admin", "-w", "/tmp", "-e", "FOO=bar", "dev1", "--",
+            "naiv", "exec", "-it", "-u", "admin", "-w", "/tmp", "-e", "FOO=bar", "dev1", "--",
             "/bin/sh", "-c", "echo hi",
         ])
         .unwrap();
@@ -831,8 +833,8 @@ mod tests {
         assert_eq!(e.vm, "dev1");
         assert_eq!(e.command, vec!["/bin/sh", "-c", "echo hi"]);
 
-        // `nai connect dev1`
-        let c = Cli::try_parse_from(["nai", "connect", "-u", "mobile", "dev1"]).unwrap();
+        // `naiv connect dev1`
+        let c = Cli::try_parse_from(["naiv", "connect", "-u", "mobile", "dev1"]).unwrap();
         let Cmd::Connect(conn) = c.cmd else {
             panic!("expected Connect");
         };
@@ -840,9 +842,9 @@ mod tests {
         assert_eq!(conn.user.as_deref(), Some("mobile"));
         assert_eq!(conn.shell, "/bin/zsh");
 
-        // `nai cp -a -L ./a.txt dev1:/tmp/a.txt`
+        // `naiv cp -a -L ./a.txt dev1:/tmp/a.txt`
         let c =
-            Cli::try_parse_from(["nai", "cp", "-a", "-L", "./a.txt", "dev1:/tmp/a.txt"]).unwrap();
+            Cli::try_parse_from(["naiv", "cp", "-a", "-L", "./a.txt", "dev1:/tmp/a.txt"]).unwrap();
         let Cmd::Cp(cp) = c.cmd else {
             panic!("expected Cp");
         };
@@ -850,15 +852,15 @@ mod tests {
         assert_eq!(cp.src, "./a.txt");
         assert_eq!(cp.dst, "dev1:/tmp/a.txt");
 
-        // `nai pause` / `nai resume`
-        let c = Cli::try_parse_from(["nai", "pause", "dev1", "dev2"]).unwrap();
+        // `naiv pause` / `naiv resume`
+        let c = Cli::try_parse_from(["naiv", "pause", "dev1", "dev2"]).unwrap();
         assert!(matches!(c.cmd, Cmd::Pause(PauseArgs { vms }) if vms == vec!["dev1", "dev2"]));
-        let c = Cli::try_parse_from(["nai", "resume", "dev1"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "resume", "dev1"]).unwrap();
         assert!(matches!(c.cmd, Cmd::Resume(ResumeArgs { vms }) if vms == vec!["dev1"]));
 
-        // `nai login` / `nai logout` / `nai tag` / `nai image tag`
+        // `naiv login` / `naiv logout` / `naiv tag` / `naiv image tag`
         let c = Cli::try_parse_from([
-            "nai",
+            "naiv",
             "login",
             "registry.example.com",
             "-u",
@@ -873,12 +875,12 @@ mod tests {
                 ..
             })
         ));
-        let c = Cli::try_parse_from(["nai", "logout", "registry.example.com"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "logout", "registry.example.com"]).unwrap();
         assert!(matches!(c.cmd, Cmd::Logout(_)));
-        let c = Cli::try_parse_from(["nai", "tag", "base:v1", "registry.example.com/nai/base:v1"])
+        let c = Cli::try_parse_from(["naiv", "tag", "base:v1", "registry.example.com/nai/base:v1"])
             .unwrap();
         assert!(matches!(c.cmd, Cmd::Tag(_)));
-        let c = Cli::try_parse_from(["nai", "image", "tag", "base:v1", "alias:v1"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "image", "tag", "base:v1", "alias:v1"]).unwrap();
         assert!(matches!(
             c.cmd,
             Cmd::Image {
@@ -886,9 +888,9 @@ mod tests {
             }
         ));
 
-        // `nai run --rm -e A=1 --env-file .env --env-file .env.local demo:v1 -- /bin/sh -c 'exit 7'`
+        // `naiv run --rm -e A=1 --env-file .env --env-file .env.local demo:v1 -- /bin/sh -c 'exit 7'`
         let c = Cli::try_parse_from([
-            "nai",
+            "naiv",
             "run",
             "--rm",
             "-e",
@@ -920,41 +922,41 @@ mod tests {
     #[test]
     fn parse_milestone3a_commands() {
         // `--socket` global flag
-        let c = Cli::try_parse_from(["nai", "--socket", "/tmp/custom.sock", "ps"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "--socket", "/tmp/custom.sock", "ps"]).unwrap();
         assert_eq!(c.socket.as_deref(), Some(Path::new("/tmp/custom.sock")));
 
-        // `nai task ls / inspect / watch / cancel` and alias `nai tasks ls`
-        let c = Cli::try_parse_from(["nai", "tasks", "ls"]).unwrap();
+        // `naiv task ls / inspect / watch / cancel` and alias `naiv tasks ls`
+        let c = Cli::try_parse_from(["naiv", "tasks", "ls"]).unwrap();
         assert!(matches!(c.cmd, Cmd::Task { sub: TaskCmd::Ls }));
-        let c = Cli::try_parse_from(["nai", "task", "watch", "t-123"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "task", "watch", "t-123"]).unwrap();
         assert!(
             matches!(c.cmd, Cmd::Task { sub: TaskCmd::Watch { task_id } } if task_id == "t-123")
         );
-        let c = Cli::try_parse_from(["nai", "task", "cancel", "t-123"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "task", "cancel", "t-123"]).unwrap();
         assert!(
             matches!(c.cmd, Cmd::Task { sub: TaskCmd::Cancel { task_id } } if task_id == "t-123")
         );
 
-        // `nai snapshot tree` & `nai snapshot promote`
-        let c = Cli::try_parse_from(["nai", "snapshot", "tree"]).unwrap();
+        // `naiv snapshot tree` & `naiv snapshot promote`
+        let c = Cli::try_parse_from(["naiv", "snapshot", "tree"]).unwrap();
         assert!(matches!(
             c.cmd,
             Cmd::Snapshot {
                 sub: SnapshotCmd::Tree
             }
         ));
-        let c = Cli::try_parse_from(["nai", "snapshot", "promote", "snap1"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "snapshot", "promote", "snap1"]).unwrap();
         assert!(
             matches!(c.cmd, Cmd::Snapshot { sub: SnapshotCmd::Promote { snapshot_id, .. } } if snapshot_id == "snap1")
         );
 
-        // `nai image materialize` & `nai image cache-prune`
-        let c = Cli::try_parse_from(["nai", "image", "materialize", "base:v1"]).unwrap();
+        // `naiv image materialize` & `naiv image cache-prune`
+        let c = Cli::try_parse_from(["naiv", "image", "materialize", "base:v1"]).unwrap();
         assert!(
             matches!(c.cmd, Cmd::Image { sub: ImageCmd::Materialize { image } } if image == "base:v1")
         );
         let c =
-            Cli::try_parse_from(["nai", "image", "cache-prune", "--max-bytes", "1024"]).unwrap();
+            Cli::try_parse_from(["naiv", "image", "cache-prune", "--max-bytes", "1024"]).unwrap();
         assert!(matches!(
             c.cmd,
             Cmd::Image {
@@ -962,9 +964,9 @@ mod tests {
             }
         ));
 
-        // `nai system events --since-seq 5 --resource-type vm`
+        // `naiv system events --since-seq 5 --resource-type vm`
         let c = Cli::try_parse_from([
-            "nai",
+            "naiv",
             "system",
             "events",
             "--since-seq",
@@ -983,9 +985,9 @@ mod tests {
             } if rt == "vm"
         ));
 
-        // `--endpoint` & `--token` global flags + `nai node ls|inspect|drain|undrain`
+        // `--endpoint` & `--token` global flags + `naiv node ls|inspect|drain|undrain`
         let c = Cli::try_parse_from([
-            "nai",
+            "naiv",
             "--endpoint",
             "http://127.0.0.1:8080",
             "--token",
@@ -1007,14 +1009,14 @@ mod tests {
                 }
             } if r == "us-west"
         ));
-        let c = Cli::try_parse_from(["nai", "node", "drain", "mac-01"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "node", "drain", "mac-01"]).unwrap();
         assert!(matches!(
             c.cmd,
             Cmd::Node {
                 sub: NodeCmd::Drain { ref node_id }
             } if node_id == "mac-01"
         ));
-        let c = Cli::try_parse_from(["nai", "node", "undrain", "mac-01"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "node", "undrain", "mac-01"]).unwrap();
         assert!(matches!(
             c.cmd,
             Cmd::Node {
@@ -1022,8 +1024,8 @@ mod tests {
             } if node_id == "mac-01"
         ));
 
-        // Default Template = Warm Snapshot COW Fork CLI flags (`--cold`, `--no-snapshot`, `nai image warm`)
-        let c = Cli::try_parse_from(["nai", "run", "--cold", "demo:v1"]).unwrap();
+        // Default Template = Warm Snapshot COW Fork CLI flags (`--cold`, `--no-snapshot`, `naiv image warm`)
+        let c = Cli::try_parse_from(["naiv", "run", "--cold", "demo:v1"]).unwrap();
         let Cmd::Run(r) = c.cmd else {
             panic!("expected Run");
         };
@@ -1031,16 +1033,16 @@ mod tests {
         assert!(r.devices.profile.is_none());
 
         let c =
-            Cli::try_parse_from(["nai", "build", "--no-snapshot", "-t", "app:v1", "."]).unwrap();
+            Cli::try_parse_from(["naiv", "build", "--no-snapshot", "-t", "app:v1", "."]).unwrap();
         let Cmd::Build(b) = c.cmd else {
             panic!("expected Build");
         };
         assert!(b.no_snapshot && !b.snapshot);
         for flag in ["--cpus", "--memory", "--mount-slots"] {
-            assert!(Cli::try_parse_from(["nai", "image", "warm", "demo:v1", flag, "4"]).is_err());
+            assert!(Cli::try_parse_from(["naiv", "image", "warm", "demo:v1", flag, "4"]).is_err());
         }
 
-        let c = Cli::try_parse_from(["nai", "image", "warm", "demo:v1", "--force"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "image", "warm", "demo:v1", "--force"]).unwrap();
         assert!(matches!(
             c.cmd,
             Cmd::Image {
@@ -1054,8 +1056,14 @@ mod tests {
         ));
 
         // Step 3 P0-Core CLI flags (`--kernel-override`, `push --kernel / --os-build / --dyld-uuid / --variant`)
-        let c = Cli::try_parse_from(["nai", "run", "--kernel-override", "/tmp/kc.im4p", "demo:v1"])
-            .unwrap();
+        let c = Cli::try_parse_from([
+            "naiv",
+            "run",
+            "--kernel-override",
+            "/tmp/kc.im4p",
+            "demo:v1",
+        ])
+        .unwrap();
         let Cmd::Run(r) = c.cmd else {
             panic!("expected Run");
         };
@@ -1065,7 +1073,7 @@ mod tests {
         );
 
         let c = Cli::try_parse_from([
-            "nai",
+            "naiv",
             "image",
             "push",
             "demo:v1",
@@ -1096,7 +1104,7 @@ mod tests {
 
         // Step 3 P0-Init / P2 CLI flags (`image init`, `image ipsw`, `system doctor`, `image import-raw`)
         let c = Cli::try_parse_from([
-            "nai",
+            "naiv",
             "image",
             "init",
             "macos:26.5",
@@ -1117,7 +1125,7 @@ mod tests {
                 && a.no_snapshot
         ));
 
-        let c = Cli::try_parse_from(["nai", "image", "ipsw", "ls", "--remote"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "image", "ipsw", "ls", "--remote"]).unwrap();
         assert!(matches!(
             c.cmd,
             Cmd::Image {
@@ -1127,7 +1135,7 @@ mod tests {
             }
         ));
 
-        let c = Cli::try_parse_from(["nai", "system", "doctor"]).unwrap();
+        let c = Cli::try_parse_from(["naiv", "system", "doctor"]).unwrap();
         assert!(matches!(
             c.cmd,
             Cmd::System {
@@ -1136,7 +1144,7 @@ mod tests {
         ));
 
         let c = Cli::try_parse_from([
-            "nai",
+            "naiv",
             "image",
             "import-raw",
             "migrated:v1",

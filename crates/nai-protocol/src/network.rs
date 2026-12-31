@@ -172,7 +172,7 @@ pub struct VmNetworkPolicyUpdate {
     pub extra_hosts: Option<Vec<ExtraHostEntry>>,
     #[serde(default, alias = "strictDnsFiltering")]
     pub strict_dns_filtering: Option<bool>,
-    /// Optional explicit airgapped (`--network none`) toggle (used by `nai build` per-RUN isolation).
+    /// Optional explicit airgapped (`--network none`) toggle (used by `naiv build` per-RUN isolation).
     #[serde(default)]
     pub airgapped: Option<bool>,
     /// If `true`, drop existing outbound TCP flows immediately on policy replacement (default `false`).

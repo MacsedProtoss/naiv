@@ -152,7 +152,7 @@ pub struct AgentExecStreamParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     /// When true, closing the control/stream TCP connection cancels the child process group
-    /// (`SIGTERM` -> 3s grace -> `SIGKILL`). Used by `nai build` for instant build cancellation.
+    /// (`SIGTERM` -> 3s grace -> `SIGKILL`). Used by `naiv build` for instant build cancellation.
     #[serde(default)]
     pub cancel_on_disconnect: bool,
     /// Reserved execution isolation mode (`None` or `"none"` today; future `"sandbox-exec"` / `"chroot"`).

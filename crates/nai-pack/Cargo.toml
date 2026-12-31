@@ -2,7 +2,7 @@
 name = "nai-pack"
 version.workspace = true
 edition.workspace = true
-license = "GPL-2.0-only"
+license.workspace = true
 description = "Pure-userspace APFS and ext4 OverlayBD disk primitives (`nai-pack` and `nai-unpack`, rootless, no KVM)."
 
 [lib]

@@ -11,6 +11,6 @@ pub struct CompletionArgs {
 
 pub fn handle(args: CompletionArgs, cmd: &mut Command) -> Result<()> {
     let mut stdout = std::io::stdout();
-    generate(args.shell, cmd, "nai", &mut stdout);
+    generate(args.shell, cmd, env!("CARGO_BIN_NAME"), &mut stdout);
     Ok(())
 }

@@ -7,7 +7,7 @@
 #
 # Usage:
 #   scripts/verify-features.sh \
-#     --nai target/release/nai \
+#     --nai target/release/naiv \
 #     --stock macos:26.5-base \
 #     --headless macos:26.5-headless \
 #     --gui-base macos:26.5-gui-base \
@@ -16,7 +16,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-NAI_BIN="${NAI_BIN:-$REPO_ROOT/target/release/nai}"
+NAI_BIN="${NAI_BIN:-$REPO_ROOT/target/release/naiv}"
 STOCK_IMG="macos:26.5-base"
 HEADLESS_IMG="macos:26.5-headless"
 GUI_BASE_IMG="macos:26.5-gui-base"

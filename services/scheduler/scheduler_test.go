@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/naios/nai/services/pkg/model"
+	"github.com/nai-virt/naiv/services/pkg/model"
 )
 
 func TestNodeRegistrationHeartbeatAndLeaseStates(t *testing.T) {

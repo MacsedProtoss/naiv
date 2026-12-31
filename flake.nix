@@ -1,5 +1,5 @@
 {
-  description = "nai — Lightweight COW-forkable macOS / Darwin MicroVM runtime on Apple Silicon";
+  description = "naiv — Lightweight virtualization for parallel Darwin workloads on Apple Silicon";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -8,7 +8,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     ambrosia = {
-      url = "github:nai-vm/ambrosia/ae3790ad7de461ca9632ed5557c090ff19a8cec3";
+      url = "github:nai-virt/ambrosia/ae3790ad7de461ca9632ed5557c090ff19a8cec3";
       flake = false;
     };
     vphone-cli = {
@@ -53,7 +53,7 @@
           doCheck = false;
           dontFixup = true;
           meta = {
-            description = "Ambrosia firmware for nai";
+            description = "Ambrosia firmware for naiv";
             license = with pkgs.lib.licenses; [ gpl2Plus lgpl3Plus ];
           };
 
@@ -112,18 +112,19 @@
           services = goServicesFor system;
           helpers = helpersFor system;
         in
-        pkgs.runCommand "nai-0.1.0" {
+        pkgs.runCommand "naiv-0.1.0" {
           dontFixup = true;
           meta = {
-            description = "Lightweight COW-forkable macOS / Darwin MicroVM runtime";
+            description = "Lightweight virtualization for parallel Darwin workloads on Apple Silicon";
             license = pkgs.lib.licenses.gpl3Plus;
             platforms = [ "aarch64-darwin" ];
-            mainProgram = "nai";
+            mainProgram = "naiv";
+            homepage = "https://naiv.run";
           };
         } ''
           mkdir -p $out/bin $out/libexec/nai $out/share/nai $out/share/doc/nai
 
-          install -m 755 ${rust}/bin/nai $out/bin/nai
+          install -m 755 ${rust}/bin/naiv $out/bin/naiv
           for binary in nai-manager nai-vmm nai-vmm-vphone nai-storaged nai-mkrootfs nai-agent; do
             install -m 755 ${rust}/bin/$binary $out/libexec/nai/$binary
           done
@@ -137,6 +138,7 @@
           install -m 644 ${./README.md} $out/share/doc/nai/README.md
           install -m 644 ${./LICENSE} $out/share/doc/nai/LICENSE
           install -m 644 ${./THIRD-PARTY-NOTICES.md} $out/share/doc/nai/THIRD-PARTY-NOTICES.md
+          install -m 644 ${vphone-cli}/LICENSE $out/share/doc/nai/LICENSE.VPhoneHypervisor
           install -m 644 ${./THIRD-PARTY-AMBROSIA.md} $out/share/doc/nai/THIRD-PARTY-AMBROSIA.md
           cp -R ${firmware}/share/doc/ambrosia $out/share/doc/nai/ambrosia
 
@@ -186,6 +188,69 @@
           };
         };
 
+      cargoLock = {
+        lockFile = ./Cargo.lock;
+        outputHashes = {
+          "oci-client-0.20.0" = "sha256-MVFMhX37sFWDRGtgnB61XZ09/4G2gDA3QXy0rcagdr8=";
+          "object-store-operator-0.1.0" = "sha256-CbXYtYwcJidFF+wB0WNMTu2PTfxGxuosyDQixGXLDIU=";
+        };
+      };
+
+      # The OverlayBD I/O callbacks live on the fork's exp/libapfsrw-io-obd branch.
+      libapfsrwFor = pkgs: pkgs.fetchgit {
+        url = "https://github.com/nai-virt/PureDarwin.git";
+        rev = "df95ebf88921f6a178ed4ef1ab6844b65543ccf0";
+        rootDir = "projects/libapfsrw";
+        fetchSubmodules = false;
+        hash = "sha256-9wk8gZDy5fShayraBlS9c7BJ+9f/pLECdexiNt4w0/w=";
+      };
+
+      packFor = system:
+        let
+          pkgs = pkgsFor system;
+          rustPlatform = rustPlatformFor pkgs;
+          libapfsrw = libapfsrwFor pkgs;
+        in
+        rustPlatform.buildRustPackage {
+          pname = "nai-pack";
+          version = "0.1.0";
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml ./Cargo.lock ./crates ./LICENSE ./THIRD-PARTY-NOTICES.md
+            ];
+          };
+          inherit cargoLock;
+          cargoBuildFlags = [ "--locked" "-p" "nai-pack" "--bins" ];
+          cargoTestFlags = [ "--locked" "-p" "nai-pack" ];
+          env = {
+            CC = "/usr/bin/clang";
+            AR = "/usr/bin/ar";
+            NAI_LIBAPFSRW_DIR = "${libapfsrw}";
+          };
+          nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
+          buildInputs = [ pkgs.aws-lc pkgs.zstd pkgs.e2fsprogs.dev ];
+
+          postInstall = ''
+            for tool in nai-pack nai-unpack; do
+              wrapProgram "$out/bin/$tool" --set-default E2FSPROGS_DIR "${pkgs.e2fsprogs.bin}"
+            done
+            docs="$out/share/doc/nai-pack"
+            mkdir -p "$docs"
+            cp LICENSE THIRD-PARTY-NOTICES.md "$docs/"
+            cp ${libapfsrw}/third_party/lzfse/LICENSE "$docs/LICENSE.lzfse"
+            cp ${libapfsrw}/third_party/libzbitmap/LICENSE "$docs/LICENSE.libzbitmap"
+            cp ${libapfsrw}/third_party/utf8proc/LICENSE.md "$docs/LICENSE.utf8proc.md"
+            tar -xOf ${pkgs.e2fsprogs.src} e2fsprogs-${pkgs.e2fsprogs.version}/NOTICE > "$docs/NOTICE.e2fsprogs"
+          '';
+          meta = {
+            description = "Pack and unpack APFS and ext4 OverlayBD disks";
+            license = pkgs.lib.licenses.gpl3Plus;
+            mainProgram = "nai-pack";
+            platforms = [ "aarch64-darwin" ];
+          };
+        };
+
       rustPackageFor = system:
         let
           pkgs = pkgsFor system;
@@ -196,13 +261,7 @@
           version = "0.1.0";
           src = self;
 
-          cargoLock = {
-            lockFile = ./Cargo.lock;
-            outputHashes = {
-              "oci-client-0.20.0" = "sha256-Xx4tN7szOC5BvsMB1elyaXIyhP8Y4D5MnfmGWEH0zfk=";
-              "object-store-operator-0.1.0" = "sha256-CbXYtYwcJidFF+wB0WNMTu2PTfxGxuosyDQixGXLDIU=";
-            };
-          };
+          inherit cargoLock;
           cargoBuildFlags = [ "--locked" "--bins" ];
           doCheck = false;
           env = {
@@ -211,20 +270,35 @@
             NAI_VPHONE_HV_DIR = "${vphoneHvFor system}";
           };
           nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = [ pkgs.aws-lc pkgs.zstd ];
+          # The same build produces guest binaries. Link the locked zstd and AWS-LC
+          # sources statically so a macOS guest never needs the host's Nix store.
+          dontCargoUseSystemLibs = true;
+          postFixup = ''
+            for name in nai-agent nai-mkrootfs; do
+              tool="$out/bin/$name"
+              # Darwin's Rust toolchain can link against nixpkgs' copy of libiconv.
+              iconv=$(/usr/bin/otool -L "$tool" | awk '/^[[:space:]]+\/nix\/store\/.*\/libiconv\.2\.dylib / { print $1 }')
+              if [ -n "$iconv" ]; then
+                /usr/bin/install_name_tool -change "$iconv" /usr/lib/libiconv.2.dylib "$tool"
+              fi
+              /usr/bin/codesign --force --sign - "$tool"
+            done
+          '';
 
           meta = {
-            description = "nai host runtime";
+            description = "naiv host runtime";
             license = pkgs.lib.licenses.gpl3Plus;
             platforms = [ "aarch64-darwin" ];
-            mainProgram = "nai";
+            mainProgram = "naiv";
+            homepage = "https://naiv.run";
           };
         };
     in {
       packages = eachSystem (system: {
         default = runtimeFor system;
-        nai = runtimeFor system;
+        naiv = runtimeFor system;
         nai-rust = rustPackageFor system;
+        nai-pack = packFor system;
         nai-ambrosia = ambrosiaFirmwareFor system;
         nai-vphone-hv = vphoneHvFor system;
         nai-services = goServicesFor system;
@@ -235,9 +309,9 @@
       apps = eachSystem (system: {
         default = {
           type = "app";
-          program = "${self.packages.${system}.default}/bin/nai";
+          program = "${self.packages.${system}.default}/bin/naiv";
           meta = {
-            description = "Run the nai CLI";
+            description = "Run the naiv CLI";
           };
         };
       });
@@ -248,14 +322,25 @@
           runtime = self.packages.${system}.default;
         in {
           default = pkgs.runCommand "nai-runtime-check" { } ''
-            test -x ${runtime}/bin/nai
+            test -x ${runtime}/bin/naiv
             test -x ${runtime}/libexec/nai/nai-vmm
             test -x ${runtime}/libexec/nai/nai-vmm-vphone
             test -x ${runtime}/libexec/nai/nai-ipsw-helper
             test -x ${runtime}/libexec/nai/nai-netinit
+            for name in nai-agent nai-mkrootfs nai-netinit; do
+              tool="${runtime}/libexec/nai/$name"
+              /usr/bin/codesign --verify "$tool"
+              /usr/bin/otool -L "$tool" > deps
+              if grep -E '^[[:space:]]+/nix/store/' deps; then
+                echo "Guest tool $name depends on the host Nix store" >&2
+                exit 1
+              fi
+            done
             test -f ${runtime}/share/nai/ambrosia.bin
             test -f ${runtime}/share/doc/nai/LICENSE
-            ${runtime}/bin/nai --version > $out
+            test -s ${runtime}/share/doc/nai/LICENSE.VPhoneHypervisor
+            ${runtime}/bin/naiv --version > $out
+            grep -q '^naiv ' "$out"
             /usr/bin/codesign -d --entitlements :- ${runtime}/libexec/nai/nai-vmm 2>&1 | grep -q com.apple.security.hypervisor
             /usr/bin/codesign -d --entitlements :- ${runtime}/libexec/nai/nai-vmm-vphone 2>&1 | grep -q com.apple.security.hypervisor
           '';
@@ -268,11 +353,15 @@
         in {
           default = pkgs.mkShell {
             NAI_VPHONE_HV_DIR = "${vphoneHvFor system}";
+            NAI_LIBAPFSRW_DIR = "${libapfsrwFor pkgs}";
+            E2FSPROGS_DIR = "${pkgs.e2fsprogs.bin}";
             packages = with pkgs; [
               cacert
               rustToolchain
               llvmPackages.bintools-unwrapped
               pkg-config
+              go
+              e2fsprogs.dev
               git
             ];
 

@@ -19,10 +19,10 @@ use tokio::net::UnixListener;
 #[derive(Parser, Debug)]
 #[command(
     name = "nai-storaged",
-    about = "Node-level shared OverlayBD read-only storage & cache daemon for nai"
+    about = "Node-level shared OverlayBD read-only storage & cache daemon for naiv"
 )]
 struct Args {
-    /// Persistent nai data directory (default: `~/.nai`).
+    /// Persistent naiv data directory (default: `~/.nai`).
     #[arg(long, env = "NAI_DATA_DIR")]
     data_dir: Option<PathBuf>,
 

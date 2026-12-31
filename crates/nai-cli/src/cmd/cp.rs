@@ -1,4 +1,4 @@
-//! `nai cp`: Docker-aligned bidirectional file and directory copy between host and running VMs
+//! `naiv cp`: Docker-aligned bidirectional file and directory copy between host and running VMs
 //! via streaming HTTP/1.1 tar over `~/.nai/nai.sock` (`GET/PUT /v1/vms/{id}/cp`, `GET /cp/stat`).
 
 use crate::client::{percent_encode, HttpBodyReader, NaiClient};

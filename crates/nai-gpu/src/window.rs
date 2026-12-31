@@ -453,7 +453,7 @@ pub fn run_viewer_on_ctrl_sock(
 
     let base_title = title_override.map(|s| s.to_string()).unwrap_or_else(|| {
         format!(
-            "nai Metal — {}",
+            "naiv Metal — {}",
             ctrl_sock
                 .file_name()
                 .and_then(|n| n.to_str())

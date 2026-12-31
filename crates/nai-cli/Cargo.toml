@@ -3,9 +3,11 @@ name = "nai-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [[bin]]
-name = "nai"
+name = "naiv"
 path = "src/main.rs"
 
 [dependencies]

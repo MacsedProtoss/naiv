@@ -1,7 +1,7 @@
 # Official NAI macOS Nix environment image (Determinate Nix, isolated from Homebrew).
 # Build:
-#   nai build -f images/macos/nix.Dockerfile -t macos:26.5-nix .
-#   nai build -f images/macos/nix.Dockerfile --build-arg BASE_IMAGE=macos:26.5-headless -t macos:26.5-nix-headless .
+#   naiv build -f images/macos/nix.Dockerfile -t macos:26.5-nix .
+#   naiv build -f images/macos/nix.Dockerfile --build-arg BASE_IMAGE=macos:26.5-headless -t macos:26.5-nix-headless .
 ARG BASE_IMAGE=macos:26.5-base
 FROM ${BASE_IMAGE}
 

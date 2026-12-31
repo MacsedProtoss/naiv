@@ -1,4 +1,4 @@
-//! `nai-unpack` — pure-userspace APFS & ext4 OverlayBD disk unpacker/reader (`nai unpack ...`).
+//! `nai-unpack` — pure-userspace APFS & ext4 OverlayBD disk unpacker/reader (`naiv unpack ...`).
 //!
 //! Symmetric counterpart to `nai-pack`. Works on both remote `oci://...` images and local `.obd`
 //! files without mount, root, or KVM. Supports `-o -` to stream a single file to stdout, `--list`

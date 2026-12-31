@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/naios/nai/services/pkg/model"
-	sched "github.com/naios/nai/services/scheduler"
+	"github.com/nai-virt/naiv/services/pkg/model"
+	sched "github.com/nai-virt/naiv/services/scheduler"
 )
 
 var (

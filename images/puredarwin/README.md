@@ -1,33 +1,57 @@
-# PureDarwin arm64 Images for `nai`
+# PureDarwin arm64 images
 
-100% open-source Darwin arm64 NaiVirt images (`DirectKernel` + `ext4`, zero Apple proprietary
-binaries, zero `aux.img`/`ECID`, zero `unfree` hardware firmware) built natively with `nai build`
-and suitable for public distribution on `ghcr.io` / Docker Hub.
+The `puredarwin:minimal` image runs a headless Darwin guest on Apple Silicon. It uses a directly booted kernel and an ext4 root disk. The image includes `nai-agent` so the host can run commands inside the guest.
 
-## Quickstart (Zero macOS Image Prerequisite)
+## Build the minimal image
 
-1. Download an official PureDarwin `arm64-virt-minimal` image (e.g. `v2026.12.1`) and decompress it.
-2. Prepare the build context (`puredarwin-base.raw` + `kernel`) with `nai-agent` + `nai-netinit`:
-   ```bash
-   ./images/puredarwin/prepare-base.sh \
-     --img /path/to/puredarwin-arm64-virt-minimal.img \
-     --vmm /path/to/signed/nai-vmm \
-     --agent /path/to/arm64/nai-agent \
-     --out-dir /tmp/puredarwin-ctx
-   ```
-3. Build layered OverlayBD OCI images with `nai build`:
-   ```bash
-   nai build -f images/puredarwin/Dockerfile --target minimal -t puredarwin:minimal /tmp/puredarwin-ctx
-   nai build -f images/puredarwin/Dockerfile --target dev     -t puredarwin:dev     /tmp/puredarwin-ctx
-   ```
-4. Run, exec, snapshot, fork, and push to `ghcr.io`:
-   ```bash
-   nai run -d --name pd1 puredarwin:minimal
-   nai exec pd1 -- uname -a
-   nai snapshot create pd1 pd-warm
-   nai run -d --name pd-fork pd-warm
-   nai image push puredarwin:minimal ghcr.io/nai-vm/puredarwin:minimal
-   ```
+Run these commands in the same shell from the repository root after [building naiv](../../README.md#build-naiv-from-source). You also need Python 3, `zstd` and `xz`.
+
+Download the [PureDarwin v2026.12.1 arm64 virtual machine image](https://github.com/PureDarwin/PureDarwin/releases/tag/v2026.12.1) and the [matching kernel fix](https://github.com/PureDarwin/PureDarwin/releases/tag/v2026.12.1-kernel-fix). Verify both compressed files before continuing.
+
+```sh
+work=$(mktemp -d)
+release=https://github.com/PureDarwin/PureDarwin/releases/download/v2026.12.1
+disk=puredarwin-arm64-virt-minimal-2026.12.1.20261218.1115.111aea1-arm64.img.zst
+curl -fL --retry 3 "$release/$disk" -o "$work/disk.img.zst"
+curl -fL --retry 3 "$release-kernel-fix/kernel-arm64-virt-minimal.xz" -o "$work/kernel.xz"
+(
+  cd "$work" || exit 1
+  shasum -a 256 -c - <<'EOF'
+2004c5a2c70ed3487934f074a4a5595b45a491f86c86ab92e66df589a125adcc  disk.img.zst
+f9e7772e26cec5a12c0e6a00e7d69cb60a06338735a516221b1e7866f7f0f434  kernel.xz
+EOF
+)
+```
+
+After both checks print `OK`, unpack the files. The preparation script boots a disposable copy of the disk to install the guest tools. The `--kernel` option selects the fixed kernel for preparation and for the resulting image.
+
+```sh
+zstd -d "$work/disk.img.zst" -o "$work/disk.img"
+xz -dc "$work/kernel.xz" > "$work/kernel"
+./images/puredarwin/prepare-base.sh \
+  --img "$work/disk.img" \
+  --kernel "$work/kernel" \
+  --vmm "$PWD/result/libexec/nai/nai-vmm" \
+  --agent "$PWD/result/libexec/nai/nai-agent" \
+  --out-dir "$work/ctx"
+naiv build -f images/puredarwin/Dockerfile --target minimal -t puredarwin:minimal "$work/ctx"
+```
+
+Continue with [`aloha`, snapshots and forks](../../README.md#run-aloha-on-puredarwin). If you also want the development image, reuse the same build context.
+
+```sh
+naiv build -f images/puredarwin/Dockerfile --target dev -t puredarwin:dev "$work/ctx"
+```
+
+Once you have built the images you want, the files in `$work` are no longer needed.
+
+## Publish an image
+
+Publishing is optional. Review the image contents and guest configuration first. To push the minimal image to GitHub Container Registry, sign in to the registry and set `GITHUB_NAMESPACE` to your lowercase account or organization name.
+
+```sh
+naiv image push puredarwin:minimal "ghcr.io/${GITHUB_NAMESPACE:?set your lowercase GitHub namespace}/puredarwin:minimal"
+```
 
 ## Stock kernel and disk smoke test
 

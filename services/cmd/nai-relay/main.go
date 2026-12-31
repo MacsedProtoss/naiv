@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/naios/nai/services/relay"
+	"github.com/nai-virt/naiv/services/relay"
 )
 
 func main() {

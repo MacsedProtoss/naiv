@@ -39,7 +39,7 @@ type ServiceNaiExt struct {
 	PullLazy    *bool  `json:"pull_lazy,omitempty"`
 }
 
-// VolumeNaiExt holds nai volume options declared under `volumes.<vol>.x-nai`.
+// VolumeNaiExt holds naiv volume options declared under `volumes.<vol>.x-nai`.
 type VolumeNaiExt struct {
 	Format string `json:"format,omitempty"` // "dir" (default) | "raw" | "obd"
 	Size   string `json:"size,omitempty"`   // e.g. "20G" (infers "raw" if format omitted)
@@ -99,7 +99,7 @@ func LoadProject(ctx context.Context, opts LoadOptions) (*LoadedProject, error) 
 		VolumeExts:  make(map[string]VolumeNaiExt, len(project.Volumes)),
 	}
 
-	// Warn (without failing) when custom networks are declared, since `nai network` is not yet implemented.
+	// Warn (without failing) when custom networks are declared, since `naiv network` is not yet implemented.
 	hasCustomNet := false
 	for name := range project.Networks {
 		if name != "default" {
@@ -118,7 +118,7 @@ func LoadProject(ctx context.Context, opts LoadOptions) (*LoadedProject, error) 
 		}
 	}
 	if hasCustomNet {
-		lp.Warnings = append(lp.Warnings, "networks are not yet supported by nai and will be ignored")
+		lp.Warnings = append(lp.Warnings, "networks are not yet supported by naiv and will be ignored")
 	}
 
 	for name, svc := range project.Services {

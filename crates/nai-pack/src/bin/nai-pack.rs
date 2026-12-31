@@ -1,8 +1,8 @@
-//! `nai-pack` — pure UNIX filesystem-to-OverlayBD disk primitive (`nai pack ...`).
+//! `nai-pack` — pure UNIX filesystem-to-OverlayBD disk primitive (`naiv pack ...`).
 //!
 //! Zero Git knowledge, zero sidecar manifests, zero opinionated tag naming.
-//! Either packs/diffs a local directory directly against an APFS/ext4 disk (`nai pack ./dir -o ...`)
-//! or applies a JSONL `FsOp` stream from stdin/file (`producer | nai pack --apply - -o ...`).
+//! Either packs/diffs a local directory directly against an APFS/ext4 disk (`naiv pack ./dir -o ...`)
+//! or applies a JSONL `FsOp` stream from stdin/file (`producer | naiv pack --apply - -o ...`).
 
 use anyhow::{ensure, Result};
 use clap::Parser;
@@ -21,7 +21,7 @@ struct Cli {
     /// Local source directory to pack or incrementally sync (omit when using `--apply` or `--inspect`).
     src: Option<PathBuf>,
 
-    /// Apply a JSONL `FsOp` stream from a file path or `-` for stdin (`producer | nai pack --apply - ...`).
+    /// Apply a JSONL `FsOp` stream from a file path or `-` for stdin (`producer | naiv pack --apply - ...`).
     #[arg(long)]
     apply: Option<String>,
 

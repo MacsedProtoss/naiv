@@ -1,9 +1,9 @@
-//! `nai image init`, `nai image ipsw ls|prune`, and hidden `nai __internal-mkrootfs` worker.
+//! `naiv image init`, `naiv image ipsw ls|prune`, and hidden `naiv __internal-mkrootfs` worker.
 //!
 //! Implements the single host-VZ IPSW bootstrap producing a local Stock macOS base image
 //! (`macos:<ver>-base`). All minimal variants (`headless`, `apfs-builder`, `gui-base`,
 //! `desktop-minimal`), custom GUI distros, custom kernels, and standalone data disks are built
-//! declaratively afterwards via `nai build` + Dockerfiles under `images/macos/`.
+//! declaratively afterwards via `naiv build` + Dockerfiles under `images/macos/`.
 
 use super::{InitArgs, InternalMkrootfsCmd, IpswCmd};
 use crate::client::{current_exe, find_internal_bin, percent_encode, NaiClient};
@@ -169,7 +169,7 @@ fn chown_if_requested(path: &Path, uid: Option<u32>, gid: Option<u32>) {
     }
 }
 
-/// Run the hidden `nai __internal-mkrootfs` worker (executed either under `sudo` or inside Guest VM).
+/// Run the hidden `naiv __internal-mkrootfs` worker (executed either under `sudo` or inside Guest VM).
 pub fn handle_internal_mkrootfs(cmd: InternalMkrootfsCmd) -> Result<()> {
     match cmd {
         InternalMkrootfsCmd::Stock {
@@ -221,7 +221,7 @@ fn find_agent_bin() -> Result<PathBuf> {
         return Ok(bin);
     }
     bail!(
-        "nai-agent binary not found beside `nai` (looked at '{}'); build with `cargo build --release -p nai-agent`",
+        "nai-agent binary not found beside `naiv` (looked at '{}'); build with `cargo build --release -p nai-agent`",
         bin.display()
     )
 }
@@ -404,14 +404,14 @@ fn resolve_kernel_spec(
             let cand = ent.path().join(spec).join("metadata.json");
             if cand.is_file() {
                 bail!(
-                    "kernel '{spec}' is registered for macOS Build '{b_name}', which does not match target Build '{target_os_build}' (run `nai kernel build <ver>-{target_os_build} --name {spec}`)"
+                    "kernel '{spec}' is registered for macOS build '{b_name}'. Pass `--kernel <path.im4p>` for target build '{target_os_build}'."
                 );
             }
         }
     }
 
     bail!(
-        "kernel '{spec}' not found for Build '{target_os_build}' under '{}'; run `nai kernel ls` or `nai kernel import <path.im4p> --build {target_os_build} --name {spec}`",
+        "kernel '{spec}' not found for macOS build '{target_os_build}' under '{}'. Pass `--kernel <path.im4p>` for this build.",
         kernels_root.display()
     )
 }
@@ -454,7 +454,7 @@ fn export_image_to_raw(detail: &ImageDetail, out_raw: &Path) -> Result<()> {
         .collect();
     if layers.is_empty() {
         bail!(
-            "source image '{}' has no local materialized OverlayBD layers (run `nai image materialize {}` first)",
+            "source image '{}' has no local materialized OverlayBD layers (run `naiv image materialize {}` first)",
             detail.name,
             detail.name
         );
@@ -556,7 +556,7 @@ async fn agent_exec_checked(
         .to_string())
 }
 
-/// Run an ephemeral Builder VM from `builder_image`, mount `nai` + `nai-agent` RO via `virtio-fs`,
+/// Run an ephemeral Builder VM from `builder_image`, mount `naiv` + `nai-agent` RO via `virtio-fs`,
 /// attach `source_raw` as RO `virtio-blk` (or RW `root.raw` for Stock), and run
 /// `nai-mkrootfs` inside Guest root without ever invoking host `sudo`.
 async fn run_in_builder_vm(
@@ -566,18 +566,15 @@ async fn run_in_builder_vm(
     stage_dir: &Path,
     mkrootfs_args: Vec<String>,
 ) -> Result<()> {
-    let self_exe = current_exe().context("resolve current nai binary path")?;
-    let bin_dir = self_exe
-        .parent()
-        .ok_or_else(|| anyhow!("cannot determine directory of nai binary"))?;
+    let self_exe = current_exe().context("resolve current naiv binary path")?;
     let self_name = self_exe
         .file_name()
-        .ok_or_else(|| anyhow!("invalid nai binary name"))?
+        .ok_or_else(|| anyhow!("invalid naiv binary name"))?
         .to_string_lossy()
         .to_string();
 
     // Prefer lightweight standalone `nai-mkrootfs` (zero GUI frameworks -> runs in Headless VMs too!)
-    let mut full_cmd = if bin_dir.join("nai-mkrootfs").is_file() {
+    let mut full_cmd = if find_internal_bin("nai-mkrootfs").is_file() {
         vec!["/tmp/nai-mkrootfs-work/bin/nai-mkrootfs".to_string()]
     } else {
         vec![
@@ -984,16 +981,16 @@ async fn converge_stock_firstboot(
 }
 
 fn invoke_sudo_mkrootfs(args: &[String]) -> Result<()> {
-    let self_exe = current_exe().context("resolve current nai binary path")?;
+    let self_exe = current_exe().context("resolve current naiv binary path")?;
     eprintln!("[init] requesting sudo ONLY for APFS offline disk preparation...");
     let status = Command::new("sudo")
         .arg(&self_exe)
         .arg("__internal-mkrootfs")
         .args(args)
         .status()
-        .context("invoke sudo nai __internal-mkrootfs")?;
+        .context("invoke sudo naiv __internal-mkrootfs")?;
     if !status.success() {
-        bail!("sudo nai __internal-mkrootfs exited with {status}");
+        bail!("sudo naiv __internal-mkrootfs exited with {status}");
     }
     Ok(())
 }
@@ -1097,7 +1094,7 @@ async fn register_image_tags(
     Ok(records)
 }
 
-/// Main `nai image init` orchestrator.
+/// Main `naiv image init` orchestrator.
 pub async fn handle_init(client: &NaiClient, args: InitArgs, out: OutputCtx) -> Result<()> {
     let data_dir = client.data_dir();
     let disk_bytes = parse_byte_size(&args.disk_size)?;
@@ -1141,7 +1138,7 @@ pub async fn handle_init(client: &NaiClient, args: InitArgs, out: OutputCtx) -> 
             println!("  warm snap : {ws}");
         }
         println!(
-            "  next      : nai build -f images/macos/layered.Dockerfile --target desktop-minimal -t macos:{ver}-desktop-minimal images/macos"
+            "  next      : naiv build -f images/macos/layered.Dockerfile --target desktop-minimal -t macos:{ver}-desktop-minimal images/macos"
         );
         Ok(())
     }
@@ -1468,10 +1465,7 @@ async fn run_shell_in_builder_vm(
     extract_out_dir: &Path,
     shell_cmd: &str,
 ) -> Result<()> {
-    let self_exe = current_exe().context("resolve current nai binary path")?;
-    let bin_dir = self_exe
-        .parent()
-        .ok_or_else(|| anyhow!("cannot determine directory of nai binary"))?;
+    let self_exe = current_exe().context("resolve current naiv binary path")?;
     let short = &uuid::Uuid::new_v4().to_string()[..8];
     let vm_id = format!("init-builder-{short}");
     let run_dir = client.data_dir().join("run").join(&vm_id);
@@ -1499,22 +1493,18 @@ async fn run_shell_in_builder_vm(
         }
         Ok(())
     };
-    if bin_dir.join("nai-mkrootfs").is_file() {
-        copy_clean(
-            &bin_dir.join("nai-mkrootfs"),
-            &stage_bin_dir.join("nai-mkrootfs"),
-        )?;
+    // Nix puts guest tools in libexec/nai, while a Cargo build keeps them beside the CLI.
+    let mkrootfs = find_internal_bin("nai-mkrootfs");
+    if mkrootfs.is_file() {
+        copy_clean(&mkrootfs, &stage_bin_dir.join("nai-mkrootfs"))?;
     } else if let Some(name) = self_exe.file_name() {
         copy_clean(&self_exe, &stage_bin_dir.join(name))?;
     }
-    if bin_dir.join("nai-agent").is_file() {
-        copy_clean(&bin_dir.join("nai-agent"), &stage_bin_dir.join("nai-agent"))?;
-    }
-    if bin_dir.join("nai-netinit").is_file() {
-        copy_clean(
-            &bin_dir.join("nai-netinit"),
-            &stage_bin_dir.join("nai-netinit"),
-        )?;
+    for name in ["nai-agent", "nai-netinit"] {
+        let tool = find_internal_bin(name);
+        if tool.is_file() {
+            copy_clean(&tool, &stage_bin_dir.join(name))?;
+        }
     }
 
     let xfer_tar_raw = stage_dir.join("xfer-tar.raw");
@@ -1744,7 +1734,7 @@ async fn run_shell_in_builder_vm(
     Ok(())
 }
 
-/// Handle `nai image ipsw ls|prune`.
+/// Handle `naiv image ipsw ls|prune`.
 pub async fn handle_ipsw(client: &NaiClient, sub: IpswCmd, out: OutputCtx) -> Result<()> {
     let cache_dir = client.data_dir().join("cache/ipsw");
     match sub {

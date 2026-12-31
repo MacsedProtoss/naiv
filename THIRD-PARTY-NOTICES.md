@@ -1,8 +1,8 @@
 # Third-Party Notices
 
-`nai` itself is licensed under `GPL-3.0-or-later`; see [LICENSE](LICENSE).
+The main runtime and the optional `nai-pack` and `nai-unpack` tools use [GPL-3.0-or-later](LICENSE). The standalone `nai-git-delta` crate is available under your choice of [Apache-2.0](crates/nai-git-delta/LICENSE-APACHE) or [MIT](crates/nai-git-delta/LICENSE-MIT). The [PureDarwin XNU patch](patches/puredarwin/README.md) has its own [APSL-2.0](patches/puredarwin/APSL-2.0.txt) terms.
 
-This file records the third-party components used by the Rust host runtime and the Go services. The Rust table is generated from `Cargo.lock`; the Go table is generated with `go-licenses` from `services/go.mod`. License URLs are upstream sources. Release artifacts must carry the corresponding license texts; this file is the dependency and license statement, not a replacement for those texts.
+The Rust table covers all external packages in `Cargo.lock`, including test and target-specific dependencies. The three crates from [AgentENV](https://github.com/nai-virt/AgentENV/blob/ffdaf5fca55783efd1432eb6f013b8d1dab31b2c/LICENSE) use the repository license. The Go table covers the modules linked into the services and lists separately licensed packages. Binary releases must include the applicable license texts and copyright notices.
 
 Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this repository.
 
@@ -10,6 +10,8 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 
 | Crate | Version | License |
 |---|---|---|
+| `adler2` | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
+| `adler32furious` | 0.1.2 | MIT OR Apache-2.0 |
 | `aho-corasick` | 1.1.5 | Unlicense OR MIT |
 | `allocator-api2` | 0.2.22 | MIT OR Apache-2.0 |
 | `android_system_properties` | 0.1.7 | MIT OR Apache-2.0 |
@@ -20,7 +22,7 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `anstyle-wincon` | 3.0.12 | MIT OR Apache-2.0 |
 | `anyhow` | 1.0.105 | MIT OR Apache-2.0 |
 | `array-const-fn-init` | 0.1.1 | MIT/Apache-2.0 |
-| `arrayvec` | 0.7.9 | MIT OR Apache-2.0 |
+| `arrayvec` | 0.7.8 | MIT OR Apache-2.0 |
 | `async-trait` | 0.1.92 | MIT OR Apache-2.0 |
 | `asyncband` | 0.7.4 | Apache-2.0 |
 | `asyncband` | 0.8.1 | Apache-2.0 |
@@ -45,6 +47,7 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `byteorder` | 1.5.1 | Unlicense OR MIT |
 | `bytes` | 1.12.2 | MIT |
 | `bytesize` | 1.3.3 | Apache-2.0 |
+| `bzip2` | 0.6.1 | MIT OR Apache-2.0 |
 | `cc` | 1.14.0 | MIT OR Apache-2.0 |
 | `cfg-if` | 1.0.5 | MIT OR Apache-2.0 |
 | `cfg_aliases` | 0.2.2 | MIT |
@@ -59,6 +62,7 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `cmov` | 0.5.4 | Apache-2.0 OR MIT |
 | `colorchoice` | 1.0.6 | MIT OR Apache-2.0 |
 | `console` | 0.15.11 | MIT |
+| `const-hex` | 1.20.0 | MIT OR Apache-2.0 |
 | `const-oid` | 0.10.3 | Apache-2.0 OR MIT |
 | `const-random` | 0.1.20 | MIT OR Apache-2.0 |
 | `const-random-macro` | 0.1.18 | MIT OR Apache-2.0 |
@@ -66,6 +70,7 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `const_format_proc_macros` | 0.2.37 | Zlib |
 | `core-foundation` | 0.10.1 | MIT OR Apache-2.0 |
 | `core-foundation-sys` | 0.8.7 | MIT OR Apache-2.0 |
+| `core_detect` | 1.0.0 | MIT/Apache-2.0 |
 | `cpufeatures` | 0.2.17 | MIT OR Apache-2.0 |
 | `cpufeatures` | 0.3.2 | MIT OR Apache-2.0 |
 | `crc` | 3.4.0 | MIT OR Apache-2.0 |
@@ -110,6 +115,7 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `fastrand` | 2.5.0 | Apache-2.0 OR MIT |
 | `filetime` | 0.2.30 | MIT/Apache-2.0 |
 | `find-msvc-tools` | 0.1.18 | MIT OR Apache-2.0 |
+| `flate2` | 1.2.0 | MIT OR Apache-2.0 |
 | `fnv` | 1.0.7 | Apache-2.0 / MIT |
 | `foldhash` | 0.2.0 | Zlib |
 | `form_urlencoded` | 1.2.3 | MIT OR Apache-2.0 |
@@ -145,6 +151,7 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `hmac` | 0.12.1 | MIT OR Apache-2.0 |
 | `hmac` | 0.13.0 | MIT OR Apache-2.0 |
 | `http` | 1.6.0 | MIT OR Apache-2.0 |
+| `http-auth` | 0.1.10 | MIT/Apache-2.0 |
 | `http-body` | 1.1.0 | MIT |
 | `http-body-util` | 0.1.5 | MIT |
 | `httparse` | 1.10.1 | MIT OR Apache-2.0 |
@@ -191,7 +198,8 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `konst` | 0.2.20 | Zlib |
 | `konst_macro_rules` | 0.2.19 | Zlib |
 | `lazy_static` | 1.5.1 | MIT OR Apache-2.0 |
-| `libc` | 0.2.191 | MIT OR Apache-2.0 |
+| `libbz2-rs-sys` | 0.2.8 | bzip2-1.0.6 |
+| `libc` | 0.2.192 | MIT OR Apache-2.0 |
 | `link-section` | 0.19.5 | Apache-2.0 OR MIT |
 | `linktime-proc-macro` | 0.2.3 | Apache-2.0 OR MIT |
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
@@ -202,6 +210,7 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `lru` | 0.16.4 | MIT |
 | `lru-slab` | 0.1.3 | MIT OR Apache-2.0 OR Zlib |
 | `lz4-sys` | 1.11.1+lz4-1.10.0 | MIT |
+| `lzma-rust2` | 0.27.0 | Apache-2.0 |
 | `managed` | 0.8.0 | 0BSD |
 | `matchers` | 0.2.0 | MIT |
 | `matchit` | 0.8.4 | MIT AND BSD-3-Clause |
@@ -211,7 +220,8 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `metrics` | 0.24.6 | MIT |
 | `mime` | 0.3.18 | MIT OR Apache-2.0 |
 | `minimal-lexical` | 0.2.1 | MIT/Apache-2.0 |
-| `mio` | 1.2.5 | MIT |
+| `miniz_oxide` | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
+| `mio` | 1.2.6 | MIT |
 | `moka` | 0.12.16 | (MIT OR Apache-2.0) AND Apache-2.0 |
 | `ndk-context` | 0.1.1 | MIT OR Apache-2.0 |
 | `nix` | 0.27.1 | MIT |
@@ -228,7 +238,9 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `number_prefix` | 0.4.0 | MIT |
 | `object` | 0.41.1 | Apache-2.0 OR MIT |
 | `object-store-operator` | 0.1.0 | MIT (AgentENV repository LICENSE) |
+| `oci-client` | 0.20.0 | Apache-2.0 |
 | `oci-spec` | 0.10.0 | Apache-2.0 |
+| `olpc-cjson` | 0.1.4 | MIT OR Apache-2.0 |
 | `once_cell` | 1.21.4 | MIT OR Apache-2.0 |
 | `once_cell_polyfill` | 1.70.2 | MIT OR Apache-2.0 |
 | `opendal` | 0.59.5 | Apache-2.0 |
@@ -253,7 +265,7 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `phf_shared` | 0.11.3 | MIT |
 | `pin-project-lite` | 0.2.19 | Apache-2.0 OR MIT |
 | `pkg-config` | 0.3.34 | MIT OR Apache-2.0 |
-| `plist` | 1.10.5 | MIT |
+| `plist` | 1.11.0 | MIT |
 | `portable-atomic` | 1.15.0 | Apache-2.0 OR MIT |
 | `portable-atomic-util` | 0.2.8 | Apache-2.0 OR MIT |
 | `potential_utf` | 0.1.6 | Unicode-3.0 |
@@ -264,6 +276,7 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `proc-macro-error` | 1.0.4 | MIT OR Apache-2.0 |
 | `proc-macro-error-attr` | 1.0.4 | MIT OR Apache-2.0 |
 | `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 |
+| `proptest` | 1.12.0 | MIT OR Apache-2.0 |
 | `quick-xml` | 0.42.0 | MIT |
 | `quinn` | 0.11.12 | MIT OR Apache-2.0 |
 | `quinn-proto` | 0.11.19 | MIT OR Apache-2.0 |
@@ -280,6 +293,7 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `rand_core` | 0.6.4 | MIT OR Apache-2.0 |
 | `rand_core` | 0.9.5 | MIT OR Apache-2.0 |
 | `rand_pcg` | 0.10.3 | MIT OR Apache-2.0 |
+| `rand_xorshift` | 0.5.0 | MIT OR Apache-2.0 |
 | `rapidhash` | 4.5.1 | MIT OR Apache-2.0 |
 | `rayon` | 1.12.0 | MIT OR Apache-2.0 |
 | `rayon-core` | 1.13.0 | MIT OR Apache-2.0 |
@@ -303,7 +317,7 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `rustc_version` | 0.4.1 | MIT OR Apache-2.0 |
 | `rusticata-macros` | 4.1.0 | MIT/Apache-2.0 |
 | `rustix` | 0.38.44 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
-| `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| `rustix` | 1.1.7 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `rustls` | 0.23.49 | Apache-2.0 OR ISC OR MIT |
 | `rustls-native-certs` | 0.8.5 | Apache-2.0 OR ISC OR MIT |
 | `rustls-pki-types` | 1.16.0 | MIT OR Apache-2.0 |
@@ -337,13 +351,15 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `signal-hook` | 0.3.18 | Apache-2.0/MIT |
 | `signal-hook-mio` | 0.2.5 | MIT OR Apache-2.0 |
 | `signal-hook-registry` | 1.4.9 | MIT OR Apache-2.0 |
+| `simd-adler32` | 0.3.10 | MIT |
 | `simd_cesu8` | 1.2.1 | Apache-2.0 OR MIT |
 | `simdutf8` | 0.1.5 | MIT OR Apache-2.0 |
 | `siphasher` | 1.0.5 | MIT OR Apache-2.0 |
+| `sirocco` | 0.4.3 | MIT OR Apache-2.0 |
 | `slab` | 0.4.12 | MIT |
 | `smallvec` | 1.16.6 | MIT OR Apache-2.0 |
 | `smoltcp` | 0.14.0 | 0BSD |
-| `socket2` | 0.6.5 | MIT OR Apache-2.0 |
+| `socket2` | 0.6.7 | MIT OR Apache-2.0 |
 | `spin` | 0.10.1 | MIT |
 | `stable_deref_trait` | 1.2.1 | MIT OR Apache-2.0 |
 | `storage-util` | 0.1.0 | MIT (AgentENV repository LICENSE) |
@@ -376,7 +392,7 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `tinystr` | 0.8.5 | Unicode-3.0 |
 | `tinyvec` | 1.13.3 | Zlib OR Apache-2.0 OR MIT |
 | `tls-parser` | 0.12.2 | MIT/Apache-2.0 |
-| `tokio` | 1.54.1 | MIT |
+| `tokio` | 1.55.0 | MIT |
 | `tokio-macros` | 2.7.2 | MIT |
 | `tokio-rustls` | 0.26.6 | MIT OR Apache-2.0 |
 | `tokio-stream` | 0.1.19 | MIT |
@@ -401,7 +417,9 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `try-lock` | 0.2.5 | MIT |
 | `tungstenite` | 0.29.0 | MIT OR Apache-2.0 |
 | `typenum` | 1.20.1 | MIT OR Apache-2.0 |
+| `unarray` | 0.1.4 | MIT OR Apache-2.0 |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| `unicode-normalization` | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | `unicode-width` | 0.1.11 | MIT/Apache-2.0 |
 | `unicode-width` | 0.2.3 | MIT OR Apache-2.0 |
 | `unicode-xid` | 0.2.6 | MIT OR Apache-2.0 |
@@ -410,11 +428,12 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `utf8_iter` | 1.1.0 | Apache-2.0 OR MIT |
 | `utf8parse` | 0.2.2 | Apache-2.0 OR MIT |
 | `utf_types` | 1.0.0 | Apache-2.0 OR MIT |
-| `uuid` | 1.29.3 | Apache-2.0 OR MIT |
+| `uuid` | 1.30.0 | Apache-2.0 OR MIT |
+| `uuid-rng-internal` | 1.30.0 | Apache-2.0 OR MIT |
 | `valuable` | 0.1.1 | MIT |
 | `version_check` | 0.9.5 | MIT/Apache-2.0 |
 | `vte` | 0.15.0 | Apache-2.0 OR MIT |
-| `walkdir` | 2.5.1 | Unlicense/MIT |
+| `walkdir` | 2.5.0 | Unlicense/MIT |
 | `want` | 0.3.2 | MIT |
 | `wasi` | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `wasip2` | 1.0.4+wasi-0.2.12 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
@@ -478,6 +497,7 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `zerotrie` | 0.2.5 | Unicode-3.0 |
 | `zerovec` | 0.11.9 | Unicode-3.0 |
 | `zerovec-derive` | 0.11.7 | Unicode-3.0 |
+| `zlib-rs` | 0.6.10 | Zlib |
 | `zmij` | 1.0.23 | MIT |
 | `zstd` | 0.13.6 | BSD-3-Clause |
 | `zstd-safe` | 7.4.2 | BSD-3-Clause |
@@ -507,6 +527,45 @@ Apple SDKs, KDKs, IPSWs, and other Apple components are not distributed by this 
 | `golang.org/x/text` | BSD-3-Clause | https://cs.opensource.google/go/x/text/+/v0.41.0:LICENSE |
 | `gopkg.in/yaml.v3` | MIT | https://github.com/go-yaml/yaml/blob/v3.0.1/LICENSE |
 
+## VPhoneHypervisor
+
+`nai-vmm-vphone` links the static VPhoneHypervisor library built from [Lakr233/vphone-cli at ee2d12b](https://github.com/Lakr233/vphone-cli/blob/ee2d12b0161fd58b3745f762b7397e20505d1713/LICENSE). The Nix runtime includes the upstream MIT license and copyright notice in `share/doc/nai/LICENSE.VPhoneHypervisor`.
+
 ## Ambrosia firmware
 
 The `ambrosia.bin` firmware is built from source and is distributed under `GPL-2.0-or-later OR LGPL-3.0-or-later`. Its linked Rust crates and their license texts are listed in [THIRD-PARTY-AMBROSIA.md](THIRD-PARTY-AMBROSIA.md).
+
+## Native dependencies of the optional disk tools
+
+The Nix package installs the following upstream notices in `share/doc/nai-pack/`.
+
+| Component | License | Installed notice |
+|---|---|---|
+| [PureDarwin libapfsrw](https://github.com/nai-virt/PureDarwin/tree/df95ebf88921f6a178ed4ef1ab6844b65543ccf0/projects/libapfsrw) | MIT | Text below |
+| Apple LZFSE | BSD-3-Clause | `LICENSE.lzfse` |
+| Corellium libzbitmap | MIT | `LICENSE.libzbitmap` |
+| utf8proc and Unicode data | MIT and Unicode data terms | `LICENSE.utf8proc.md` |
+| [e2fsprogs](https://kernel.googlesource.com/pub/scm/fs/ext2/e2fsprogs/+/refs/heads/master/NOTICE) | GNU Library GPL v2 for libext2fs, MIT-style for libcom_err, GPL v2 for the separate command-line tools | `NOTICE.e2fsprogs` |
+
+### PureDarwin libapfsrw
+
+```text
+MIT License
+
+Copyright (c) 2026 The PureDarwin Project
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+```

@@ -461,7 +461,7 @@ pub enum ResolvedTarget {
     PullOciImage(String),
 }
 
-/// Deterministic target resolution for `nai run <target>`:
+/// Deterministic target resolution for `naiv run <target>`:
 /// 1. Explicit `--from-snapshot` -> `Snapshot`
 /// 2. Explicit `--from-image` -> `LocalImage` or `PullOciImage` depending on `pull_policy`
 /// 3. Auto: local snapshot -> local image -> remote OCI ref (subject to `pull_policy`)
@@ -506,7 +506,7 @@ pub fn resolve_run_target(
         return Ok(ResolvedTarget::PullOciImage(target.to_string()));
     }
     bail!(
-        "target '{target}' not found in local snapshots or images (pass a full OCI reference or run `nai pull` first)"
+        "target '{target}' not found in local snapshots or images (pass a full OCI reference or run `naiv pull` first)"
     )
 }
 
@@ -537,7 +537,7 @@ pub fn validate_remote_mounts(is_remote: bool, mounts: &[MountSpec]) -> Result<(
             MountSpec::Bind(b) => {
                 bail!(
                     "local bind mount '{}' -> '{}' is not supported in remote cluster mode (`--endpoint`); \
-                     use `nai cp` to transfer files, or `--image-mount <guest_path>=<oci|s3|http-uri>` for lazy remote data volumes",
+                     use `naiv cp` to transfer files, or `--image-mount <guest_path>=<oci|s3|http-uri>` for lazy remote data volumes",
                     b.host_path.display(),
                     b.guest_path.display(),
                 );
@@ -849,7 +849,7 @@ fn find_local_image_detail<'a>(
     })
 }
 
-/// Start a VM via `nai run`, returning the started `VmRecord` (so `main.rs` can optionally
+/// Start a VM via `naiv run`, returning the started `VmRecord` (so `main.rs` can optionally
 /// launch the native Metal desktop viewer on the OS main thread when `--view` was set).
 pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Result<VmRecord> {
     let resolved_env = resolve_env_vars(&args.env_file, &args.env)?;
@@ -1104,7 +1104,7 @@ pub async fn handle_run(client: &NaiClient, args: RunArgs, out: OutputCtx) -> Re
 }
 
 /// Poll `POST /v1/vms/{id}/mounts/sync` until `nai-agent` is up and reports all configured mounts
-/// reconciled (`ok == true`), eliminating the cold-boot race for non-interactive `nai run -v ... -- <cmd>`.
+/// reconciled (`ok == true`), eliminating the cold-boot race for non-interactive `naiv run -v ... -- <cmd>`.
 async fn wait_and_sync_mounts(client: &NaiClient, vm_id: &str, timeout: Duration) -> Result<()> {
     let url = format!("/v1/vms/{}/mounts/sync", percent_encode(vm_id));
     let deadline = tokio::time::Instant::now() + timeout;
@@ -1332,18 +1332,18 @@ mod tests {
             #[command(flatten)]
             scheduling: VcpuSchedulingArgs,
         }
-        let cfg = Options::try_parse_from(["nai"])
+        let cfg = Options::try_parse_from(["naiv"])
             .unwrap()
             .scheduling
             .config();
         assert_eq!(cfg, nai_protocol::VcpuScheduling::default());
-        let cfg = Options::try_parse_from(["nai", "--vcpu-qos", "user-initiated", "--vcpu-trace"])
+        let cfg = Options::try_parse_from(["naiv", "--vcpu-qos", "user-initiated", "--vcpu-trace"])
             .unwrap()
             .scheduling
             .config();
         assert_eq!(cfg.qos, nai_protocol::VcpuQos::UserInitiated);
         assert!(cfg.trace);
-        assert!(Options::try_parse_from(["nai", "--vcpu-qos", "bad"]).is_err());
+        assert!(Options::try_parse_from(["naiv", "--vcpu-qos", "bad"]).is_err());
     }
 
     #[test]
@@ -1465,7 +1465,7 @@ mod tests {
         )
         .unwrap();
         let err = validate_remote_mounts(true, &bind_mounts).unwrap_err();
-        assert!(err.to_string().contains("nai cp") && err.to_string().contains("--image-mount"));
+        assert!(err.to_string().contains("naiv cp") && err.to_string().contains("--image-mount"));
 
         // Local raw disk file must fail fast in remote mode
         let disk_mounts =

@@ -6,11 +6,11 @@
 #   --target gui-base         -> L0 + L1 + L2 pure WindowServer runtime (no Dock/Finder/Terminal)
 #   --target desktop-minimal  -> L0 + L1 + L2 interactive minimal desktop (Finder + Dock + Terminal)
 #
-# Usage (after one-time `nai image init macos:26.5`):
-#   nai build -f images/macos/layered.Dockerfile --target headless        --kernel naios -t macos:26.5-headless images/macos
-#   nai build -f images/macos/layered.Dockerfile --target apfs-builder    --kernel naios -t macos:26.5-apfs-builder images/macos
-#   nai build -f images/macos/layered.Dockerfile --target gui-base        --kernel naios -t macos:26.5-gui-base images/macos
-#   nai build -f images/macos/layered.Dockerfile --target desktop-minimal --kernel naios -t macos:26.5-desktop-minimal images/macos
+# Usage (after one-time `naiv image init macos:26.5`):
+#   naiv build -f images/macos/layered.Dockerfile --target headless        --kernel naios -t macos:26.5-headless images/macos
+#   naiv build -f images/macos/layered.Dockerfile --target apfs-builder    --kernel naios -t macos:26.5-apfs-builder images/macos
+#   naiv build -f images/macos/layered.Dockerfile --target gui-base        --kernel naios -t macos:26.5-gui-base images/macos
+#   naiv build -f images/macos/layered.Dockerfile --target desktop-minimal --kernel naios -t macos:26.5-desktop-minimal images/macos
 ARG BASE_IMAGE=macos:26.5-base
 ARG DISK_SIZE=64G
 ARG STRIP_ROSETTA=true

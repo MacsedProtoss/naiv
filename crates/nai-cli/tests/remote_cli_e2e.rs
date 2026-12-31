@@ -1,4 +1,4 @@
-//! Cross-platform (Linux + macOS) remote-CLI integration tests driving the real `nai` binary
+//! Cross-platform (Linux + macOS) remote-CLI integration tests driving the real `naiv` binary
 //! against an in-process mock `nai-gateway` HTTP/1.1 + SSE server over `--endpoint`.
 
 use bytes::Bytes;
@@ -26,7 +26,7 @@ struct MockState {
 }
 
 fn nai_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nai"))
+    PathBuf::from(env!("CARGO_BIN_EXE_naiv"))
 }
 
 fn run_nai_remote(endpoint: &str, token: &str, args: &[&str]) -> Output {
@@ -37,7 +37,7 @@ fn run_nai_remote(endpoint: &str, token: &str, args: &[&str]) -> Output {
         .arg(token)
         .args(args)
         .output()
-        .expect("spawn nai binary")
+        .expect("spawn naiv binary")
 }
 
 async fn start_mock_gateway(expected_token: String) -> (String, Arc<Mutex<MockState>>) {
@@ -371,7 +371,7 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
     let nodes: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(nodes[0]["node_id"], "mac-studio-01");
 
-    // 2. `nai run` with `--image-mount-ro` and `--mount type=image,...,uid/gid/noowners`:
+    // 2. `naiv run` with `--image-mount-ro` and `--mount type=image,...,uid/gid/noowners`:
     // succeeds, strips client-local paths from LaunchConfig, and forwards owner options to gateway.
     let out = run_nai_remote(
         &endpoint,
@@ -421,7 +421,7 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
     assert!(remote_mounts[1].get("uid").is_none());
     assert!(remote_mounts[1].get("no_owners").is_none());
 
-    // 2b. Remote `nai run --pull always <oci-ref>` delegates pull policy to `POST /v1/vms`
+    // 2b. Remote `naiv run --pull always <oci-ref>` delegates pull policy to `POST /v1/vms`
     // (never calls non-existent `/v1/images/pull` on the cluster gateway).
     let out = run_nai_remote(
         &endpoint,
@@ -470,15 +470,15 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("nai cp") && stderr.contains("--image-mount"),
+        stderr.contains("naiv cp") && stderr.contains("--image-mount"),
         "unexpected stderr: {stderr}"
     );
 
-    // 4. `nai run --view` must fail fast in remote mode before calling gateway
+    // 4. `naiv run --view` must fail fast in remote mode before calling gateway
     let out = run_nai_remote(&endpoint, &token, &["run", "--view", "macos:26.5-headless"]);
     assert!(!out.status.success());
 
-    // 5. `nai snapshot create` hits `/v1/vms/{id}/snapshots` & `nai fork snap-gw-1` routes to `/v1/snapshots/snap-gw-1/fork`
+    // 5. `naiv snapshot create` hits `/v1/vms/{id}/snapshots` & `naiv fork snap-gw-1` routes to `/v1/snapshots/snap-gw-1/fork`
     let out = run_nai_remote(
         &endpoint,
         &token,
@@ -518,7 +518,7 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
         .iter()
         .any(|(m, p)| m == "POST" && p == "/v1/snapshots/snap-gw-1/fork"));
 
-    // 5b. `nai snapshot inspect`, `nai snapshot rm`, and `nai snapshot prune --dry-run`
+    // 5b. `naiv snapshot inspect`, `naiv snapshot rm`, and `naiv snapshot prune --dry-run`
     let out = run_nai_remote(&endpoint, &token, &["snapshot", "inspect", "snap-gw-1"]);
     assert!(
         out.status.success(),
@@ -538,7 +538,7 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 6. `nai cp` directory upload (with rename!) and download round-trip via pure-Rust tar
+    // 6. `naiv cp` directory upload (with rename!) and download round-trip via pure-Rust tar
     let tmp = tempfile::tempdir().unwrap();
     let src_dir = tmp.path().join("local_proj");
     std::fs::create_dir_all(src_dir.join("nested")).unwrap();
@@ -603,7 +603,7 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
         b"hello-from-remote-cli"
     );
 
-    // 7. `nai mount ls` & `nai mount sync`
+    // 7. `naiv mount ls` & `naiv mount sync`
     let out = run_nai_remote(&endpoint, &token, &["mount", "ls", "vm-remote-1"]);
     assert!(
         out.status.success(),
@@ -617,7 +617,7 @@ async fn remote_cli_end_to_end_run_fork_cp_build_mount_and_guards() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 8. `nai build` remote context tar upload (respecting `.dockerignore`) + SSE stream
+    // 8. `naiv build` remote context tar upload (respecting `.dockerignore`) + SSE stream
     let ctx_dir = tmp.path().join("build_ctx");
     std::fs::create_dir_all(&ctx_dir).unwrap();
     std::fs::write(
@@ -697,7 +697,7 @@ async fn remote_context_persistence_placement_headers_and_plugin_forwarding() {
             .arg(tmp.path())
             .args(args)
             .output()
-            .expect("spawn nai")
+            .expect("spawn naiv")
     };
 
     // 1. Save a cluster context with default region & dc (auto-activates as first context).
@@ -725,7 +725,7 @@ async fn remote_context_persistence_placement_headers_and_plugin_forwarding() {
     assert_eq!(shown["default_region"], "sg");
     assert_eq!(shown["default_dc"], "office");
 
-    // 3. Running `nai system info` with NO `--endpoint`/`--token` flags uses saved context!
+    // 3. Running `naiv system info` with NO `--endpoint`/`--token` flags uses saved context!
     let out = run_with_data_dir(&["-o", "json", "system", "info"]);
     assert!(
         out.status.success(),
@@ -736,7 +736,7 @@ async fn remote_context_persistence_placement_headers_and_plugin_forwarding() {
     assert_eq!(info["mode"], "cluster");
     assert_eq!(info["manager"]["nodes_ready"], 2);
 
-    // 4. `nai run --node mac-studio-01` merges active context's region/dc + explicit `--node`
+    // 4. `naiv run --node mac-studio-01` merges active context's region/dc + explicit `--node`
     // into BOTH HTTP headers (`X-Nai-Prefer-*`) and JSON body hints!
     let out = run_with_data_dir(&[
         "-q",
@@ -806,7 +806,7 @@ async fn remote_context_persistence_placement_headers_and_plugin_forwarding() {
         .arg(tmp.path())
         .arg("dummy")
         .output()
-        .expect("spawn external plugin via nai");
+        .expect("spawn external plugin via naiv");
     assert!(
         out.status.success(),
         "plugin stderr: {}",
@@ -1104,7 +1104,7 @@ async fn https_and_wss_tls_gateway_with_ca_cert_insecure_and_fail_closed() {
                         None,
                     )
                     .await;
-                    // Read init JSON frame from `nai exec`, then emit Stdout("wss-ok\n") + Exit(0).
+                    // Read init JSON frame from `naiv exec`, then emit Stdout("wss-ok\n") + Exit(0).
                     let _ = ws.next().await;
                     let mut out_frame = vec![nai_protocol::AgentStreamTag::Stdout as u8];
                     out_frame.extend_from_slice(b"wss-ok\n");
@@ -1155,7 +1155,7 @@ async fn https_and_wss_tls_gateway_with_ca_cert_insecure_and_fail_closed() {
         "expected TLS verification failure for untrusted self-signed cert"
     );
 
-    // 2. Verified HTTPS + WSS with `--ca-cert <cert.pem>`: both REST and WebSocket `nai exec` succeed!
+    // 2. Verified HTTPS + WSS with `--ca-cert <cert.pem>`: both REST and WebSocket `naiv exec` succeed!
     let out = Command::new(nai_bin())
         .env_remove("NAI_INSECURE_TLS")
         .arg("--data-dir")
@@ -1249,7 +1249,7 @@ fn linux_without_endpoint_fails_fast_with_clear_remote_hint() {
         .arg(tmp.path())
         .arg("ps")
         .output()
-        .expect("spawn nai binary");
+        .expect("spawn naiv binary");
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(

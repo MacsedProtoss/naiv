@@ -47,7 +47,8 @@ default-members = [
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/nai-vm/nai"
+repository = "https://github.com/nai-virt/naiv"
+homepage = "https://naiv.run"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -123,4 +124,4 @@ nai-machine = { path = "crates/nai-machine" }
 nai-mkrootfs = { path = "crates/nai-mkrootfs" }
 
 # Forked OverlayBD storage engine (fixes public-blob fallback when /v2/ ping requires token)
-overlaybd = { git = "https://github.com/nai-vm/AgentENV.git", rev = "ffdaf5fc" }
+overlaybd = { git = "https://github.com/nai-virt/AgentENV.git", rev = "ffdaf5fc" }

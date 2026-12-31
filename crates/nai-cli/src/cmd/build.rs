@@ -1,4 +1,4 @@
-//! `nai build` and `nai builder prune`: unified local UDS + remote cluster HTTP/SSE build client.
+//! `naiv build` and `naiv builder prune`: unified local UDS + remote cluster HTTP/SSE build client.
 
 use crate::client::{percent_encode, NaiClient};
 use crate::cmd::image::{handle_push, PushCmdArgs};
@@ -426,7 +426,7 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
                 let mut err = ExitCodeError::new(code, message);
                 if let Some(vm) = kept_vm_id {
                     err = err.with_hint(format!(
-                        "failed builder VM retained as '{vm}'; inspect via `nai exec {vm} /bin/sh` and remove via `nai rm -f {vm}`"
+                        "failed builder VM retained as '{vm}'; inspect via `naiv exec {vm} /bin/sh` and remove via `naiv rm -f {vm}`"
                     ));
                 }
                 return Err(err.into());

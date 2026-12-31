@@ -638,7 +638,7 @@ impl NaiClient {
         #[cfg(not(target_os = "macos"))]
         if !self.explicit_socket && !self.api_sock.exists() {
             bail!(
-                "no remote cluster endpoint configured (local `nai-manager` host is macOS-only); pass `--endpoint http(s)://<gateway>`, set `NAI_ENDPOINT`, or run `nai context set <name> <url> --use`"
+                "no remote cluster endpoint configured (local `nai-manager` host is macOS-only); pass `--endpoint http(s)://<gateway>`, set `NAI_ENDPOINT`, or run `naiv context set <name> <url> --use`"
             );
         }
 
@@ -896,7 +896,7 @@ impl NaiClient {
     /// Stream a regular host file via HTTP/1.1 `PUT` with fixed `Content-Length` (zero chunked
     /// encoding) using a pipelined 256 KiB blocking reader overlapping APFS reads & UDS writes.
     /// Stream a host file to the guest, reporting cumulative uploaded bytes through
-    /// `on_bytes` (throttled to ~10 Hz) so `nai cp` can render a transfer bar.
+    /// `on_bytes` (throttled to ~10 Hz) so `naiv cp` can render a transfer bar.
     pub async fn upload_file_fast_with_progress(
         &self,
         path_and_query: &str,
@@ -1344,8 +1344,8 @@ pub fn percent_encode(input: &str) -> String {
     utf8_percent_encode(input, RFC3986_SEGMENT).to_string()
 }
 
-/// Resolve a per-VM control socket only for native macOS local Metal rendering (`nai view`
-/// and foreground `nai gui record`). All control RPCs route through `~/.nai/nai.sock`.
+/// Resolve a per-VM control socket only for native macOS local Metal rendering (`naiv view`
+/// and foreground `naiv gui record`). All control RPCs route through `~/.nai/nai.sock`.
 #[cfg(target_os = "macos")]
 pub fn resolve_ctrl_sock(data_dir: &Path, vm_id: &str, explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
@@ -1375,7 +1375,7 @@ pub fn resolve_ctrl_sock(data_dir: &Path, vm_id: &str, explicit: Option<&Path>) 
 
 /// Resolve the current executable to its real path.
 ///
-/// Homebrew and Nix expose `nai` through a symlink in their profile bin
+/// Homebrew and Nix expose `naiv` through a symlink in their profile bin
 /// directory. `current_exe()` keeps that symlink path, which would make the
 /// peer `../libexec/nai` lookup miss the real installation prefix.
 pub fn current_exe() -> Option<PathBuf> {
@@ -1384,7 +1384,7 @@ pub fn current_exe() -> Option<PathBuf> {
 }
 
 /// Locate an internal runtime binary (`nai-manager`, `nai-vmm`):
-/// sibling of `nai` -> `../libexec/nai/<name>` -> `$PATH`.
+/// sibling of `naiv` -> `../libexec/nai/<name>` -> `$PATH`.
 #[allow(dead_code)]
 pub fn find_internal_bin(name: &str) -> PathBuf {
     if let Some(exe) = current_exe() {

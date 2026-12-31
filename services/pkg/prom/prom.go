@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/naios/nai/services/pkg/model"
+	"github.com/nai-virt/naiv/services/pkg/model"
 )
 
 // ContentType is the standard Prometheus text exposition format media type.

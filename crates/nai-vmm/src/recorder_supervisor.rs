@@ -93,7 +93,7 @@ impl RecorderSupervisor {
         }
     }
 
-    /// Track an external foreground recorder (`nai vm record`) while its stream is open.
+    /// Track an external foreground recorder (`naiv gui record`) while its stream is open.
     pub(crate) fn acquire_external_guard(self: &Arc<Self>) -> ExternalRecorderGuard {
         self.external_recorders.fetch_add(1, Ordering::AcqRel);
         ExternalRecorderGuard {

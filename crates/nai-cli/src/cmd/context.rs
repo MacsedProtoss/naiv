@@ -1,6 +1,6 @@
-//! `nai context`: Manage persistent remote cluster endpoints, tokens, TLS options, and default
+//! `naiv context`: Manage persistent remote cluster endpoints, tokens, TLS options, and default
 //! placement hints stored in `<data_dir>/config.json` (mode `0600`), coexisting cleanly with OCI
-//! registry credentials managed by `nai login` / `nai logout`.
+//! registry credentials managed by `naiv login` / `naiv logout`.
 
 use crate::client::RemoteEndpoint;
 use crate::output::OutputCtx;
@@ -184,7 +184,7 @@ pub fn resolve_connection(
         let cfg = load_nai_config(data_dir)?;
         let ctx = cfg.clusters.get(ctx_name).ok_or_else(|| {
             anyhow!(
-                "unknown cluster context '{ctx_name}' (run `nai context ls` or `nai context set {ctx_name} <url>`)"
+                "unknown cluster context '{ctx_name}' (run `naiv context ls` or `naiv context set {ctx_name} <url>`)"
             )
         })?;
         let ep = build_endpoint_from_context(ctx, override_token, override_ca, override_insecure)?;
@@ -375,7 +375,7 @@ pub fn handle(
                 return Ok(());
             }
             if !cfg.clusters.contains_key(&name) {
-                bail!("unknown cluster context '{name}' (run `nai context ls` to view saved contexts)");
+                bail!("unknown cluster context '{name}' (run `naiv context ls` to view saved contexts)");
             }
             cfg.current_cluster = Some(name.clone());
             save_nai_config(data_dir, &cfg)?;
@@ -600,7 +600,7 @@ mod tests {
     fn context_persistence_coexists_with_oci_auth_and_precedence_holds() {
         let tmp = tempfile::tempdir().unwrap();
 
-        // Seed existing OCI registry auth to ensure `nai context` never clobbers `auths`!
+        // Seed existing OCI registry auth to ensure `naiv context` never clobbers `auths`!
         let mut init_cfg = load_nai_config(tmp.path()).unwrap();
         init_cfg.default_registry = Some("registry.example.com".into());
         init_cfg.auths.insert(

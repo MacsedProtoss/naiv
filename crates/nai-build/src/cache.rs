@@ -943,8 +943,8 @@ struct LeasePayload {
 }
 
 /// Active build lease lock (`<data_dir>/build-cache/leases/<build-id>.lock`) holding `flock(LOCK_SH)`
-/// for the lifetime of the build so concurrent `nai gc` / `nai builder prune` never deletes in-use
-/// blobs or builder snapshots. When the process crashes, the OS kernel releases `flock` automatically.
+/// for the lifetime of the build. This keeps `naiv system prune` and `naiv builder prune` from
+/// deleting active snapshots or blobs. The OS releases `flock` if the process crashes.
 pub struct BuildLease {
     path: PathBuf,
     file: File,

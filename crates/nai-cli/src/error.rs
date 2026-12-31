@@ -1,7 +1,7 @@
 use std::fmt;
 
 /// Error wrapper carrying an explicit process exit code (e.g. `2` for unimplemented placeholders,
-/// or passthrough guest command exit codes for `nai exec` / `nai run <target> <cmd>`).
+/// or passthrough guest command exit codes for `naiv exec` / `naiv run <target> <cmd>`).
 #[derive(Debug)]
 pub struct ExitCodeError {
     pub code: i32,

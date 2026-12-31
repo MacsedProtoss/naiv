@@ -7,8 +7,8 @@
 #     - kernel                (PureDarwin arm64 MH_FILESET Kernel Collection)
 #
 # Usage:
-#   nai build -f images/puredarwin/Dockerfile --target minimal -t puredarwin:minimal <context-dir>
-#   nai build -f images/puredarwin/Dockerfile --target dev     -t puredarwin:dev     <context-dir>
+#   naiv build -f images/puredarwin/Dockerfile --target minimal -t puredarwin:minimal <context-dir>
+#   naiv build -f images/puredarwin/Dockerfile --target dev     -t puredarwin:dev     <context-dir>
 
 # ── Stage 0: Zero-VM Host-Side Base Assembly (zero macOS image, zero aux.img/ECID) ──
 FROM scratch AS base

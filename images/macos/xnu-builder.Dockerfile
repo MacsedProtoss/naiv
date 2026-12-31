@@ -12,11 +12,11 @@
 # Usage:
 #   1. Place `KDK_26.5_25F71.dmg` in a local directory (e.g. `~/Downloads/kdk/`).
 #   2. Build the reusable `xnu-builder` image once:
-#        nai build -f images/macos/xnu-builder.Dockerfile \
+#        naiv build -f images/macos/xnu-builder.Dockerfile \
 #          --build-arg KDK_DMG=KDK_26.5_25F71.dmg \
 #          -t macos:26.5-xnu-builder ~/Downloads/kdk
 #   3. Link or compile custom kernels cleanly via `images/macos/kernel.Dockerfile`:
-#        nai build -f images/macos/kernel.Dockerfile \
+#        naiv build -f images/macos/kernel.Dockerfile \
 #          --build-arg BASE_IMAGE=macos:26.5-desktop-minimal \
 #          -t macos:26.5-desktop-naios .
 ARG BASE_IMAGE=macos:26.5-dev

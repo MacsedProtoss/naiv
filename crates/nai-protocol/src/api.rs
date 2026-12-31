@@ -443,7 +443,7 @@ pub enum BuildEvent {
         data: String,
     },
     /// Coarse phase progress for slow, non-`RUN` work (base image pull, builder VM boot,
-    /// `COPY` staging upload, layer seal, warm snapshot, push) so `nai build --progress=tty`
+    /// `COPY` staging upload, layer seal, warm snapshot, push) so `naiv build --progress=tty`
     /// never sits silently for minutes. Purely additive: older clients ignore unknown events.
     StepProgress {
         step_index: usize,

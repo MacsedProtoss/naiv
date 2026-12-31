@@ -31,7 +31,7 @@ use std::time::Duration;
 use tokio::net::UnixListener;
 
 #[derive(Parser, Debug)]
-#[command(name = "nai-vmm", about = "Hypervisor.framework child VMM for nai")]
+#[command(name = "nai-vmm", about = "Hypervisor.framework child VMM for naiv")]
 struct Args {
     /// Path to JSON-serialized `LaunchConfig`.
     #[arg(long)]
@@ -607,7 +607,7 @@ async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<Exit
         }
     };
 
-    // Optional cold-boot Startup Manifest recording (`nai image warm` / `nai image init`).
+    // Optional cold-boot Startup Manifest recording (`naiv image warm` / `naiv image init`).
     // Starts at millisecond 0 so Ambrosia early Preboot / TrustCache reads are included too.
     let startup_recorder: Option<Arc<nai_storage::StartupTraceRecorder>> = if config
         .labels
@@ -960,7 +960,7 @@ async fn launch<M: Machine>(args: Args, mut config: LaunchConfig) -> Result<Exit
     // Optional detached zero-copy Metal window (keeps `nai-vmm` strictly headless-capable).
     let mut viewer_child = if args.window && machine.display.is_some() {
         let exe = std::env::current_exe().context("resolve nai-vmm executable path")?;
-        let title = format!("nai — {}", config.vm_id);
+        let title = format!("naiv — {}", config.vm_id);
         let child = std::process::Command::new(exe)
             .arg("--viewer-for")
             .arg(&control_sock)
@@ -1187,7 +1187,7 @@ fn run_camera_producer(
         height,
         fps,
         from_stdin,
-        "nai camera producer started"
+        "naiv camera producer started"
     );
 
     if from_stdin {

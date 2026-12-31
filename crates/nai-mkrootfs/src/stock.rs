@@ -1,4 +1,4 @@
-//! Offline Stock macOS `Data` volume preparation (`nai image init --variant stock`).
+//! Offline preparation of the stock macOS `Data` volume for `naiv image init`.
 //!
 //! Never modifies the sealed SSV `System` volume: mounts only `Data` (RW) and `Preboot` (RO) to:
 //! 1. Extract `org.naios.dyld.uuid` from Preboot Cryptex `os.dmg` (if present);

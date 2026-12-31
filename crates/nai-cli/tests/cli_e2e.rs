@@ -18,12 +18,12 @@ impl Drop for ManagerGuard {
 }
 
 fn nai_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nai"))
+    PathBuf::from(env!("CARGO_BIN_EXE_naiv"))
 }
 
 fn manager_bin() -> PathBuf {
     let nai = nai_bin();
-    let dir = nai.parent().expect("nai bin dir");
+    let dir = nai.parent().expect("naiv bin dir");
     let direct = dir.join("nai-manager");
     if direct.is_file() {
         return direct;
@@ -112,7 +112,7 @@ fn run_nai(data_dir: &Path, args: &[&str]) -> Output {
         .arg(data_dir)
         .args(args)
         .output()
-        .expect("execute nai")
+        .expect("execute naiv")
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn build_and_builder_prune_e2e() {
         .build()
         .unwrap();
 
-    // 1. Register a local base image via POST /v1/images/register so `nai build` resolves `FROM base:test`.
+    // 1. Register a local base image via POST /v1/images/register so `naiv build` resolves `FROM base:test`.
     let base_obd = tmp.path().join("base.obd");
     let mut layer = vec![0u8; 4096];
     layer[..8].copy_from_slice(b"LSMT\0\x01\x02\0");
@@ -202,7 +202,7 @@ CMD ["/bin/sh", "-c", "echo ready"]
     );
     assert!(
         built.status.success(),
-        "nai build failed: stdout={} stderr={}",
+        "naiv build failed: stdout={} stderr={}",
         String::from_utf8_lossy(&built.stdout),
         String::from_utf8_lossy(&built.stderr)
     );
@@ -233,11 +233,11 @@ CMD ["/bin/sh", "-c", "echo ready"]
     assert_eq!(detail["boot_args"], "-v");
     assert_eq!(detail["layer_refs"].as_array().unwrap().len(), 1);
 
-    // 4. `nai builder prune --all -o json` succeeds cleanly!
+    // 4. `naiv builder prune --all -o json` succeeds cleanly!
     let pruned = run_nai(&data_dir, &["builder", "prune", "--all", "-o", "json"]);
     assert!(
         pruned.status.success(),
-        "nai builder prune failed: {}",
+        "naiv builder prune failed: {}",
         String::from_utf8_lossy(&pruned.stderr)
     );
     let rep: serde_json::Value = serde_json::from_slice(&pruned.stdout).unwrap();
@@ -341,7 +341,7 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     );
 
     // 1. Plan A defaults:
-    //    - `nai volume create shared-dir --label env=dev` (no --format, no --size) -> `dir` (shared virtio-fs)!
+    //    - `naiv volume create shared-dir --label env=dev` (no --format, no --size) -> `dir` (shared virtio-fs)!
     let vc_dir = run_nai(
         &data_dir,
         &[
@@ -366,7 +366,7 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     assert_eq!(vol_dir_json["labels"]["env"], "dev");
     assert!(std::path::Path::new(vol_dir_json["path"].as_str().unwrap()).is_dir());
 
-    //    - `nai volume create blk-data --size 512M` (no --format, explicit --size) -> infers `raw` block disk!
+    //    - `naiv volume create blk-data --size 512M` (no --format, explicit --size) -> infers `raw` block disk!
     let vc_blk = run_nai(
         &data_dir,
         &[
@@ -392,7 +392,7 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     );
     assert!(!vc_bad.status.success());
 
-    // 2. `nai create volapp:v1` with:
+    // 2. `naiv create volapp:v1` with:
     //    - `shared-dir` (`dir` -> Bind virtio-fs, copy_up=true)
     //    - `blk-data` (`raw` -> Disk virtio-blk, fs_type="apfs", copy_up=true)
     //    - `autocreated` (missing -> auto-created as `dir` under Plan A!)
@@ -417,7 +417,7 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     );
     assert!(
         cr.status.success(),
-        "nai create with volumes failed: {}",
+        "naiv create with volumes failed: {}",
         String::from_utf8_lossy(&cr.stderr)
     );
 
@@ -473,7 +473,7 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     );
     assert!(!cr_bad.status.success());
 
-    // 3. `nai volume ls --filter` works for `format=`, `label=`, and `dangling=`!
+    // 3. `naiv volume ls --filter` works for `format=`, `label=`, and `dangling=`!
     let flt_raw = run_nai(
         &data_dir,
         &["volume", "ls", "--filter", "format=raw", "-o", "json"],
@@ -492,15 +492,15 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     assert_eq!(lbl_vols.len(), 1);
     assert_eq!(lbl_vols[0]["name"], "shared-dir");
 
-    // `nai volume rm shared-dir` must FAIL while referenced!
+    // `naiv volume rm shared-dir` must FAIL while referenced!
     let rm_busy = run_nai(&data_dir, &["volume", "rm", "shared-dir"]);
     assert!(!rm_busy.status.success());
 
-    // 4. `nai rm -f -v vm-vol-1` removes ONLY vm-vol-1's 2 anonymous volumes, keeping named volumes!
+    // 4. `naiv rm -f -v vm-vol-1` removes ONLY vm-vol-1's 2 anonymous volumes, keeping named volumes!
     let rm_vm1 = run_nai(&data_dir, &["rm", "-f", "-v", "vm-vol-1"]);
     assert!(
         rm_vm1.status.success(),
-        "nai rm -v failed: {}",
+        "naiv rm -v failed: {}",
         String::from_utf8_lossy(&rm_vm1.stderr)
     );
     let vls_after_rm1 = run_nai(&data_dir, &["volume", "ls", "-o", "json"]);
@@ -517,7 +517,7 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
     let dang_vols: Vec<Value> = serde_json::from_slice(&flt_dang.stdout).unwrap();
     assert_eq!(dang_vols.len(), 2, "dangling: {dang_vols:?}");
 
-    // Remove vm-vol-2, then `nai volume prune --all` cleans up all 3 remaining named volumes!
+    // Remove vm-vol-2, then `naiv volume prune --all` cleans up all 3 remaining named volumes!
     assert!(run_nai(&data_dir, &["rm", "-f", "vm-vol-2"])
         .status
         .success());
@@ -690,7 +690,7 @@ fn docker_style_named_anonymous_volumes_dockerfile_volume_and_prune_e2e() {
 fn legacy_vm_subcommand_removed_and_external_plugin_dispatched() {
     let tmp = tempfile::tempdir().unwrap();
 
-    // `nai vm list` is no longer a built-in command
+    // `naiv vm list` is no longer a built-in command
     let out = run_nai(tmp.path(), &["vm", "list"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(
@@ -699,7 +699,7 @@ fn legacy_vm_subcommand_removed_and_external_plugin_dispatched() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // External plugin `nai-hello` on PATH is dispatched by `nai hello ...`
+    // External plugin `nai-hello` on PATH is dispatched by `naiv hello ...`
     let plugin_dir = tmp.path().join("plugins");
     std::fs::create_dir_all(&plugin_dir).unwrap();
     let plugin = plugin_dir.join("nai-hello");
@@ -733,8 +733,8 @@ fn completion_generates_scripts_for_bash_zsh_fish() {
         assert!(out.status.success(), "completion {shell} failed");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            stdout.contains("nai"),
-            "completion {shell} output missing 'nai'"
+            stdout.contains("naiv"),
+            "completion {shell} output missing 'naiv'"
         );
     }
 }
@@ -747,10 +747,10 @@ fn full_milestone1_lifecycle_e2e() {
     let fake_vmm = create_fake_vmm(tmp.path());
     let _mgr = spawn_manager(&data_dir, &fake_vmm);
 
-    // 1. Seed a registered image via `images.json` is avoided; instead use `nai image import-raw`?
+    // 1. Seed a registered image via `images.json` is avoided; instead use `naiv image import-raw`?
     // Even simpler & zero external tool needed: seed a tiny raw file and call `nai-manager`'s
     // `import_raw_image` OR pre-populate a valid `images.json` before manager starts?
-    // We can test `nai daemon status -o json` and `nai doctor -o json` right away!
+    // We can test `naiv daemon status -o json` and `naiv doctor -o json` right away!
     let status_out = run_nai(&data_dir, &["daemon", "status", "-o", "json"]);
     assert!(status_out.status.success());
     let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
@@ -799,11 +799,11 @@ fn full_milestone1_lifecycle_e2e() {
     let v_insp_json: Value = serde_json::from_slice(&v_insp.stdout).unwrap();
     assert_eq!(v_insp_json["name"], "cache-vol");
 
-    // 3. Register a demo base image by writing a valid raw file & running `nai image import-raw`
+    // 3. Register a demo base image by writing a valid raw file & running `naiv image import-raw`
     // (or `create` directly — note `create_vm` stores `image_id` without requiring `import_raw`!)
-    // Let's import a real 4 MiB sparse raw image via `nai image import-raw`? Better yet, test both
-    // `nai create` (uses image name) AND `nai run -d` -> `ps` -> `logs` -> `inspect` -> `stop` -> `rm`!
-    // First register image via UDS RPC so `nai run demo:v1` finds it in `list_images`!
+    // Let's import a real 4 MiB sparse raw image via `naiv image import-raw`? Better yet, test both
+    // `naiv create` (uses image name) AND `naiv run -d` -> `ps` -> `logs` -> `inspect` -> `stop` -> `rm`!
+    // First register image via UDS RPC so `naiv run demo:v1` finds it in `list_images`!
     let img_dir = data_dir.join("images").join("demo:v1");
     std::fs::create_dir_all(&img_dir).unwrap();
     let base_obd = img_dir.join("base.obd");
@@ -816,7 +816,7 @@ fn full_milestone1_lifecycle_e2e() {
     assert_eq!(imgs_json.as_array().unwrap().len(), 1);
     assert_eq!(imgs_json[0]["name"], "demo:v1");
 
-    // 4. `nai run -d --name dev1 -m 4G -p 18080:8080 demo:v1`
+    // 4. `naiv run -d --name dev1 -m 4G -p 18080:8080 demo:v1`
     let run_out = run_nai(
         &data_dir,
         &[
@@ -843,7 +843,7 @@ fn full_milestone1_lifecycle_e2e() {
     assert_eq!(run_json["memory_mib"], 4096);
     assert_eq!(run_json["image_id"], "demo:v1");
 
-    // 5. `nai ps` (table & quiet & json)
+    // 5. `naiv ps` (table & quiet & json)
     let ps_table = run_nai(&data_dir, &["ps", "-o", "table"]);
     assert!(ps_table.status.success());
     let ps_str = String::from_utf8_lossy(&ps_table.stdout);
@@ -854,7 +854,7 @@ fn full_milestone1_lifecycle_e2e() {
     let ps_q = run_nai(&data_dir, &["ps", "-q"]);
     assert_eq!(String::from_utf8_lossy(&ps_q.stdout).trim(), "dev1");
 
-    // 6. Wait briefly for fake-vmm to write serial.log, then test `nai logs --tail 2 dev1`
+    // 6. Wait briefly for fake-vmm to write serial.log, then test `naiv logs --tail 2 dev1`
     let serial_path = data_dir.join("run").join("dev1").join("serial.log");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline && !serial_path.exists() {
@@ -912,7 +912,7 @@ fn full_milestone1_lifecycle_e2e() {
         assert!(next_data().contains("live \u{fffd} output"));
     }
 
-    // 7. `nai inspect dev1` returns pure JSON (no RPC envelope!)
+    // 7. `naiv inspect dev1` returns pure JSON (no RPC envelope!)
     let insp_out = run_nai(&data_dir, &["inspect", "dev1"]);
     assert!(insp_out.status.success());
     let insp_json: Value = serde_json::from_slice(&insp_out.stdout).unwrap();
@@ -920,17 +920,17 @@ fn full_milestone1_lifecycle_e2e() {
     assert_eq!(insp_json["record"]["vm_id"], "dev1");
     assert!(insp_json.get("result").is_none());
 
-    // 8. Error path: `nai rm dev1` while running must fail with non-zero exit code!
+    // 8. Error path: `naiv rm dev1` while running must fail with non-zero exit code!
     let rm_running = run_nai(&data_dir, &["rm", "dev1"]);
     assert!(!rm_running.status.success());
     assert!(String::from_utf8_lossy(&rm_running.stderr).contains("running"));
 
-    // Error path: `nai inspect nonexistent` fails non-zero
+    // Error path: `naiv inspect nonexistent` fails non-zero
     let insp_missing = run_nai(&data_dir, &["inspect", "nonexistent"]);
     assert!(!insp_missing.status.success());
     assert!(insp_missing.stdout.is_empty());
 
-    // 9. `nai stop dev1` -> hidden from `nai ps`, visible in `nai ps -a`
+    // 9. `naiv stop dev1` -> hidden from `naiv ps`, visible in `naiv ps -a`
     let stop_out = run_nai(&data_dir, &["stop", "dev1", "-o", "table"]);
     assert!(stop_out.status.success());
     assert_eq!(String::from_utf8_lossy(&stop_out.stdout).trim(), "dev1");
@@ -940,14 +940,14 @@ fn full_milestone1_lifecycle_e2e() {
     let ps_all = run_nai(&data_dir, &["ps", "-a", "-q"]);
     assert_eq!(String::from_utf8_lossy(&ps_all.stdout).trim(), "dev1");
 
-    // 10. `nai rm dev1`, `nai rmi demo:v1`, `nai volume rm cache-vol`
+    // 10. `naiv rm dev1`, `naiv rmi demo:v1`, `naiv volume rm cache-vol`
     assert!(run_nai(&data_dir, &["rm", "dev1"]).status.success());
     assert!(run_nai(&data_dir, &["rmi", "demo:v1"]).status.success());
     assert!(run_nai(&data_dir, &["volume", "rm", "cache-vol"])
         .status
         .success());
 
-    // 11. `nai system df` & `nai snapshot prune --dry-run`
+    // 11. `naiv system df` & `naiv snapshot prune --dry-run`
     let df_out = run_nai(&data_dir, &["system", "df", "-o", "json"]);
     assert!(df_out.status.success());
     let df_json: Value = serde_json::from_slice(&df_out.stdout).unwrap();
@@ -958,7 +958,7 @@ fn full_milestone1_lifecycle_e2e() {
     let prune_json: Value = serde_json::from_slice(&prune_out.stdout).unwrap();
     assert_eq!(prune_json["dry_run"], true);
 
-    // 12. `nai daemon stop` cleanly shuts down nai-manager
+    // 12. `naiv daemon stop` cleanly shuts down nai-manager
     let stop_daemon = run_nai(&data_dir, &["daemon", "stop", "-o", "json"]);
     assert!(stop_daemon.status.success());
     let stop_daemon_json: Value = serde_json::from_slice(&stop_daemon.stdout).unwrap();
@@ -1002,7 +1002,7 @@ fn register_mock_image(sock: &Path, name: &str, root_path: &Path) {
 
 fn agent_bin() -> PathBuf {
     let nai = nai_bin();
-    let dir = nai.parent().expect("nai bin dir");
+    let dir = nai.parent().expect("naiv bin dir");
     for cand in [
         dir.join("nai-agent"),
         dir.parent().unwrap().join("nai-agent"),
@@ -1326,7 +1326,7 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
     std::fs::write(&base_obd, b"mock-obd").unwrap();
     register_mock_image(&data_dir.join("manager.sock"), "demo:v1", &base_obd);
 
-    // 3. `nai tag` & `nai image tag`
+    // 3. `naiv tag` & `naiv image tag`
     let tag1 = run_nai(
         &data_dir,
         &["tag", "demo:v1", "registry.example.com/nai/demo:v1"],
@@ -1356,7 +1356,7 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
     }
     assert!(dial_sock.exists() && ctrl_sock.exists());
 
-    // 5. `nai exec` piped stdin/stdout/stderr, env, workdir, AND exact non-zero exit code 42!
+    // 5. `naiv exec` piped stdin/stdout/stderr, env, workdir, AND exact non-zero exit code 42!
     let mut exec_child = Command::new(nai_bin())
         .env("NAI_NO_AUTOSTART", "1")
         .arg("--data-dir")
@@ -1403,7 +1403,7 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
         "stderr should have zero extra CLI noise"
     );
 
-    // 6. `nai exec -t` allocates a real PTY inside guest
+    // 6. `naiv exec -t` allocates a real PTY inside guest
     let pty_out = run_nai(
         &data_dir,
         &["exec", "-t", "dev1", "--", "/bin/sh", "-c", "tty"],
@@ -1419,7 +1419,7 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
         "pty: {pty_str}"
     );
 
-    // 7. `nai cp` upload file (rename + into dir) & directory, then download file & directory!
+    // 7. `naiv cp` upload file (rename + into dir) & directory, then download file & directory!
     let host_src = tmp.path().join("host-src");
     let guest_root = tmp.path().join("guest-fs");
     let host_dl = tmp.path().join("host-dl");
@@ -1505,7 +1505,7 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
         b"nested-data"
     );
 
-    // 8. `nai pause dev1` -> `ps` shows paused -> `nai resume dev1` -> `ps` shows running
+    // 8. `naiv pause dev1` -> `ps` shows paused -> `naiv resume dev1` -> `ps` shows running
     let pause = run_nai(&data_dir, &["pause", "dev1", "-o", "json"]);
     assert!(
         pause.status.success(),
@@ -1524,7 +1524,7 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
     let resume_json: Value = serde_json::from_slice(&resume.stdout).unwrap();
     assert_eq!(resume_json["state"], "running");
 
-    // 9. `nai run --rm demo:v1 -- /bin/sh -c 'echo ephemeral; exit 7'` runs command, returns 7, AND auto-removes VM!
+    // 9. `naiv run --rm demo:v1 -- /bin/sh -c 'echo ephemeral; exit 7'` runs command, returns 7, AND auto-removes VM!
     let eph = run_nai(
         &data_dir,
         &[
@@ -1552,7 +1552,7 @@ fn milestone2_exec_cp_pause_resume_run_rm_and_graceful_stop_e2e() {
         "--rm must remove VM after command finishes: {ps_val}"
     );
 
-    // 10. Graceful `nai stop dev1` triggers `nai-agent` `poweroff` (writes poweroff.marker -> exits fake VMM cleanly!)
+    // 10. Graceful `naiv stop dev1` triggers `nai-agent` `poweroff` (writes poweroff.marker -> exits fake VMM cleanly!)
     assert!(!poweroff_marker.exists());
     let stop = run_nai(&data_dir, &["stop", "dev1", "-t", "5", "-o", "json"]);
     assert!(
@@ -2001,7 +2001,7 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         "registry.example.com/nai/demo:v1"
     );
 
-    // 6. Async background task + SSE (`nai image import-raw` -> 202 TaskAccepted -> SSE -> Completed -> `nai task ls`).
+    // 6. Async background task + SSE (`naiv image import-raw` -> 202 TaskAccepted -> SSE -> Completed -> `naiv task ls`).
     let raw_file = tmp.path().join("tiny.raw");
     std::fs::write(&raw_file, vec![0u8; 64 * 1024]).unwrap();
     let imp_out = run_nai(
@@ -2026,7 +2026,7 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
     let arr = tasks_json.as_array().unwrap();
     assert!(
         !arr.is_empty(),
-        "expected at least one completed task in `nai task ls`"
+        "expected at least one completed task in `naiv task ls`"
     );
     let task_id = arr[0]["task_id"].as_str().unwrap().to_string();
     assert_eq!(arr[0]["status"], "completed");
@@ -2036,8 +2036,8 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
     let task_insp_json: Value = serde_json::from_slice(&task_insp.stdout).unwrap();
     assert_eq!(task_insp_json["task_id"], task_id);
 
-    // 7. Start VM `dev3a` via `nai run -d` and verify:
-    //    (a) GUI proxy endpoints via `nai gui ...`
+    // 7. Start VM `dev3a` via `naiv run -d` and verify:
+    //    (a) GUI proxy endpoints via `naiv gui ...`
     //    (b) SSE live logs (`GET /v1/vms/dev3a/logs?follow=true`)
     //    (c) SSE live stats (`GET /v1/vms/dev3a/stats`)
     //    (d) WS `/v1/vms/dev3a/console`
@@ -2302,7 +2302,7 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
         assert_eq!(reply, WsMessage::Binary(b"ping-tunnel-3a".to_vec().into()));
     });
 
-    // 8. Snapshot DAG (`nai snapshot ls`, `nai snapshot tree`) & async promote (`Sealed` -> `Committed`).
+    // 8. Snapshot DAG (`naiv snapshot ls`, `naiv snapshot tree`) & async promote (`Sealed` -> `Committed`).
     let snap_dir = data_dir.join("snapshots").join("snap-3a");
     std::fs::create_dir_all(&snap_dir).unwrap();
     std::fs::write(snap_dir.join("ram.base"), vec![0x42u8; 4096]).unwrap();
@@ -2475,7 +2475,7 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
     );
     assert!(
         run_warm.status.success(),
-        "nai run warm-tpl:v1 failed: {}",
+        "naiv run warm-tpl:v1 failed: {}",
         String::from_utf8_lossy(&run_warm.stderr)
     );
     let run_warm_json: Value = serde_json::from_slice(&run_warm.stdout).unwrap();
@@ -2501,7 +2501,7 @@ fn milestone3a_single_socket_http_sse_ws_tasks_gui_e2e() {
     );
     assert!(
         run_cold.status.success(),
-        "nai run --cold warm-tpl:v1 failed: {}",
+        "naiv run --cold warm-tpl:v1 failed: {}",
         String::from_utf8_lossy(&run_cold.stderr)
     );
     let run_cold_json: Value = serde_json::from_slice(&run_cold.stdout).unwrap();

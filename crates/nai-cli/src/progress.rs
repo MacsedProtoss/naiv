@@ -1,4 +1,4 @@
-//! Docker-style terminal progress rendering for `nai` (`pull`, `materialize`, `push`, `build`).
+//! Docker-style terminal progress rendering for `naiv` (`pull`, `materialize`, `push`, `build`).
 //!
 //! Two rendering shapes are provided:
 //! - [`LayerBars`]: one `indicatif` bar per OCI layer inside a `MultiProgress`, mirroring
@@ -302,7 +302,7 @@ mod tests {
 /// BuildKit-style build view: a header bar tracking overall step count, a detail line for the
 /// current slow phase (bytes when the backend reports them), and `COPY`/`RUN` logs printed above.
 ///
-/// Only used for `nai build --progress=tty` (or `auto` on a TTY); `plain` keeps the line-based
+/// Only used for `naiv build --progress=tty` (or `auto` on a TTY); `plain` keeps the line-based
 /// renderer in `cmd::build`.
 pub struct BuildView {
     multi: MultiProgress,
@@ -493,7 +493,7 @@ impl Drop for BuildView {
     }
 }
 
-/// Single-line byte transfer bar used by `nai cp` and `nai image init` (IPSW).
+/// Single-line byte transfer bar used by `naiv cp` and `naiv image init` (IPSW).
 ///
 /// With a known `total` it renders bytes/rate/ETA; otherwise it degrades to a spinner that
 /// still shows the byte counter. Always `hidden` when progress output is disabled.
@@ -737,7 +737,7 @@ pub fn format_boot_status_line(
     }
 }
 
-/// Background stderr boot monitor for `nai run`:
+/// Background stderr boot monitor for `naiv run`:
 /// - Default (TTY, non-verbose): waits 300ms (so sub-second Warm Snapshot forks stay silent) and
 ///   then shows a single erasable spinner with boot stage + live lazy block pull throughput.
 /// - `--verbose`: streams live serial console logs (`GET /v1/vms/{id}/logs?follow=true`) and

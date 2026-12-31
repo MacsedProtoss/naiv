@@ -313,7 +313,7 @@ impl MetricsStore {
              # HELP nai_node_memory_bytes_free Estimated free host memory in bytes\n\
              # TYPE nai_node_memory_bytes_free gauge\n\
              nai_node_memory_bytes_free {free_mem_bytes}\n\
-             # HELP nai_node_disk_free_bytes Available disk bytes on nai data directory\n\
+             # HELP nai_node_disk_free_bytes Available disk bytes on naiv data directory\n\
              # TYPE nai_node_disk_free_bytes gauge\n\
              nai_node_disk_free_bytes {disk_free_bytes}\n\
              # HELP nai_node_memory_pressure_level macOS UMA memory pressure level (0=normal, 1=warn, 2=critical)\n\

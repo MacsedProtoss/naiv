@@ -3,7 +3,7 @@ name = "nai-build"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Dockerfile Stage-DAG build frontend, content-addressed cache, and Stage 1 VmExecutor for nai"
+description = "Dockerfile Stage-DAG build frontend, content-addressed cache, and Stage 1 VmExecutor for naiv"
 
 [features]
 default = ["engine"]

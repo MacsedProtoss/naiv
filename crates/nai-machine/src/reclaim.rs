@@ -734,7 +734,7 @@ impl MemoryReclaimCoordinator {
         self.state.lock().draining = false;
     }
 
-    /// Return a live telemetry summary for `control_sock` `"status"`, `nai inspect`, and Prometheus.
+    /// Return a live telemetry summary for `control_sock` `"status"`, `naiv inspect`, and Prometheus.
     pub fn summary(&self) -> MemoryReclaimSummary {
         let active = self.active_mode();
         let (balloon_attached, bstat) = match &self.balloon {

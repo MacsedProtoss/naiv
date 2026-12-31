@@ -8,7 +8,7 @@
 #   3. Trim unnecessary background `launchd` daemons in Layer 3 (~tens of KiB delta, zero L2 churn).
 #
 # Usage:
-#   nai build -f images/macos/ghostty-gui.Dockerfile -t macos:26.5-ghostty images/macos
+#   naiv build -f images/macos/ghostty-gui.Dockerfile -t macos:26.5-ghostty images/macos
 ARG BASE_IMAGE=macos:26.5-gui-base
 ARG STOCK_IMAGE=macos:26.5-base
 ARG GHOSTTY_DMG_URL=https://release.files.ghostty.org/1.1.3/Ghostty.dmg

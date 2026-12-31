@@ -97,7 +97,7 @@ pub trait BlockBackend: Send + Sync {
 }
 
 /// Thin `BlockBackend` wrapper that records every `read_at()` virtual byte range into a
-/// [`StartupTraceRecorder`] during cold-boot Startup Manifest capture (`nai image warm` / `init`).
+/// [`StartupTraceRecorder`] during cold-boot Startup Manifest capture (`naiv image warm` / `init`).
 pub struct TracingBlockBackend {
     inner: std::sync::Arc<dyn BlockBackend>,
     recorder: std::sync::Arc<StartupTraceRecorder>,

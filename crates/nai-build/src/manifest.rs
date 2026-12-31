@@ -490,21 +490,17 @@ pub fn assemble_image(input: AssembleImageInput) -> Result<AssembledImage> {
         .context("build oci-spec History")?;
 
     let created = utc_rfc3339_now();
-    let oci_img_cfg = ImageConfigurationBuilder::default()
+    let mut oci_img_cfg = ImageConfigurationBuilder::default()
         .created(created.clone())
         .architecture(Arch::ARM64)
         .os(Os::from(input.machine_type.os()))
-        .os_version(
-            input
-                .os_version
-                .clone()
-                .unwrap_or_else(|| "26.5".to_string()),
-        )
         .config(oci_cfg)
         .rootfs(rootfs)
         .history(oci_history)
         .build()
         .context("build oci-spec ImageConfiguration")?;
+    // Keep the optional OCI field in sync with the image record and manifest annotation.
+    oci_img_cfg.set_os_version(final_lineage.os_version.clone());
 
     let full_config = NaiOciImageConfiguration {
         oci: oci_img_cfg,

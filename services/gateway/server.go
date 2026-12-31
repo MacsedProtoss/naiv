@@ -19,9 +19,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/naios/nai/services/pkg/model"
-	"github.com/naios/nai/services/relay"
-	sched "github.com/naios/nai/services/scheduler"
+	"github.com/nai-virt/naiv/services/pkg/model"
+	"github.com/nai-virt/naiv/services/relay"
+	sched "github.com/nai-virt/naiv/services/scheduler"
 )
 
 const (

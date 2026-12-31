@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepare a zero-macOS-dependency PureDarwin arm64 build context (`puredarwin-base.raw` + `kernel`)
-# for `nai build -f images/puredarwin/Dockerfile`.
+# for `naiv build -f images/puredarwin/Dockerfile`.
 #
 # Usage:
 #   images/puredarwin/prepare-base.sh \

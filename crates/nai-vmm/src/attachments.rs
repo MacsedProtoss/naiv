@@ -27,7 +27,7 @@ pub(crate) fn build_machine_attachments(
                     if slot.tag_or_id == NAI_TOOLS_VIRTIOFS_TAG {
                         // Prefer the snapshot's original immutable content-addressed tools dir
                         // whenever it still exists on disk so the running `/opt/nai/bin/nai-agent`
-                        // binary keeps its exact FUSE backing across `nai` upgrades (preserving
+                        // binary keeps its exact FUSE backing across `naiv` upgrades (preserving
                         // demand-paged mmap and avoiding a stale-session fence on `/opt/nai`).
                         let host_path = resolve_restored_tools_host_path(
                             slot.host_path.as_deref(),

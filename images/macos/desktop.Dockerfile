@@ -1,7 +1,7 @@
 # Official NAI macOS Desktop / Computer-Use image (GUI + CLI automation stack).
 # Build:
-#   nai build -f images/macos/desktop.Dockerfile -t macos:26.5-desktop .
-#   nai build -f images/macos/desktop.Dockerfile --build-arg BASE_IMAGE=macos:26.5-gui -t macos:26.5-desktop-min .
+#   naiv build -f images/macos/desktop.Dockerfile -t macos:26.5-desktop .
+#   naiv build -f images/macos/desktop.Dockerfile --build-arg BASE_IMAGE=macos:26.5-gui -t macos:26.5-desktop-min .
 ARG BASE_IMAGE=macos:26.5-base
 FROM ${BASE_IMAGE}
 

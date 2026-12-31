@@ -1048,7 +1048,7 @@ async fn run_cluster_agent_loop(
             heartbeat_interval_sec = interval_secs,
             lease_ttl_sec = reg.lease_ttl_sec,
             gateway = %cfg.gateway_url,
-            "registered Mac node with nai cluster"
+            "registered Mac node with naiv cluster"
         );
 
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));

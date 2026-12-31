@@ -42,7 +42,7 @@ pub async fn handle(client: &NaiClient, sub: DaemonCmd, out: OutputCtx) -> Resul
     {
         let _ = (client, sub, out);
         bail!(
-            "`nai daemon` manages a local Apple Silicon macOS `nai-manager` host; on Linux use `--endpoint http://<gateway>:8080` (or set `NAI_ENDPOINT`) to connect to a remote cluster"
+            "`naiv daemon` manages a local Apple Silicon macOS `nai-manager` host; on Linux use `--endpoint http://<gateway>:8080` (or set `NAI_ENDPOINT`) to connect to a remote cluster"
         );
     }
     #[cfg(target_os = "macos")]

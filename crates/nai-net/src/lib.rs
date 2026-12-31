@@ -3,7 +3,7 @@
 //!   SNI/ECH port-443 mediation
 //! + unified Hickory UDP+TCP embedded DNS (`10.0.2.3:53`) + `lru` 5-tuple `UdpConntrack` &
 //!   `socket2` ICMP Echo proxy
-//! + `hyper 1` Mode A dynamic reverse proxy with `allowPublicTraffic` HMAC token auth + `nai tunnel`.
+//! + `hyper 1` Mode A dynamic reverse proxy with `allowPublicTraffic` HMAC token auth + `naiv tunnel`.
 
 pub mod access;
 pub mod conntrack;
@@ -231,7 +231,7 @@ mod tests {
         let n = c2.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"ping-raw-tcp");
 
-        // 4. `nai tunnel` local TCP forwarder
+        // 4. `naiv tunnel` local TCP forwarder
         let (tun_addr, _tun_task) =
             run_local_tunnel("127.0.0.1:0".parse().unwrap(), dial_sock, 3000)
                 .await

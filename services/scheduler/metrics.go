@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/naios/nai/services/pkg/prom"
+	"github.com/nai-virt/naiv/services/pkg/prom"
 )
 
 type schedulerMetrics struct {

@@ -3,7 +3,7 @@
 # it to ANY existing macOS image as a detached ~20 MiB `kernel` OCI layer (0 bytes disk rebuild!).
 #
 # Usage:
-#   nai build -f images/macos/kernel.Dockerfile \
+#   naiv build -f images/macos/kernel.Dockerfile \
 #     --build-arg BASE_IMAGE=macos:26.5-gui-base \
 #     -t macos:26.5-gui-naios .
 ARG BASE_IMAGE=macos:26.5-gui-base

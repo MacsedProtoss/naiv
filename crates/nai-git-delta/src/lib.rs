@@ -2,7 +2,7 @@
 //!
 //! Zero C dependencies, zero OCI/APFS/ext4 coupling. Produces a standard JSONL `FsOp` stream
 //! (worktree diff via single-process `git cat-file --batch` + append-only `.pack/.idx/.rev` +
-//! updated refs/index) designed to pipe straight into `nai pack --apply -` (or any other consumer).
+//! updated refs/index) designed to pipe straight into `naiv pack --apply -` (or any other consumer).
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use url::Url;
 use walkdir::WalkDir;
 
-/// Standard JSONL wire operation exchanged over pipes with `nai pack --apply -`.
+/// Standard JSONL wire operation exchanged over pipes with `naiv pack --apply -`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FsOp {
