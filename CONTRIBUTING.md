@@ -11,7 +11,15 @@ nix develop
 cargo run --locked -p nai-cli --bin naiv -- --help
 ```
 
-The shell provides Rust, Go, the pinned VPhoneHypervisor library, PureDarwin libapfsrw and e2fsprogs. The public command is `naiv`, the Cargo package is `nai-cli`, and plugins are named `nai-<command>`. Preserve the existing configuration and wire formats unless your change includes a migration.
+The shell provides Rust, Go, VPhoneHypervisor, PureDarwin libapfsrw and e2fsprogs. The build also uses Xcode's `clang`, `swiftc`, `xcrun` and `codesign`.
+
+The CLI lives in the `nai-cli` crate. Name plugins `nai-<command>`. Preserve existing configuration and wire formats unless your change includes a migration.
+
+For firmware changes, see [Ambrosia](https://github.com/nai-virt/ambrosia) and the revision in [flake.lock](flake.lock). For custom kernels, see the [XNU source repository](https://github.com/nai-virt/xnu).
+
+### Disk tools outside Nix
+
+To build `nai-pack` and `nai-unpack` with Cargo, set `NAI_LIBAPFSRW_DIR` to [`projects/libapfsrw` at the pinned PureDarwin revision](https://github.com/nai-virt/PureDarwin/tree/df95ebf88921f6a178ed4ef1ab6844b65543ccf0/projects/libapfsrw). For ext4 support, install the e2fsprogs development libraries, `mke2fs` and `e2fsck`.
 
 ## Choose tests for your change
 
@@ -28,7 +36,7 @@ Format the files you touch with `rustfmt` or `gofmt`. For dependencies, check th
 
 ## Test guest behavior
 
-For changes to boot, snapshots or storage, run the [stock macOS example](README.md#optional-macos-guest) on Apple Silicon with your own restore image. Record the host model, host and guest OS versions, and the commands you ran. Verify a cold boot, a guest command, and that writing to a fork leaves the original VM unchanged. Test GUI or shared directories separately if your change affects them. State which checks you could not run.
+For changes to boot, snapshots or storage, run the [stock macOS example](README.md#macos-guests) on Apple Silicon with your own restore image. Record the host model, host and guest OS versions, and the commands you ran. Verify a cold boot, a guest command, and that writing to a fork leaves the original VM unchanged. Test GUI or shared directories separately if your change affects them. State which checks you could not run.
 
 ## Send a pull request
 

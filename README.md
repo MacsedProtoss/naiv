@@ -2,15 +2,24 @@
 
 **[Darwin, containerized.](https://naiv.run)**
 
-naiv (NAI Virtualization) runs parallel Darwin workloads in lightweight virtual machines on Apple Silicon. Define an environment in a Dockerfile, share the image through an OCI registry, and run each workload in its own microVM.
+naiv (NAI Virtualization) runs parallel Darwin workloads in lightweight virtual machines on Apple Silicon. Define an environment in a Dockerfile and share it through an OCI registry.
 
-Boot a test environment once, install your dependencies, and take a snapshot. Fork that snapshot for each test suite. With copy-on-write, the VMs share memory and disk pages, and each VM gets a private copy of the pages it changes.
+Boot a VM once, install your dependencies, and take a snapshot. Fork that snapshot for each test suite. With copy-on-write, each fork shares memory and disk pages until it writes to them.
 
-## Build naiv from source
+## Installation
 
-On an Apple Silicon Mac, install Xcode with its command-line tools and Nix with flakes enabled. The build uses the host's `clang`, `swiftc`, `xcrun` and `codesign`. The first build needs network access.
+On an Apple Silicon Mac, install Xcode with its command-line tools and Nix with flakes enabled.
 
-naiv stores local state in `~/.nai` by default. Images from earlier development builds are unsupported. If you used an earlier build, run `export NAI_DATA_DIR="$HOME/.naiv"` before starting naiv to use a fresh directory. Keep that setting in subsequent shells.
+<details>
+<summary>Upgrading from a development build?</summary>
+
+Images from earlier development builds are incompatible. To keep them intact, choose a fresh data directory and set it in each shell before running naiv.
+
+```sh
+export NAI_DATA_DIR="$HOME/.naiv"
+```
+
+</details>
 
 ```sh
 git clone https://github.com/nai-virt/naiv.git
@@ -21,53 +30,54 @@ naiv --version
 naiv doctor
 ```
 
-## Run `aloha` on PureDarwin
+By default, naiv stores images and VM state in `~/.nai`.
 
-First, follow the [PureDarwin image guide](images/puredarwin/README.md#build-the-minimal-image) to build `puredarwin:minimal` locally. The VM boots the arm64 PureDarwin kernel directly and mounts an ext4 root disk. No IPSW is required.
+## Quick start
 
-Save this as `Dockerfile.nai` in an empty directory. The command asks the guest for its kernel name.
+[Build the PureDarwin base image](images/puredarwin/README.md#build-the-minimal-image) once. It runs without a macOS restore image (IPSW).
 
-```dockerfile
-FROM puredarwin:minimal
-CMD ["/bin/sh", "-c", "echo aloha from $(uname -s)"]
-```
-
-From that directory, build the image and run its default command.
+### Build an image
 
 ```sh
-naiv build -t aloha .
+example=$(mktemp -d)
+cat > "$example/Dockerfile.nai" <<'EOF'
+FROM puredarwin:minimal
+CMD ["/bin/sh", "-c", "echo aloha from $(uname -s)"]
+EOF
+
+naiv build -t aloha "$example"
+```
+
+### Run a VM
+
+```sh
 naiv run --rm -i aloha
 ```
 
-The guest prints `aloha from Darwin`. The `--rm` flag removes the VM when the command exits. The local `aloha` image remains available.
+The guest prints `aloha from Darwin`. `--rm` removes the VM on exit and keeps the image.
 
-### Fork a snapshot
+### Snapshot and fork
 
-Cold-boot `aloha` in the background and check the running guest. Look for `puredarwin` in the kernel output and `ext4` on the root mount.
+Write a greeting in `demo`, then fork a second VM from its snapshot.
 
 ```sh
 naiv run --cold -d --name demo aloha
-naiv exec demo -- /bin/sh -c 'uname -a; /sbin/mount'
-```
-
-Take a snapshot of the running VM and fork a second VM from it.
-
-```sh
+naiv exec demo -- /bin/sh -c 'echo aloha > /tmp/greeting'
 naiv snapshot create demo demo-ready
 naiv fork -d --name demo-copy demo-ready
 ```
 
-Write a file in the fork, read it back, and check that the original VM cannot see it.
+Change the greeting in the fork, then read it from both VMs.
 
 ```sh
-naiv exec demo-copy -- /bin/sh -c 'echo aloha > /tmp/only-in-copy'
-naiv exec demo-copy -- /bin/cat /tmp/only-in-copy
-naiv exec demo -- /bin/sh -c 'test ! -e /tmp/only-in-copy'
+naiv exec demo-copy -- /bin/sh -c 'echo hello > /tmp/greeting'
+naiv exec demo-copy -- /bin/cat /tmp/greeting
+naiv exec demo -- /bin/cat /tmp/greeting
 ```
 
-The fork prints `aloha`. The last command exits successfully if the file is absent on `demo`. If startup fails, inspect `naiv logs demo --source vmm`.
+The fork prints `hello`. The original still prints `aloha`.
 
-Remove the two VMs, the snapshot and the example image. This keeps the base image for reuse.
+### Clean up
 
 ```sh
 naiv rm -f demo-copy demo
@@ -75,30 +85,28 @@ naiv snapshot rm demo-ready
 naiv image rm aloha
 ```
 
-To share an image, see the [PureDarwin registry example](images/puredarwin/README.md#publish-an-image).
+You can reuse `puredarwin:minimal` locally or [push it to an OCI registry](images/puredarwin/README.md#publish-an-image).
 
-## Optional macOS guest
+## macOS guests
 
-You can also prepare a separate guest from your own Apple Silicon restore image (IPSW). This example uses macOS 26.5. Allow space for the installer, a temporary disk and the resulting image. The virtual disk defaults to 64 GiB. Preparing APFS can prompt for administrator privileges.
+To run macOS, supply your own Apple Silicon IPSW. This example uses macOS 26.5 and a 64 GiB virtual disk. Allow space for the installer and temporary files. Disk preparation may prompt for administrator privileges.
 
 ```sh
 naiv image init macos:26.5 --from /path/to/restore.ipsw --tag macos:local --no-snapshot
 naiv run --rm macos:local /usr/bin/sw_vers
 ```
 
-## Runtime components
+## Architecture
 
-The CLI is `naiv`. Service and plugin executables keep the `nai-` prefix. For example, `naiv compose` launches `nai-compose`. Plugins can be installed next to the CLI or on `PATH`.
+`nai-manager` starts a `nai-vmm` process for each VM. `nai-storaged` caches read-only image layers across VMs. Inside the guest, `nai-agent` handles commands and file transfers.
 
-- `nai-manager`, `nai-vmm` and `nai-storaged` manage VMs, virtualization and storage.
-- `nai-agent`, `nai-mkrootfs`, `nai-ipsw-helper` and `nai-netinit` prepare images and guests.
-- [Go services](services/README.md) support cluster scheduling, gateway routing and relays.
-- The build compiles [Ambrosia firmware](https://github.com/nai-virt/ambrosia) from the revision pinned in `flake.lock`.
-- Custom kernels use separately licensed [XNU sources](https://github.com/nai-virt/xnu). The project does not distribute Apple KDKs, IPSWs or kernel caches.
+Plugins extend the CLI. For example, `naiv compose` looks for `nai-compose` next to `naiv`, then on `PATH`.
 
-## Optional disk tools
+See [cluster services](services/README.md) for scheduling, routing, and relays.
 
-Build `nai-pack` and `nai-unpack` separately to create and read APFS and ext4 OverlayBD disks.
+## Disk tools
+
+To create and read APFS and ext4 OverlayBD disks, build the optional plugins from the repository root.
 
 ```sh
 nix build .#nai-pack -o result-pack
@@ -107,15 +115,12 @@ naiv pack --help
 naiv unpack --help
 ```
 
-The package and `nix develop` use the [pinned PureDarwin libapfsrw sources](https://github.com/nai-virt/PureDarwin/tree/df95ebf88921f6a178ed4ef1ab6844b65543ccf0/projects/libapfsrw) for the OverlayBD I/O callbacks. For a manual Cargo build, set `NAI_LIBAPFSRW_DIR` to the `projects/libapfsrw` directory at that revision. The ext4 backend also uses the e2fsprogs development libraries, `mke2fs` and `e2fsck`.
+## Contributing
 
-## Development
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for build dependencies, tests and pull requests.
+See the [contributor guide](CONTRIBUTING.md) for setup, tests, and pull requests.
 
 ## License
 
-`naiv`, including `nai-pack` and `nai-unpack`, is licensed under `GPL-3.0-or-later`. See [LICENSE](LICENSE).
-The standalone [nai-git-delta](crates/nai-git-delta/Cargo.toml) crate is available under your choice of [Apache-2.0](crates/nai-git-delta/LICENSE-APACHE) or [MIT](crates/nai-git-delta/LICENSE-MIT). The [optional PureDarwin XNU patch](patches/puredarwin/README.md) is licensed under [APSL-2.0](patches/puredarwin/APSL-2.0.txt).
+naiv is licensed under [GPL-3.0-or-later](LICENSE). The [PureDarwin XNU patch](patches/puredarwin/README.md) uses [APSL-2.0](patches/puredarwin/APSL-2.0.txt).
 
-Third-party component licenses and source links are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Ambrosia's firmware dependencies are in [THIRD-PARTY-AMBROSIA.md](THIRD-PARTY-AMBROSIA.md).
+[Third-party notices](THIRD-PARTY-NOTICES.md) · [Ambrosia firmware dependencies](THIRD-PARTY-AMBROSIA.md)

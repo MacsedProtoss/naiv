@@ -4,7 +4,7 @@ The `puredarwin:minimal` image runs a headless Darwin guest on Apple Silicon. It
 
 ## Build the minimal image
 
-Run these commands in the same shell from the repository root after [building naiv](../../README.md#build-naiv-from-source). You also need Python 3, `zstd` and `xz`.
+Run these commands in the same shell from the repository root after [building naiv](../../README.md#installation). You also need Python 3, `zstd` and `xz`.
 
 Download the [PureDarwin v2026.12.1 arm64 virtual machine image](https://github.com/PureDarwin/PureDarwin/releases/tag/v2026.12.1) and the [matching kernel fix](https://github.com/PureDarwin/PureDarwin/releases/tag/v2026.12.1-kernel-fix). Verify both compressed files before continuing.
 
@@ -37,7 +37,7 @@ xz -dc "$work/kernel.xz" > "$work/kernel"
 naiv build -f images/puredarwin/Dockerfile --target minimal -t puredarwin:minimal "$work/ctx"
 ```
 
-Continue with [`aloha`, snapshots and forks](../../README.md#run-aloha-on-puredarwin). If you also want the development image, reuse the same build context.
+Continue with [`aloha`, snapshots and forks](../../README.md#build-an-image). If you also want the development image, reuse the same build context.
 
 ```sh
 naiv build -f images/puredarwin/Dockerfile --target dev -t puredarwin:dev "$work/ctx"

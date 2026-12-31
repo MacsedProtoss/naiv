@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-The main runtime and the optional `nai-pack` and `nai-unpack` tools use [GPL-3.0-or-later](LICENSE). The standalone `nai-git-delta` crate is available under your choice of [Apache-2.0](crates/nai-git-delta/LICENSE-APACHE) or [MIT](crates/nai-git-delta/LICENSE-MIT). The [PureDarwin XNU patch](patches/puredarwin/README.md) has its own [APSL-2.0](patches/puredarwin/APSL-2.0.txt) terms.
+All crates in the naiv workspace use [GPL-3.0-or-later](LICENSE). The [PureDarwin XNU patch](patches/puredarwin/README.md) uses [APSL-2.0](patches/puredarwin/APSL-2.0.txt).
 
 The Rust table covers all external packages in `Cargo.lock`, including test and target-specific dependencies. The three crates from [AgentENV](https://github.com/nai-virt/AgentENV/blob/ffdaf5fca55783efd1432eb6f013b8d1dab31b2c/LICENSE) use the repository license. The Go table covers the modules linked into the services and lists separately licensed packages. Binary releases must include the applicable license texts and copyright notices.
 
